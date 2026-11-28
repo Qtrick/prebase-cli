@@ -20,7 +20,7 @@ use prebase_core::model::{
     GraphSnapshot, IndexingStatus, PathDirection, RepositoryInfo, WatcherHealth,
 };
 use prebase_core::scanner::RepositoryScanner;
-use prebase_git::{CommitDetails, FileHistoryResult, GitStatus, HistoryPage};
+use prebase_git::{BranchCatalog, CommitDetails, FileHistoryResult, GitStatus, HistoryPage};
 
 use crate::state::AppState;
 
@@ -517,9 +517,40 @@ pub async fn handle_git_status(
     let git = state.git_engine.clone();
     tokio::task::spawn_blocking(move || git.get_status())
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to query git status".to_string(),
+            )
+        })?
         .map(Json)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to query git status".to_string(),
+            )
+        })
+}
+
+pub async fn handle_git_branches(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<BranchCatalog>, (StatusCode, String)> {
+    let git = state.git_engine.clone();
+    tokio::task::spawn_blocking(move || git.get_branches())
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to enumerate git branches".to_string(),
+            )
+        })?
+        .map(Json)
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to enumerate git branches".to_string(),
+            )
+        })
 }
 
 // -------------------------------------------------------------

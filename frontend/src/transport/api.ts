@@ -11,6 +11,7 @@ import {
   WatcherHealth,
 } from '../types/graph';
 import {
+  BranchCatalog,
   CommitDetails,
   FileHistoryResult,
   GitStatus,
@@ -238,6 +239,8 @@ export const api = {
   },
   getGitStatus: (signal?: AbortSignal) =>
     request<GitStatus>('/api/v1/git/status', signal),
+  getGitBranches: (signal?: AbortSignal) =>
+    request<BranchCatalog>('/api/v1/git/branches', signal),
 
   // Server-Sent Events (SSE)
   ackWorkspaceNavigation: async (requestId: string, clientId = getWorkspaceClientId()): Promise<boolean> => {

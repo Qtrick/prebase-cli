@@ -62,6 +62,33 @@ export interface GitStatus {
   is_dirty: boolean;
   dirty_files: string[];
   is_worktree?: boolean;
+  status_known?: boolean;
+}
+
+export type BranchKind = 'Local' | 'RemoteTracking';
+
+export interface BranchInfo {
+  full_ref: string;
+  name: string;
+  kind: BranchKind;
+  remote_name?: string | null;
+  commit_id: string;
+  short_commit_id: string;
+  is_current: boolean;
+  upstream?: string | null;
+  commit_summary?: string | null;
+  commit_timestamp?: number | null;
+}
+
+export interface BranchCatalog {
+  is_git_repo: boolean;
+  is_worktree: boolean;
+  is_detached: boolean;
+  is_unborn: boolean;
+  current_branch?: string | null;
+  current_ref?: string | null;
+  head_commit?: string | null;
+  branches: BranchInfo[];
 }
 
 export interface NetworkUpdatedEventData {

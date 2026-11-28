@@ -1579,4 +1579,86 @@ mod tests {
         let no_types_json: serde_json::Value = serde_json::from_slice(&no_types_bytes).unwrap();
         assert_eq!(no_types_json["status"], "not_found");
     }
+
+    #[tokio::test]
+    async fn test_git_branches_endpoint_auth_and_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // Initialize a real disposable git repo with 2 local branches
+        let run_git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .current_dir(root)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {:?} failed", args);
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.name", "PreBase Test"]);
+        run_git(&["config", "user.email", "test@prebase.dev"]);
+        std::fs::write(root.join("README.md"), "# Test\n").unwrap();
+        run_git(&["add", "README.md"]);
+        run_git(&["commit", "-m", "initial commit"]);
+        run_git(&["branch", "feature/nav"]);
+
+        let state = Arc::new(AppState::new(
+            root.to_path_buf(),
+            "branch-api-test".to_string(),
+            "repo-branch-id".to_string(),
+            "branch-token-123".to_string(),
+            None,
+            8080,
+            false,
+        ));
+        let app = create_router(state);
+
+        // 1. Unauthenticated request must return 401
+        let unauth_req = Request::builder()
+            .uri("/api/v1/git/branches")
+            .header(header::HOST, "127.0.0.1:8080")
+            .body(Body::empty())
+            .unwrap();
+        let unauth_resp = app.clone().oneshot(unauth_req).await.unwrap();
+        assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Invalid session token must return 401
+        let bad_req = Request::builder()
+            .uri("/api/v1/git/branches")
+            .header(header::HOST, "127.0.0.1:8080")
+            .header("x-prebase-session", "wrong-token")
+            .body(Body::empty())
+            .unwrap();
+        let bad_resp = app.clone().oneshot(bad_req).await.unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. Authenticated request returns valid BranchCatalog JSON
+        let auth_req = Request::builder()
+            .uri("/api/v1/git/branches")
+            .header(header::HOST, "127.0.0.1:8080")
+            .header("x-prebase-session", "branch-token-123")
+            .body(Body::empty())
+            .unwrap();
+        let auth_resp = app.clone().oneshot(auth_req).await.unwrap();
+        assert_eq!(auth_resp.status(), StatusCode::OK);
+        let body_bytes = axum::body::to_bytes(auth_resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(json["is_git_repo"], true);
+        assert_eq!(json["is_detached"], false);
+        assert_eq!(json["is_unborn"], false);
+        assert_eq!(json["current_branch"], "main");
+        assert_eq!(json["current_ref"], "refs/heads/main");
+        let branches = json["branches"].as_array().unwrap();
+        assert_eq!(branches.len(), 2);
+        assert!(branches
+            .iter()
+            .any(|b| b["name"] == "main" && b["is_current"] == true));
+        assert!(branches
+            .iter()
+            .any(|b| b["name"] == "feature/nav" && b["is_current"] == false));
+    }
 }

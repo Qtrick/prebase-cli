@@ -30,8 +30,11 @@ import {
 import { TemporalCanvas } from '../graphs/temporal/TemporalCanvas';
 import { SearchBox } from '../search/SearchBox';
 import { Inspector } from '../inspector/Inspector';
+import { FolderInspector } from '../inspector/FolderInspector';
 import { CommitInspector } from '../inspector/CommitInspector';
-import { AreaEdge } from '../utils/repositoryAreas';
+import { BranchSelector } from '../components/BranchSelector';
+import { AreaEdge, deriveRepositoryStructure } from '../utils/repositoryAreas';
+import { deriveRepositoryFolders, reconcileFolderPath } from '../utils/repositoryFolders';
 import {
   Share2,
   Clock,
@@ -42,7 +45,6 @@ import {
   AlertCircle,
   FolderGit2,
   Layers,
-  GitBranch,
   X,
   Radio,
   Sun,
@@ -243,6 +245,8 @@ export const App: React.FC = () => {
   const [selectedAreaEdge, setSelectedAreaEdge] = useState<AreaEdge | null>(null);
   const [selectedAreaIds, setSelectedAreaIds] = useState<string[]>([]);
   const selectedAreaId = selectedAreaIds.length === 1 ? selectedAreaIds[0] : null;
+  const [selectedFolderPath, setSelectedFolderPath] = useState<string | null>(null);
+  const [gitEventVersion, setGitEventVersion] = useState(0);
   const [selectedLanguageFilter, setSelectedLanguageFilter] = useState<'all' | 'typescript' | 'rust' | 'python'>('all');
   const [sourceOnlyFilter, setSourceOnlyFilter] = useState<boolean>(false);
   const [revealRequest, setRevealRequest] = useState<RevealRequest | null>(null);
@@ -734,6 +738,12 @@ export const App: React.FC = () => {
         setSelectedAreaIds((prev) =>
           prev.filter((areaId) => reconcileSelectedAreaOnSnapshot(areaId, newSnap.nodes) !== null)
         );
+        // Re-sync selected folder path if it still exists in the new snapshot
+        setSelectedFolderPath((prev) => {
+          if (!prev) return null;
+          const nextFolders = deriveRepositoryFolders(newSnap.nodes);
+          return reconcileFolderPath(prev, nextFolders.folderMap);
+        });
         // Re-sync 2D focus node if still exists; do not auto-select random node on deletion
         setFocusNodeId((prev) => {
           const { nextFocusNodeId, missingNotice } = reconcileFocusNodeOnSnapshot(prev, newSnap.nodes);
@@ -784,6 +794,7 @@ export const App: React.FC = () => {
           }
         } else if (event.type === 'git.updated') {
           api.getGitStatus().then(setGitStatus).catch(() => { });
+          setGitEventVersion((v) => v + 1);
           if (activeTabRef.current === 'temporal') {
             loadCommitsRef.current(temporalFilterPathRef.current, true);
           }
@@ -791,6 +802,7 @@ export const App: React.FC = () => {
           api.getGitStatus().then((gs) => {
             if (!isCancelled) setGitStatus(gs);
           }).catch(() => { });
+          setGitEventVersion((v) => v + 1);
           if (activeTabRef.current === 'temporal') {
             loadCommitsRef.current(temporalFilterPathRef.current, true);
           }
@@ -1014,14 +1026,40 @@ export const App: React.FC = () => {
     window.history.replaceState({}, '', cleanUrl);
   }, [activeTab, networkViewMode, focusNodeId, selectedNode, snapshot, missingFocusPath]);
 
+  const repoStructure = useMemo(
+    () => (snapshot ? deriveRepositoryStructure(snapshot.nodes, snapshot.edges) : null),
+    [snapshot]
+  );
+
+  const folderIndex = useMemo(
+    () => (snapshot ? deriveRepositoryFolders(snapshot.nodes) : null),
+    [snapshot]
+  );
+
   // Selection handlers (Decoupled from camera focus!)
+  const handleSelectFolder = useCallback((folderPath: string | null) => {
+    setSelectedFolderPath(folderPath);
+    if (folderPath) {
+      setSelectedNode(null);
+      setSelectedEdge(null);
+      setSelectedAreaEdge(null);
+      setSelectedCycleGroup(null);
+      setSelectedAreaIds([]);
+      setInspectorCollapsed(false);
+    }
+  }, []);
+
   const handleSelectNode = useCallback(
-    (node: FileNode | null, options?: { reveal?: boolean }) => {
+    (node: FileNode | null, options?: { reveal?: boolean; preserveFolder?: boolean }) => {
       setSelectedNode(node);
       if (node) {
         setSelectedEdge(null);
         setSelectedAreaEdge(null);
         setSelectedCycleGroup(null);
+        if (!options?.preserveFolder) {
+          setSelectedFolderPath(null);
+        }
+        setInspectorCollapsed(false);
       }
       if (node && options?.reveal) {
         setRevealRequest({
@@ -1047,6 +1085,7 @@ export const App: React.FC = () => {
     if (edge) {
       setSelectedNode(null);
       setSelectedAreaEdge(null);
+      setSelectedFolderPath(null);
     }
   }, []);
 
@@ -1056,6 +1095,9 @@ export const App: React.FC = () => {
     if (areaId) {
       setSelectedNode(null);
       setSelectedEdge(null);
+      setSelectedFolderPath(null);
+      setSelectedCycleGroup(null);
+      setInspectorCollapsed(false);
     }
   }, []);
 
@@ -1064,6 +1106,7 @@ export const App: React.FC = () => {
     if (edge) {
       setSelectedNode(null);
       setSelectedEdge(null);
+      setSelectedFolderPath(null);
       setSelectedAreaIds((prev) => (prev.length === 1 ? prev : [edge.sourceAreaId]));
     }
   }, []);
@@ -1077,6 +1120,7 @@ export const App: React.FC = () => {
     setSelectedNode(null);
     setSelectedEdge(null);
     setSelectedAreaEdge(null);
+    setSelectedFolderPath(null);
   }, []);
 
   const handleClearAreas = useCallback(() => {
@@ -1149,6 +1193,10 @@ export const App: React.FC = () => {
     setFocusNodeId(node.id);
     setMissingFocusPath(null);
     setSelectedEdge(null);
+    setSelectedFolderPath(null);
+    setSelectedAreaIds([]);
+    setSelectedAreaEdge(null);
+    setSelectedCycleGroup(null);
     setRevealRequest({
       nodeId: node.id,
       timestamp: performance.now(),
@@ -1186,13 +1234,11 @@ export const App: React.FC = () => {
               <span className="repo-path mono">{repoInfo?.repository_root_display || ''}</span>
             </div>
           </div>
-          {gitStatus?.branch && (
-            <div className="git-branch-badge repo-branch-pill">
-              <GitBranch size={12} className="branch-icon" />
-              <span className="mono">{gitStatus.branch}</span>
-              {gitStatus.is_dirty && <span className="dirty-dot" title="Working tree has uncommitted changes" />}
-            </div>
-          )}
+          <BranchSelector
+            gitStatus={gitStatus}
+            repoRootKey={repoInfo?.repository_root_display || ''}
+            gitEventVersion={gitEventVersion}
+          />
         </div>
 
         <nav className="nav-menu" aria-label="Main Navigation">
@@ -1296,12 +1342,20 @@ export const App: React.FC = () => {
               {activeTab === 'network' ? (
                 <SearchBox
                   files={snapshot?.nodes || []}
+                  folders={folderIndex?.folders || []}
+                  areas={repoStructure?.areas || []}
                   onSelectNode={(node, options) => {
                     handleSelectNode(node, options);
                     if (networkViewMode === '2d' && node) {
                       setFocusNodeId(node.id);
                       setMissingFocusPath(null);
                     }
+                  }}
+                  onSelectFolder={(folderPath) => {
+                    handleSelectFolder(folderPath);
+                  }}
+                  onSelectArea={(areaId) => {
+                    handleSelectArea(areaId);
                   }}
                 />
               ) : (
@@ -1620,9 +1674,10 @@ export const App: React.FC = () => {
               <div className="network-breadcrumb-bar in-flow">
                 <button
                   type="button"
-                  className={`crumb-btn ${!selectedAreaId && !selectedNode && !selectedAreaEdge ? 'active' : ''}`}
+                  className={`crumb-btn ${!selectedAreaId && !selectedFolderPath && !selectedNode && !selectedAreaEdge ? 'active' : ''}`}
                   onClick={() => {
                     handleSelectArea(null);
+                    handleSelectFolder(null);
                     handleSelectNode(null);
                     handleSelectAreaEdge(null);
                   }}
@@ -1631,6 +1686,45 @@ export const App: React.FC = () => {
                   <Layers size={12} className="crumb-icon" />
                   <span>Overview</span>
                 </button>
+
+                {selectedFolderPath && (() => {
+                  const segments = selectedFolderPath.split('/').filter(Boolean);
+                  const visibleStart = segments.length > 3 ? segments.length - 3 : 0;
+                  return (
+                    <>
+                      {visibleStart > 0 && (
+                        <>
+                          <span className="crumb-sep" aria-hidden="true">/</span>
+                          <button
+                            type="button"
+                            className="crumb-btn"
+                            onClick={() => handleSelectFolder(segments.slice(0, visibleStart).join('/'))}
+                            title={segments.slice(0, visibleStart).join('/')}
+                          >
+                            <span className="crumb-text">…</span>
+                          </button>
+                        </>
+                      )}
+                      {segments.slice(visibleStart).map((seg, idx) => {
+                        const fullSegPath = segments.slice(0, visibleStart + idx + 1).join('/');
+                        const isLast = fullSegPath === selectedFolderPath;
+                        return (
+                          <React.Fragment key={fullSegPath}>
+                            <span className="crumb-sep" aria-hidden="true">/</span>
+                            <button
+                              type="button"
+                              className={`crumb-btn ${isLast && !selectedNode ? 'active' : ''}`}
+                              onClick={() => handleSelectFolder(fullSegPath)}
+                              title={`Folder: ${fullSegPath}`}
+                            >
+                              <span className="crumb-target truncate">{seg}</span>
+                            </button>
+                          </React.Fragment>
+                        );
+                      })}
+                    </>
+                  );
+                })()}
 
                 {selectedAreaId && (
                   <>
@@ -1928,6 +2022,34 @@ export const App: React.FC = () => {
           hasMoreCommits={hasMoreCommits}
           isLoadingMore={isLoadingMore}
           onLoadMore={handleLoadMoreCommits}
+        />
+      ) : !selectedNode &&
+        !selectedEdge &&
+        !selectedAreaEdge &&
+        selectedAreaIds.length === 0 &&
+        selectedFolderPath &&
+        folderIndex &&
+        repoStructure ? (
+        <FolderInspector
+          folderPath={selectedFolderPath}
+          folderIndex={folderIndex}
+          edges={snapshot?.edges || []}
+          fileToAreaId={repoStructure.fileToAreaId}
+          areaMap={repoStructure.areaMap}
+          isCollapsed={inspectorCollapsed}
+          onToggleCollapse={() => setInspectorCollapsed((c) => !c)}
+          onClose={() => setSelectedFolderPath(null)}
+          onSelectFolder={(path) => handleSelectFolder(path)}
+          onSelectNode={(node) => {
+            handleSelectNode(node, { preserveFolder: true });
+            if (networkViewMode === '2d') {
+              setFocusNodeId(node.id);
+              setMissingFocusPath(null);
+            }
+          }}
+          onSelectArea={(areaId) => handleSelectArea(areaId)}
+          networkViewMode={networkViewMode}
+          onSwitchTo3D={() => handleSwitchNetworkMode('3d')}
         />
       ) : (
         <Inspector

@@ -1,11 +1,22 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { FileNode } from '../types/graph';
+import { RepositoryArea } from '../utils/repositoryAreas';
+import { FolderNode } from '../utils/repositoryFolders';
 import { getFileTypeColor } from '../graphs/network/fileTypeColors';
-import { Search, X, LocateFixed } from 'lucide-react';
+import { Search, X, LocateFixed, Folder, Layers } from 'lucide-react';
+import {
+  rankUnifiedSearch,
+  SearchFilterKind,
+  SearchResult,
+} from './unifiedSearch';
 
 interface SearchBoxProps {
   files: FileNode[];
+  folders?: FolderNode[];
+  areas?: RepositoryArea[];
   onSelectNode: (node: FileNode, options?: { reveal?: boolean }) => void;
+  onSelectFolder?: (folderPath: string) => void;
+  onSelectArea?: (areaId: string) => void;
 }
 
 /**
@@ -24,101 +35,107 @@ export function isEditableElement(el: Element | null): boolean {
 }
 
 /**
- * Deterministically ranks search matches by relevance:
- * 1. Exact filename match (score 100)
- * 2. Filename prefix match (score 75)
- * 3. Filename substring match (score 50)
- * 4. Path segment / substring match (score 25)
- * Tie-breakers: shorter path length, then alphabetical relative_path.
+ * Legacy file-only ranking helper preserved for existing callers/tests.
  */
-export function rankSearchResults(files: readonly FileNode[], query: string, limit = 10): FileNode[] {
-  const q = query.trim().toLowerCase();
-  if (!q) {
-    // When empty, return top connected hub files as helpful starting points
-    return [...files]
-      .sort(
-        (a, b) =>
-          (b.direct_dependency_count + b.direct_dependent_count) -
-          (a.direct_dependency_count + a.direct_dependent_count)
-      )
-      .slice(0, 8);
-  }
-
-  const scored: { file: FileNode; score: number }[] = [];
-
-  for (let i = 0; i < files.length; i++) {
-    const file = files[i];
-    const fn = file.filename.toLowerCase();
-    const rel = file.relative_path.toLowerCase();
-    const dotIdx = fn.lastIndexOf('.');
-    const fnBase = dotIdx > 0 ? fn.slice(0, dotIdx) : fn;
-
-    let score = 0;
-    if (fn === q || fnBase === q) {
-      score = 100;
-    } else if (fn.startsWith(q) || fnBase.startsWith(q)) {
-      score = 75;
-    } else if (fn.includes(q)) {
-      score = 50;
-    } else if (rel.includes(q)) {
-      score = 25;
-    }
-
-    if (score > 0) {
-      scored.push({ file, score });
-    }
-  }
-
-  scored.sort((a, b) => {
-    if (b.score !== a.score) return b.score - a.score;
-    if (a.file.relative_path.length !== b.file.relative_path.length) {
-      return a.file.relative_path.length - b.file.relative_path.length;
-    }
-    return a.file.relative_path.localeCompare(b.file.relative_path);
-  });
-
-  return scored.slice(0, limit).map((s) => s.file);
+export function rankSearchResults(
+  files: readonly FileNode[],
+  query: string,
+  limit = 10
+): FileNode[] {
+  return rankUnifiedSearch(files, [], [], query, {
+    filter: 'file',
+    maxFiles: limit,
+  }).groups.files.map((r) => r.node);
 }
 
-export const SearchBox: React.FC<SearchBoxProps> = ({ files, onSelectNode }) => {
+function toDomOptionId(key: string): string {
+  let safe = 'search-opt-';
+  for (let i = 0; i < key.length; i++) {
+    const ch = key[i];
+    if (/[a-zA-Z0-9_-]/.test(ch)) {
+      safe += ch;
+    } else {
+      safe += `_${key.charCodeAt(i).toString(16)}_`;
+    }
+  }
+  return safe;
+}
+
+const FILTER_OPTIONS: { id: SearchFilterKind; label: string }[] = [
+  { id: 'all', label: 'All' },
+  { id: 'file', label: 'Files' },
+  { id: 'folder', label: 'Folders' },
+  { id: 'area', label: 'Groups' },
+];
+
+export const SearchBox: React.FC<SearchBoxProps> = ({
+  files,
+  folders = [],
+  areas = [],
+  onSelectNode,
+  onSelectFolder,
+  onSelectArea,
+}) => {
   const [query, setQuery] = useState('');
+  const [filterKind, setFilterKind] = useState<SearchFilterKind>('all');
   const [isOpen, setIsOpen] = useState(false);
-  const [selectedIndex, setSelectedIndex] = useState(0);
+  const [activeKey, setActiveKey] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
+  const optionRefs = useRef<Map<string, HTMLElement>>(new Map());
 
-  // Keyboard shortcut: '/' or 'Cmd+K' to focus search
+  // Keyboard shortcut: '/' or 'Cmd/Ctrl+K' to focus search
   useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      // Never steal focus if the user is already typing in an editable field
+    const handleGlobalKeyDown = (e: KeyboardEvent) => {
       if (e.key === '/') {
         if (!isEditableElement(document.activeElement)) {
           e.preventDefault();
           inputRef.current?.focus();
           setIsOpen(true);
         }
-      } else if (e.key === 'k' && (e.metaKey || e.ctrlKey)) {
+      } else if (e.key.toLowerCase() === 'k' && (e.metaKey || e.ctrlKey)) {
         e.preventDefault();
         inputRef.current?.focus();
         setIsOpen(true);
-      } else if (e.key === 'Escape') {
+      } else if (e.key === 'Escape' && isOpen) {
+        e.stopPropagation();
         setIsOpen(false);
         inputRef.current?.blur();
       }
     };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, []);
+    window.addEventListener('keydown', handleGlobalKeyDown);
+    return () => window.removeEventListener('keydown', handleGlobalKeyDown);
+  }, [isOpen]);
 
-  // Compute ranked search results
-  const results = useMemo(() => {
-    return rankSearchResults(files, query, 10);
-  }, [files, query]);
+  const searchOutput = useMemo(
+    () => rankUnifiedSearch(files, folders, areas, query, { filter: filterKind }),
+    [files, folders, areas, query, filterKind]
+  );
 
-  // Reset selected index on query change
+  const flatResults = searchOutput.flat;
+
+  // Reconcile activeKey against live results so snapshot updates never select a stale/wrong item
   useEffect(() => {
-    setSelectedIndex(0);
-  }, [query]);
+    if (flatResults.length === 0) {
+      setActiveKey(null);
+      return;
+    }
+    setActiveKey((prev) => {
+      if (prev && flatResults.some((r) => r.key === prev)) {
+        return prev;
+      }
+      return flatResults[0].key;
+    });
+  }, [flatResults]);
+
+  // Scroll active option into view for keyboard navigation
+  useEffect(() => {
+    if (!isOpen || !activeKey) return;
+    const el = optionRefs.current.get(activeKey);
+    if (el && typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ block: 'nearest' });
+    }
+  }, [isOpen, activeKey]);
 
   // Click outside to dismiss
   useEffect(() => {
@@ -131,29 +148,179 @@ export const SearchBox: React.FC<SearchBoxProps> = ({ files, onSelectNode }) => 
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
-  const handleSelect = (node: FileNode, options?: { reveal?: boolean }) => {
-    onSelectNode(node, options);
-    setIsOpen(false);
-    setQuery('');
-  };
+  const activateResult = useCallback(
+    (result: SearchResult, options?: { reveal?: boolean }) => {
+      if (result.kind === 'file') {
+        onSelectNode(result.node, options);
+      } else if (result.kind === 'folder') {
+        onSelectFolder?.(result.folder.path);
+      } else {
+        onSelectArea?.(result.area.id);
+      }
+      setIsOpen(false);
+      setQuery('');
+    },
+    [onSelectNode, onSelectFolder, onSelectArea]
+  );
 
-  const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (!isOpen || results.length === 0) return;
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.nativeEvent.isComposing) return;
+
+    if (e.key === 'Escape') {
+      if (isOpen) {
+        e.preventDefault();
+        e.stopPropagation();
+        setIsOpen(false);
+        inputRef.current?.blur();
+      }
+      return;
+    }
+
+    if (!isOpen || flatResults.length === 0) return;
+
+    const currentIdx = activeKey
+      ? flatResults.findIndex((r) => r.key === activeKey)
+      : -1;
 
     if (e.key === 'ArrowDown') {
       e.preventDefault();
-      setSelectedIndex((prev) => (prev + 1) % results.length);
+      const nextIdx = currentIdx < 0 ? 0 : (currentIdx + 1) % flatResults.length;
+      setActiveKey(flatResults[nextIdx].key);
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
-      setSelectedIndex((prev) => (prev - 1 + results.length) % results.length);
+      const prevIdx =
+        currentIdx <= 0 ? flatResults.length - 1 : currentIdx - 1;
+      setActiveKey(flatResults[prevIdx].key);
     } else if (e.key === 'Enter') {
       e.preventDefault();
-      if (results[selectedIndex]) {
-        // Normal selection from search must not unnecessarily reposition or rotate the orb
-        handleSelect(results[selectedIndex], { reveal: false });
+      const target =
+        currentIdx >= 0 ? flatResults[currentIdx] : flatResults[0];
+      if (target) {
+        activateResult(target, {
+          reveal: target.kind === 'file' ? e.shiftKey : false,
+        });
       }
     }
   };
+
+  const activeDomId =
+    isOpen && activeKey && flatResults.some((r) => r.key === activeKey)
+      ? toDomOptionId(activeKey)
+      : undefined;
+
+  const hasAnyEntities =
+    files.length > 0 || folders.length > 0 || areas.length > 0;
+
+  const renderResultRow = (result: SearchResult) => {
+    const isActive = result.key === activeKey;
+    const domId = toDomOptionId(result.key);
+
+    if (result.kind === 'area') {
+      const { area } = result;
+      return (
+        <li key={result.key} role="none" className="search-row-wrap">
+          <div
+            ref={(el) => {
+              if (el) optionRefs.current.set(result.key, el);
+              else optionRefs.current.delete(result.key);
+            }}
+            id={domId}
+            role="option"
+            aria-selected={isActive}
+            className={`search-item ${isActive ? 'active' : ''}`}
+            onMouseEnter={() => setActiveKey(result.key)}
+            onClick={() => activateResult(result)}
+          >
+            <Layers size={14} className="search-entity-icon area-icon" aria-hidden="true" />
+            <div className="search-item-info">
+              <span className="search-item-name">{area.name}</span>
+              <span className="search-item-path mono">{area.displayPath || area.id}</span>
+            </div>
+            <span className="search-item-degree">
+              {area.fileCount} {area.fileCount === 1 ? 'file' : 'files'}
+            </span>
+          </div>
+        </li>
+      );
+    }
+
+    if (result.kind === 'folder') {
+      const { folder } = result;
+      return (
+        <li key={result.key} role="none" className="search-row-wrap">
+          <div
+            ref={(el) => {
+              if (el) optionRefs.current.set(result.key, el);
+              else optionRefs.current.delete(result.key);
+            }}
+            id={domId}
+            role="option"
+            aria-selected={isActive}
+            className={`search-item ${isActive ? 'active' : ''}`}
+            onMouseEnter={() => setActiveKey(result.key)}
+            onClick={() => activateResult(result)}
+          >
+            <Folder size={14} className="search-entity-icon folder-icon" aria-hidden="true" />
+            <div className="search-item-info">
+              <span className="search-item-name">{folder.name}</span>
+              <span className="search-item-path mono">{folder.path}</span>
+            </div>
+            <span className="search-item-degree">
+              {folder.totalFiles} {folder.totalFiles === 1 ? 'file' : 'files'}
+            </span>
+          </div>
+        </li>
+      );
+    }
+
+    const { node } = result;
+    const linkCount =
+      (node.direct_dependency_count || 0) + (node.direct_dependent_count || 0);
+    return (
+      <li key={result.key} role="none" className={`search-row-wrap ${isActive ? 'active' : ''}`}>
+        <div
+          ref={(el) => {
+            if (el) optionRefs.current.set(result.key, el);
+            else optionRefs.current.delete(result.key);
+          }}
+          id={domId}
+          role="option"
+          aria-selected={isActive}
+          className={`search-item search-item-with-action ${isActive ? 'active' : ''}`}
+          onMouseEnter={() => setActiveKey(result.key)}
+          onClick={() => activateResult(result, { reveal: false })}
+        >
+          <div
+            className="search-color-dot"
+            style={{ backgroundColor: getFileTypeColor(node.relative_path) }}
+            aria-hidden="true"
+          />
+          <div className="search-item-info">
+            <span className="search-item-name">{node.filename}</span>
+            <span className="search-item-path mono">{node.relative_path}</span>
+          </div>
+          <span className="search-item-degree">
+            {linkCount} {linkCount === 1 ? 'link' : 'links'}
+          </span>
+        </div>
+        <button
+          type="button"
+          className="search-reveal-action"
+          title={`Focus ${node.filename} in 3D (Shift+Enter)`}
+          aria-label={`Focus ${node.filename} in 3D`}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={(e) => {
+            e.stopPropagation();
+            activateResult(result, { reveal: true });
+          }}
+        >
+          <LocateFixed size={13} aria-hidden="true" />
+        </button>
+      </li>
+    );
+  };
+
+  const { groups } = searchOutput;
 
   return (
     <div ref={containerRef} className="search-box-container">
@@ -163,16 +330,14 @@ export const SearchBox: React.FC<SearchBoxProps> = ({ files, onSelectNode }) => 
           ref={inputRef}
           type="text"
           className="search-input"
-          placeholder="Search files..."
+          placeholder="Search files, folders, groups..."
           value={query}
           role="combobox"
-          aria-expanded={isOpen && (results.length > 0 || query.trim().length > 0)}
+          aria-expanded={isOpen}
           aria-autocomplete="list"
           aria-controls="search-dropdown-list"
-          aria-activedescendant={
-            isOpen && results[selectedIndex] ? `search-item-${results[selectedIndex].id}` : undefined
-          }
-          aria-label="Search files"
+          aria-activedescendant={activeDomId}
+          aria-label="Search files, folders, and architectural groups"
           onChange={(e) => {
             setQuery(e.target.value);
             setIsOpen(true);
@@ -183,11 +348,12 @@ export const SearchBox: React.FC<SearchBoxProps> = ({ files, onSelectNode }) => 
         {!query && <span className="search-kbd-hint">/</span>}
         {query && (
           <button
+            type="button"
             className="clear-search-btn"
             aria-label="Clear search"
             onClick={() => {
               setQuery('');
-              setIsOpen(false);
+              inputRef.current?.focus();
             }}
           >
             <X size={14} aria-hidden="true" />
@@ -196,50 +362,92 @@ export const SearchBox: React.FC<SearchBoxProps> = ({ files, onSelectNode }) => 
       </div>
 
       {isOpen && (
-        <ul id="search-dropdown-list" className="search-dropdown" role="listbox" aria-label="Search suggestions">
-          {results.length === 0 && query.trim().length > 0 ? (
-            <li className="search-empty-state" role="status">No files matching "{query}"</li>
-          ) : (
-            results.map((node, index) => {
-              const isSelected = index === selectedIndex;
-              return (
-                <li
-                  key={node.id}
-                  id={`search-item-${node.id}`}
-                  role="option"
-                  aria-selected={isSelected}
-                  className={`search-item ${isSelected ? 'active' : ''}`}
-                  onMouseEnter={() => setSelectedIndex(index)}
-                  onClick={() => handleSelect(node, { reveal: false })}
+        <div className="search-dropdown-panel">
+          {(folders.length > 0 || areas.length > 0) && (
+            <div className="search-filter-bar" role="group" aria-label="Filter search results">
+              {FILTER_OPTIONS.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  className={`search-filter-pill ${filterKind === opt.id ? 'active' : ''}`}
+                  aria-pressed={filterKind === opt.id}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => setFilterKind(opt.id)}
                 >
-                  <div
-                    className="search-color-dot"
-                    style={{ backgroundColor: getFileTypeColor(node.relative_path) }}
-                  />
-                  <div className="search-item-info">
-                    <span className="search-item-name">{node.filename}</span>
-                    <span className="search-item-path mono">{node.relative_path}</span>
-                  </div>
-                  <span className="search-item-degree">
-                    {(node.direct_dependency_count || 0) + (node.direct_dependent_count || 0)} links
-                  </span>
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          )}
+
+          <ul
+            id="search-dropdown-list"
+            className="search-dropdown"
+            role="listbox"
+            aria-label="Search results"
+          >
+            {!hasAnyEntities ? (
+              <li className="search-empty-state" role="status">
+                No searchable files, folders, or groups in this repository yet.
+              </li>
+            ) : flatResults.length === 0 ? (
+              <li className="search-empty-state" role="status">
+                <span>
+                  {query.trim().length > 0
+                    ? `No files, folders, or groups matching "${query.trim()}".`
+                    : `No ${filterKind === 'area' ? 'groups' : `${filterKind}s`} available.`}
+                </span>
+                {query.trim().length > 0 && (
                   <button
                     type="button"
-                    className="search-reveal-action"
-                    title={`Focus ${node.filename} in 3D`}
-                    aria-label={`Focus ${node.filename} in 3D`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleSelect(node, { reveal: true });
+                    className="search-empty-clear-btn"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      setQuery('');
+                      setFilterKind('all');
+                      inputRef.current?.focus();
                     }}
                   >
-                    <LocateFixed size={13} />
+                    Clear search
                   </button>
-                </li>
-              );
-            })
-          )}
-        </ul>
+                )}
+              </li>
+            ) : (
+              <>
+                {groups.areas.length > 0 && (
+                  <li role="group" aria-labelledby="search-group-areas" className="search-section">
+                    <div id="search-group-areas" className="search-section-label">
+                      Architectural groups
+                    </div>
+                    <ul role="none" className="search-section-list">
+                      {groups.areas.map(renderResultRow)}
+                    </ul>
+                  </li>
+                )}
+                {groups.folders.length > 0 && (
+                  <li role="group" aria-labelledby="search-group-folders" className="search-section">
+                    <div id="search-group-folders" className="search-section-label">
+                      Folders
+                    </div>
+                    <ul role="none" className="search-section-list">
+                      {groups.folders.map(renderResultRow)}
+                    </ul>
+                  </li>
+                )}
+                {groups.files.length > 0 && (
+                  <li role="group" aria-labelledby="search-group-files" className="search-section">
+                    <div id="search-group-files" className="search-section-label">
+                      {query.trim() ? 'Files' : 'Suggested files'}
+                    </div>
+                    <ul role="none" className="search-section-list">
+                      {groups.files.map(renderResultRow)}
+                    </ul>
+                  </li>
+                )}
+              </>
+            )}
+          </ul>
+        </div>
       )}
     </div>
   );

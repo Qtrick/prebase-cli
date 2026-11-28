@@ -56,7 +56,7 @@ for arg in "${APP_ARGS[@]+"${APP_ARGS[@]}"}"; do
 done
 
 if [[ "$skip_stale_check" == "false" ]] && command -v python3 >/dev/null 2>&1; then
-  bin_mtime="$(stat -f %m "$BIN" 2>/dev/null || stat -c %Y "$BIN" 2>/dev/null || echo 0)"
+  bin_mtime="$(stat -c %Y "$BIN" 2>/dev/null || stat -f %m "$BIN" 2>/dev/null || echo 0)"
   status_json="$("$BIN" status "$target_repo" --json 2>/dev/null || true)"
   if [[ -n "$status_json" ]]; then
     should_restart="$(

@@ -70,6 +70,11 @@ Launched directly from your terminal, PreBase discovers your repository, analyze
 - **Atomic State Publication**: Swaps graph snapshots and indexes under a single lock with strictly monotonic revisions, eliminating state tearing and race conditions.
 - **Server-Sent Events (SSE)**: Streams updates to the browser without page reloads, with automatic reconnection reconciliation and generation tracking.
 
+### 5. Unified Repository Navigation & Read-Only Branch Discovery
+- **Typed Unified Search (`/` or `Cmd/Ctrl+K`)**: Deterministically searches and ranks **files**, **filesystem folders**, and **architectural groups** from a single combobox without extra filesystem walks or network calls, with optional category filtering (`All`, `Files`, `Folders`, `Groups`) and explicit 3D focus (`Shift+Enter` or row action).
+- **Hierarchical Folder Exploration**: Selecting a folder opens a dedicated Folder Inspector showing direct child folders, direct files, discovered/analyzed/unsupported counts, internal/outgoing/incoming dependency links, associated architectural groups, and interactive breadcrumb navigation.
+- **Read-Only Git Branch Discovery**: Click the branch pill in the repository identity card to browse local and locally cached remote-tracking branches (including detached HEAD and unborn states), filter by name or commit SHA, and inspect branch metadata without mutating `HEAD`, refs, index, or working-tree files. *(Note: branch inspection is metadata-only; Network Graph and History continue reflecting the active working tree.)*
+
 ---
 
 ## Quick Start

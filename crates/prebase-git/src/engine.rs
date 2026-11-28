@@ -8,8 +8,8 @@ use tracing::debug;
 
 use crate::error::GitError;
 use crate::model::{
-    CommitDetails, CommitStats, CommitSummary, FileChange, FileChangeStatus, FileHistoryResult,
-    GitStatus, HistoryPage,
+    BranchCatalog, BranchInfo, BranchKind, CommitDetails, CommitStats, CommitSummary, FileChange,
+    FileChangeStatus, FileHistoryResult, GitStatus, HistoryPage,
 };
 use crate::topology::assign_topological_lanes;
 
@@ -188,7 +188,7 @@ impl GitEngine {
                 if trimmed.is_empty() {
                     None
                 } else {
-                    Some(trimmed.to_string())
+                    Some(sanitize_git_text(trimmed))
                 }
             }
             Err(_) => None,
@@ -206,6 +206,7 @@ impl GitEngine {
                 head_commit: None,
                 is_dirty: false,
                 dirty_files: Vec::new(),
+                status_known: true,
             });
         }
 
@@ -221,7 +222,7 @@ impl GitEngine {
                         Err(_) => None,
                     }
                 } else {
-                    Some(trimmed.to_string())
+                    Some(sanitize_git_text(trimmed))
                 }
             }
             Err(_) => None,
@@ -233,7 +234,9 @@ impl GitEngine {
         // Parse dirty files using NUL-delimited porcelain format (-z)
         // Format: XY <path>\0 [orig_path\0]
         let mut dirty_files = Vec::new();
+        let mut status_known = false;
         if let Ok(status_bytes) = self.run_git_cmd(&["status", "--porcelain=v1", "-z", "-uall"]) {
+            status_known = true;
             let mut tokens = status_bytes.split(|&b| b == 0);
             while let Some(tok) = tokens.next() {
                 if tok.len() < 3 {
@@ -271,6 +274,67 @@ impl GitEngine {
             head_commit,
             is_dirty,
             dirty_files,
+            status_known,
+        })
+    }
+
+    /// Enumerates local and locally cached remote-tracking branches using bounded,
+    /// strictly read-only `git for-each-ref` plumbing. Never mutates HEAD, refs,
+    /// index, working tree, or contacts external remotes.
+    pub fn get_branches(&self) -> Result<BranchCatalog, GitError> {
+        if !self.is_git_repository() {
+            return Ok(BranchCatalog {
+                is_git_repo: false,
+                is_worktree: false,
+                is_detached: false,
+                is_unborn: false,
+                current_branch: None,
+                current_ref: None,
+                head_commit: None,
+                branches: Vec::new(),
+            });
+        }
+
+        let is_worktree = self.is_worktree();
+        let head_commit = self.get_head_commit();
+
+        let current_ref = match self.run_git_str(&["symbolic-ref", "-q", "HEAD"]) {
+            Ok(sym) => {
+                let trimmed = sym.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(sanitize_git_text(trimmed))
+                }
+            }
+            Err(_) => None,
+        };
+
+        let current_branch = current_ref
+            .as_deref()
+            .map(|r| r.strip_prefix("refs/heads/").unwrap_or(r).to_string());
+        let is_detached = current_ref.is_none() && head_commit.is_some();
+        let is_unborn = head_commit.is_none();
+
+        let output = self.run_git_cmd(&[
+            "for-each-ref",
+            "--sort=-committerdate",
+            "--format=%(refname)%09%(symref)%09%(upstream)%09%(objectname)%09%(committerdate:unix)%09%(subject)%00",
+            "refs/heads/",
+            "refs/remotes/",
+        ])?;
+
+        let branches = parse_for_each_ref_output(&output, current_ref.as_deref());
+
+        Ok(BranchCatalog {
+            is_git_repo: true,
+            is_worktree,
+            is_detached,
+            is_unborn,
+            current_branch,
+            current_ref,
+            head_commit,
+            branches,
         })
     }
 
@@ -865,4 +929,117 @@ pub fn parse_commits_from_bytes(output_bytes: &[u8]) -> Vec<CommitSummary> {
         });
     }
     raw_commits
+}
+
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+fn sanitize_git_text(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| (!c.is_control() || c == ' ') && !is_bidi_control(c))
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Parses NUL-terminated `git for-each-ref` records into `BranchInfo` entries.
+/// Expected format per record:
+/// `%(refname)%09%(symref)%09%(upstream)%09%(objectname)%09%(committerdate:unix)%09%(subject)%00`
+pub fn parse_for_each_ref_output(bytes: &[u8], current_ref: Option<&str>) -> Vec<BranchInfo> {
+    let mut branches = Vec::new();
+    for raw_record in bytes.split(|&b| b == 0) {
+        let record_str = String::from_utf8_lossy(raw_record);
+        // `git for-each-ref` appends `\n` after `%00` on each record, so strip `\r`/`\n`.
+        let record = record_str.trim_matches(|c| c == '\r' || c == '\n');
+        if record.is_empty() {
+            continue;
+        }
+
+        let mut fields = record.splitn(6, '\t');
+        let full_ref = match fields.next() {
+            Some(v) if !v.trim().is_empty() => v.trim(),
+            _ => continue,
+        };
+        let symref = fields.next().unwrap_or("").trim();
+        let upstream_raw = fields.next().unwrap_or("").trim();
+        let commit_id = match fields.next() {
+            Some(v) if !v.trim().is_empty() => v.trim(),
+            _ => continue,
+        };
+        let timestamp_raw = fields.next().unwrap_or("").trim();
+        let subject_raw = fields.next().unwrap_or("");
+
+        // Exclude symbolic references (e.g. refs/remotes/origin/HEAD) from selectable branches.
+        if !symref.is_empty()
+            || (full_ref.starts_with("refs/remotes/") && full_ref.ends_with("/HEAD"))
+        {
+            continue;
+        }
+
+        let (kind, name, remote_name) =
+            if let Some(local_name) = full_ref.strip_prefix("refs/heads/") {
+                (BranchKind::Local, sanitize_git_text(local_name), None)
+            } else if let Some(remote_rest) = full_ref.strip_prefix("refs/remotes/") {
+                let remote = remote_rest
+                    .split('/')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .map(sanitize_git_text);
+                (
+                    BranchKind::RemoteTracking,
+                    sanitize_git_text(remote_rest),
+                    remote,
+                )
+            } else {
+                continue;
+            };
+
+        if name.is_empty() {
+            continue;
+        }
+
+        let clean_commit_id = sanitize_git_text(commit_id);
+        if clean_commit_id.is_empty() {
+            continue;
+        }
+        let short_commit_id: String = clean_commit_id.chars().take(7).collect();
+        let is_current = current_ref.is_some_and(|cr| cr == full_ref);
+
+        let upstream = if upstream_raw.is_empty() {
+            None
+        } else {
+            let clean = sanitize_git_text(upstream_raw);
+            if clean.is_empty() {
+                None
+            } else {
+                Some(clean)
+            }
+        };
+
+        let commit_timestamp = timestamp_raw.parse::<i64>().ok();
+        let clean_subject = sanitize_git_text(subject_raw);
+        let commit_summary = if clean_subject.is_empty() {
+            None
+        } else {
+            Some(clean_subject)
+        };
+
+        branches.push(BranchInfo {
+            full_ref: sanitize_git_text(full_ref),
+            name,
+            kind,
+            remote_name,
+            commit_id: clean_commit_id,
+            short_commit_id,
+            is_current,
+            upstream,
+            commit_summary,
+            commit_timestamp,
+        });
+    }
+    branches
 }
