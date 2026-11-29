@@ -78,6 +78,7 @@ interface InspectorProps {
   isCollapsed?: boolean;
   onToggleCollapse?: () => void;
   theme?: 'dark' | 'light';
+  activeRev?: string | null;
 }
 
 export function getNodeRelationshipSentence(
@@ -153,6 +154,7 @@ export const Inspector: React.FC<InspectorProps> = ({
   isCollapsed = false,
   onToggleCollapse,
   theme = 'dark',
+  activeRev = null,
 }) => {
   const [inspection, setInspection] = useState<FileInspection | null>(null);
   const [loading, setLoading] = useState(false);
@@ -217,7 +219,7 @@ export const Inspector: React.FC<InspectorProps> = ({
       setImpactLoading(true);
 
       api
-        .inspectFile(selectedNode.id, abortController.signal)
+        .inspectFile(selectedNode.id, abortController.signal, activeRev)
         .then((res) => {
           if (currentToken !== requestTokenRef.current) return;
           setInspection(res);
@@ -232,7 +234,7 @@ export const Inspector: React.FC<InspectorProps> = ({
 
       // Fetch first 30 lines preview for grounded context
       api
-        .getSource(selectedNode.relative_path, abortController.signal)
+        .getSource(selectedNode.relative_path, abortController.signal, activeRev)
         .then((res) => {
           if (currentToken !== requestTokenRef.current) return;
           setSourcePreview(res.content);
@@ -244,7 +246,7 @@ export const Inspector: React.FC<InspectorProps> = ({
 
       // Fetch downstream impact analysis
       api
-        .getImpact(selectedNode.id, 5, abortController.signal)
+        .getImpact(selectedNode.id, 5, abortController.signal, activeRev)
         .then((res) => {
           if (currentToken !== requestTokenRef.current) return;
           setImpactAnalysis(res);
@@ -267,7 +269,7 @@ export const Inspector: React.FC<InspectorProps> = ({
       setLoading(false);
       setImpactLoading(false);
     }
-  }, [selectedNode]);
+  }, [selectedNode, activeRev]);
 
   // 0A. DEPENDENCY PATH EXPLORER
   if (isPathExplorerOpen) {
@@ -281,6 +283,7 @@ export const Inspector: React.FC<InspectorProps> = ({
           onActivePathChange={onActivePathChange}
           onSwitchTo3D={onSwitchTo3D}
           onExplore2D={onExplore2D}
+          activeRev={activeRev}
         />
       </aside>
     );

@@ -285,7 +285,7 @@ fn test_parse_for_each_ref_output_malformed_tabs_and_bidi_sanitization() {
     assert_eq!(branches.len(), 1);
     let b = &branches[0];
     assert_eq!(b.name, "feat/bidi");
-    assert_eq!(b.full_ref, "refs/heads/feat/bidi");
+    assert_eq!(b.full_ref, "refs/heads/feat/\u{202E}bidi\u{2066}");
     assert_eq!(b.kind, BranchKind::Local);
     assert_eq!(b.upstream.as_deref(), Some("refs/remotes/origin/main"));
     assert_eq!(b.short_commit_id, "0123456");

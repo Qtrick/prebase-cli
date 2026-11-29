@@ -1,0 +1,139 @@
+import { FileNode, GraphSnapshot } from '../types/graph';
+import {
+  BranchComparisonResult,
+  CommitComparisonResult,
+  CommitSummary,
+  ComparisonFileEntry,
+  ComparisonFileStatus,
+  ComparisonMode,
+} from '../types/temporal';
+
+export type ComparisonStatusFilter =
+  | 'all'
+  | 'changed'
+  | 'Added'
+  | 'Removed'
+  | 'Modified'
+  | 'Renamed';
+
+export interface ActiveComparisonState {
+  baseRef: string;
+  baseName: string;
+  baseCommitId: string;
+  targetRef: string;
+  targetName: string;
+  targetCommitId: string;
+  mode: ComparisonMode;
+  selectedMergeBase: string | null;
+  result: BranchComparisonResult;
+  baseSnapshot: GraphSnapshot;
+  targetSnapshot: GraphSnapshot;
+  selectedCommit: CommitComparisonResult | null;
+  selectedCommitSummary: CommitSummary | null;
+  commitBaseSnapshot?: GraphSnapshot | null;
+  commitTargetSnapshot?: GraphSnapshot | null;
+}
+
+export interface ComparisonGraphModel {
+  snapshot: GraphSnapshot;
+  nodeStatusMap: Map<string, ComparisonFileStatus>;
+  entryByNodeId: Map<string, ComparisonFileEntry>;
+  matchingIds: Set<string>;
+  filterActive: boolean;
+  effectiveBaseCommit: string | null;
+  effectiveTargetCommit: string;
+  files: ComparisonFileEntry[];
+}
+
+export function buildComparisonGraphModel(
+  comp: ActiveComparisonState,
+  filter: ComparisonStatusFilter
+): ComparisonGraphModel {
+  const isCommitMode = comp.selectedCommit !== null;
+  const files = isCommitMode ? comp.selectedCommit!.files : comp.result.files;
+  const effectiveBase = isCommitMode
+    ? comp.selectedCommit!.selected_parent_hash ?? null
+    : comp.result.effective_base_commit;
+  const effectiveTarget = isCommitMode
+    ? comp.selectedCommit!.commit_hash
+    : comp.result.effective_target_commit;
+
+  const baseSnap = isCommitMode
+    ? comp.commitBaseSnapshot ?? comp.baseSnapshot
+    : comp.baseSnapshot;
+  const targetSnap = isCommitMode
+    ? comp.commitTargetSnapshot ?? comp.targetSnapshot
+    : comp.targetSnapshot;
+
+  const baseNodeMap = new Map<string, FileNode>();
+  for (const n of baseSnap.nodes) {
+    baseNodeMap.set(n.relative_path, n);
+  }
+
+  const targetNodeSet = new Set<string>();
+  const unionNodes: FileNode[] = [];
+  for (const n of targetSnap.nodes) {
+    targetNodeSet.add(n.relative_path);
+    unionNodes.push(n);
+  }
+
+  const nodeStatusMap = new Map<string, ComparisonFileStatus>();
+  const entryByNodeId = new Map<string, ComparisonFileEntry>();
+  const matchingIds = new Set<string>();
+
+  for (const entry of files) {
+    nodeStatusMap.set(entry.path, entry.status);
+    entryByNodeId.set(entry.path, entry);
+
+    if (entry.status === 'Removed' && !targetNodeSet.has(entry.path)) {
+      const baseNode = baseNodeMap.get(entry.path);
+      if (baseNode) {
+        unionNodes.push(baseNode);
+        targetNodeSet.add(entry.path);
+      } else {
+        const parts = entry.path.split('/');
+        unionNodes.push({
+          id: entry.path,
+          relative_path: entry.path,
+          filename: parts[parts.length - 1] || entry.path,
+          language: 'unknown',
+          size_bytes: 0,
+          file_kind: 'Other',
+          analysis_status: 'Unsupported',
+          direct_dependency_count: 0,
+          direct_dependent_count: 0,
+        });
+        targetNodeSet.add(entry.path);
+      }
+    }
+  }
+
+  const filterActive = filter !== 'all';
+  if (filterActive) {
+    for (const [id, status] of nodeStatusMap.entries()) {
+      if (filter === 'changed') {
+        matchingIds.add(id);
+      } else if (filter === 'Modified') {
+        if (status === 'Modified' || status === 'ModeChanged' || status === 'TypeChanged') {
+          matchingIds.add(id);
+        }
+      } else if (status === filter) {
+        matchingIds.add(id);
+      }
+    }
+  }
+
+  return {
+    snapshot: {
+      ...targetSnap,
+      nodes: unionNodes,
+    },
+    nodeStatusMap,
+    entryByNodeId,
+    matchingIds,
+    filterActive,
+    effectiveBaseCommit: effectiveBase,
+    effectiveTargetCommit: effectiveTarget,
+    files,
+  };
+}

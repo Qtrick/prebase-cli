@@ -4,18 +4,37 @@ import { BranchCatalog, BranchInfo, GitStatus } from '../types/temporal';
 import {
   Check,
   ChevronDown,
+  Eye,
   GitBranch,
+  GitCompare,
   Globe,
   Loader2,
   RefreshCw,
   Search,
+  Terminal,
   X,
 } from 'lucide-react';
+
+export type RepositoryViewContext =
+  | { kind: 'working-tree' }
+  | {
+      kind: 'committed';
+      commitId: string;
+      shortCommitId: string;
+      displayRef: string;
+      fullRef: string;
+    };
 
 interface BranchSelectorProps {
   gitStatus: GitStatus | null;
   repoRootKey?: string;
   gitEventVersion?: number;
+  viewContext?: RepositoryViewContext;
+  pendingBranchLabel?: string | null;
+  branchSwitchError?: string | null;
+  onSelectWorkingTree?: () => void;
+  onSelectBranch?: (branch: BranchInfo) => void;
+  onOpenCompare?: () => void;
 }
 
 function formatTriggerLabel(gitStatus: GitStatus): {
@@ -60,13 +79,18 @@ export const BranchSelector: React.FC<BranchSelectorProps> = ({
   gitStatus,
   repoRootKey = '',
   gitEventVersion = 0,
+  viewContext = { kind: 'working-tree' },
+  pendingBranchLabel = null,
+  branchSwitchError = null,
+  onSelectWorkingTree,
+  onSelectBranch,
+  onOpenCompare,
 }) => {
   const [isOpen, setIsOpen] = useState(false);
   const [catalog, setCatalog] = useState<BranchCatalog | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [filterQuery, setFilterQuery] = useState('');
-  const [inspectedRef, setInspectedRef] = useState<string | null>(null);
   const [highlightedRef, setHighlightedRef] = useState<string | null>(null);
   const [popoverStyle, setPopoverStyle] = useState<{ top: number; left: number }>({
     top: 120,
@@ -80,7 +104,6 @@ export const BranchSelector: React.FC<BranchSelectorProps> = ({
   const requestIdRef = useRef(0);
   const abortControllerRef = useRef<AbortController | null>(null);
 
-  // Reset state when repository session changes
   useEffect(() => {
     abortControllerRef.current?.abort();
     requestIdRef.current += 1;
@@ -88,7 +111,6 @@ export const BranchSelector: React.FC<BranchSelectorProps> = ({
     setError(null);
     setLoading(false);
     setFilterQuery('');
-    setInspectedRef(null);
     setHighlightedRef(null);
     setIsOpen(false);
   }, [repoRootKey]);
@@ -122,20 +144,18 @@ export const BranchSelector: React.FC<BranchSelectorProps> = ({
     };
   }, []);
 
-  // Load on open, and refresh when git events arrive while open
   useEffect(() => {
     if (isOpen && gitStatus?.is_git_repo) {
       void fetchBranches();
     }
   }, [isOpen, gitStatus?.is_git_repo, gitEventVersion, fetchBranches]);
 
-  // Compute anchored fixed position clamped within viewport
   const updatePosition = useCallback(() => {
     const trigger = triggerRef.current;
     if (!trigger) return;
     const rect = trigger.getBoundingClientRect();
-    const popoverWidth = Math.min(340, window.innerWidth - 24);
-    const popoverMaxHeight = Math.min(440, window.innerHeight - 24);
+    const popoverWidth = Math.min(350, window.innerWidth - 24);
+    const popoverMaxHeight = Math.min(460, window.innerHeight - 24);
 
     let left = rect.left;
     if (left + popoverWidth > window.innerWidth - 12) {
@@ -161,7 +181,6 @@ export const BranchSelector: React.FC<BranchSelectorProps> = ({
     };
   }, [isOpen, updatePosition]);
 
-  // Outside click & Escape dismissal with focus restoration
   useEffect(() => {
     if (!isOpen) return;
 
@@ -207,18 +226,12 @@ export const BranchSelector: React.FC<BranchSelectorProps> = ({
         )
       : all;
 
-    const current = matching.find((b) => b.is_current) ?? null;
-    const local = matching.filter((b) => b.kind === 'Local' && !b.is_current);
+    const local = matching.filter((b) => b.kind === 'Local');
     const remote = matching.filter((b) => b.kind === 'RemoteTracking');
-    const ordered: BranchInfo[] = [
-      ...(current ? [current] : []),
-      ...local,
-      ...remote,
-    ];
-    return { current, local, remote, ordered };
+    const ordered: BranchInfo[] = [...local, ...remote];
+    return { local, remote, ordered };
   }, [catalog?.branches, filterQuery]);
 
-  // Reconcile highlighted branch when filtered list changes
   useEffect(() => {
     if (filtered.ordered.length === 0) {
       setHighlightedRef(null);
@@ -228,9 +241,15 @@ export const BranchSelector: React.FC<BranchSelectorProps> = ({
       if (prev && filtered.ordered.some((b) => b.full_ref === prev)) {
         return prev;
       }
+      if (
+        viewContext.kind === 'committed' &&
+        filtered.ordered.some((b) => b.full_ref === viewContext.fullRef)
+      ) {
+        return viewContext.fullRef;
+      }
       return filtered.ordered[0].full_ref;
     });
-  }, [filtered.ordered]);
+  }, [filtered.ordered, viewContext]);
 
   useEffect(() => {
     if (!isOpen || !highlightedRef) return;
@@ -240,10 +259,10 @@ export const BranchSelector: React.FC<BranchSelectorProps> = ({
     }
   }, [isOpen, highlightedRef]);
 
-  const inspectedBranch = useMemo(() => {
-    if (!inspectedRef || !catalog) return null;
-    return catalog.branches.find((b) => b.full_ref === inspectedRef) ?? null;
-  }, [catalog, inspectedRef]);
+  const highlightedBranch = useMemo(() => {
+    if (!highlightedRef || !catalog) return null;
+    return catalog.branches.find((b) => b.full_ref === highlightedRef) ?? null;
+  }, [catalog, highlightedRef]);
 
   if (!gitStatus || !gitStatus.is_git_repo) {
     return null;
@@ -256,6 +275,21 @@ export const BranchSelector: React.FC<BranchSelectorProps> = ({
     : gitStatus.is_dirty
       ? 'Working tree has uncommitted changes'
       : 'Working tree is clean';
+
+  const isCommittedView = viewContext.kind === 'committed';
+  const activeDisplayLabel = isCommittedView ? viewContext.displayRef : triggerInfo.label;
+
+  const activateBranch = (branch: BranchInfo) => {
+    onSelectBranch?.(branch);
+    setIsOpen(false);
+    triggerRef.current?.focus();
+  };
+
+  const activateWorkingTree = () => {
+    onSelectWorkingTree?.();
+    setIsOpen(false);
+    triggerRef.current?.focus();
+  };
 
   const handlePopupKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.nativeEvent.isComposing) return;
@@ -278,14 +312,15 @@ export const BranchSelector: React.FC<BranchSelectorProps> = ({
       e.preventDefault();
       const target = idx >= 0 ? ordered[idx] : ordered[0];
       if (target) {
-        setInspectedRef(target.full_ref);
+        activateBranch(target);
       }
     }
   };
 
   const renderBranchRow = (branch: BranchInfo) => {
     const isHighlighted = branch.full_ref === highlightedRef;
-    const isInspected = branch.full_ref === inspectedRef;
+    const isViewed =
+      isCommittedView && viewContext.fullRef === branch.full_ref;
     return (
       <button
         key={branch.full_ref}
@@ -294,14 +329,14 @@ export const BranchSelector: React.FC<BranchSelectorProps> = ({
           else rowRefs.current.delete(branch.full_ref);
         }}
         type="button"
-        className={`branch-row ${isHighlighted ? 'highlighted' : ''} ${isInspected ? 'inspected' : ''}`}
+        className={`branch-row ${isHighlighted ? 'highlighted' : ''} ${isViewed ? 'inspected' : ''}`}
+        aria-label={`View branch ${branch.name} (${branch.short_commit_id})${branch.is_current ? ', checked out in working tree' : ''}`}
         onMouseEnter={() => setHighlightedRef(branch.full_ref)}
-        onClick={() => setInspectedRef(branch.full_ref)}
-        title={`${branch.full_ref} (${branch.short_commit_id})`}
+        onClick={() => activateBranch(branch)}
       >
         <span className="branch-row-icon" aria-hidden="true">
-          {branch.is_current ? (
-            <Check size={13} className="branch-check-icon" />
+          {isViewed ? (
+            <Eye size={13} className="branch-viewing-icon" />
           ) : branch.kind === 'RemoteTracking' ? (
             <Globe size={12} />
           ) : (
@@ -309,7 +344,15 @@ export const BranchSelector: React.FC<BranchSelectorProps> = ({
           )}
         </span>
         <span className="branch-row-main">
-          <span className="branch-row-name mono">{branch.name}</span>
+          <span className="branch-row-name-line">
+            <span className="branch-row-name mono">{branch.name}</span>
+            {branch.is_current && (
+              <span className="branch-tag checked-out">HEAD</span>
+            )}
+            {isViewed && (
+              <span className="branch-tag viewing">Viewing</span>
+            )}
+          </span>
           <span className="branch-row-meta">
             <span className="mono">{branch.short_commit_id}</span>
             {branch.commit_summary && (
@@ -323,30 +366,80 @@ export const BranchSelector: React.FC<BranchSelectorProps> = ({
 
   return (
     <div className="branch-selector-wrap">
-      <button
-        ref={triggerRef}
-        type="button"
-        className={`git-branch-badge repo-branch-pill interactive ${isOpen ? 'open' : ''}`}
-        onClick={() => setIsOpen((prev) => !prev)}
-        aria-haspopup="dialog"
-        aria-expanded={isOpen}
-        aria-controls="branch-selector-popover"
-        aria-label={`Git branch: ${triggerInfo.label}. ${dirtyLabel}. Open branch discovery.`}
-        title={`${triggerInfo.label} — ${dirtyLabel}`}
-      >
-        <GitBranch size={12} className="branch-icon" aria-hidden="true" />
-        <span className="mono branch-trigger-name">{triggerInfo.label}</span>
-        {!statusKnown ? (
-          <span className="branch-status-unknown" aria-hidden="true">?</span>
-        ) : gitStatus.is_dirty ? (
-          <span className="dirty-dot" aria-hidden="true" />
-        ) : null}
-        <ChevronDown
-          size={11}
-          className={`branch-chevron ${isOpen ? 'rotated' : ''}`}
-          aria-hidden="true"
-        />
-      </button>
+      <div className="branch-trigger-row">
+        <button
+          ref={triggerRef}
+          type="button"
+          className={`git-branch-badge repo-branch-pill interactive ${isOpen ? 'open' : ''} ${isCommittedView ? 'committed-view' : ''}`}
+          onClick={() => setIsOpen((prev) => !prev)}
+          aria-haspopup="dialog"
+          aria-expanded={isOpen}
+          aria-controls="branch-selector-popover"
+          aria-label={`Git branch: ${activeDisplayLabel}. ${isCommittedView ? `Viewing committed revision ${viewContext.shortCommitId}; working tree is ${triggerInfo.label}.` : dirtyLabel} Open branch switcher.`}
+        >
+          {pendingBranchLabel ? (
+            <Loader2 size={12} className="spinner branch-icon" aria-hidden="true" />
+          ) : isCommittedView ? (
+            <Eye size={12} className="branch-viewing-icon" aria-hidden="true" />
+          ) : (
+            <GitBranch size={12} className="branch-icon" aria-hidden="true" />
+          )}
+          <span className="mono branch-trigger-name">
+            {pendingBranchLabel ? `${pendingBranchLabel}…` : activeDisplayLabel}
+          </span>
+          {!isCommittedView && (
+            !statusKnown ? (
+              <span className="branch-status-unknown" aria-hidden="true">?</span>
+            ) : gitStatus.is_dirty ? (
+              <span className="dirty-dot" aria-hidden="true" />
+            ) : null
+          )}
+          <ChevronDown
+            size={11}
+            className={`branch-chevron ${isOpen ? 'rotated' : ''}`}
+            aria-hidden="true"
+          />
+        </button>
+
+        {onOpenCompare && !triggerInfo.isUnborn && (
+          <button
+            type="button"
+            className="branch-compare-trigger-btn"
+            onClick={onOpenCompare}
+            title="Compare two branches"
+            aria-label="Compare two branches"
+          >
+            <GitCompare size={12} aria-hidden="true" />
+            <span>Compare</span>
+          </button>
+        )}
+      </div>
+
+      {isCommittedView && (
+        <div className="branch-context-subline">
+          <span className="mono">@{viewContext.shortCommitId}</span>
+          <span>·</span>
+          <span className="branch-wt-inline" title={`Working tree remains on ${triggerInfo.label}`}>
+            WT: <span className="mono">{triggerInfo.label}</span>
+          </span>
+          {onSelectWorkingTree && (
+            <button
+              type="button"
+              className="branch-return-wt-btn"
+              onClick={activateWorkingTree}
+              title="Return to live working tree"
+            >
+              Live
+            </button>
+          )}
+        </div>
+      )}
+
+      {branchSwitchError && (
+        <div className="branch-switch-error" role="alert">
+          {branchSwitchError}
+        </div>
+      )}
 
       {isOpen && (
         <div
@@ -355,12 +448,12 @@ export const BranchSelector: React.FC<BranchSelectorProps> = ({
           className="branch-popover"
           role="dialog"
           aria-modal="false"
-          aria-label="Repository branches"
+          aria-label="Switch repository revision"
           style={{ top: `${popoverStyle.top}px`, left: `${popoverStyle.left}px` }}
         >
           <div className="branch-popover-header">
             <div className="branch-popover-title-row">
-              <span className="branch-popover-title">Branches</span>
+              <span className="branch-popover-title">Branches &amp; Revisions</span>
               <div className="branch-popover-actions">
                 <button
                   type="button"
@@ -415,23 +508,32 @@ export const BranchSelector: React.FC<BranchSelectorProps> = ({
             </div>
           </div>
 
-          {/* Working-tree state banner */}
-          <div className="branch-working-tree-bar">
-            <span className="branch-wt-state">
-              {triggerInfo.isDetached
-                ? `Detached HEAD (${gitStatus.head_commit?.slice(0, 7) || 'unknown'})`
-                : triggerInfo.isUnborn
-                  ? `${triggerInfo.label} · No commits yet`
-                  : `Working tree: ${triggerInfo.label}`}
+          {/* Explicit Working Tree destination */}
+          <button
+            type="button"
+            className={`branch-wt-option ${!isCommittedView ? 'active' : ''}`}
+            onClick={activateWorkingTree}
+          >
+            <span className="branch-row-icon" aria-hidden="true">
+              {!isCommittedView ? (
+                <Check size={13} className="branch-check-icon" />
+              ) : (
+                <Terminal size={12} />
+              )}
             </span>
-            <span
-              className={`branch-wt-status ${
-                !statusKnown ? 'unknown' : gitStatus.is_dirty ? 'dirty' : 'clean'
-              }`}
-            >
-              {!statusKnown ? 'Status unavailable' : gitStatus.is_dirty ? 'Uncommitted changes' : 'Clean'}
+            <span className="branch-wt-option-text">
+              <span className="branch-wt-option-title">
+                Working tree ({triggerInfo.label})
+              </span>
+              <span
+                className={`branch-wt-status ${
+                  !statusKnown ? 'unknown' : gitStatus.is_dirty ? 'dirty' : 'clean'
+                }`}
+              >
+                {!statusKnown ? 'Unavailable' : gitStatus.is_dirty ? 'Uncommitted changes' : 'Clean'}
+              </span>
             </span>
-          </div>
+          </button>
 
           {error && catalog && (
             <div className="branch-stale-warning" role="status">
@@ -477,12 +579,6 @@ export const BranchSelector: React.FC<BranchSelectorProps> = ({
               </div>
             ) : (
               <>
-                {filtered.current && (
-                  <div className="branch-group">
-                    <div className="branch-group-label">Current working tree</div>
-                    {renderBranchRow(filtered.current)}
-                  </div>
-                )}
                 {filtered.local.length > 0 && (
                   <div className="branch-group">
                     <div className="branch-group-label">
@@ -503,43 +599,32 @@ export const BranchSelector: React.FC<BranchSelectorProps> = ({
             )}
           </div>
 
-          {inspectedBranch && (
+          {highlightedBranch && (
             <div className="branch-detail-panel">
               <div className="branch-detail-header">
-                <span className="branch-detail-name mono">{inspectedBranch.name}</span>
-                <span className="branch-detail-kind">
-                  {inspectedBranch.kind === 'Local'
-                    ? inspectedBranch.is_current
-                      ? 'Current local'
-                      : 'Local'
-                    : 'Remote-tracking'}
+                <span className="branch-detail-name mono">{highlightedBranch.name}</span>
+                <span className="branch-detail-kind mono">
+                  {highlightedBranch.short_commit_id}
                 </span>
               </div>
               <div className="branch-detail-rows">
                 <div className="branch-detail-row">
                   <span className="branch-detail-key">Ref</span>
-                  <span className="branch-detail-val mono">{inspectedBranch.full_ref}</span>
+                  <span className="branch-detail-val mono">{highlightedBranch.full_ref}</span>
                 </div>
-                <div className="branch-detail-row">
-                  <span className="branch-detail-key">Tip</span>
-                  <span className="branch-detail-val mono">{inspectedBranch.short_commit_id}</span>
-                </div>
-                {inspectedBranch.upstream && (
+                {highlightedBranch.upstream && (
                   <div className="branch-detail-row">
                     <span className="branch-detail-key">Upstream</span>
-                    <span className="branch-detail-val mono">{inspectedBranch.upstream}</span>
+                    <span className="branch-detail-val mono">{highlightedBranch.upstream}</span>
                   </div>
                 )}
-                {inspectedBranch.commit_summary && (
+                {highlightedBranch.commit_summary && (
                   <div className="branch-detail-row">
                     <span className="branch-detail-key">Commit</span>
-                    <span className="branch-detail-val">{inspectedBranch.commit_summary}</span>
+                    <span className="branch-detail-val">{highlightedBranch.commit_summary}</span>
                   </div>
                 )}
               </div>
-              <p className="branch-detail-note">
-                Read-only metadata. Graph and History reflect your working tree.
-              </p>
             </div>
           )}
         </div>

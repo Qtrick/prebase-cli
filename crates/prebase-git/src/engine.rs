@@ -1,4 +1,5 @@
-use std::io::Read;
+use std::collections::HashMap;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,16 +10,22 @@ use tracing::debug;
 use crate::error::GitError;
 use crate::model::{
     BranchCatalog, BranchInfo, BranchKind, CommitDetails, CommitStats, CommitSummary, FileChange,
-    FileChangeStatus, FileHistoryResult, GitStatus, HistoryPage,
+    FileChangeStatus, FileHistoryResult, GitStatus, GitTreeEntry, GitTreeEntryKind, HistoryPage,
+    ResolvedRevision,
 };
 use crate::topology::assign_topological_lanes;
 
 const GIT_COMMAND_TIMEOUT_SECS: u64 = 10;
 const GIT_MAX_OUTPUT_BYTES: usize = 10 * 1024 * 1024; // 10MB
 
+#[cfg(windows)]
+const GIT_CONFIG_NULL_DEVICE: &str = "NUL";
+#[cfg(not(windows))]
+const GIT_CONFIG_NULL_DEVICE: &str = "/dev/null";
+
 #[derive(Debug, Clone)]
 pub struct GitEngine {
-    root_path: PathBuf,
+    pub(crate) root_path: PathBuf,
 }
 
 impl GitEngine {
@@ -33,7 +40,33 @@ impl GitEngine {
     /// Executes a bounded, safe, read-only Git subprocess with execution deadline,
     /// output size limits, concurrent pipe draining (preventing OS pipe buffer deadlocks),
     /// and guaranteed child-process cleanup on cancellation.
-    fn run_git_cmd(&self, args: &[&str]) -> Result<Vec<u8>, GitError> {
+    pub(crate) fn run_git_cmd(&self, args: &[&str]) -> Result<Vec<u8>, GitError> {
+        self.run_git_cmd_internal(args, None, false)
+            .map(|(_, out)| out)
+    }
+
+    pub(crate) fn run_git_cmd_allow_exit_1(
+        &self,
+        args: &[&str],
+    ) -> Result<(i32, Vec<u8>), GitError> {
+        self.run_git_cmd_internal(args, None, true)
+    }
+
+    pub(crate) fn run_git_cmd_with_stdin(
+        &self,
+        args: &[&str],
+        stdin_bytes: &[u8],
+    ) -> Result<Vec<u8>, GitError> {
+        self.run_git_cmd_internal(args, Some(stdin_bytes), false)
+            .map(|(_, out)| out)
+    }
+
+    fn run_git_cmd_internal(
+        &self,
+        args: &[&str],
+        stdin_bytes: Option<&[u8]>,
+        allow_exit_1: bool,
+    ) -> Result<(i32, Vec<u8>), GitError> {
         let mut cmd = Command::new("git");
         cmd.current_dir(&self.root_path)
             .env_remove("GIT_DIR")
@@ -41,17 +74,40 @@ impl GitEngine {
             .env_remove("GIT_INDEX_FILE")
             .env_remove("GIT_OBJECT_DIRECTORY")
             .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            .env_remove("GIT_EXTERNAL_DIFF")
+            .env_remove("GIT_COMMON_DIR")
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_LITERAL_PATHSPECS", "1")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", GIT_CONFIG_NULL_DEVICE)
             .args(args)
             .env("LANG", "C")
             .env("LC_ALL", "C")
+            .stdin(if stdin_bytes.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
         let mut child = cmd.spawn().map_err(GitError::Io)?;
         let start = Instant::now();
         let timeout = Duration::from_secs(GIT_COMMAND_TIMEOUT_SECS);
+
+        let stdin_writer = if let Some(bytes) = stdin_bytes {
+            let owned = bytes.to_vec();
+            let mut stdin_handle = child.stdin.take().unwrap();
+            Some(std::thread::spawn(move || {
+                let _ = stdin_handle.write_all(&owned);
+                let _ = stdin_handle.flush();
+                drop(stdin_handle);
+            }))
+        } else {
+            None
+        };
 
         let mut stdout_handle = child.stdout.take().unwrap();
         let mut stderr_handle = child.stderr.take().unwrap();
@@ -109,6 +165,9 @@ impl GitEngine {
             if overflow_flag.load(Ordering::SeqCst) {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(w) = stdin_writer {
+                    let _ = w.join();
+                }
                 let _ = stdout_reader.join();
                 let _ = stderr_reader.join();
                 return Err(GitError::OutputLimitExceeded {
@@ -119,6 +178,9 @@ impl GitEngine {
 
             match child.try_wait().map_err(GitError::Io)? {
                 Some(status) => {
+                    if let Some(w) = stdin_writer {
+                        let _ = w.join();
+                    }
                     let stdout = stdout_reader.join().unwrap_or_default();
                     let stderr = stderr_reader.join().unwrap_or_default();
 
@@ -129,7 +191,8 @@ impl GitEngine {
                         });
                     }
 
-                    if !status.success() {
+                    let exit_code = status.code().unwrap_or(-1);
+                    if !status.success() && !(allow_exit_1 && exit_code == 1) {
                         let stderr_str = String::from_utf8_lossy(&stderr).trim().to_string();
                         return Err(GitError::CommandFailed {
                             command: format!("git {}", args.join(" ")),
@@ -138,12 +201,15 @@ impl GitEngine {
                         });
                     }
 
-                    return Ok(stdout);
+                    return Ok((exit_code, stdout));
                 }
                 None => {
                     if start.elapsed() > timeout {
                         let _ = child.kill();
                         let _ = child.wait();
+                        if let Some(w) = stdin_writer {
+                            let _ = w.join();
+                        }
                         let _ = stdout_reader.join();
                         let _ = stderr_reader.join();
                         return Err(GitError::Timeout {
@@ -161,7 +227,7 @@ impl GitEngine {
     /// Uses lossy UTF-8 conversion (`String::from_utf8_lossy`), which preserves valid
     /// UTF-8 sequences (including multibyte Unicode filenames, messages, and author names)
     /// while replacing invalid byte sequences with U+FFFD to avoid panicking on arbitrary bytes.
-    fn run_git_str(&self, args: &[&str]) -> Result<String, GitError> {
+    pub(crate) fn run_git_str(&self, args: &[&str]) -> Result<String, GitError> {
         let bytes = self.run_git_cmd(args)?;
         Ok(String::from_utf8_lossy(&bytes).to_string())
     }
@@ -304,7 +370,7 @@ impl GitEngine {
                 if trimmed.is_empty() {
                     None
                 } else {
-                    Some(sanitize_git_text(trimmed))
+                    Some(trimmed.to_string())
                 }
             }
             Err(_) => None,
@@ -312,7 +378,7 @@ impl GitEngine {
 
         let current_branch = current_ref
             .as_deref()
-            .map(|r| r.strip_prefix("refs/heads/").unwrap_or(r).to_string());
+            .map(|r| sanitize_git_text(r.strip_prefix("refs/heads/").unwrap_or(r)));
         let is_detached = current_ref.is_none() && head_commit.is_some();
         let is_unborn = head_commit.is_none();
 
@@ -338,25 +404,136 @@ impl GitEngine {
         })
     }
 
-    /// Retrieves paginated commit history with topological ordering, lane allocation,
-    /// and revision-pinned cursor continuity for stable history traversal across branch updates.
+    /// Resolves a Git reference or commit expression into canonical immutable commit & tree IDs.
+    /// Rejects option-like inputs, whitespace padding, control characters, and non-commit objects.
+    pub fn resolve_revision(&self, rev: &str) -> Result<ResolvedRevision, GitError> {
+        if !self.is_git_repository() {
+            return Err(GitError::NotAGitRepository(self.root_path.clone()));
+        }
+        if rev.is_empty()
+            || rev.trim() != rev
+            || rev.starts_with('-')
+            || rev.chars().any(|c| c.is_control() || is_bidi_control(c))
+        {
+            return Err(GitError::InvalidRevision(rev.to_string()));
+        }
+
+        let commit_spec = format!("{rev}^{{commit}}");
+        let commit_out = self
+            .run_git_str(&["rev-parse", "--verify", "--end-of-options", &commit_spec])
+            .map_err(|_| GitError::InvalidRevision(rev.to_string()))?;
+        let commit_id = commit_out.trim().to_string();
+        if !is_valid_commit_hash(&commit_id) {
+            return Err(GitError::InvalidRevision(rev.to_string()));
+        }
+
+        let tree_spec = format!("{commit_id}^{{tree}}");
+        let tree_out = self
+            .run_git_str(&["rev-parse", "--verify", "--end-of-options", &tree_spec])
+            .map_err(|_| GitError::InvalidRevision(rev.to_string()))?;
+        let tree_id = tree_out.trim().to_string();
+        if !is_valid_commit_hash(&tree_id) {
+            return Err(GitError::InvalidRevision(rev.to_string()));
+        }
+
+        let short_commit_id: String = commit_id.chars().take(7).collect();
+        Ok(ResolvedRevision {
+            requested: rev.to_string(),
+            commit_id,
+            short_commit_id,
+            tree_id,
+        })
+    }
+
+    /// Enumerates all tree entries at a verified commit ID using NUL-delimited `git ls-tree`.
+    /// Classifies symlinks (120000) and gitlinks (160000) strictly by mode and rejects
+    /// unsafe traversal paths.
+    pub fn list_tree_entries(&self, commit_id: &str) -> Result<Vec<GitTreeEntry>, GitError> {
+        if !is_valid_commit_hash(commit_id) {
+            return Err(GitError::InvalidRevision(commit_id.to_string()));
+        }
+        let raw = self.run_git_cmd(&["ls-tree", "-r", "-l", "-z", "--full-tree", commit_id])?;
+        Ok(parse_ls_tree_output(&raw))
+    }
+
+    /// Batch-reads verified blob object IDs using a single `git cat-file --batch` subprocess.
+    /// Callers must pre-filter oversized blobs (`> max_blob_bytes`) using `list_tree_entries`.
+    pub fn read_blobs_batch(
+        &self,
+        object_ids: &[&str],
+        max_blob_bytes: usize,
+    ) -> Result<HashMap<String, Vec<u8>>, GitError> {
+        let mut result = HashMap::new();
+        if object_ids.is_empty() {
+            return Ok(result);
+        }
+
+        let mut stdin_buf = String::with_capacity(object_ids.len() * 42);
+        for oid in object_ids {
+            if !is_valid_commit_hash(oid) {
+                return Err(GitError::InvalidRevision((*oid).to_string()));
+            }
+            stdin_buf.push_str(oid);
+            stdin_buf.push('\n');
+        }
+
+        let stdout = self.run_git_cmd_with_stdin(&["cat-file", "--batch"], stdin_buf.as_bytes())?;
+        parse_cat_file_batch_output(&stdout, max_blob_bytes, &mut result);
+        Ok(result)
+    }
+
+    /// Reads a single blob by verified object ID with strict size and type enforcement.
+    pub fn read_blob_bytes(
+        &self,
+        object_id: &str,
+        max_blob_bytes: usize,
+    ) -> Result<Vec<u8>, GitError> {
+        if !is_valid_commit_hash(object_id) {
+            return Err(GitError::InvalidRevision(object_id.to_string()));
+        }
+        let mut map = self.read_blobs_batch(&[object_id], max_blob_bytes)?;
+        map.remove(object_id).ok_or_else(|| {
+            GitError::InvalidRevision(format!(
+                "Blob object unavailable or exceeds limit: {object_id}"
+            ))
+        })
+    }
+
+    /// Retrieves paginated commit history anchored at `HEAD` (when `anchor` is `None`)
+    /// or at an explicit resolved commit ID (when `anchor` is `Some`).
     pub fn get_history(&self, limit: usize, cursor: Option<&str>) -> Result<HistoryPage, GitError> {
+        self.get_history_at(None, limit, cursor)
+    }
+
+    pub fn get_history_at(
+        &self,
+        anchor: Option<&str>,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<HistoryPage, GitError> {
         if !self.is_git_repository() {
             return Err(GitError::NotAGitRepository(self.root_path.clone()));
         }
 
-        // Get current HEAD commit SHA
-        let current_head = match self.get_head_commit() {
-            Some(out) => out,
-            None => {
-                // Empty repository (unborn branch)
-                return Ok(HistoryPage {
-                    commits: Vec::new(),
-                    next_cursor: None,
-                    has_more: false,
-                    total_commits: Some(0),
-                });
+        let current_head = match anchor {
+            Some(rev) => {
+                if !is_valid_commit_hash(rev) {
+                    return Err(GitError::InvalidRevision(rev.to_string()));
+                }
+                rev.to_string()
             }
+            None => match self.get_head_commit() {
+                Some(out) => out,
+                None => {
+                    // Empty repository (unborn branch)
+                    return Ok(HistoryPage {
+                        commits: Vec::new(),
+                        next_cursor: None,
+                        has_more: false,
+                        total_commits: Some(0),
+                    });
+                }
+            },
         };
 
         let fetch_limit = limit.clamp(1, 200);
@@ -371,6 +548,10 @@ impl GitEngine {
                     let offset_part = rest.split(':').next().unwrap_or(rest).trim();
                     if !is_valid_sha(head_part) {
                         return Err(GitError::InvalidRevision(head_part.to_string()));
+                    }
+
+                    if anchor.is_some() && head_part != current_head {
+                        return Err(GitError::StaleCursor(cursor_str.to_string()));
                     }
 
                     // Check if pinned_head is equal to current_head or an ancestor of current_head
@@ -528,9 +709,14 @@ impl GitEngine {
 
         // 2. Commit stats (insertions, deletions, files_changed)
         let mut stats = CommitStats::default();
-        if let Ok(stat_output) =
-            self.run_git_str(&["show", "--no-ext-diff", "--shortstat", "--format=", hash])
-        {
+        if let Ok(stat_output) = self.run_git_str(&[
+            "show",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--shortstat",
+            "--format=",
+            hash,
+        ]) {
             parse_shortstat(&stat_output, &mut stats);
         }
 
@@ -616,6 +802,16 @@ impl GitEngine {
         limit: usize,
         cursor: Option<&str>,
     ) -> Result<FileHistoryResult, GitError> {
+        self.get_file_history_at(None, file_path, limit, cursor)
+    }
+
+    pub fn get_file_history_at(
+        &self,
+        anchor: Option<&str>,
+        file_path: &str,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<FileHistoryResult, GitError> {
         if !self.is_git_repository() {
             return Err(GitError::NotAGitRepository(self.root_path.clone()));
         }
@@ -631,17 +827,25 @@ impl GitEngine {
         {
             return Err(GitError::InvalidRevision(clean_path.to_string()));
         }
-        let current_head = match self.get_head_commit() {
-            Some(h) => h,
-            None => {
-                return Ok(FileHistoryResult {
-                    file_path: clean_path.to_string(),
-                    commits: Vec::new(),
-                    next_cursor: None,
-                    has_more: false,
-                    total_commits: Some(0),
-                });
+        let current_head = match anchor {
+            Some(rev) => {
+                if !is_valid_commit_hash(rev) {
+                    return Err(GitError::InvalidRevision(rev.to_string()));
+                }
+                rev.to_string()
             }
+            None => match self.get_head_commit() {
+                Some(h) => h,
+                None => {
+                    return Ok(FileHistoryResult {
+                        file_path: clean_path.to_string(),
+                        commits: Vec::new(),
+                        next_cursor: None,
+                        has_more: false,
+                        total_commits: Some(0),
+                    });
+                }
+            },
         };
 
         let fetch_limit = limit.clamp(1, 200);
@@ -760,7 +964,7 @@ impl GitEngine {
     }
 }
 
-fn is_valid_commit_hash(s: &str) -> bool {
+pub fn is_valid_commit_hash(s: &str) -> bool {
     (s.len() == 40 || s.len() == 64) && s.chars().all(|c| c.is_ascii_hexdigit())
 }
 
@@ -1029,7 +1233,7 @@ pub fn parse_for_each_ref_output(bytes: &[u8], current_ref: Option<&str>) -> Vec
         };
 
         branches.push(BranchInfo {
-            full_ref: sanitize_git_text(full_ref),
+            full_ref: full_ref.to_string(),
             name,
             kind,
             remote_name,
@@ -1042,4 +1246,120 @@ pub fn parse_for_each_ref_output(bytes: &[u8], current_ref: Option<&str>) -> Vec
         });
     }
     branches
+}
+
+pub(crate) fn is_safe_git_tree_path(path: &str) -> bool {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.starts_with('\\')
+        || path.contains('\0')
+        || path.chars().any(|c| c.is_control())
+    {
+        return false;
+    }
+    for seg in path.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return false;
+        }
+    }
+    true
+}
+
+/// Parses NUL-delimited `git ls-tree -r -l -z --full-tree` records.
+/// Format: `<mode> SP <type> SP <oid> SP <size> TAB <path>\0`
+pub fn parse_ls_tree_output(bytes: &[u8]) -> Vec<GitTreeEntry> {
+    let mut entries = Vec::new();
+    for raw_record in bytes.split(|&b| b == 0) {
+        if raw_record.is_empty() {
+            continue;
+        }
+        let Some(tab_pos) = raw_record.iter().position(|&b| b == b'\t') else {
+            continue;
+        };
+        let meta_str = String::from_utf8_lossy(&raw_record[..tab_pos]);
+        let path_raw = &raw_record[tab_pos + 1..];
+        let Ok(path_str) = std::str::from_utf8(path_raw) else {
+            // Skip non-UTF-8 paths safely rather than introducing lossy identity collisions.
+            continue;
+        };
+        if !is_safe_git_tree_path(path_str) {
+            continue;
+        }
+
+        let mut parts = meta_str.split_ascii_whitespace();
+        let (Some(mode), Some(_obj_type), Some(oid), Some(size_str)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if !is_valid_commit_hash(oid) {
+            continue;
+        }
+
+        // Classify strictly by Git mode (symlinks 120000 also have object type "blob").
+        let kind = match mode {
+            "120000" => GitTreeEntryKind::Symlink,
+            "160000" => GitTreeEntryKind::Gitlink,
+            "100644" | "100755" => GitTreeEntryKind::Blob,
+            _ => continue,
+        };
+        let size_bytes = if size_str == "-" {
+            0
+        } else {
+            size_str.parse::<u64>().unwrap_or(0)
+        };
+
+        entries.push(GitTreeEntry {
+            relative_path: path_str.to_string(),
+            object_id: oid.to_string(),
+            mode: mode.to_string(),
+            kind,
+            size_bytes,
+        });
+    }
+    entries.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    entries
+}
+
+/// Parses `git cat-file --batch` stdout: `<oid> <type> <size>\n<bytes>\n` (or `<oid> missing\n`).
+pub fn parse_cat_file_batch_output(
+    bytes: &[u8],
+    max_blob_bytes: usize,
+    out: &mut HashMap<String, Vec<u8>>,
+) {
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let Some(nl_rel) = bytes[pos..].iter().position(|&b| b == b'\n') else {
+            break;
+        };
+        let header_line = String::from_utf8_lossy(&bytes[pos..pos + nl_rel]);
+        pos += nl_rel + 1;
+
+        let mut parts = header_line.split_ascii_whitespace();
+        let Some(oid) = parts.next() else {
+            continue;
+        };
+        let Some(second) = parts.next() else {
+            continue;
+        };
+        if second == "missing" {
+            continue;
+        }
+        let Some(size_str) = parts.next() else {
+            continue;
+        };
+        let Ok(size) = size_str.parse::<usize>() else {
+            break;
+        };
+        if pos + size > bytes.len() {
+            break;
+        }
+        if second == "blob" && size <= max_blob_bytes && is_valid_commit_hash(oid) {
+            out.insert(oid.to_string(), bytes[pos..pos + size].to_vec());
+        }
+        pos += size;
+        if pos < bytes.len() && bytes[pos] == b'\n' {
+            pos += 1;
+        }
+    }
 }

@@ -55,6 +55,11 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/file-history", get(handle_file_history))
         .route("/git/status", get(handle_git_status))
         .route("/git/branches", get(handle_git_branches))
+        .route("/git/resolve", get(handle_git_resolve))
+        .route("/git/compare", get(handle_git_compare))
+        .route("/git/compare/commits", get(handle_git_compare_commits))
+        .route("/git/compare/commit", get(handle_git_compare_commit))
+        .route("/git/compare/diff", get(handle_git_compare_diff))
         .route("/events", get(handle_events))
         .fallback(|| async { (StatusCode::NOT_FOUND, "Endpoint not found") });
 

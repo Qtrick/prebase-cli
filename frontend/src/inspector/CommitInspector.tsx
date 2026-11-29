@@ -1,5 +1,6 @@
 import React, { useEffect, useState, useRef } from 'react';
 import { CommitDetails, CommitSummary, FileChange, GitStatus } from '../types/temporal';
+import { RepositoryViewContext } from '../components/BranchSelector';
 import { FileNode, GraphSnapshot } from '../types/graph';
 import { api } from '../transport/api';
 import { useCopyFeedback } from '../utils/clipboard';
@@ -34,6 +35,7 @@ interface CommitInspectorProps {
   hasMoreCommits?: boolean;
   isLoadingMore?: boolean;
   onLoadMore?: () => void;
+  viewContext?: RepositoryViewContext;
 }
 
 export const CommitInspector: React.FC<CommitInspectorProps> = ({
@@ -51,6 +53,7 @@ export const CommitInspector: React.FC<CommitInspectorProps> = ({
   hasMoreCommits = false,
   isLoadingMore = false,
   onLoadMore,
+  viewContext = { kind: 'working-tree' },
 }) => {
   const [details, setDetails] = useState<CommitDetails | null>(null);
   const [loading, setLoading] = useState(false);
@@ -176,24 +179,42 @@ export const CommitInspector: React.FC<CommitInspectorProps> = ({
             </div>
           )}
 
-          {gitStatus && (
+          {viewContext.kind === 'committed' ? (
             <div className="stat-card">
-              <span className="stat-label">Active Branch & HEAD</span>
+              <span className="stat-label">Viewed Committed Branch</span>
               <div className="meta-line" style={{ marginTop: '6px' }}>
-                <GitBranch size={14} color="#38bdf8" />
+                <GitBranch size={14} color="#818cf8" />
                 <span className="mono" style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
-                  {gitStatus.branch || 'HEAD (detached)'}
+                  {viewContext.displayRef}
                 </span>
               </div>
-              {gitStatus.head_commit && (
-                <div className="meta-line" style={{ marginTop: '4px' }}>
-                  <GitCommit size={14} color="#94a3b8" />
-                  <span className="mono dim" style={{ fontSize: '11px' }}>
-                    {gitStatus.head_commit.slice(0, 7)}
+              <div className="meta-line" style={{ marginTop: '4px' }}>
+                <GitCommit size={14} color="#94a3b8" />
+                <span className="mono dim" style={{ fontSize: '11px' }}>
+                  {viewContext.shortCommitId}
+                </span>
+              </div>
+            </div>
+          ) : (
+            gitStatus && (
+              <div className="stat-card">
+                <span className="stat-label">Active Branch &amp; HEAD</span>
+                <div className="meta-line" style={{ marginTop: '6px' }}>
+                  <GitBranch size={14} color="#38bdf8" />
+                  <span className="mono" style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
+                    {gitStatus.branch || 'HEAD (detached)'}
                   </span>
                 </div>
-              )}
-            </div>
+                {gitStatus.head_commit && (
+                  <div className="meta-line" style={{ marginTop: '4px' }}>
+                    <GitCommit size={14} color="#94a3b8" />
+                    <span className="mono dim" style={{ fontSize: '11px' }}>
+                      {gitStatus.head_commit.slice(0, 7)}
+                    </span>
+                  </div>
+                )}
+              </div>
+            )
           )}
 
           <div className="stat-card">

@@ -82,6 +82,7 @@ import {
   HoverHysteresisController,
   HOVER_RELEASE_GRACE_PERIOD_MS,
 } from './hoverHysteresis';
+import { ComparisonFileStatus } from '../../types/temporal';
 import { X, Lightbulb } from 'lucide-react';
 
 export interface RevealRequest {
@@ -118,6 +119,9 @@ interface NetworkCanvasProps {
   theme?: 'dark' | 'light';
   hideInternalBreadcrumb?: boolean;
   hideGroupLabelsOnMovement?: boolean;
+  comparisonNodeStatuses?: ReadonlyMap<string, ComparisonFileStatus> | null;
+  comparisonFilterActive?: boolean;
+  comparisonMatchingIds?: ReadonlySet<string> | null;
 }
 
 interface CameraAnimation {
@@ -155,6 +159,9 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
   theme = 'dark',
   hideInternalBreadcrumb = false,
   hideGroupLabelsOnMovement = false,
+  comparisonNodeStatuses = null,
+  comparisonFilterActive = false,
+  comparisonMatchingIds = null,
 }): React.ReactElement => {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -217,6 +224,10 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
       });
     }
   }, []);
+
+  useEffect(() => {
+    requestRender();
+  }, [comparisonNodeStatuses, comparisonFilterActive, comparisonMatchingIds, requestRender]);
 
   // Cache for projection output
   const projectedDataRef = useRef<ProjectedGraph | null>(null);
@@ -1350,8 +1361,18 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
             }
           );
 
+          const compStatus = comparisonNodeStatuses
+            ? comparisonNodeStatuses.get(pNode.id)
+            : undefined;
+          const isCompDimmed =
+            comparisonNodeStatuses !== null &&
+            comparisonFilterActive &&
+            !(comparisonMatchingIds?.has(pNode.id) ?? false);
+
           ctx.save();
-          ctx.globalAlpha = descriptor.depthAlpha;
+          ctx.globalAlpha = isCompDimmed
+            ? Math.min(descriptor.depthAlpha, 0.14)
+            : descriptor.depthAlpha;
 
           const isLight = theme === 'light';
 
@@ -1376,15 +1397,50 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
             ctx.stroke();
           }
 
-          // Node glyph body with camera-relative depth color shading
+          // Node glyph body with camera-relative depth color shading (or comparison semantic color)
+          let nodeFill = descriptor.fillColor;
+          let nodeRing = descriptor.areaRingColor;
+          let nodeRingWidth = descriptor.ringWidth;
+          let isRemovedNode = false;
+
+          if (comparisonNodeStatuses !== null) {
+            if (compStatus === 'Added') {
+              nodeFill = isLight ? '#16a34a' : '#22c55e';
+              nodeRing = isLight ? '#15803d' : '#86efac';
+              nodeRingWidth = Math.max(nodeRingWidth, 1.8);
+            } else if (compStatus === 'Removed') {
+              nodeFill = isLight ? 'rgba(220, 38, 38, 0.24)' : 'rgba(239, 68, 68, 0.24)';
+              nodeRing = isLight ? '#dc2626' : '#ef4444';
+              nodeRingWidth = Math.max(nodeRingWidth, 2.0);
+              isRemovedNode = true;
+            } else if (
+              compStatus === 'Modified' ||
+              compStatus === 'ModeChanged' ||
+              compStatus === 'TypeChanged'
+            ) {
+              nodeFill = isLight ? '#d97706' : '#f59e0b';
+              nodeRing = isLight ? '#b45309' : '#fde68a';
+              nodeRingWidth = Math.max(nodeRingWidth, 1.8);
+            } else if (compStatus === 'Renamed') {
+              nodeFill = isLight ? '#0284c7' : '#38bdf8';
+              nodeRing = isLight ? '#0369a1' : '#bae6fd';
+              nodeRingWidth = Math.max(nodeRingWidth, 1.8);
+            } else {
+              nodeFill = isLight ? 'rgba(100, 116, 139, 0.34)' : 'rgba(148, 163, 184, 0.28)';
+              nodeRing = isLight ? 'rgba(100, 116, 139, 0.45)' : 'rgba(148, 163, 184, 0.35)';
+            }
+          }
+
           ctx.beginPath();
           ctx.arc(pNode.screenX, pNode.screenY, screenR, 0, Math.PI * 2);
-          ctx.fillStyle = descriptor.fillColor;
+          ctx.fillStyle = nodeFill;
           ctx.fill();
 
-          // Architectural group membership ring colored by canonical area color
-          ctx.strokeStyle = descriptor.areaRingColor;
-          ctx.lineWidth = descriptor.ringWidth;
+          if (isRemovedNode) {
+            ctx.setLineDash([3, 2]);
+          }
+          ctx.strokeStyle = nodeRing;
+          ctx.lineWidth = nodeRingWidth;
           ctx.stroke();
           ctx.restore();
 

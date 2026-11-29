@@ -36,6 +36,7 @@ interface PathExplorerProps {
   onActivePathChange?: (result: DependencyPathResult | null) => void;
   onSwitchTo3D?: () => void;
   onExplore2D?: (node: FileNode) => void;
+  activeRev?: string | null;
 }
 
 export const PathExplorer: React.FC<PathExplorerProps> = ({
@@ -55,6 +56,7 @@ export const PathExplorer: React.FC<PathExplorerProps> = ({
   onActivePathChange,
   onSwitchTo3D,
   onExplore2D,
+  activeRev = null,
 }) => {
   const [sourceId, setSourceId] = useState<string>(initialSourceNode?.id || '');
   const [targetId, setTargetId] = useState<string>(initialTargetNode?.id || '');
@@ -131,7 +133,7 @@ export const PathExplorer: React.FC<PathExplorerProps> = ({
     setError(null);
 
     try {
-      const res = await api.getDependencyPath(src, tgt, dir, types, controller.signal);
+      const res = await api.getDependencyPath(src, tgt, dir, types, controller.signal, activeRev);
       setResult(res);
       onActivePathChange?.(res);
     } catch (err: unknown) {

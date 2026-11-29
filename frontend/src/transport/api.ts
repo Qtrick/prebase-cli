@@ -12,10 +12,15 @@ import {
 } from '../types/graph';
 import {
   BranchCatalog,
+  BranchComparisonResult,
+  CommitComparisonResult,
   CommitDetails,
+  ComparisonMode,
+  FileDiffPatch,
   FileHistoryResult,
   GitStatus,
   HistoryPage,
+  ResolvedRevision,
   ServerEvent,
 } from '../types/temporal';
 import { createNetworkSnapshotCoordinator } from './networkSnapshotCoordinator';
@@ -185,21 +190,29 @@ export const api = {
     request<{ indexing_status: string; revision: number; watcher_health: WatcherHealth }>('/api/v1/status', signal),
   getRepository: (signal?: AbortSignal) =>
     request<RepositoryInfo>('/api/v1/repository', signal),
-  getNetwork: (signal?: AbortSignal): Promise<GraphSnapshot> => {
+  getNetwork: (signal?: AbortSignal, rev?: string | null): Promise<GraphSnapshot> => {
+    if (rev) {
+      return request<GraphSnapshot>(`/api/v1/network?rev=${encodeURIComponent(rev)}`, signal);
+    }
     return defaultNetworkCoordinator.fetchSnapshot(signal);
   },
-  getInsights: (signal?: AbortSignal) =>
-    request<ArchitecturalInsights>('/api/v1/insights', signal),
-  getImpact: (fileId: string, depth = 5, signal?: AbortSignal) => {
+  getInsights: (signal?: AbortSignal, rev?: string | null) =>
+    request<ArchitecturalInsights>(
+      rev ? `/api/v1/insights?rev=${encodeURIComponent(rev)}` : '/api/v1/insights',
+      signal
+    ),
+  getImpact: (fileId: string, depth = 5, signal?: AbortSignal, rev?: string | null) => {
     const encoded = fileId.split('/').map(encodeURIComponent).join('/');
-    return request<FileImpactAnalysis>(`/api/v1/impact/${encoded}?depth=${depth}`, signal);
+    const revPart = rev ? `&rev=${encodeURIComponent(rev)}` : '';
+    return request<FileImpactAnalysis>(`/api/v1/impact/${encoded}?depth=${depth}${revPart}`, signal);
   },
   getDependencyPath: (
     source: string,
     target: string,
     direction: PathDirection = 'outgoing',
     includeTypes = true,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    rev?: string | null
   ) => {
     const params = new URLSearchParams({
       source,
@@ -207,33 +220,56 @@ export const api = {
       direction,
       include_types: String(includeTypes),
     });
+    if (rev) params.set('rev', rev);
     return request<DependencyPathResult>(`/api/v1/dependency-path?${params.toString()}`, signal);
   },
-  searchFiles: (query: string, limit = 50, signal?: AbortSignal) =>
-    request<FileNode[]>(`/api/v1/files?q=${encodeURIComponent(query)}&limit=${limit}`, signal),
-  inspectFile: (fileId: string, signal?: AbortSignal) =>
-    request<FileInspection>(`/api/v1/files/${encodeURIComponent(fileId)}`, signal),
-  inspectEdge: (edgeId: string, signal?: AbortSignal) =>
-    request<DependencyEdge>(`/api/v1/edges/${encodeURIComponent(edgeId)}`, signal),
-  getSource: (filePath: string, signal?: AbortSignal) => {
+  searchFiles: (query: string, limit = 50, signal?: AbortSignal, rev?: string | null) => {
+    const revPart = rev ? `&rev=${encodeURIComponent(rev)}` : '';
+    return request<FileNode[]>(
+      `/api/v1/files?q=${encodeURIComponent(query)}&limit=${limit}${revPart}`,
+      signal
+    );
+  },
+  inspectFile: (fileId: string, signal?: AbortSignal, rev?: string | null) => {
+    const revPart = rev ? `?rev=${encodeURIComponent(rev)}` : '';
+    return request<FileInspection>(`/api/v1/files/${encodeURIComponent(fileId)}${revPart}`, signal);
+  },
+  inspectEdge: (edgeId: string, signal?: AbortSignal, rev?: string | null) => {
+    const revPart = rev ? `?rev=${encodeURIComponent(rev)}` : '';
+    return request<DependencyEdge>(`/api/v1/edges/${encodeURIComponent(edgeId)}${revPart}`, signal);
+  },
+  getSource: (filePath: string, signal?: AbortSignal, rev?: string | null) => {
     const encoded = filePath.split('/').map(encodeURIComponent).join('/');
-    return request<{ path: string; content: string }>(`/api/v1/source/${encoded}`, signal);
+    const revPart = rev ? `?rev=${encodeURIComponent(rev)}` : '';
+    return request<{ path: string; content: string }>(`/api/v1/source/${encoded}${revPart}`, signal);
   },
 
   // Temporal & Git
-  getHistory: (limit = 50, cursor?: string | null, signal?: AbortSignal) => {
+  getHistory: (limit = 50, cursor?: string | null, signal?: AbortSignal, rev?: string | null) => {
     let url = `/api/v1/history?limit=${limit}`;
     if (cursor) {
       url += `&cursor=${encodeURIComponent(cursor)}`;
+    }
+    if (rev) {
+      url += `&rev=${encodeURIComponent(rev)}`;
     }
     return request<HistoryPage>(url, signal);
   },
   getCommitDetails: (hash: string, signal?: AbortSignal) =>
     request<CommitDetails>(`/api/v1/commits/${encodeURIComponent(hash)}`, signal),
-  getFileHistory: (path: string, limit = 50, cursor?: string | null, signal?: AbortSignal) => {
+  getFileHistory: (
+    path: string,
+    limit = 50,
+    cursor?: string | null,
+    signal?: AbortSignal,
+    rev?: string | null
+  ) => {
     let url = `/api/v1/file-history?path=${encodeURIComponent(path)}&limit=${limit}`;
     if (cursor) {
       url += `&cursor=${encodeURIComponent(cursor)}`;
+    }
+    if (rev) {
+      url += `&rev=${encodeURIComponent(rev)}`;
     }
     return request<FileHistoryResult>(url, signal);
   },
@@ -241,6 +277,55 @@ export const api = {
     request<GitStatus>('/api/v1/git/status', signal),
   getGitBranches: (signal?: AbortSignal) =>
     request<BranchCatalog>('/api/v1/git/branches', signal),
+  resolveGitRevision: (rev: string, signal?: AbortSignal) =>
+    request<ResolvedRevision>(`/api/v1/git/resolve?rev=${encodeURIComponent(rev)}`, signal),
+  compareGitBranches: (
+    base: string,
+    target: string,
+    mode: ComparisonMode = 'tip',
+    mergeBase?: string | null,
+    signal?: AbortSignal
+  ) => {
+    const params = new URLSearchParams({ base, target, mode });
+    if (mergeBase) params.set('merge_base', mergeBase);
+    return request<BranchComparisonResult>(`/api/v1/git/compare?${params.toString()}`, signal);
+  },
+  getGitCompareCommits: (
+    base: string,
+    target: string,
+    side: 'base' | 'target',
+    limit = 50,
+    offset = 0,
+    signal?: AbortSignal
+  ) => {
+    const params = new URLSearchParams({
+      base,
+      target,
+      side,
+      limit: String(limit),
+      offset: String(offset),
+    });
+    return request<HistoryPage>(`/api/v1/git/compare/commits?${params.toString()}`, signal);
+  },
+  getGitCommitComparison: (commit: string, parent?: number | null, signal?: AbortSignal) => {
+    const params = new URLSearchParams({ commit });
+    if (parent !== undefined && parent !== null) {
+      params.set('parent', String(parent));
+    }
+    return request<CommitComparisonResult>(`/api/v1/git/compare/commit?${params.toString()}`, signal);
+  },
+  getGitCompareDiff: (
+    base: string | null,
+    target: string,
+    path: string,
+    oldPath?: string | null,
+    signal?: AbortSignal
+  ) => {
+    const params = new URLSearchParams({ target, path });
+    if (base) params.set('base', base);
+    if (oldPath) params.set('old_path', oldPath);
+    return request<FileDiffPatch>(`/api/v1/git/compare/diff?${params.toString()}`, signal);
+  },
 
   // Server-Sent Events (SSE)
   ackWorkspaceNavigation: async (requestId: string, clientId = getWorkspaceClientId()): Promise<boolean> => {

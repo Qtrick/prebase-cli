@@ -60,4 +60,35 @@ describe('BranchSelector', () => {
     expect(html).toContain('Working tree status unavailable');
     expect(html).toContain('branch-status-unknown');
   });
+
+  it('renders committed branch view indicator, WT return control, and Compare button', () => {
+    const status: GitStatus = {
+      is_git_repo: true,
+      branch: 'main',
+      head_commit: 'abcdef1234567',
+      is_dirty: true,
+      dirty_files: ['README.md'],
+      status_known: true,
+    };
+    const html = renderToStaticMarkup(
+      <BranchSelector
+        gitStatus={status}
+        viewContext={{
+          kind: 'committed',
+          commitId: '1234567890abcdef1234567890abcdef12345678',
+          shortCommitId: '1234567',
+          displayRef: 'feature/auth',
+          fullRef: 'refs/heads/feature/auth',
+        }}
+        onSelectWorkingTree={() => {}}
+        onOpenCompare={() => {}}
+      />
+    );
+    expect(html).toContain('Viewing committed revision 1234567');
+    expect(html).toContain('feature/auth');
+    expect(html).toContain('1234567');
+    expect(html).toContain('WT: <span class="mono">main</span>');
+    expect(html).toContain('Live');
+    expect(html).toContain('Compare');
+  });
 });

@@ -70,10 +70,11 @@ Launched directly from your terminal, PreBase discovers your repository, analyze
 - **Atomic State Publication**: Swaps graph snapshots and indexes under a single lock with strictly monotonic revisions, eliminating state tearing and race conditions.
 - **Server-Sent Events (SSE)**: Streams updates to the browser without page reloads, with automatic reconnection reconciliation and generation tracking.
 
-### 5. Unified Repository Navigation & Read-Only Branch Discovery
+### 5. Unified Repository Navigation, Non-Destructive Branch Exploration & Two-Branch Comparison
 - **Typed Unified Search (`/` or `Cmd/Ctrl+K`)**: Deterministically searches and ranks **files**, **filesystem folders**, and **architectural groups** from a single combobox without extra filesystem walks or network calls, with optional category filtering (`All`, `Files`, `Folders`, `Groups`) and explicit 3D focus (`Shift+Enter` or row action).
 - **Hierarchical Folder Exploration**: Selecting a folder opens a dedicated Folder Inspector showing direct child folders, direct files, discovered/analyzed/unsupported counts, internal/outgoing/incoming dependency links, associated architectural groups, and interactive breadcrumb navigation.
-- **Read-Only Git Branch Discovery**: Click the branch pill in the repository identity card to browse local and locally cached remote-tracking branches (including detached HEAD and unborn states), filter by name or commit SHA, and inspect branch metadata without mutating `HEAD`, refs, index, or working-tree files. *(Note: branch inspection is metadata-only; Network Graph and History continue reflecting the active working tree.)*
+- **Non-Destructive Git Branch Exploration**: Click the branch pill in the repository identity card to browse local and locally cached remote-tracking branches (including detached HEAD and unborn states) and switch the entire workspace (Network Graph, Search, Folders, Areas, Source Inspector, 2D Explorer, and History) to any committed revision without mutating `HEAD`, refs, index, or working-tree files. Each browser tab/client maintains its own isolated view context and can return to the live Working tree at any time.
+- **Two-Branch Visual Comparison & Divergent Commit Exploration**: Open **Compare** from the branch bar to compare any two committed branches (`Base -> Compare`) directly on the 3D Network Graph (Added = green, Removed = red dashed ring, Modified = amber, Renamed = blue, Unchanged = muted neutral) with status filters, common-ancestor divergence modes, unified diff / Base / Target inspection, unique commit lists per branch, and individual `Parent -> Commit` graph inspection.
 
 ---
 
@@ -369,6 +370,12 @@ PreBase is engineered with strict local security boundaries:
   - Demand-driven Canvas rendering (pauses render loop when quiescent).
   - 100% offline system fonts and dark/light theme toggle.
   - GitHub Actions CI matrix and automated release workflow.
+- [x] **Campaign 4: Non-Destructive Branch Exploration & Two-Branch Visual Comparison**
+  - Storage-independent `RepoContentSource` & revision-aware `RepositoryAnalyzer` (`tsconfig.json`, `package.json`, `Cargo.toml` resolved per committed tree).
+  - Read-only `ls-tree` & `cat-file --batch` Git object access with bounded LRU caching (`RevisionLruCache`) and in-flight coalescing.
+  - Anchored History pagination (`?rev=`), per-client isolated view context, and two-branch `Base -> Compare` 3D graph diff + divergent commit explorer.
+- [ ] **Future Roadmap (Post-Campaign 08): Multi-Branch Divergence & Similarity Graph**
+  - Interactive multi-branch graph showing how multiple branches diverge and relate across similarity, overlap, and shared ancestry dimensions (deferred beyond Campaign 08).
 
 ---
 

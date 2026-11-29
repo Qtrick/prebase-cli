@@ -91,6 +91,85 @@ export interface BranchCatalog {
   branches: BranchInfo[];
 }
 
+export interface ResolvedRevision {
+  requested: string;
+  commit_id: string;
+  short_commit_id: string;
+  tree_id: string;
+}
+
+export type ComparisonMode = 'tip' | 'base_divergence' | 'target_divergence';
+
+export type ComparisonFileStatus =
+  | 'Added'
+  | 'Removed'
+  | 'Modified'
+  | 'Renamed'
+  | 'ModeChanged'
+  | 'TypeChanged';
+
+export interface ComparisonFileEntry {
+  path: string;
+  old_path?: string | null;
+  status: ComparisonFileStatus;
+  similarity?: number | null;
+  additions?: number | null;
+  deletions?: number | null;
+  is_binary: boolean;
+  content_changed: boolean;
+  mode_changed: boolean;
+}
+
+export interface ComparisonSummary {
+  added_files: number;
+  removed_files: number;
+  modified_files: number;
+  renamed_files: number;
+  mode_changed_files: number;
+  type_changed_files: number;
+  binary_files: number;
+  total_additions: number;
+  total_deletions: number;
+  excluded_files_count: number;
+}
+
+export interface BranchComparisonResult {
+  base_commit: string;
+  target_commit: string;
+  effective_base_commit: string;
+  effective_target_commit: string;
+  mode: ComparisonMode;
+  merge_bases: string[];
+  selected_merge_base?: string | null;
+  same_commit: boolean;
+  same_tree: boolean;
+  unique_to_base_count: number;
+  unique_to_target_count: number;
+  summary: ComparisonSummary;
+  files: ComparisonFileEntry[];
+}
+
+export interface CommitComparisonResult {
+  commit_hash: string;
+  short_hash: string;
+  parents: string[];
+  selected_parent_index?: number | null;
+  selected_parent_hash?: string | null;
+  is_root_commit: boolean;
+  summary: ComparisonSummary;
+  files: ComparisonFileEntry[];
+}
+
+export interface FileDiffPatch {
+  base_commit?: string | null;
+  target_commit: string;
+  path: string;
+  old_path?: string | null;
+  is_binary: boolean;
+  truncated: boolean;
+  patch: string;
+}
+
 export interface NetworkUpdatedEventData {
   revision: number;
   changed_files: string[];

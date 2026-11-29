@@ -289,6 +289,50 @@ impl RepositoryScanner {
         Err(ScanError::NoProjectFound(canonical))
     }
 
+    /// Classifies a repository-relative path into `(filename, extension, FileKind, is_supported_language)`.
+    /// Shared by both working-tree scanning and committed Git tree enumeration.
+    pub fn classify_relative_path(rel: &str) -> (String, String, FileKind, bool) {
+        let p = Path::new(rel);
+        let filename = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!(".{}", e.to_lowercase()))
+            .unwrap_or_default();
+
+        let is_supported = matches!(
+            ext.as_str(),
+            ".js" | ".jsx" | ".ts" | ".tsx" | ".mjs" | ".cjs" | ".mts" | ".cts" | ".rs" | ".py"
+        );
+
+        let is_test_file = rel.contains(".test.")
+            || rel.contains(".spec.")
+            || rel.contains("__tests__")
+            || filename.starts_with("test_")
+            || filename.ends_with("_test.py")
+            || rel.starts_with("tests/")
+            || rel.contains("/tests/");
+
+        let file_kind = if is_test_file {
+            FileKind::Test
+        } else if matches!(ext.as_str(), ".json" | ".yaml" | ".yml" | ".toml") {
+            FileKind::Config
+        } else if matches!(ext.as_str(), ".md" | ".txt") {
+            FileKind::Doc
+        } else if is_supported {
+            FileKind::Source
+        } else {
+            FileKind::Other
+        };
+
+        (filename, ext, file_kind, is_supported)
+    }
+
     pub fn is_excluded_relative_path(rel_path: &str) -> bool {
         let normalized = rel_path.replace('\\', "/");
         let parts: Vec<&str> = normalized.split('/').filter(|p| !p.is_empty()).collect();
@@ -463,42 +507,7 @@ impl RepositoryScanner {
                 continue;
             }
 
-            let filename = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("")
-                .to_string();
-
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| format!(".{}", e.to_lowercase()))
-                .unwrap_or_default();
-
-            let is_supported = matches!(
-                ext.as_str(),
-                ".js" | ".jsx" | ".ts" | ".tsx" | ".mjs" | ".cjs" | ".mts" | ".cts" | ".rs" | ".py"
-            );
-
-            let is_test_file = rel.contains(".test.")
-                || rel.contains(".spec.")
-                || rel.contains("__tests__")
-                || filename.starts_with("test_")
-                || filename.ends_with("_test.py")
-                || rel.starts_with("tests/")
-                || rel.contains("/tests/");
-
-            let file_kind = if is_test_file {
-                FileKind::Test
-            } else if matches!(ext.as_str(), ".json" | ".yaml" | ".yml" | ".toml") {
-                FileKind::Config
-            } else if matches!(ext.as_str(), ".md" | ".txt") {
-                FileKind::Doc
-            } else if is_supported {
-                FileKind::Source
-            } else {
-                FileKind::Other
-            };
+            let (filename, ext, file_kind, is_supported) = Self::classify_relative_path(&rel);
 
             discovered.push(DiscoveredFile {
                 absolute_path: path.to_path_buf(),

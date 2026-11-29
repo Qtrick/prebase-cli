@@ -56,6 +56,126 @@ pub struct BranchCatalog {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResolvedRevision {
+    pub requested: String,
+    pub commit_id: String,
+    pub short_commit_id: String,
+    pub tree_id: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum GitTreeEntryKind {
+    Blob,
+    Symlink,
+    Gitlink,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitTreeEntry {
+    pub relative_path: String,
+    pub object_id: String,
+    pub mode: String,
+    pub kind: GitTreeEntryKind,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ComparisonMode {
+    #[serde(rename = "tip")]
+    TipToTip,
+    #[serde(rename = "base_divergence")]
+    BaseSinceDivergence,
+    #[serde(rename = "target_divergence")]
+    CompareSinceDivergence,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ComparisonFileStatus {
+    Added,
+    Removed,
+    Modified,
+    Renamed,
+    ModeChanged,
+    TypeChanged,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ComparisonFileEntry {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    pub status: ComparisonFileStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub similarity: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub additions: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletions: Option<usize>,
+    pub is_binary: bool,
+    pub content_changed: bool,
+    pub mode_changed: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ComparisonSummary {
+    pub added_files: usize,
+    pub removed_files: usize,
+    pub modified_files: usize,
+    pub renamed_files: usize,
+    pub mode_changed_files: usize,
+    pub type_changed_files: usize,
+    pub binary_files: usize,
+    pub total_additions: usize,
+    pub total_deletions: usize,
+    pub excluded_files_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BranchComparisonResult {
+    pub base_commit: String,
+    pub target_commit: String,
+    pub effective_base_commit: String,
+    pub effective_target_commit: String,
+    pub mode: ComparisonMode,
+    pub merge_bases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_merge_base: Option<String>,
+    pub same_commit: bool,
+    pub same_tree: bool,
+    pub unique_to_base_count: usize,
+    pub unique_to_target_count: usize,
+    pub summary: ComparisonSummary,
+    pub files: Vec<ComparisonFileEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CommitComparisonResult {
+    pub commit_hash: String,
+    pub short_hash: String,
+    pub parents: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_parent_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_parent_hash: Option<String>,
+    pub is_root_commit: bool,
+    pub summary: ComparisonSummary,
+    pub files: Vec<ComparisonFileEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileDiffPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_commit: Option<String>,
+    pub target_commit: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    pub is_binary: bool,
+    pub truncated: bool,
+    pub patch: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CommitSummary {
     pub hash: String,
     pub short_hash: String,

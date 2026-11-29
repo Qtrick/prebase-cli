@@ -25,7 +25,10 @@ pub fn find_dependency_path(
 }
 #[cfg(unix)]
 pub use safe_reader::validate_descriptor_identity;
-pub use safe_reader::{is_safe_relative_path, safe_read_file_to_string, SafeReadError};
+pub use safe_reader::{
+    is_safe_relative_path, safe_read_file_to_string, RepoContentSource, SafeReadError,
+    WorkingTreeSource,
+};
 pub use scanner::{DiscoveredFile, RepositoryScanner, ScanError, ScanOutput, ScannerConfig};
 
 #[cfg(test)]

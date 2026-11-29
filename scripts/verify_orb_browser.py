@@ -572,7 +572,7 @@ def main():
             page.wait_for_selector("#search-dropdown-list", timeout=3000)
 
             # Click the search result row directly (not the reveal button)
-            page.locator("li.search-item:has-text('service_2.ts')").click()
+            page.locator(".search-item:has-text('service_2.ts')").first.click()
             time.sleep(0.4)
             page.screenshot(path=os.path.join(SCREENSHOT_DIR, "09_search_selected_no_camera_move.png"))
             success("Saved search selection screenshot -> docs/screenshots/09_search_selected_no_camera_move.png")
@@ -593,7 +593,7 @@ def main():
             page.wait_for_selector("#search-dropdown-list", timeout=3000)
 
             # Click the explicit reveal action button on model_4 row
-            reveal_btn = page.locator("li.search-item:has-text('model_4.ts') button.search-reveal-action")
+            reveal_btn = page.locator("li.search-row-wrap:has-text('model_4.ts') button.search-reveal-action").first
             reveal_btn.click()
             time.sleep(0.5)
             page.screenshot(path=os.path.join(SCREENSHOT_DIR, "10_search_reveal_orbit_preserving.png"))

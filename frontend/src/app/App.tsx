@@ -31,10 +31,22 @@ import { TemporalCanvas } from '../graphs/temporal/TemporalCanvas';
 import { SearchBox } from '../search/SearchBox';
 import { Inspector } from '../inspector/Inspector';
 import { FolderInspector } from '../inspector/FolderInspector';
+import { ComparisonInspector } from '../inspector/ComparisonInspector';
 import { CommitInspector } from '../inspector/CommitInspector';
-import { BranchSelector } from '../components/BranchSelector';
+import { BranchSelector, RepositoryViewContext } from '../components/BranchSelector';
+import { ComparisonBar } from '../components/ComparisonBar';
 import { AreaEdge, deriveRepositoryStructure } from '../utils/repositoryAreas';
 import { deriveRepositoryFolders, reconcileFolderPath } from '../utils/repositoryFolders';
+import {
+  ActiveComparisonState,
+  buildComparisonGraphModel,
+  ComparisonStatusFilter,
+} from '../utils/comparisonGraph';
+import {
+  BranchInfo,
+  ComparisonFileEntry,
+  ComparisonMode,
+} from '../types/temporal';
 import {
   Share2,
   Clock,
@@ -247,6 +259,32 @@ export const App: React.FC = () => {
   const selectedAreaId = selectedAreaIds.length === 1 ? selectedAreaIds[0] : null;
   const [selectedFolderPath, setSelectedFolderPath] = useState<string | null>(null);
   const [gitEventVersion, setGitEventVersion] = useState(0);
+
+  // Campaign 02: Revision-aware repository context & two-branch comparison state
+  const [viewContext, setViewContext] = useState<RepositoryViewContext>({ kind: 'working-tree' });
+  const viewContextRef = useRef(viewContext);
+  viewContextRef.current = viewContext;
+  const [committedSnapshot, setCommittedSnapshot] = useState<GraphSnapshot | null>(null);
+  const [pendingBranchLabel, setPendingBranchLabel] = useState<string | null>(null);
+  const [branchSwitchError, setBranchSwitchError] = useState<string | null>(null);
+  const contextRequestGenRef = useRef(0);
+  const contextAbortRef = useRef<AbortController | null>(null);
+
+  const [isCompareOpen, setIsCompareOpen] = useState(false);
+  const isCompareOpenRef = useRef(isCompareOpen);
+  isCompareOpenRef.current = isCompareOpen;
+  const [compareBranches, setCompareBranches] = useState<BranchInfo[]>([]);
+  const [comparison, setComparison] = useState<ActiveComparisonState | null>(null);
+  const [compareBaseRef, setCompareBaseRef] = useState<string>('');
+  const [compareTargetRef, setCompareTargetRef] = useState<string>('');
+  const [compareMode, setCompareMode] = useState<ComparisonMode>('tip');
+  const [compareFilter, setCompareFilter] = useState<ComparisonStatusFilter>('all');
+  const [compareLoading, setCompareLoading] = useState(false);
+  const [compareError, setCompareError] = useState<string | null>(null);
+  const [selectedComparisonEntry, setSelectedComparisonEntry] =
+    useState<ComparisonFileEntry | null>(null);
+  const compareReqGenRef = useRef(0);
+  const compareAbortRef = useRef<AbortController | null>(null);
   const [selectedLanguageFilter, setSelectedLanguageFilter] = useState<'all' | 'typescript' | 'rust' | 'python'>('all');
   const [sourceOnlyFilter, setSourceOnlyFilter] = useState<boolean>(false);
   const [revealRequest, setRevealRequest] = useState<RevealRequest | null>(null);
@@ -485,11 +523,17 @@ export const App: React.FC = () => {
       if (liveNoticeTimerRef.current) clearTimeout(liveNoticeTimerRef.current);
       if (commitsAbortControllerRef.current) commitsAbortControllerRef.current.abort();
       if (reconciliationTimerRef.current) clearTimeout(reconciliationTimerRef.current);
+      contextAbortRef.current?.abort();
+      compareAbortRef.current?.abort();
       coordinator.reset();
     };
   }, [coordinator]);
 
-  // 2. Fetch Git commit history with anchor pagination
+  const activeRev = viewContext.kind === 'committed' ? viewContext.commitId : null;
+  const activeRevRef = useRef(activeRev);
+  activeRevRef.current = activeRev;
+
+  // 2. Fetch Git commit history with anchor pagination (working-tree HEAD or committed rev)
   const loadCommits = useCallback(async (filterPath?: string | null, isBackground = false) => {
     // Clear isLoadingMore so superseding loadCommits never leaves pagination disabled
     setIsLoadingMore(false);
@@ -499,6 +543,7 @@ export const App: React.FC = () => {
     }
     const controller = new AbortController();
     commitsAbortControllerRef.current = controller;
+    const revAnchor = activeRevRef.current;
 
     if (!isBackground) {
       setTemporalLoading(true);
@@ -506,14 +551,14 @@ export const App: React.FC = () => {
     setTemporalError(null);
     try {
       if (filterPath) {
-        const res = await api.getFileHistory(filterPath, 50, null, controller.signal);
+        const res = await api.getFileHistory(filterPath, 50, null, controller.signal, revAnchor);
         if (currentToken !== commitsRequestTokenRef.current) return;
         setCommits(res.commits);
         setNextCursor(res.next_cursor || null);
         setHasMoreCommits(res.has_more ?? false);
         setTotalCommits(res.total_commits ?? res.commits.length);
       } else {
-        const res = await api.getHistory(50, null, controller.signal);
+        const res = await api.getHistory(50, null, controller.signal, revAnchor);
         if (currentToken !== commitsRequestTokenRef.current) return;
         setCommits(res.commits);
         setNextCursor(res.next_cursor);
@@ -542,17 +587,24 @@ export const App: React.FC = () => {
     const controller = new AbortController();
     commitsAbortControllerRef.current = controller;
     const currentToken = ++commitsRequestTokenRef.current;
+    const revAnchor = activeRevRef.current;
     setIsLoadingMore(true);
     try {
       if (temporalFilterPath) {
-        const res = await api.getFileHistory(temporalFilterPath, 50, nextCursor, controller.signal);
+        const res = await api.getFileHistory(
+          temporalFilterPath,
+          50,
+          nextCursor,
+          controller.signal,
+          revAnchor
+        );
         if (currentToken !== commitsRequestTokenRef.current) return;
         setCommits((prev) => [...prev, ...res.commits]);
         setNextCursor(res.next_cursor || null);
         setHasMoreCommits(res.has_more ?? false);
         setTotalCommits(res.total_commits ?? null);
       } else {
-        const res = await api.getHistory(50, nextCursor, controller.signal);
+        const res = await api.getHistory(50, nextCursor, controller.signal, revAnchor);
         if (currentToken !== commitsRequestTokenRef.current) return;
         setCommits((prev) => [...prev, ...res.commits]);
         setNextCursor(res.next_cursor);
@@ -730,28 +782,25 @@ export const App: React.FC = () => {
           }
         }
 
-        // Re-sync selected node if still exists in the new snapshot
-        setSelectedNode((prev) => reconcileSelectedNodeOnSnapshot(prev, newSnap.nodes));
-        // Re-sync selected edge if still exists in the new snapshot (reconciles stale evidence)
-        setSelectedEdge((prev) => reconcileSelectedEdgeOnSnapshot(prev, newSnap.edges));
-        // Re-sync selected areas if they still have files in the new snapshot
-        setSelectedAreaIds((prev) =>
-          prev.filter((areaId) => reconcileSelectedAreaOnSnapshot(areaId, newSnap.nodes) !== null)
-        );
-        // Re-sync selected folder path if it still exists in the new snapshot
-        setSelectedFolderPath((prev) => {
-          if (!prev) return null;
-          const nextFolders = deriveRepositoryFolders(newSnap.nodes);
-          return reconcileFolderPath(prev, nextFolders.folderMap);
-        });
-        // Re-sync 2D focus node if still exists; do not auto-select random node on deletion
-        setFocusNodeId((prev) => {
-          const { nextFocusNodeId, missingNotice } = reconcileFocusNodeOnSnapshot(prev, newSnap.nodes);
-          if (missingNotice) setMissingFocusPath(missingNotice);
-          return nextFocusNodeId;
-        });
-        // Re-sync 2D focus history by pruning entries deleted on disk
-        setFocusHistory((prev) => reconcileFocusHistoryOnSnapshot(prev, newSnap.nodes));
+        // Re-sync selections only when actively viewing the live working tree
+        if (viewContextRef.current.kind === 'working-tree' && !isCompareOpenRef.current) {
+          setSelectedNode((prev) => reconcileSelectedNodeOnSnapshot(prev, newSnap.nodes));
+          setSelectedEdge((prev) => reconcileSelectedEdgeOnSnapshot(prev, newSnap.edges));
+          setSelectedAreaIds((prev) =>
+            prev.filter((areaId) => reconcileSelectedAreaOnSnapshot(areaId, newSnap.nodes) !== null)
+          );
+          setSelectedFolderPath((prev) => {
+            if (!prev) return null;
+            const nextFolders = deriveRepositoryFolders(newSnap.nodes);
+            return reconcileFolderPath(prev, nextFolders.folderMap);
+          });
+          setFocusNodeId((prev) => {
+            const { nextFocusNodeId, missingNotice } = reconcileFocusNodeOnSnapshot(prev, newSnap.nodes);
+            if (missingNotice) setMissingFocusPath(missingNotice);
+            return nextFocusNodeId;
+          });
+          setFocusHistory((prev) => reconcileFocusHistoryOnSnapshot(prev, newSnap.nodes));
+        }
       }
 
       // Trailing fetch check: executes even if the incoming snapshot was stale/rejected,
@@ -795,7 +844,7 @@ export const App: React.FC = () => {
         } else if (event.type === 'git.updated') {
           api.getGitStatus().then(setGitStatus).catch(() => { });
           setGitEventVersion((v) => v + 1);
-          if (activeTabRef.current === 'temporal') {
+          if (activeTabRef.current === 'temporal' && viewContextRef.current.kind === 'working-tree') {
             loadCommitsRef.current(temporalFilterPathRef.current, true);
           }
         } else if (event.type === 'reconcile.required') {
@@ -803,7 +852,7 @@ export const App: React.FC = () => {
             if (!isCancelled) setGitStatus(gs);
           }).catch(() => { });
           setGitEventVersion((v) => v + 1);
-          if (activeTabRef.current === 'temporal') {
+          if (activeTabRef.current === 'temporal' && viewContextRef.current.kind === 'working-tree') {
             loadCommitsRef.current(temporalFilterPathRef.current, true);
           }
           api.getStatus().then((st) => {
@@ -963,17 +1012,28 @@ export const App: React.FC = () => {
     [selectedNode]
   );
 
+  const comparisonModel = useMemo(
+    () => (isCompareOpen && comparison ? buildComparisonGraphModel(comparison, compareFilter) : null),
+    [isCompareOpen, comparison, compareFilter]
+  );
+
+  const activeSnapshot = useMemo(() => {
+    if (comparisonModel) return comparisonModel.snapshot;
+    if (viewContext.kind === 'committed' && committedSnapshot) return committedSnapshot;
+    return snapshot;
+  }, [comparisonModel, viewContext, committedSnapshot, snapshot]);
+
   const handleRefocusNode2D = useCallback(
     (newNodeId: string) => {
       setFocusHistory((prev) => pushFocusHistory(prev, focusNodeId, newNodeId));
       setFocusNodeId(newNodeId);
       setMissingFocusPath(null);
-      const node = snapshot?.nodes.find((n) => n.id === newNodeId);
+      const node = activeSnapshot?.nodes.find((n) => n.id === newNodeId);
       if (node) {
         setSelectedNode(node);
       }
     },
-    [focusNodeId, snapshot]
+    [focusNodeId, activeSnapshot]
   );
 
   const handleBackFocus2D = useCallback(() => {
@@ -982,7 +1042,7 @@ export const App: React.FC = () => {
       const { nextHistory, prevFocusId } = popFocusHistory(remaining);
       remaining = nextHistory;
       if (prevFocusId) {
-        const node = snapshot?.nodes.find((n) => n.id === prevFocusId);
+        const node = activeSnapshot?.nodes.find((n) => n.id === prevFocusId);
         if (node) {
           setFocusHistory(remaining);
           setFocusNodeId(prevFocusId);
@@ -994,7 +1054,7 @@ export const App: React.FC = () => {
       }
     }
     setFocusHistory([]);
-  }, [focusHistory, snapshot]);
+  }, [focusHistory, activeSnapshot]);
 
   // URL synchronization: updates view and focus parameters using history.replaceState
   useEffect(() => {
@@ -1005,7 +1065,7 @@ export const App: React.FC = () => {
     } else {
       params.set('view', networkViewMode);
       if (networkViewMode === '2d') {
-        const focused = snapshot?.nodes.find((n) => n.id === focusNodeId);
+        const focused = activeSnapshot?.nodes.find((n) => n.id === focusNodeId);
         if (focused) {
           params.set('focus', focused.relative_path);
         } else if (missingFocusPath) {
@@ -1024,17 +1084,311 @@ export const App: React.FC = () => {
     const newSearch = params.toString();
     const cleanUrl = window.location.pathname + (newSearch ? `?${newSearch}` : '') + window.location.hash;
     window.history.replaceState({}, '', cleanUrl);
-  }, [activeTab, networkViewMode, focusNodeId, selectedNode, snapshot, missingFocusPath]);
+  }, [activeTab, networkViewMode, focusNodeId, selectedNode, activeSnapshot, missingFocusPath]);
 
   const repoStructure = useMemo(
-    () => (snapshot ? deriveRepositoryStructure(snapshot.nodes, snapshot.edges) : null),
-    [snapshot]
+    () => (activeSnapshot ? deriveRepositoryStructure(activeSnapshot.nodes, activeSnapshot.edges) : null),
+    [activeSnapshot]
   );
 
   const folderIndex = useMemo(
-    () => (snapshot ? deriveRepositoryFolders(snapshot.nodes) : null),
-    [snapshot]
+    () => (activeSnapshot ? deriveRepositoryFolders(activeSnapshot.nodes) : null),
+    [activeSnapshot]
   );
+
+  const reconcileSelectionsToSnapshot = useCallback((targetSnap: GraphSnapshot) => {
+    setSelectedNode((prev) => reconcileSelectedNodeOnSnapshot(prev, targetSnap.nodes));
+    setSelectedEdge((prev) => reconcileSelectedEdgeOnSnapshot(prev, targetSnap.edges));
+    setSelectedAreaIds((prev) =>
+      prev.filter((areaId) => reconcileSelectedAreaOnSnapshot(areaId, targetSnap.nodes) !== null)
+    );
+    setSelectedAreaEdge(null);
+    setSelectedCycleGroup(null);
+    setActiveDependencyPath(null);
+    setSelectedFolderPath((prev) => {
+      if (!prev) return null;
+      const nextFolders = deriveRepositoryFolders(targetSnap.nodes);
+      return reconcileFolderPath(prev, nextFolders.folderMap);
+    });
+    setFocusNodeId((prev) => {
+      const { nextFocusNodeId, missingNotice } = reconcileFocusNodeOnSnapshot(prev, targetSnap.nodes);
+      if (missingNotice) setMissingFocusPath(missingNotice);
+      return nextFocusNodeId;
+    });
+    setFocusHistory((prev) => reconcileFocusHistoryOnSnapshot(prev, targetSnap.nodes));
+  }, []);
+
+  const openCommittedRevision = useCallback(
+    async (revOrCommit: string, displayLabel: string, fullRef?: string) => {
+      setIsCompareOpen(false);
+      setComparison(null);
+      setSelectedComparisonEntry(null);
+      compareAbortRef.current?.abort();
+      compareReqGenRef.current += 1;
+
+      contextAbortRef.current?.abort();
+      const controller = new AbortController();
+      contextAbortRef.current = controller;
+      const reqGen = ++contextRequestGenRef.current;
+
+      setPendingBranchLabel(displayLabel);
+      setBranchSwitchError(null);
+
+      try {
+        const resolved = await api.resolveGitRevision(revOrCommit, controller.signal);
+        if (reqGen !== contextRequestGenRef.current) return;
+
+        const nextSnap = await api.getNetwork(controller.signal, resolved.commit_id);
+        if (reqGen !== contextRequestGenRef.current) return;
+
+        setCommittedSnapshot(nextSnap);
+        setViewContext({
+          kind: 'committed',
+          commitId: resolved.commit_id,
+          shortCommitId: resolved.short_commit_id,
+          displayRef: displayLabel,
+          fullRef: fullRef || revOrCommit,
+        });
+        setPendingBranchLabel(null);
+        reconcileSelectionsToSnapshot(nextSnap);
+        setSelectedCommit(null);
+        setCommits([]);
+        setNextCursor(null);
+        setHasMoreCommits(false);
+        setAnnouncement(`Switched to committed branch ${displayLabel} (${resolved.short_commit_id})`);
+        if (activeTabRef.current === 'temporal') {
+          activeRevRef.current = resolved.commit_id;
+          void loadCommits(temporalFilterPathRef.current);
+        }
+      } catch (err: unknown) {
+        if (err instanceof Error && err.name === 'AbortError') return;
+        if (reqGen !== contextRequestGenRef.current) return;
+        setPendingBranchLabel(null);
+        setBranchSwitchError(err instanceof Error ? err.message : 'Failed to load branch');
+      }
+    },
+    [loadCommits, reconcileSelectionsToSnapshot]
+  );
+
+  const handleSelectCommittedBranch = useCallback(
+    (branch: BranchInfo) => {
+      void openCommittedRevision(branch.full_ref, branch.name, branch.full_ref);
+    },
+    [openCommittedRevision]
+  );
+
+  const handleReturnToWorkingTree = useCallback(() => {
+    contextAbortRef.current?.abort();
+    contextRequestGenRef.current += 1;
+    setIsCompareOpen(false);
+    setComparison(null);
+    setSelectedComparisonEntry(null);
+    setPendingBranchLabel(null);
+    setBranchSwitchError(null);
+    setViewContext({ kind: 'working-tree' });
+    setCommittedSnapshot(null);
+    if (snapshotRef.current) {
+      reconcileSelectionsToSnapshot(snapshotRef.current);
+    }
+    setSelectedCommit(null);
+    setCommits([]);
+    setNextCursor(null);
+    setHasMoreCommits(false);
+    setAnnouncement('Returned to live working tree');
+    if (activeTabRef.current === 'temporal') {
+      activeRevRef.current = null;
+      void loadCommits(temporalFilterPathRef.current);
+    }
+  }, [loadCommits, reconcileSelectionsToSnapshot]);
+
+  const runComparison = useCallback(
+    async (
+      baseRef: string,
+      targetRef: string,
+      mode: ComparisonMode,
+      branchesList: BranchInfo[],
+      mergeBase?: string | null
+    ) => {
+      compareAbortRef.current?.abort();
+      const controller = new AbortController();
+      compareAbortRef.current = controller;
+      const reqGen = ++compareReqGenRef.current;
+
+      setCompareLoading(true);
+      setCompareError(null);
+      setSelectedComparisonEntry(null);
+
+      try {
+        const result = await api.compareGitBranches(
+          baseRef,
+          targetRef,
+          mode,
+          mergeBase,
+          controller.signal
+        );
+        if (reqGen !== compareReqGenRef.current) return;
+
+        const [baseSnap, targetSnap] = await Promise.all([
+          api.getNetwork(controller.signal, result.effective_base_commit),
+          api.getNetwork(controller.signal, result.effective_target_commit),
+        ]);
+        if (reqGen !== compareReqGenRef.current) return;
+
+        const baseInfo = branchesList.find((b) => b.full_ref === baseRef);
+        const targetInfo = branchesList.find((b) => b.full_ref === targetRef);
+
+        setComparison({
+          baseRef,
+          baseName: baseInfo?.name || baseRef.replace(/^refs\/(heads|remotes)\//, ''),
+          baseCommitId: result.base_commit,
+          targetRef,
+          targetName: targetInfo?.name || targetRef.replace(/^refs\/(heads|remotes)\//, ''),
+          targetCommitId: result.target_commit,
+          mode,
+          selectedMergeBase: result.selected_merge_base ?? null,
+          result,
+          baseSnapshot: baseSnap,
+          targetSnapshot: targetSnap,
+          selectedCommit: null,
+          selectedCommitSummary: null,
+        });
+        setCompareLoading(false);
+        setInspectorCollapsed(false);
+      } catch (err: unknown) {
+        if (err instanceof Error && err.name === 'AbortError') return;
+        if (reqGen !== compareReqGenRef.current) return;
+        setCompareLoading(false);
+        setCompareError(err instanceof Error ? err.message : 'Comparison failed');
+      }
+    },
+    []
+  );
+
+  const handleOpenCompare = useCallback(async () => {
+    compareAbortRef.current?.abort();
+    const controller = new AbortController();
+    compareAbortRef.current = controller;
+    const reqGen = ++compareReqGenRef.current;
+
+    setActiveTab('network');
+    setIsCompareOpen(true);
+    setCompareFilter('all');
+    setCompareError(null);
+    setCompareLoading(true);
+    setSelectedNode(null);
+    setSelectedEdge(null);
+    setSelectedFolderPath(null);
+    setSelectedAreaIds([]);
+    setSelectedAreaEdge(null);
+
+    try {
+      const cat = await api.getGitBranches(controller.signal);
+      if (reqGen !== compareReqGenRef.current || !isCompareOpenRef.current) return;
+      const branches = cat.branches;
+      setCompareBranches(branches);
+      if (branches.length === 0) {
+        setCompareLoading(false);
+        setCompareError('No committed branches available to compare.');
+        return;
+      }
+
+      const defaultBase =
+        (viewContextRef.current.kind === 'committed'
+          ? viewContextRef.current.fullRef
+          : cat.current_ref) || branches[0].full_ref;
+      const other = branches.find((b) => b.full_ref !== defaultBase) || branches[0];
+      const defaultTarget = other.full_ref;
+
+      setCompareBaseRef(defaultBase);
+      setCompareTargetRef(defaultTarget);
+      setCompareMode('tip');
+      void runComparison(defaultBase, defaultTarget, 'tip', branches);
+    } catch (err: unknown) {
+      if (err instanceof Error && err.name === 'AbortError') return;
+      if (reqGen !== compareReqGenRef.current) return;
+      setCompareLoading(false);
+      setCompareError(err instanceof Error ? err.message : 'Failed to load branches');
+    }
+  }, [runComparison]);
+
+  const handleExitCompare = useCallback(() => {
+    compareAbortRef.current?.abort();
+    compareReqGenRef.current += 1;
+    setIsCompareOpen(false);
+    setCompareLoading(false);
+    setComparison(null);
+    setSelectedComparisonEntry(null);
+    setCompareError(null);
+    setSelectedNode(null);
+  }, []);
+
+  const handleSelectComparisonCommit = useCallback(
+    async (commit: CommitSummary, parentIndex = 0) => {
+      if (!comparison) return;
+      compareAbortRef.current?.abort();
+      const controller = new AbortController();
+      compareAbortRef.current = controller;
+      const reqGen = ++compareReqGenRef.current;
+
+      setCompareLoading(true);
+      setCompareError(null);
+      setSelectedComparisonEntry(null);
+
+      try {
+        const commitComp = await api.getGitCommitComparison(
+          commit.hash,
+          parentIndex,
+          controller.signal
+        );
+        if (reqGen !== compareReqGenRef.current) return;
+
+        const [targetSnap, baseSnap] = await Promise.all([
+          api.getNetwork(controller.signal, commitComp.commit_hash),
+          commitComp.selected_parent_hash
+            ? api.getNetwork(controller.signal, commitComp.selected_parent_hash)
+            : Promise.resolve(null),
+        ]);
+        if (reqGen !== compareReqGenRef.current) return;
+
+        setComparison((prev) =>
+          prev
+            ? {
+                ...prev,
+                selectedCommit: commitComp,
+                selectedCommitSummary: commit,
+                commitBaseSnapshot: baseSnap,
+                commitTargetSnapshot: targetSnap,
+              }
+            : null
+        );
+        setCompareLoading(false);
+      } catch (err: unknown) {
+        if (err instanceof Error && err.name === 'AbortError') return;
+        if (reqGen !== compareReqGenRef.current) return;
+        setCompareLoading(false);
+        setCompareError(err instanceof Error ? err.message : 'Failed to load commit diff');
+      }
+    },
+    [comparison]
+  );
+
+  const handleBackToBranchTips = useCallback(() => {
+    compareAbortRef.current?.abort();
+    compareReqGenRef.current += 1;
+    setCompareLoading(false);
+    setSelectedComparisonEntry(null);
+    setComparison((prev) =>
+      prev
+        ? {
+            ...prev,
+            selectedCommit: null,
+            selectedCommitSummary: null,
+            commitBaseSnapshot: null,
+            commitTargetSnapshot: null,
+          }
+        : null
+    );
+  }, []);
 
   // Selection handlers (Decoupled from camera focus!)
   const handleSelectFolder = useCallback((folderPath: string | null) => {
@@ -1238,6 +1592,12 @@ export const App: React.FC = () => {
             gitStatus={gitStatus}
             repoRootKey={repoInfo?.repository_root_display || ''}
             gitEventVersion={gitEventVersion}
+            viewContext={viewContext}
+            pendingBranchLabel={pendingBranchLabel}
+            branchSwitchError={branchSwitchError}
+            onSelectWorkingTree={handleReturnToWorkingTree}
+            onSelectBranch={handleSelectCommittedBranch}
+            onOpenCompare={() => void handleOpenCompare()}
           />
         </div>
 
@@ -1341,10 +1701,16 @@ export const App: React.FC = () => {
             <div className="primary-toolbar-left">
               {activeTab === 'network' ? (
                 <SearchBox
-                  files={snapshot?.nodes || []}
+                  files={activeSnapshot?.nodes || []}
                   folders={folderIndex?.folders || []}
                   areas={repoStructure?.areas || []}
                   onSelectNode={(node, options) => {
+                    if (isCompareOpen && comparisonModel) {
+                      setSelectedNode(node);
+                      setSelectedComparisonEntry(comparisonModel.entryByNodeId.get(node.id) ?? null);
+                      setInspectorCollapsed(false);
+                      return;
+                    }
                     handleSelectNode(node, options);
                     if (networkViewMode === '2d' && node) {
                       setFocusNodeId(node.id);
@@ -1361,7 +1727,11 @@ export const App: React.FC = () => {
               ) : (
                 <div className="temporal-header-info">
                   <Clock size={15} color="var(--accent-brand)" />
-                  <span>Commit history</span>
+                  <span>
+                    {viewContext.kind === 'committed'
+                      ? `Commit history (${viewContext.displayRef} @${viewContext.shortCommitId})`
+                      : 'Commit history'}
+                  </span>
                   {commits.length > 0 && (
                     <span className="dim">
                       ({commits.length} {totalCommits ? `of ${totalCommits}` : ''} commits)
@@ -1838,13 +2208,55 @@ export const App: React.FC = () => {
           </div>
         ) : activeTab === 'network' ? (
           <div className="graph-container">
-            {!snapshot ? (
+            {isCompareOpen && (
+              <ComparisonBar
+                branches={compareBranches}
+                comparison={comparison}
+                pendingBaseRef={compareBaseRef}
+                pendingTargetRef={compareTargetRef}
+                pendingMode={compareMode}
+                loading={compareLoading}
+                error={compareError}
+                statusFilter={compareFilter}
+                onChangeBase={(newBase) => {
+                  setCompareBaseRef(newBase);
+                  void runComparison(newBase, compareTargetRef, compareMode, compareBranches);
+                }}
+                onChangeTarget={(newTarget) => {
+                  setCompareTargetRef(newTarget);
+                  void runComparison(compareBaseRef, newTarget, compareMode, compareBranches);
+                }}
+                onSwap={() => {
+                  const nextBase = compareTargetRef;
+                  const nextTarget = compareBaseRef;
+                  setCompareBaseRef(nextBase);
+                  setCompareTargetRef(nextTarget);
+                  void runComparison(nextBase, nextTarget, compareMode, compareBranches);
+                }}
+                onChangeMode={(newMode) => {
+                  setCompareMode(newMode);
+                  void runComparison(compareBaseRef, compareTargetRef, newMode, compareBranches);
+                }}
+                onChangeFilter={setCompareFilter}
+                onSelectMergeParent={(parentIdx) => {
+                  if (comparison?.selectedCommitSummary) {
+                    void handleSelectComparisonCommit(comparison.selectedCommitSummary, parentIdx);
+                  }
+                }}
+                onBackToBranchTips={handleBackToBranchTips}
+                onRefresh={() => {
+                  void runComparison(compareBaseRef, compareTargetRef, compareMode, compareBranches);
+                }}
+                onExit={handleExitCompare}
+              />
+            )}
+            {!activeSnapshot ? (
               <div className="loading-overlay">
                 <Loader2 size={36} className="spinner" color="#2dd4bf" />
                 <h3>Analyzing repository structure...</h3>
                 <p>Tree-sitter is extracting imports and resolving module dependencies.</p>
               </div>
-            ) : snapshot.nodes.length === 0 ? (
+            ) : activeSnapshot.nodes.length === 0 ? (
               <div className="empty-overlay">
                 <h3>No supported source files found</h3>
                 <p>PreBase indexes JavaScript, TypeScript, Rust, and Python codebases. Place supported source files in this repository to explore their dependency graph.</p>
@@ -1857,7 +2269,7 @@ export const App: React.FC = () => {
                     aria-hidden={networkViewMode !== '3d'}
                   >
                     <NetworkCanvas
-                      snapshot={snapshot}
+                      snapshot={activeSnapshot}
                       selectedNodeId={selectedNode?.id || null}
                       selectedEdgeId={selectedEdge?.id || null}
                       selectedAreaId={selectedAreaId}
@@ -1869,7 +2281,17 @@ export const App: React.FC = () => {
                       sourceOnlyFilter={sourceOnlyFilter}
                       highlightedNodeIds={highlightedNodeIds}
                       highlightedEdgeIds={highlightedEdgeIds}
-                      onSelectNode={handleSelectNode}
+                      onSelectNode={(node) => {
+                        if (isCompareOpen && comparisonModel) {
+                          setSelectedNode(node);
+                          setSelectedComparisonEntry(
+                            node ? (comparisonModel.entryByNodeId.get(node.id) ?? null) : null
+                          );
+                          if (node) setInspectorCollapsed(false);
+                          return;
+                        }
+                        handleSelectNode(node);
+                      }}
                       onSelectEdge={handleSelectEdge}
                       revealRequest={revealRequest}
                       fitViewTrigger={fitViewCounter}
@@ -1884,6 +2306,9 @@ export const App: React.FC = () => {
                       theme={theme}
                       hideInternalBreadcrumb={true}
                       hideGroupLabelsOnMovement={hideGroupLabelsOnMovement}
+                      comparisonNodeStatuses={comparisonModel?.nodeStatusMap ?? null}
+                      comparisonFilterActive={comparisonModel?.filterActive ?? false}
+                      comparisonMatchingIds={comparisonModel?.matchingIds ?? null}
                     />
                   </div>
                   <div
@@ -1891,7 +2316,7 @@ export const App: React.FC = () => {
                     aria-hidden={networkViewMode !== '2d'}
                   >
                     <RelationshipCanvas
-                      snapshot={snapshot}
+                      snapshot={activeSnapshot}
                       focusNodeId={focusNodeId}
                       selectedNodeId={selectedNode?.id || null}
                       selectedEdgeId={selectedEdge?.id || null}
@@ -1901,7 +2326,7 @@ export const App: React.FC = () => {
                       onRefocusNode={handleRefocusNode2D}
                       onBackFocus={handleBackFocus2D}
                       canGoBack={focusHistory.length > 0}
-                      backTargetName={resolveBackTargetName(focusHistory, snapshot.nodes)}
+                      backTargetName={resolveBackTargetName(focusHistory, activeSnapshot.nodes)}
                       fitViewTrigger={fitViewCounter}
                       resetViewTrigger={resetViewCounter}
                       zoomInTrigger={zoomInCounter}
@@ -2009,7 +2434,7 @@ export const App: React.FC = () => {
       {activeTab === 'temporal' ? (
         <CommitInspector
           selectedCommit={selectedCommit}
-          snapshot={snapshot}
+          snapshot={activeSnapshot}
           onClose={() => setSelectedCommit(null)}
           onNavigateToNetwork={handleNavigateToNetwork}
           isCollapsed={inspectorCollapsed}
@@ -2022,6 +2447,27 @@ export const App: React.FC = () => {
           hasMoreCommits={hasMoreCommits}
           isLoadingMore={isLoadingMore}
           onLoadMore={handleLoadMoreCommits}
+          viewContext={viewContext}
+        />
+      ) : isCompareOpen && comparison ? (
+        <ComparisonInspector
+          comparison={comparison}
+          selectedEntry={selectedComparisonEntry}
+          onSelectEntry={(entry) => {
+            setSelectedComparisonEntry(entry);
+            if (entry && activeSnapshot) {
+              const matched = activeSnapshot.nodes.find((n) => n.relative_path === entry.path) ?? null;
+              setSelectedNode(matched);
+            } else {
+              setSelectedNode(null);
+            }
+          }}
+          onSelectCommit={(c) => void handleSelectComparisonCommit(c, 0)}
+          onBackToBranchTips={handleBackToBranchTips}
+          onOpenRevision={(commitId, label) => void openCommittedRevision(commitId, label)}
+          isCollapsed={inspectorCollapsed}
+          onToggleCollapse={() => setInspectorCollapsed((c) => !c)}
+          onExit={handleExitCompare}
         />
       ) : !selectedNode &&
         !selectedEdge &&
@@ -2033,7 +2479,7 @@ export const App: React.FC = () => {
         <FolderInspector
           folderPath={selectedFolderPath}
           folderIndex={folderIndex}
-          edges={snapshot?.edges || []}
+          edges={activeSnapshot?.edges || []}
           fileToAreaId={repoStructure.fileToAreaId}
           areaMap={repoStructure.areaMap}
           isCollapsed={inspectorCollapsed}
@@ -2062,7 +2508,8 @@ export const App: React.FC = () => {
           onSelectArea={handleSelectArea}
           onToggleArea={handleToggleArea}
           onClearAreas={handleClearAreas}
-          snapshot={snapshot}
+          snapshot={activeSnapshot}
+          activeRev={activeRev}
           onSelectNode={handleSelectNode}
           onClose={() => {
             setSelectedNode(null);

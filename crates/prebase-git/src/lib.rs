@@ -1,9 +1,10 @@
+pub mod compare;
 pub mod engine;
 pub mod error;
 pub mod model;
 pub mod topology;
 
-pub use engine::GitEngine;
+pub use engine::{is_valid_commit_hash, GitEngine};
 pub use error::GitError;
 pub use model::*;
 

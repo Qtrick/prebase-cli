@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod revision;
 pub mod routes;
 pub mod server;
 pub mod state;

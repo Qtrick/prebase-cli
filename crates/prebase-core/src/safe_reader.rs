@@ -5,6 +5,48 @@ use tracing::warn;
 
 use crate::scanner::RepositoryScanner;
 
+/// Storage-independent read-only source access for repository analysis.
+/// Allows the same analyzer and config loaders to read from either the
+/// physical working tree or an immutable committed Git tree without fallback.
+pub trait RepoContentSource: Send + Sync {
+    fn read_file_to_string(
+        &self,
+        relative_path: &str,
+        max_bytes: u64,
+    ) -> Result<String, SafeReadError>;
+
+    fn file_exists(&self, relative_path: &str) -> bool;
+}
+
+pub struct WorkingTreeSource {
+    root: PathBuf,
+}
+
+impl WorkingTreeSource {
+    pub fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+}
+
+impl RepoContentSource for WorkingTreeSource {
+    fn read_file_to_string(
+        &self,
+        relative_path: &str,
+        max_bytes: u64,
+    ) -> Result<String, SafeReadError> {
+        safe_read_file_to_string(&self.root, relative_path, max_bytes)
+    }
+
+    fn file_exists(&self, relative_path: &str) -> bool {
+        if !is_safe_relative_path(relative_path)
+            || RepositoryScanner::is_excluded_relative_path(relative_path)
+        {
+            return false;
+        }
+        self.root.join(relative_path).is_file()
+    }
+}
+
 #[cfg(target_os = "macos")]
 const O_NONBLOCK: i32 = 0x0004;
 

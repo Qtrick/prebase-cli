@@ -15,13 +15,18 @@ use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
 use tracing::warn;
 
+use prebase_core::index::GraphIndex;
 use prebase_core::model::{
     ArchitecturalInsights, DependencyEdge, DependencyPathResult, FileImpactAnalysis, FileNode,
     GraphSnapshot, IndexingStatus, PathDirection, RepositoryInfo, WatcherHealth,
 };
 use prebase_core::scanner::RepositoryScanner;
-use prebase_git::{BranchCatalog, CommitDetails, FileHistoryResult, GitStatus, HistoryPage};
+use prebase_git::{
+    BranchCatalog, BranchComparisonResult, CommitComparisonResult, CommitDetails, ComparisonMode,
+    FileDiffPatch, FileHistoryResult, GitStatus, GitTreeEntryKind, HistoryPage, ResolvedRevision,
+};
 
+use crate::revision::CachedRevisionAnalysis;
 use crate::state::AppState;
 
 #[derive(Serialize)]
@@ -39,16 +44,23 @@ pub struct StatusResponse {
     pub analysis_duration_ms: Option<u64>,
 }
 
+#[derive(Deserialize, Default)]
+pub struct RevQuery {
+    pub rev: Option<String>,
+}
+
 #[derive(Deserialize)]
 pub struct SearchQuery {
     pub q: Option<String>,
     pub limit: Option<usize>,
+    pub rev: Option<String>,
 }
 
 #[derive(Deserialize)]
 pub struct HistoryQuery {
     pub limit: Option<usize>,
     pub cursor: Option<String>,
+    pub rev: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -56,11 +68,13 @@ pub struct FileHistoryQuery {
     pub path: String,
     pub limit: Option<usize>,
     pub cursor: Option<String>,
+    pub rev: Option<String>,
 }
 
 #[derive(Deserialize)]
 pub struct ImpactQuery {
     pub depth: Option<usize>,
+    pub rev: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -72,6 +86,7 @@ pub struct DependencyPathQuery {
     pub direction: Option<String>,
     pub depth: Option<usize>,
     pub include_types: Option<bool>,
+    pub rev: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -185,56 +200,64 @@ pub async fn handle_repository(
     Ok(Json(state.get_repository_info()))
 }
 
+async fn resolve_graph_context(
+    state: &Arc<AppState>,
+    rev: Option<&str>,
+) -> Result<
+    (
+        Arc<GraphSnapshot>,
+        Arc<GraphIndex>,
+        Option<Arc<CachedRevisionAnalysis>>,
+    ),
+    (StatusCode, String),
+> {
+    if let Some(r) = rev.map(str::trim).filter(|s| !s.is_empty()) {
+        let cached = state.get_or_analyze_revision(r).await?;
+        Ok((cached.snapshot.clone(), cached.index.clone(), Some(cached)))
+    } else {
+        match state.get_published() {
+            Some(p) => Ok((p.snapshot.clone(), p.index.clone(), None)),
+            None => Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Repository index not ready yet".to_string(),
+            )),
+        }
+    }
+}
+
 pub async fn handle_network(
     State(state): State<Arc<AppState>>,
-) -> Result<Json<GraphSnapshot>, (StatusCode, &'static str)> {
-    match state.get_published() {
-        Some(published) => Ok(Json((*published.snapshot).clone())),
-        None => Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Repository indexing not ready yet",
-        )),
-    }
+    Query(query): Query<RevQuery>,
+) -> Result<Json<GraphSnapshot>, (StatusCode, String)> {
+    let (snapshot, _, _) = resolve_graph_context(&state, query.rev.as_deref()).await?;
+    Ok(Json((*snapshot).clone()))
 }
 
 pub async fn handle_insights(
     State(state): State<Arc<AppState>>,
-) -> Result<Json<ArchitecturalInsights>, (StatusCode, &'static str)> {
-    match state.get_published() {
-        Some(published) => Ok(Json(published.index.get_insights().clone())),
-        None => Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Repository index not ready yet",
-        )),
-    }
+    Query(query): Query<RevQuery>,
+) -> Result<Json<ArchitecturalInsights>, (StatusCode, String)> {
+    let (_, index, _) = resolve_graph_context(&state, query.rev.as_deref()).await?;
+    Ok(Json(index.get_insights().clone()))
 }
 
 pub async fn handle_file_impact(
     State(state): State<Arc<AppState>>,
     Path(file_id): Path<String>,
     Query(query): Query<ImpactQuery>,
-) -> Result<Json<FileImpactAnalysis>, (StatusCode, &'static str)> {
-    let published = match state.get_published() {
-        Some(p) => p,
-        None => {
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Repository index not ready yet",
-            ));
-        }
-    };
-
+) -> Result<Json<FileImpactAnalysis>, (StatusCode, String)> {
+    let (_, index, _) = resolve_graph_context(&state, query.rev.as_deref()).await?;
     let depth = query.depth.unwrap_or(5);
-    match published.index.analyze_impact(&file_id, depth) {
+    match index.analyze_impact(&file_id, depth) {
         Some(impact) => Ok(Json(impact)),
-        None => Err((StatusCode::NOT_FOUND, "File node not found")),
+        None => Err((StatusCode::NOT_FOUND, "File node not found".to_string())),
     }
 }
 
 pub async fn handle_dependency_path(
     State(state): State<Arc<AppState>>,
     Query(query): Query<DependencyPathQuery>,
-) -> Result<Json<DependencyPathResult>, (StatusCode, &'static str)> {
+) -> Result<Json<DependencyPathResult>, (StatusCode, String)> {
     let source = query.source.or(query.from).filter(|s| !s.trim().is_empty());
     let target = query.target.or(query.to).filter(|s| !s.trim().is_empty());
 
@@ -243,7 +266,7 @@ pub async fn handle_dependency_path(
         _ => {
             return Err((
                 StatusCode::BAD_REQUEST,
-                "Missing source or target parameter",
+                "Missing source or target parameter".to_string(),
             ))
         }
     };
@@ -251,19 +274,11 @@ pub async fn handle_dependency_path(
     if source.len() > 1024 || target.len() > 1024 {
         return Err((
             StatusCode::BAD_REQUEST,
-            "Endpoint parameter exceeds maximum length",
+            "Endpoint parameter exceeds maximum length".to_string(),
         ));
     }
 
-    let published = match state.get_published() {
-        Some(p) => p,
-        None => {
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Repository index not ready yet",
-            ));
-        }
-    };
+    let (_, index, _) = resolve_graph_context(&state, query.rev.as_deref()).await?;
 
     let direction = match query.direction.as_deref() {
         Some("incoming" | "used_by") => PathDirection::Incoming,
@@ -271,70 +286,41 @@ pub async fn handle_dependency_path(
     };
 
     let include_types = query.include_types.unwrap_or(true);
-    let result = published
-        .index
-        .find_path(&source, &target, direction, include_types);
+    let result = index.find_path(&source, &target, direction, include_types);
     Ok(Json(result))
 }
 
 pub async fn handle_search_files(
     State(state): State<Arc<AppState>>,
     Query(query): Query<SearchQuery>,
-) -> Result<Json<Vec<FileNode>>, (StatusCode, &'static str)> {
-    let published = match state.get_published() {
-        Some(p) => p,
-        None => {
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Repository index not ready yet",
-            ))
-        }
-    };
-
+) -> Result<Json<Vec<FileNode>>, (StatusCode, String)> {
+    let (_, index, _) = resolve_graph_context(&state, query.rev.as_deref()).await?;
     let q = query.q.as_deref().unwrap_or("");
     let limit = query.limit.unwrap_or(50).min(200);
-
-    let results = published.index.search_files(q, limit);
-    Ok(Json(results))
+    Ok(Json(index.search_files(q, limit)))
 }
 
 pub async fn handle_inspect_file(
     State(state): State<Arc<AppState>>,
     Path(file_id): Path<String>,
-) -> Result<impl IntoResponse, (StatusCode, &'static str)> {
-    let published = match state.get_published() {
-        Some(p) => p,
-        None => {
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Repository index not ready yet",
-            ))
-        }
-    };
-
-    match published.index.inspect_file(&file_id) {
+    Query(query): Query<RevQuery>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let (_, index, _) = resolve_graph_context(&state, query.rev.as_deref()).await?;
+    match index.inspect_file(&file_id) {
         Some(inspection) => Ok(Json(inspection)),
-        None => Err((StatusCode::NOT_FOUND, "File node not found")),
+        None => Err((StatusCode::NOT_FOUND, "File node not found".to_string())),
     }
 }
 
 pub async fn handle_inspect_edge(
     State(state): State<Arc<AppState>>,
     Path(edge_id): Path<String>,
-) -> Result<Json<DependencyEdge>, (StatusCode, &'static str)> {
-    let published = match state.get_published() {
-        Some(p) => p,
-        None => {
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Repository index not ready yet",
-            ))
-        }
-    };
-
-    match published.index.get_edge(&edge_id) {
+    Query(query): Query<RevQuery>,
+) -> Result<Json<DependencyEdge>, (StatusCode, String)> {
+    let (_, index, _) = resolve_graph_context(&state, query.rev.as_deref()).await?;
+    match index.get_edge(&edge_id) {
         Some(edge) => Ok(Json(edge.clone())),
-        None => Err((StatusCode::NOT_FOUND, "Edge not found")),
+        None => Err((StatusCode::NOT_FOUND, "Edge not found".to_string())),
     }
 }
 
@@ -349,6 +335,7 @@ pub struct SourceContentResponse {
 pub async fn handle_get_source(
     State(state): State<Arc<AppState>>,
     Path(file_path): Path<String>,
+    Query(query): Query<RevQuery>,
 ) -> Result<Json<SourceContentResponse>, (StatusCode, &'static str)> {
     let clean_path = file_path.as_str();
     if !is_safe_relative_path(clean_path) {
@@ -363,7 +350,63 @@ pub async fn handle_get_source(
         ));
     }
 
-    // Verify that the requested file exists in the published canonical snapshot
+    // Committed revision source read: strictly reads from the verified Git tree blob, never working tree!
+    if let Some(rev) = query
+        .rev
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let cached = state
+            .get_or_analyze_revision(rev)
+            .await
+            .map_err(|(code, _)| (code, "Requested revision unavailable"))?;
+
+        let entry = cached.tree_entries.get(clean_path).ok_or((
+            StatusCode::NOT_FOUND,
+            "File not found in requested revision",
+        ))?;
+
+        if entry.kind != GitTreeEntryKind::Blob {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Target is not a regular blob (symlink or submodule)",
+            ));
+        }
+        if entry.size_bytes > 500 * 1024 {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Source file exceeds 500KB limit",
+            ));
+        }
+
+        let git = state.git_engine.clone();
+        let oid = entry.object_id.clone();
+        let bytes = tokio::task::spawn_blocking(move || git.read_blob_bytes(&oid, 500 * 1024))
+            .await
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Worker thread failed"))?
+            .map_err(|_| (StatusCode::NOT_FOUND, "Blob object unavailable locally"))?;
+
+        if bytes.contains(&0) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "File is binary or contains invalid UTF-8",
+            ));
+        }
+        let content = String::from_utf8(bytes).map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                "File is binary or contains invalid UTF-8",
+            )
+        })?;
+
+        return Ok(Json(SourceContentResponse {
+            path: file_path,
+            content,
+        }));
+    }
+
+    // Working-tree source read: verify membership in published snapshot and read via safe_reader
     let published = match state.get_published() {
         Some(p) => p,
         None => {
@@ -445,16 +488,34 @@ pub async fn handle_history(
     let limit = query.limit.unwrap_or(50).min(200);
     let git = state.git_engine.clone();
     let cursor = query.cursor;
+    let anchor = if let Some(rev) = query
+        .rev
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let g = git.clone();
+        let r = rev.to_string();
+        let resolved = tokio::task::spawn_blocking(move || g.resolve_revision(&r))
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        Some(resolved.commit_id)
+    } else {
+        None
+    };
 
-    tokio::task::spawn_blocking(move || git.get_history(limit, cursor.as_deref()))
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .map(Json)
-        .map_err(|e| match e {
-            prebase_git::GitError::StaleCursor(_) => (StatusCode::GONE, e.to_string()),
-            prebase_git::GitError::InvalidRevision(_) => (StatusCode::BAD_REQUEST, e.to_string()),
-            _ => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-        })
+    tokio::task::spawn_blocking(move || {
+        git.get_history_at(anchor.as_deref(), limit, cursor.as_deref())
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map(Json)
+    .map_err(|e| match e {
+        prebase_git::GitError::StaleCursor(_) => (StatusCode::GONE, e.to_string()),
+        prebase_git::GitError::InvalidRevision(_) => (StatusCode::BAD_REQUEST, e.to_string()),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    })
 }
 
 pub async fn handle_commit_details(
@@ -490,25 +551,48 @@ pub async fn handle_file_history(
     let git = state.git_engine.clone();
     let path = clean_path.to_string();
     let cursor = query.cursor;
+    let anchor = if let Some(rev) = query
+        .rev
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let g = git.clone();
+        let r = rev.to_string();
+        let resolved = tokio::task::spawn_blocking(move || g.resolve_revision(&r))
+            .await
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Worker thread failed".to_string(),
+                )
+            })?
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        Some(resolved.commit_id)
+    } else {
+        None
+    };
 
-    tokio::task::spawn_blocking(move || git.get_file_history(&path, limit, cursor.as_deref()))
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Worker thread failed".to_string(),
-            )
-        })?
-        .map(Json)
-        .map_err(|e| match e {
-            prebase_git::GitError::StaleCursor(msg) => (StatusCode::GONE, msg),
-            prebase_git::GitError::InvalidRevision(msg) => (StatusCode::BAD_REQUEST, msg),
-            prebase_git::GitError::FileNotFound(msg) => (StatusCode::NOT_FOUND, msg),
-            _ => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Failed to retrieve file history".to_string(),
-            ),
-        })
+    tokio::task::spawn_blocking(move || {
+        git.get_file_history_at(anchor.as_deref(), &path, limit, cursor.as_deref())
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Worker thread failed".to_string(),
+        )
+    })?
+    .map(Json)
+    .map_err(|e| match e {
+        prebase_git::GitError::StaleCursor(msg) => (StatusCode::GONE, msg),
+        prebase_git::GitError::InvalidRevision(msg) => (StatusCode::BAD_REQUEST, msg),
+        prebase_git::GitError::FileNotFound(msg) => (StatusCode::NOT_FOUND, msg),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to retrieve file history".to_string(),
+        ),
+    })
 }
 
 pub async fn handle_git_status(
@@ -551,6 +635,250 @@ pub async fn handle_git_branches(
                 "Failed to enumerate git branches".to_string(),
             )
         })
+}
+
+pub async fn handle_git_resolve(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<RevQuery>,
+) -> Result<Json<ResolvedRevision>, (StatusCode, String)> {
+    let rev = query
+        .rev
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or((StatusCode::BAD_REQUEST, "Missing rev parameter".to_string()))?
+        .to_string();
+    let git = state.git_engine.clone();
+    tokio::task::spawn_blocking(move || git.resolve_revision(&rev))
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Worker thread failed".to_string(),
+            )
+        })?
+        .map(Json)
+        .map_err(|_| {
+            (
+                StatusCode::NOT_FOUND,
+                "Requested Git revision not found".to_string(),
+            )
+        })
+}
+
+#[derive(Deserialize)]
+pub struct CompareQuery {
+    pub base: String,
+    pub target: String,
+    pub mode: Option<String>,
+    pub merge_base: Option<String>,
+}
+
+pub async fn handle_git_compare(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<CompareQuery>,
+) -> Result<Json<BranchComparisonResult>, (StatusCode, String)> {
+    let mode = match query.mode.as_deref() {
+        Some("base_divergence") => ComparisonMode::BaseSinceDivergence,
+        Some("target_divergence") => ComparisonMode::CompareSinceDivergence,
+        _ => ComparisonMode::TipToTip,
+    };
+
+    let git = state.git_engine.clone();
+    let base_raw = query.base;
+    let target_raw = query.target;
+    let merge_base = query.merge_base;
+
+    let (base_id, target_id) = tokio::task::spawn_blocking(move || {
+        let b = git.resolve_revision(&base_raw)?;
+        let t = git.resolve_revision(&target_raw)?;
+        Ok::<_, prebase_git::GitError>((b.commit_id, t.commit_id))
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Worker thread failed".to_string(),
+        )
+    })?
+    .map_err(|_| {
+        (
+            StatusCode::NOT_FOUND,
+            "One or both comparison revisions not found".to_string(),
+        )
+    })?;
+
+    let cache_key = format!(
+        "{base_id}:{target_id}:{mode:?}:{}",
+        merge_base.as_deref().unwrap_or("")
+    );
+    if let Some(cached) = state.comparison_cache.lock().unwrap().get(&cache_key) {
+        return Ok(Json((*cached).clone()));
+    }
+
+    let git2 = state.git_engine.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        git2.compare_commits(
+            &base_id,
+            &target_id,
+            mode,
+            merge_base.as_deref(),
+            &RepositoryScanner::is_excluded_relative_path,
+        )
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Worker thread failed".to_string(),
+        )
+    })?
+    .map_err(|e| match e {
+        prebase_git::GitError::InvalidRevision(m) => (StatusCode::BAD_REQUEST, m),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to compare branches".to_string(),
+        ),
+    })?;
+
+    let arc_res = Arc::new(res);
+    state
+        .comparison_cache
+        .lock()
+        .unwrap()
+        .insert(cache_key, arc_res.clone());
+    Ok(Json((*arc_res).clone()))
+}
+
+#[derive(Deserialize)]
+pub struct CompareCommitsQuery {
+    pub base: String,
+    pub target: String,
+    pub side: Option<String>,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+}
+
+pub async fn handle_git_compare_commits(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<CompareCommitsQuery>,
+) -> Result<Json<HistoryPage>, (StatusCode, String)> {
+    let side_is_target = query.side.as_deref() != Some("base");
+    let limit = query.limit.unwrap_or(50).min(200);
+    let offset = query.offset.unwrap_or(0);
+
+    let git = state.git_engine.clone();
+    let base_raw = query.base;
+    let target_raw = query.target;
+
+    tokio::task::spawn_blocking(move || {
+        let b = git.resolve_revision(&base_raw)?;
+        let t = git.resolve_revision(&target_raw)?;
+        git.get_unique_commits(&b.commit_id, &t.commit_id, side_is_target, limit, offset)
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Worker thread failed".to_string(),
+        )
+    })?
+    .map(Json)
+    .map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            "Failed to load unique commits".to_string(),
+        )
+    })
+}
+
+#[derive(Deserialize)]
+pub struct CompareCommitQuery {
+    pub commit: String,
+    pub parent: Option<usize>,
+}
+
+pub async fn handle_git_compare_commit(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<CompareCommitQuery>,
+) -> Result<Json<CommitComparisonResult>, (StatusCode, String)> {
+    let git = state.git_engine.clone();
+    let commit_raw = query.commit;
+    let parent_idx = query.parent;
+
+    tokio::task::spawn_blocking(move || {
+        let resolved = git.resolve_revision(&commit_raw)?;
+        git.get_commit_comparison(
+            &resolved.commit_id,
+            parent_idx,
+            &RepositoryScanner::is_excluded_relative_path,
+        )
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Worker thread failed".to_string(),
+        )
+    })?
+    .map(Json)
+    .map_err(|e| match e {
+        prebase_git::GitError::InvalidRevision(m) => (StatusCode::BAD_REQUEST, m),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to inspect commit changes".to_string(),
+        ),
+    })
+}
+
+#[derive(Deserialize)]
+pub struct CompareDiffQuery {
+    pub base: Option<String>,
+    pub target: String,
+    pub path: String,
+    pub old_path: Option<String>,
+}
+
+pub async fn handle_git_compare_diff(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<CompareDiffQuery>,
+) -> Result<Json<FileDiffPatch>, (StatusCode, String)> {
+    let git = state.git_engine.clone();
+    let base_raw = query.base.filter(|s| !s.trim().is_empty());
+    let target_raw = query.target;
+    let path = query.path;
+    let old_path = query.old_path.filter(|s| !s.trim().is_empty());
+
+    tokio::task::spawn_blocking(move || {
+        let target_id = git.resolve_revision(&target_raw)?.commit_id;
+        let base_id = match base_raw {
+            Some(b) => Some(git.resolve_revision(&b)?.commit_id),
+            None => None,
+        };
+        git.get_diff_patch(
+            base_id.as_deref(),
+            &target_id,
+            &path,
+            old_path.as_deref(),
+            512 * 1024,
+            &RepositoryScanner::is_excluded_relative_path,
+        )
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Worker thread failed".to_string(),
+        )
+    })?
+    .map(Json)
+    .map_err(|e| match e {
+        prebase_git::GitError::InvalidRevision(m) => (StatusCode::BAD_REQUEST, m),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to generate diff patch".to_string(),
+        ),
+    })
 }
 
 // -------------------------------------------------------------

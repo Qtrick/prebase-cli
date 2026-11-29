@@ -232,18 +232,25 @@ def main() -> None:
             expect(popover).not_to_contain_text("origin/HEAD")
             page.screenshot(path=os.path.join(SCREENSHOT_DIR, "03-branch-popover-dark.png"))
 
-            # Filter and inspect feature/navigation
+            # Filter and click feature/navigation -> switches to committed view (read-only)
             branch_filter = popover.locator(".branch-search-input")
             branch_filter.fill("feature/navigation")
             popover.locator(".branch-row", has_text="feature/navigation").first.click()
-            expect(popover.locator(".branch-detail-panel")).to_contain_text("refs/heads/feature/navigation")
-            expect(popover.locator(".branch-detail-panel")).to_contain_text("Read-only metadata")
+            expect(popover).to_be_hidden()
+            expect(branch_trigger).to_contain_text("feature/navigation")
+            expect(page.locator(".branch-context-subline")).to_contain_text("WT: main")
 
-            # Escape closes popover and restores focus to trigger
+            # Return to live working tree via Live button
+            page.locator(".branch-return-wt-btn").click()
+            expect(branch_trigger).to_contain_text("main")
+
+            # Re-open and test Escape closes popover and restores focus to trigger
+            branch_trigger.click()
+            expect(popover).to_be_visible()
             page.keyboard.press("Escape")
             expect(popover).to_be_hidden()
             expect(branch_trigger).to_be_focused()
-            ok("6. Branch discovery & metadata inspection works with Escape focus restoration")
+            ok("6. Branch discovery & committed view switching works with Escape focus restoration")
 
             # Verify Git non-mutation after branch discovery & metadata inspection
             head_mid = run_git(repo, "rev-parse", "HEAD").strip()

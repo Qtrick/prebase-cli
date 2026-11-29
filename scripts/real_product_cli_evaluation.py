@@ -210,7 +210,7 @@ def test_repository_a_small_deps(p):
             search_input = page.locator(".search-input")
             search_input.fill("Card")
             page.wait_for_selector("#search-dropdown-list", timeout=5000)
-            page.locator("li.search-item:has-text('Card.tsx')").click()
+            page.locator(".search-item:has-text('Card.tsx')").first.click()
             expect(page.locator(".inspector-panel")).to_contain_text("Card.tsx", timeout=5000)
 
             cam_after = page.evaluate("() => window.__prebaseNetworkDebug ? window.__prebaseNetworkDebug.getCamera() : null")
@@ -396,8 +396,8 @@ def test_repository_c_read_only_prebase(p):
         search = page.locator(".search-input")
         search.fill("App.tsx")
         page.wait_for_selector("#search-dropdown-list", timeout=5000)
-        expect(page.locator("li.search-item:has-text('App.tsx')")).to_be_visible(timeout=5000)
-        page.locator("li.search-item:has-text('App.tsx')").first.click()
+        expect(page.locator(".search-item:has-text('App.tsx')").first).to_be_visible(timeout=5000)
+        page.locator(".search-item:has-text('App.tsx')").first.click()
         expect(page.locator(".inspector-panel")).to_contain_text("App.tsx", timeout=5000)
         success("Search and node selection confirmed on real codebase")
 

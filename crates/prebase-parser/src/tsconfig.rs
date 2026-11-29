@@ -1,3 +1,4 @@
+use prebase_core::{RepoContentSource, SafeReadError, WorkingTreeSource};
 use serde::Deserialize;
 use std::path::Path;
 use tracing::warn;
@@ -53,17 +54,22 @@ impl TsConfig {
     }
 
     pub fn load_from_dir(dir: &Path) -> Option<Self> {
-        let mut visited = std::collections::HashSet::new();
-        Self::load_with_inheritance(dir, "tsconfig.json", &mut visited, 0)
+        let source = WorkingTreeSource::new(dir.to_path_buf());
+        Self::load_from_source(&source, "tsconfig.json")
     }
 
     pub fn load_from_file_in_repo(repo_root: &Path, rel_config_path: &str) -> Option<Self> {
+        let source = WorkingTreeSource::new(repo_root.to_path_buf());
+        Self::load_from_source(&source, rel_config_path)
+    }
+
+    pub fn load_from_source(source: &dyn RepoContentSource, rel_config_path: &str) -> Option<Self> {
         let mut visited = std::collections::HashSet::new();
-        Self::load_with_inheritance(repo_root, rel_config_path, &mut visited, 0)
+        Self::load_with_inheritance(source, rel_config_path, &mut visited, 0)
     }
 
     fn load_with_inheritance(
-        repo_root: &Path,
+        source: &dyn RepoContentSource,
         rel_config_path: &str,
         visited: &mut std::collections::HashSet<String>,
         depth: usize,
@@ -80,27 +86,26 @@ impl TsConfig {
             return None;
         }
 
-        let res = Self::load_with_inheritance_inner(repo_root, &normalized_path, visited, depth);
+        let res = Self::load_with_inheritance_inner(source, &normalized_path, visited, depth);
         visited.remove(&normalized_path);
         res
     }
 
     fn load_with_inheritance_inner(
-        repo_root: &Path,
+        source: &dyn RepoContentSource,
         normalized_path: &str,
         visited: &mut std::collections::HashSet<String>,
         depth: usize,
     ) -> Option<Self> {
-        let content =
-            match prebase_core::safe_read_file_to_string(repo_root, normalized_path, 1024 * 1024) {
-                Ok(c) => c,
-                Err(e) => {
-                    if !matches!(e, prebase_core::SafeReadError::NotFound(_)) {
-                        warn!("Failed or rejected reading tsconfig at {normalized_path}: {e}");
-                    }
-                    return None;
+        let content = match source.read_file_to_string(normalized_path, 1024 * 1024) {
+            Ok(c) => c,
+            Err(e) => {
+                if !matches!(e, SafeReadError::NotFound(_)) {
+                    warn!("Failed or rejected reading tsconfig at {normalized_path}: {e}");
                 }
-            };
+                return None;
+            }
+        };
 
         let parent_dir = Path::new(normalized_path)
             .parent()
@@ -130,22 +135,21 @@ impl TsConfig {
                 let candidate = crate::resolver::ImportResolver::normalize_path(&p);
                 let loaded = if let Some(target) = candidate {
                     let resolved = if prebase_core::is_safe_relative_path(&target)
-                        && repo_root.join(&target).is_file()
+                        && source.file_exists(&target)
                     {
                         Some(target)
                     } else {
                         let with_json = format!("{target}.json");
                         if prebase_core::is_safe_relative_path(&with_json)
-                            && repo_root.join(&with_json).is_file()
+                            && source.file_exists(&with_json)
                         {
                             Some(with_json)
                         } else {
                             None
                         }
                     };
-                    resolved.and_then(|t| {
-                        Self::load_with_inheritance(repo_root, &t, visited, depth + 1)
-                    })
+                    resolved
+                        .and_then(|t| Self::load_with_inheritance(source, &t, visited, depth + 1))
                 } else {
                     None
                 };

@@ -4,11 +4,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::revision::{
+    analyze_committed_revision, CachedRevisionAnalysis, ComparisonCache, RevisionCache,
+    MAX_CACHED_COMPARISONS, MAX_CACHED_REVISIONS,
+};
+use axum::http::StatusCode;
 use prebase_core::index::GraphIndex;
 use prebase_core::model::{GraphSnapshot, IndexingStatus, RepositoryInfo, WatcherHealth};
 use prebase_git::GitEngine;
 use serde::Serialize;
-use tokio::sync::{broadcast, oneshot, Notify};
+use tokio::sync::{broadcast, oneshot, watch, Notify};
 use tracing::info;
 
 pub const GIT_REFRESH_IDLE: u8 = 0;
@@ -117,6 +122,10 @@ pub struct AppState {
     pub sse_conn_counter: AtomicU64,
     pub pending_nav_acks: Mutex<HashMap<String, PendingNavAck>>,
     pub launch_pending_until: Mutex<Option<Instant>>,
+    pub revision_cache: Mutex<RevisionCache>,
+    pub comparison_cache: Mutex<ComparisonCache>,
+    pub revision_in_flight: Mutex<HashMap<String, watch::Sender<bool>>>,
+    pub revision_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl AppState {
@@ -170,6 +179,136 @@ impl AppState {
             sse_conn_counter: AtomicU64::new(0),
             pending_nav_acks: Mutex::new(HashMap::new()),
             launch_pending_until: Mutex::new(None),
+            revision_cache: Mutex::new(RevisionCache::new(MAX_CACHED_REVISIONS)),
+            comparison_cache: Mutex::new(ComparisonCache::new(MAX_CACHED_COMPARISONS)),
+            revision_in_flight: Mutex::new(HashMap::new()),
+            revision_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
+        }
+    }
+
+    /// Resolves and returns (from bounded LRU cache or coalesced background analysis)
+    /// an immutable committed revision analysis. Never falls back to the working tree.
+    pub async fn get_or_analyze_revision(
+        self: &Arc<Self>,
+        rev: &str,
+    ) -> Result<Arc<CachedRevisionAnalysis>, (StatusCode, String)> {
+        if self.is_shutting_down.load(Ordering::SeqCst) {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Server is shutting down".into(),
+            ));
+        }
+
+        let git = self.git_engine.clone();
+        let rev_owned = rev.to_string();
+        let resolved = tokio::task::spawn_blocking(move || git.resolve_revision(&rev_owned))
+            .await
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Revision resolution failed".into(),
+                )
+            })?
+            .map_err(|_| {
+                (
+                    StatusCode::NOT_FOUND,
+                    "Requested Git revision not found".into(),
+                )
+            })?;
+
+        let commit_id = resolved.commit_id;
+        let tree_id = resolved.tree_id;
+
+        if let Some(cached) = self.revision_cache.lock().unwrap().get(&commit_id) {
+            return Ok(cached);
+        }
+
+        loop {
+            if self.is_shutting_down.load(Ordering::SeqCst) {
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Server is shutting down".into(),
+                ));
+            }
+
+            let maybe_waiter = {
+                let mut in_flight = self.revision_in_flight.lock().unwrap();
+                if let Some(cached) = self.revision_cache.lock().unwrap().get(&commit_id) {
+                    return Ok(cached);
+                }
+                if let Some(tx) = in_flight.get(&commit_id) {
+                    Some(tx.subscribe())
+                } else {
+                    let (tx, _rx) = watch::channel(false);
+                    in_flight.insert(commit_id.clone(), tx);
+                    None
+                }
+            };
+
+            if let Some(mut rx) = maybe_waiter {
+                let _ = rx.changed().await;
+                if let Some(cached) = self.revision_cache.lock().unwrap().get(&commit_id) {
+                    return Ok(cached);
+                }
+                continue;
+            }
+
+            struct InFlightGuard {
+                state: Arc<AppState>,
+                commit_id: String,
+            }
+            impl Drop for InFlightGuard {
+                fn drop(&mut self) {
+                    if let Ok(mut map) = self.state.revision_in_flight.lock() {
+                        if let Some(tx) = map.remove(&self.commit_id) {
+                            let _ = tx.send(true);
+                        }
+                    }
+                }
+            }
+            let _guard = InFlightGuard {
+                state: self.clone(),
+                commit_id: commit_id.clone(),
+            };
+
+            let _permit = self.revision_semaphore.acquire().await.map_err(|_| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Analysis semaphore closed".into(),
+                )
+            })?;
+
+            let git_clone = self.git_engine.clone();
+            let repo_id = self.repo_id.clone();
+            let cid_clone = commit_id.clone();
+            let tid_clone = tree_id.clone();
+            let shutdown_flag = self.is_shutting_down.clone();
+
+            let analyzed = tokio::task::spawn_blocking(move || {
+                analyze_committed_revision(&git_clone, &repo_id, &cid_clone, &tid_clone, &|| {
+                    shutdown_flag.load(Ordering::SeqCst)
+                })
+            })
+            .await
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Revision analysis task failed".into(),
+                )
+            })?
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Revision analysis failed: {e}"),
+                )
+            })?;
+
+            let arc_res = Arc::new(analyzed);
+            self.revision_cache
+                .lock()
+                .unwrap()
+                .insert(commit_id.clone(), arc_res.clone());
+            return Ok(arc_res);
         }
     }
 

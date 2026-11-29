@@ -10,6 +10,7 @@ use prebase_core::model::{
     AnalysisCoverage, AnalysisIssue, FileNode, GraphSnapshot, NodeAnalysisStatus, ResolutionStatus,
 };
 use prebase_core::scanner::{DiscoveredFile, RepositoryScanner, ScanOutput, ScannerConfig};
+use prebase_core::{RepoContentSource, WorkingTreeSource};
 
 use crate::ast::SourceParser;
 use crate::resolver::{ImportResolver, ResolvedTarget, RustCrateInfo, UnresolvedReasonKind};
@@ -115,6 +116,18 @@ impl RepositoryAnalyzer {
         revision: u64,
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<(GraphSnapshot, GraphIndex), String> {
+        let source = WorkingTreeSource::new(root.to_path_buf());
+        self.analyze_with_source(&source, repository_id, scan_output, revision, is_cancelled)
+    }
+
+    pub fn analyze_with_source(
+        &self,
+        source: &dyn RepoContentSource,
+        repository_id: &str,
+        scan_output: ScanOutput,
+        revision: u64,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<(GraphSnapshot, GraphIndex), String> {
         let mut graph = CanonicalGraph::new();
         let discovered_files = scan_output.discovered;
         let excluded_count = scan_output.excluded_count;
@@ -141,7 +154,7 @@ impl RepositoryAnalyzer {
         }
 
         let mut configs = Vec::new();
-        if let Some(root_cfg) = TsConfig::load_from_dir(root) {
+        if let Some(root_cfg) = TsConfig::load_from_source(source, "tsconfig.json") {
             configs.push(root_cfg);
         }
         for file in &discovered_files {
@@ -149,7 +162,7 @@ impl RepositoryAnalyzer {
                 && !file.relative_path.is_empty()
                 && file.relative_path != "tsconfig.json"
             {
-                if let Some(pkg_cfg) = TsConfig::load_from_file_in_repo(root, &file.relative_path) {
+                if let Some(pkg_cfg) = TsConfig::load_from_source(source, &file.relative_path) {
                     configs.push(pkg_cfg);
                 }
             }
@@ -159,9 +172,7 @@ impl RepositoryAnalyzer {
         let mut workspace_packages = std::collections::HashMap::new();
         for file in &discovered_files {
             if file.filename == "package.json" {
-                if let Ok(content) =
-                    prebase_core::safe_read_file_to_string(root, &file.relative_path, 256 * 1024)
-                {
+                if let Ok(content) = source.read_file_to_string(&file.relative_path, 256 * 1024) {
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&content) {
                         if let Some(pkg_name) = v.get("name").and_then(|n| n.as_str()) {
                             let pkg_dir = Path::new(&file.relative_path)
@@ -213,9 +224,7 @@ impl RepositoryAnalyzer {
         let mut rust_crates = std::collections::HashMap::new();
         for file in &discovered_files {
             if file.filename == "Cargo.toml" {
-                if let Ok(content) =
-                    prebase_core::safe_read_file_to_string(root, &file.relative_path, 256 * 1024)
-                {
+                if let Ok(content) = source.read_file_to_string(&file.relative_path, 256 * 1024) {
                     if let Ok(toml_val) = toml::from_str::<toml::Value>(&content) {
                         let crate_dir = Path::new(&file.relative_path)
                             .parent()
@@ -289,11 +298,7 @@ impl RepositoryAnalyzer {
                 continue;
             }
 
-            let content = match prebase_core::safe_read_file_to_string(
-                root,
-                &file.relative_path,
-                2 * 1024 * 1024,
-            ) {
+            let content = match source.read_file_to_string(&file.relative_path, 2 * 1024 * 1024) {
                 Ok(c) => c,
                 Err(e) => {
                     warn!("Could not read file {}: {e}", file.relative_path);
