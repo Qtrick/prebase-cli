@@ -76,6 +76,12 @@ Launched directly from your terminal, PreBase discovers your repository, analyze
 - **Non-Destructive Git Branch Exploration**: Click the branch pill in the repository identity card to browse local and locally cached remote-tracking branches (including detached HEAD and unborn states) and switch the entire workspace (Network Graph, Search, Folders, Areas, Source Inspector, 2D Explorer, and History) to any committed revision without mutating `HEAD`, refs, index, or working-tree files. Each browser tab/client maintains its own isolated view context and can return to the live Working tree at any time.
 - **Two-Branch Visual Comparison & Divergent Commit Exploration**: Open **Compare** from the branch bar to compare any two committed branches (`Base -> Compare`) directly on the 3D Network Graph (Added = green, Removed = red dashed ring, Modified = amber, Renamed = blue, Unchanged = muted neutral) with status filters, common-ancestor divergence modes, unified diff / Base / Target inspection, unique commit lists per branch, and individual `Parent -> Commit` graph inspection.
 
+### 6. Optional Gemini Developer API Infrastructure (BYOK)
+- **Local-First by Default**: AI is disabled and unconfigured on cold launch. All deterministic graph, search, folder, history, and comparison features work offline without credentials or network access.
+- **BYOK Credential Lifecycle**: Supply your own [Gemini Developer API key](https://aistudio.google.com/apikey) in **AI Settings** (sparkle icon in the sidebar header). Keys are stored in your OS credential store (macOS Keychain, Linux Secret Service, Windows Credential Manager) or explicitly in **Session-Only** memory, never in repository files, `localStorage`, URLs, or logs. Removing a key locally does not revoke it in Google Cloud.
+- **Explicit Consent & Revision-Bound Provenance**: **Test Connection & Refresh Models** sends only the API key to `https://generativelanguage.googleapis.com/v1beta/models`. The **Test AI Infrastructure** diagnostic prepares a bounded local manifest (`<= 8,000` estimated input tokens, `<= 32 KiB` evidence text, `<= 1,024` output tokens) with conservative secret screening and requires explicit confirmation before transmitting to Gemini. Committed contexts are pinned to full commit IDs; live working-tree contexts freeze and verify file digests before sending; comparison unions cannot be analyzed as a single snapshot.
+- **Billing, Terms & Caching**: Google bills your project directly under [Gemini API Terms](https://ai.google.dev/gemini-api/terms), [Pricing](https://ai.google.dev/gemini-api/docs/pricing), and [Rate Limits](https://ai.google.dev/gemini-api/docs/rate-limits). A consumer Google AI subscription does not include Developer API quota. Valid structured responses are cached in-memory only (bounded by entries, bytes, TTL, and credential/cache generation); clearing local cache or canceling a dispatched request does not erase upstream provider records or guarantee zero charges.
+
 ---
 
 ## Quick Start
@@ -374,8 +380,12 @@ PreBase is engineered with strict local security boundaries:
   - Storage-independent `RepoContentSource` & revision-aware `RepositoryAnalyzer` (`tsconfig.json`, `package.json`, `Cargo.toml` resolved per committed tree).
   - Read-only `ls-tree` & `cat-file --batch` Git object access with bounded LRU caching (`RevisionLruCache`) and in-flight coalescing.
   - Anchored History pagination (`?rev=`), per-client isolated view context, and two-branch `Base -> Compare` 3D graph diff + divergent commit explorer.
+- [x] **Campaign 5: Gemini BYOK AI Infrastructure & Revision-Bound Diagnostic Slice**
+  - Bounded `reqwest` (`rustls-tls`, no redirects, no proxy) Gemini Developer API adapter (`list_models` & structured `generateContent`) with strict schema & citation validation.
+  - Native OS vault (`keyring`: macOS Keychain, Linux Secret Service, Windows Credential Manager) with explicit Session-Only fallback and non-secret preferences outside repositories.
+  - Deterministic revision-bound evidence preparation, conservative secret screening, two-stage explicit consent, single-use preparation consumption, bounded in-memory cache, and AI Settings + Diagnostic modal.
 - [ ] **Future Roadmap (Post-Campaign 08): Multi-Branch Divergence & Similarity Graph**
-  - Interactive multi-branch graph showing how multiple branches diverge and relate across similarity, overlap, and shared ancestry dimensions (deferred beyond Campaign 08).
+  - Revisit the multi-branch divergence and similarity graph requested by the user. Visualize all or selected branches spatially, with nearer branches representing greater measured similarity and farther branches representing greater measured divergence. Research ancestry, source-content and architectural similarity separately, including rebases/cherry-picks and layout distortion, before choosing metrics and implementation.
 
 ---
 

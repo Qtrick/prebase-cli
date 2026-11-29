@@ -1,7 +1,8 @@
 use axum::{
+    extract::DefaultBodyLimit,
     http::StatusCode,
     middleware,
-    routing::{get, post},
+    routing::{delete, get, post},
     Router,
 };
 use std::net::SocketAddr;
@@ -61,6 +62,24 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/git/compare/commit", get(handle_git_compare_commit))
         .route("/git/compare/diff", get(handle_git_compare_diff))
         .route("/events", get(handle_events))
+        .nest(
+            "/ai",
+            Router::new()
+                .route(
+                    "/settings",
+                    get(handle_ai_get_settings).post(handle_ai_update_settings),
+                )
+                .route(
+                    "/credentials",
+                    post(handle_ai_set_credentials).delete(handle_ai_delete_credentials),
+                )
+                .route("/models", post(handle_ai_list_models))
+                .route("/prepare", post(handle_ai_prepare))
+                .route("/execute", post(handle_ai_execute))
+                .route("/cancel", post(handle_ai_cancel))
+                .route("/cache", delete(handle_ai_clear_cache))
+                .layer(DefaultBodyLimit::max(64 * 1024)),
+        )
         .fallback(|| async { (StatusCode::NOT_FOUND, "Endpoint not found") });
 
     Router::new()

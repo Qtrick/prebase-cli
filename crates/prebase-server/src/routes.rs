@@ -3,7 +3,7 @@ use axum::{
     http::{header, HeaderMap, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
-        IntoResponse,
+        IntoResponse, Response,
     },
     Json,
 };
@@ -26,6 +26,9 @@ use prebase_git::{
     FileDiffPatch, FileHistoryResult, GitStatus, GitTreeEntryKind, HistoryPage, ResolvedRevision,
 };
 
+use crate::ai::{
+    AiContextSelector, AiError, AiErrorCode, CredentialPersistenceMode, DiagnosticMode,
+};
 use crate::revision::CachedRevisionAnalysis;
 use crate::state::AppState;
 
@@ -1219,4 +1222,187 @@ pub async fn handle_events(
             .interval(Duration::from_secs(15))
             .text("heartbeat"),
     ))
+}
+
+fn ai_no_store_json<T: Serialize>(status: StatusCode, body: &T) -> Response {
+    let mut resp = (status, Json(body)).into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    resp
+}
+
+fn ai_result_response<T: Serialize>(res: Result<T, AiError>) -> Response {
+    match res {
+        Ok(val) => ai_no_store_json(StatusCode::OK, &val),
+        Err(err) => ai_no_store_json(err.http_status(), &err),
+    }
+}
+
+fn extract_ai_client_id(
+    headers: &HeaderMap,
+    body_client_id: Option<&str>,
+) -> Result<String, AiError> {
+    if let Some(cid) = body_client_id.and_then(crate::state::validate_bounded_id) {
+        return Ok(cid);
+    }
+    if let Some(cid) = headers
+        .get("x-prebase-client-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(crate::state::validate_bounded_id)
+    {
+        return Ok(cid);
+    }
+    Err(AiError::new(
+        AiErrorCode::InvalidPreparation,
+        "Missing or invalid client identifier.",
+        false,
+        "Reload the tab and retry.",
+    ))
+}
+
+pub async fn handle_ai_get_settings(State(state): State<Arc<AppState>>) -> Response {
+    let settings = state.ai.get_settings();
+    ai_no_store_json(StatusCode::OK, &settings)
+}
+
+#[derive(Deserialize)]
+pub struct UpdateAiSettingsRequest {
+    pub enabled: Option<bool>,
+    pub selected_model: Option<Option<String>>,
+    pub input_token_budget: Option<u32>,
+    pub output_token_budget: Option<u32>,
+    pub max_requests_per_session: Option<u32>,
+    pub cache_enabled: Option<bool>,
+}
+
+pub async fn handle_ai_update_settings(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<UpdateAiSettingsRequest>,
+) -> Response {
+    let res = state.ai.update_settings(
+        req.enabled,
+        req.selected_model,
+        req.input_token_budget,
+        req.output_token_budget,
+        req.max_requests_per_session,
+        req.cache_enabled,
+    );
+    ai_result_response(res)
+}
+
+#[derive(Deserialize)]
+pub struct SetAiCredentialsRequest {
+    pub api_key: String,
+    #[serde(default)]
+    pub persistence: CredentialPersistenceMode,
+}
+
+pub async fn handle_ai_set_credentials(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SetAiCredentialsRequest>,
+) -> Response {
+    let res = state.ai.set_credential(req.api_key, req.persistence).await;
+    ai_result_response(res)
+}
+
+pub async fn handle_ai_delete_credentials(State(state): State<Arc<AppState>>) -> Response {
+    let res = state.ai.delete_credential().await;
+    ai_result_response(res)
+}
+
+pub async fn handle_ai_list_models(State(state): State<Arc<AppState>>) -> Response {
+    let res = state.ai.test_connection_and_refresh_models().await;
+    ai_result_response(res)
+}
+
+#[derive(Deserialize)]
+pub struct PrepareAiRequest {
+    pub client_id: Option<String>,
+    pub context: AiContextSelector,
+    pub target_file: Option<String>,
+    #[serde(default)]
+    pub mode: DiagnosticMode,
+}
+
+pub async fn handle_ai_prepare(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<PrepareAiRequest>,
+) -> Response {
+    let client_id = match extract_ai_client_id(&headers, req.client_id.as_deref()) {
+        Ok(id) => id,
+        Err(err) => return ai_no_store_json(err.http_status(), &err),
+    };
+    let res = state
+        .ai
+        .prepare_diagnostic(&state, &client_id, req.context, req.target_file, req.mode)
+        .await;
+    ai_result_response(res)
+}
+
+#[derive(Deserialize)]
+pub struct ExecuteAiRequest {
+    pub client_id: Option<String>,
+    pub preparation_id: String,
+    pub payload_digest: String,
+    pub consent_confirmed: bool,
+    #[serde(default)]
+    pub force_regenerate: bool,
+}
+
+pub async fn handle_ai_execute(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ExecuteAiRequest>,
+) -> Response {
+    let client_id = match extract_ai_client_id(&headers, req.client_id.as_deref()) {
+        Ok(id) => id,
+        Err(err) => return ai_no_store_json(err.http_status(), &err),
+    };
+    let res = state
+        .ai
+        .execute_preparation(
+            &state,
+            &client_id,
+            &req.preparation_id,
+            &req.payload_digest,
+            req.consent_confirmed,
+            req.force_regenerate,
+        )
+        .await;
+    ai_result_response(res)
+}
+
+#[derive(Deserialize)]
+pub struct CancelAiRequest {
+    pub client_id: Option<String>,
+    pub request_id: String,
+}
+
+#[derive(Serialize)]
+pub struct CancelAiResponse {
+    pub canceled: bool,
+}
+
+pub async fn handle_ai_cancel(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<CancelAiRequest>,
+) -> Response {
+    let client_id = match extract_ai_client_id(&headers, req.client_id.as_deref()) {
+        Ok(id) => id,
+        Err(err) => return ai_no_store_json(err.http_status(), &err),
+    };
+    let res = state
+        .ai
+        .cancel_request(&req.request_id, &client_id)
+        .map(|canceled| CancelAiResponse { canceled });
+    ai_result_response(res)
+}
+
+pub async fn handle_ai_clear_cache(State(state): State<Arc<AppState>>) -> Response {
+    let settings = state.ai.clear_cache();
+    ai_no_store_json(StatusCode::OK, &settings)
 }

@@ -42,4 +42,7 @@ tempfile = "3.10"
 notify = "6.1"
 chrono = { version = "0.4", features = ["serde"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+keyring = { version = "3.6", features = ["apple-native", "windows-native", "async-secret-service", "crypto-rust"] }
+zeroize = { version = "1.8", features = ["derive"] }
 

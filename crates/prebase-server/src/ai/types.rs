@@ -1,0 +1,391 @@
+use serde::{Deserialize, Serialize};
+
+pub const HARD_MAX_INPUT_TOKENS: u32 = 8_000;
+pub const HARD_MAX_OUTPUT_TOKENS: u32 = 1_024;
+pub const HARD_MAX_REQUESTS_PER_SESSION: u32 = 50;
+pub const DEFAULT_INPUT_TOKENS: u32 = 8_000;
+pub const DEFAULT_OUTPUT_TOKENS: u32 = 512;
+pub const DEFAULT_MAX_REQUESTS_PER_SESSION: u32 = 20;
+
+pub const AI_TASK_SCHEMA_VERSION: &str = "prebase.diagnostic.v1";
+pub const AI_PROMPT_VERSION: &str = "diagnostic.v1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AiProviderId {
+    #[default]
+    Gemini,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialPersistenceMode {
+    #[default]
+    Native,
+    Session,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialSourceKind {
+    #[default]
+    None,
+    NativeVault,
+    SessionOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialState {
+    #[default]
+    Unconfigured,
+    SessionOnly,
+    Stored,
+    UnavailableOrLocked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionStatus {
+    #[default]
+    Untested,
+    MetadataVerified,
+    InferenceSucceeded,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelMetadata {
+    pub id: String,
+    pub display_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_token_limit: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_token_limit: Option<u32>,
+    pub supported_generation_methods: Vec<String>,
+    pub structured_output_supported: bool,
+    pub is_recommended: bool,
+    pub is_preview: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AiPreferences {
+    pub schema_version: u32,
+    pub enabled: bool,
+    pub provider: AiProviderId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_model: Option<String>,
+    pub input_token_budget: u32,
+    pub output_token_budget: u32,
+    pub max_requests_per_session: u32,
+    pub cache_enabled: bool,
+    #[serde(default)]
+    pub has_stored_credential_hint: bool,
+}
+
+impl Default for AiPreferences {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            enabled: false,
+            provider: AiProviderId::Gemini,
+            selected_model: None,
+            input_token_budget: DEFAULT_INPUT_TOKENS,
+            output_token_budget: DEFAULT_OUTPUT_TOKENS,
+            max_requests_per_session: DEFAULT_MAX_REQUESTS_PER_SESSION,
+            cache_enabled: true,
+            has_stored_credential_hint: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AiContextSelector {
+    Synthetic,
+    WorkingTree { published_revision: u64 },
+    Committed { commit_id: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AiTaskKind {
+    #[default]
+    Diagnostic,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticMode {
+    #[default]
+    Synthetic,
+    Evidence,
+    MetadataOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceItemKind {
+    FileMetadata,
+    SourceExcerpt,
+    DependencyRecord,
+    AnalysisCoverage,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EvidenceItem {
+    pub id: String,
+    pub kind: EvidenceItemKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_digest: Option<String>,
+    pub text: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EvidenceOmission {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EvidenceManifest {
+    pub context: AiContextSelector,
+    pub context_label: String,
+    pub mode: DiagnosticMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tree_id: Option<String>,
+    pub item_count: usize,
+    pub source_file_count: usize,
+    pub source_bytes: usize,
+    pub estimated_input_tokens: u32,
+    pub max_output_tokens: u32,
+    pub omitted_count: usize,
+    pub omissions: Vec<EvidenceOmission>,
+    pub analysis_coverage_summary: String,
+    pub context_stale_warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreparedRequestPreview {
+    pub preparation_id: String,
+    pub payload_digest: String,
+    pub provider: AiProviderId,
+    pub destination: String,
+    pub model_id: String,
+    pub task_kind: AiTaskKind,
+    pub schema_version: String,
+    pub config_generation: u64,
+    pub expires_in_secs: u64,
+    pub manifest: EvidenceManifest,
+    pub items: Vec<EvidenceItem>,
+    pub privacy_notice: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticStatus {
+    SyntheticOk,
+    SufficientEvidence,
+    InsufficientEvidence,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DiagnosticResponse {
+    pub schema_version: String,
+    pub status: DiagnosticStatus,
+    pub brief_observation: String,
+    pub evidence_ids: Vec<String>,
+    pub limitations: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AiUsageMetadata {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_token_count: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidates_token_count: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_content_token_count: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thoughts_token_count: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_token_count: Option<u32>,
+    pub estimated_input_tokens: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AiProvenance {
+    pub repo_id: String,
+    pub provider: AiProviderId,
+    pub model_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_version: Option<String>,
+    pub context: AiContextSelector,
+    pub context_label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tree_id: Option<String>,
+    pub mode: DiagnosticMode,
+    pub task_kind: AiTaskKind,
+    pub schema_version: String,
+    pub payload_digest: String,
+    pub captured_at_unix: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiRequestResult {
+    pub request_id: String,
+    pub cached: bool,
+    pub ai_generated: bool,
+    pub diagnostic: DiagnosticResponse,
+    pub provenance: AiProvenance,
+    pub usage: AiUsageMetadata,
+    pub cited_items: Vec<EvidenceItem>,
+    pub manifest: EvidenceManifest,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AiCacheStats {
+    pub entry_count: usize,
+    pub approx_bytes: usize,
+    pub max_entries: usize,
+    pub max_bytes: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AiSessionUsageSummary {
+    pub outbound_attempts: u32,
+    pub max_requests_per_session: u32,
+    pub cache_hits: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AiSettingsResponse {
+    pub enabled: bool,
+    pub provider: AiProviderId,
+    pub selected_model: Option<String>,
+    pub credential_state: CredentialState,
+    pub credential_source: CredentialSourceKind,
+    pub native_vault_backend: String,
+    pub connection_status: ConnectionStatus,
+    pub last_connection_message: Option<String>,
+    pub config_generation: u64,
+    pub input_token_budget: u32,
+    pub output_token_budget: u32,
+    pub max_requests_per_session: u32,
+    pub hard_max_input_tokens: u32,
+    pub hard_max_output_tokens: u32,
+    pub hard_max_requests_per_session: u32,
+    pub cache_enabled: bool,
+    pub cache_stats: AiCacheStats,
+    pub session_usage: AiSessionUsageSummary,
+    pub models: Vec<ModelMetadata>,
+    pub models_cached_at_unix: Option<u64>,
+    pub models_partial: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiErrorCode {
+    Disabled,
+    Unconfigured,
+    CredentialStoreUnavailable,
+    InvalidKey,
+    PermissionDenied,
+    ModelIncompatible,
+    ConfigurationChanged,
+    InvalidPreparation,
+    ConsentRequired,
+    ContextUnavailable,
+    ContextStale,
+    NoEligibleEvidence,
+    BudgetExceeded,
+    Busy,
+    RateLimited,
+    RequestTooLarge,
+    NetworkError,
+    Timeout,
+    UpstreamUnavailable,
+    UpstreamMalformed,
+    BlockedSafety,
+    Truncated,
+    InvalidStructuredResponse,
+    InvalidEvidenceCitation,
+    Canceled,
+    InternalError,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AiError {
+    pub code: AiErrorCode,
+    pub message: String,
+    pub retryable: bool,
+    pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_secs: Option<u64>,
+}
+
+impl AiError {
+    pub fn new(
+        code: AiErrorCode,
+        message: impl Into<String>,
+        retryable: bool,
+        action: impl Into<String>,
+    ) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            retryable,
+            action: action.into(),
+            retry_after_secs: None,
+        }
+    }
+
+    pub fn with_retry_after(mut self, secs: Option<u64>) -> Self {
+        self.retry_after_secs = secs;
+        self
+    }
+
+    pub fn http_status(&self) -> axum::http::StatusCode {
+        use axum::http::StatusCode;
+        match self.code {
+            AiErrorCode::Disabled
+            | AiErrorCode::Unconfigured
+            | AiErrorCode::InvalidPreparation
+            | AiErrorCode::ConsentRequired
+            | AiErrorCode::ModelIncompatible
+            | AiErrorCode::NoEligibleEvidence => StatusCode::BAD_REQUEST,
+            AiErrorCode::InvalidKey | AiErrorCode::PermissionDenied => StatusCode::UNAUTHORIZED,
+            AiErrorCode::ContextUnavailable => StatusCode::NOT_FOUND,
+            AiErrorCode::ConfigurationChanged | AiErrorCode::ContextStale => StatusCode::CONFLICT,
+            AiErrorCode::RequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            AiErrorCode::BudgetExceeded | AiErrorCode::RateLimited | AiErrorCode::Busy => {
+                StatusCode::TOO_MANY_REQUESTS
+            }
+            AiErrorCode::Timeout => StatusCode::GATEWAY_TIMEOUT,
+            AiErrorCode::BlockedSafety | AiErrorCode::Truncated => StatusCode::UNPROCESSABLE_ENTITY,
+            AiErrorCode::Canceled => StatusCode::from_u16(499).unwrap_or(StatusCode::BAD_REQUEST),
+            AiErrorCode::CredentialStoreUnavailable
+            | AiErrorCode::NetworkError
+            | AiErrorCode::UpstreamUnavailable
+            | AiErrorCode::UpstreamMalformed
+            | AiErrorCode::InvalidStructuredResponse
+            | AiErrorCode::InvalidEvidenceCitation => StatusCode::BAD_GATEWAY,
+            AiErrorCode::InternalError => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+}

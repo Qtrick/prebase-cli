@@ -1,0 +1,480 @@
+use std::collections::HashMap;
+use std::fmt;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+use crate::ai::types::{
+    AiError, AiErrorCode, AiPreferences, HARD_MAX_INPUT_TOKENS, HARD_MAX_OUTPUT_TOKENS,
+    HARD_MAX_REQUESTS_PER_SESSION,
+};
+
+const KEYRING_SERVICE: &str = "prebase-cli";
+const KEYRING_ACCOUNT: &str = "gemini-developer-api-key";
+const MAX_SETTINGS_FILE_BYTES: u64 = 64 * 1024;
+const MAX_API_KEY_BYTES: usize = 512;
+
+/// Zeroize-on-drop secret wrapper with redacted Debug/Display and no Serialize.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct SecretString {
+    inner: String,
+}
+
+impl SecretString {
+    pub fn new(raw: String) -> Result<Self, AiError> {
+        validate_api_key(&raw)?;
+        Ok(Self { inner: raw })
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.inner
+    }
+}
+
+impl fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretString([REDACTED])")
+    }
+}
+
+impl fmt::Display for SecretString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+pub fn validate_api_key(raw: &str) -> Result<(), AiError> {
+    if raw.is_empty() {
+        return Err(AiError::new(
+            AiErrorCode::InvalidKey,
+            "API key cannot be empty.",
+            false,
+            "Paste a valid Gemini Developer API key.",
+        ));
+    }
+    if raw.len() > MAX_API_KEY_BYTES {
+        return Err(AiError::new(
+            AiErrorCode::InvalidKey,
+            "API key exceeds maximum allowed length.",
+            false,
+            "Check that you pasted only the API key.",
+        ));
+    }
+    if raw.trim() != raw {
+        return Err(AiError::new(
+            AiErrorCode::InvalidKey,
+            "API key must not have leading or trailing whitespace.",
+            false,
+            "Trim whitespace and paste only the key.",
+        ));
+    }
+    if raw
+        .chars()
+        .any(|c| c.is_control() || c == '\r' || c == '\n')
+    {
+        return Err(AiError::new(
+            AiErrorCode::InvalidKey,
+            "API key contains invalid control or newline characters.",
+            false,
+            "Paste a single-line API key without control characters.",
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CredentialStoreError {
+    NotFound,
+    UnavailableOrLocked(String),
+    Io(String),
+}
+
+pub trait CredentialStore: Send + Sync {
+    fn backend_name(&self) -> &'static str;
+    fn get_key(&self) -> Result<SecretString, CredentialStoreError>;
+    fn set_key(&self, key: &SecretString) -> Result<(), CredentialStoreError>;
+    fn delete_key(&self) -> Result<(), CredentialStoreError>;
+}
+
+/// Native OS credential vault backed by `keyring` (macOS Keychain, Linux Secret Service, Windows Credential Manager).
+pub struct KeyringCredentialStore {
+    op_lock: Mutex<()>,
+}
+
+impl Default for KeyringCredentialStore {
+    fn default() -> Self {
+        Self {
+            op_lock: Mutex::new(()),
+        }
+    }
+}
+
+impl KeyringCredentialStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn map_keyring_err(err: keyring::Error) -> CredentialStoreError {
+        match err {
+            keyring::Error::NoEntry => CredentialStoreError::NotFound,
+            keyring::Error::NoStorageAccess(e) => CredentialStoreError::UnavailableOrLocked(
+                format!("OS credential store locked or unavailable: {e}"),
+            ),
+            keyring::Error::PlatformFailure(e) => CredentialStoreError::UnavailableOrLocked(
+                format!("OS credential store unavailable: {e}"),
+            ),
+            other => {
+                CredentialStoreError::Io(format!("Credential store operation failed: {other}"))
+            }
+        }
+    }
+}
+
+impl CredentialStore for KeyringCredentialStore {
+    fn backend_name(&self) -> &'static str {
+        #[cfg(target_os = "macos")]
+        {
+            "macOS Keychain"
+        }
+        #[cfg(target_os = "linux")]
+        {
+            "Linux Secret Service"
+        }
+        #[cfg(target_os = "windows")]
+        {
+            "Windows Credential Manager"
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        {
+            "Unsupported OS Vault"
+        }
+    }
+
+    fn get_key(&self) -> Result<SecretString, CredentialStoreError> {
+        let _guard = self
+            .op_lock
+            .lock()
+            .map_err(|_| CredentialStoreError::Io("Credential store lock poisoned".to_string()))?;
+        let entry =
+            keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT).map_err(Self::map_keyring_err)?;
+        let raw = entry.get_password().map_err(Self::map_keyring_err)?;
+        SecretString::new(raw).map_err(|_| {
+            CredentialStoreError::Io("Stored credential failed format validation".to_string())
+        })
+    }
+
+    fn set_key(&self, key: &SecretString) -> Result<(), CredentialStoreError> {
+        let _guard = self
+            .op_lock
+            .lock()
+            .map_err(|_| CredentialStoreError::Io("Credential store lock poisoned".to_string()))?;
+        let entry =
+            keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT).map_err(Self::map_keyring_err)?;
+        entry
+            .set_password(key.expose())
+            .map_err(Self::map_keyring_err)
+    }
+
+    fn delete_key(&self) -> Result<(), CredentialStoreError> {
+        let _guard = self
+            .op_lock
+            .lock()
+            .map_err(|_| CredentialStoreError::Io("Credential store lock poisoned".to_string()))?;
+        let entry =
+            keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT).map_err(Self::map_keyring_err)?;
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(Self::map_keyring_err(e)),
+        }
+    }
+}
+
+/// Isolated in-memory credential store for unit/integration tests only.
+#[derive(Default)]
+pub struct InMemoryTestCredentialStore {
+    entries: Arc<Mutex<HashMap<String, SecretString>>>,
+    pub fail_set: Mutex<Option<CredentialStoreError>>,
+    pub fail_get: Mutex<Option<CredentialStoreError>>,
+    pub fail_delete: Mutex<Option<CredentialStoreError>>,
+}
+
+impl InMemoryTestCredentialStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl CredentialStore for InMemoryTestCredentialStore {
+    fn backend_name(&self) -> &'static str {
+        "In-Memory Test Vault"
+    }
+
+    fn get_key(&self) -> Result<SecretString, CredentialStoreError> {
+        if let Some(err) = self.fail_get.lock().unwrap().clone() {
+            return Err(err);
+        }
+        self.entries
+            .lock()
+            .unwrap()
+            .get(KEYRING_ACCOUNT)
+            .cloned()
+            .ok_or(CredentialStoreError::NotFound)
+    }
+
+    fn set_key(&self, key: &SecretString) -> Result<(), CredentialStoreError> {
+        if let Some(err) = self.fail_set.lock().unwrap().clone() {
+            return Err(err);
+        }
+        self.entries
+            .lock()
+            .unwrap()
+            .insert(KEYRING_ACCOUNT.to_string(), key.clone());
+        Ok(())
+    }
+
+    fn delete_key(&self) -> Result<(), CredentialStoreError> {
+        if let Some(err) = self.fail_delete.lock().unwrap().clone() {
+            return Err(err);
+        }
+        self.entries.lock().unwrap().remove(KEYRING_ACCOUNT);
+        Ok(())
+    }
+}
+
+/// Non-secret user preferences stored outside any repository.
+pub struct AiPreferencesStore {
+    path: Option<PathBuf>,
+}
+
+impl Default for AiPreferencesStore {
+    fn default() -> Self {
+        Self {
+            path: default_preferences_path(),
+        }
+    }
+}
+
+impl AiPreferencesStore {
+    pub fn with_path(path: Option<PathBuf>) -> Self {
+        Self { path }
+    }
+
+    pub fn load(&self) -> (AiPreferences, Option<String>) {
+        let Some(ref path) = self.path else {
+            return (AiPreferences::default(), None);
+        };
+        if let Some(parent) = path.parent() {
+            if is_symlink(parent) {
+                return (
+                    AiPreferences::default(),
+                    Some("Ignored unsafe symlinked AI preferences directory.".to_string()),
+                );
+            }
+        }
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return (
+                        AiPreferences::default(),
+                        Some("Ignored unsafe non-regular AI preferences file.".to_string()),
+                    );
+                }
+                if meta.len() > MAX_SETTINGS_FILE_BYTES {
+                    return (
+                        AiPreferences::default(),
+                        Some(
+                            "AI preferences file exceeded size limit; using defaults.".to_string(),
+                        ),
+                    );
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return (AiPreferences::default(), None);
+            }
+            Err(_) => {
+                return (
+                    AiPreferences::default(),
+                    Some("Unable to inspect AI preferences file; using defaults.".to_string()),
+                );
+            }
+        }
+
+        let Ok(mut file) = fs::File::open(path) else {
+            return (
+                AiPreferences::default(),
+                Some("Unable to read AI preferences file; using defaults.".to_string()),
+            );
+        };
+        let mut buf = Vec::new();
+        if file
+            .by_ref()
+            .take(MAX_SETTINGS_FILE_BYTES + 1)
+            .read_to_end(&mut buf)
+            .is_err()
+            || buf.len() as u64 > MAX_SETTINGS_FILE_BYTES
+        {
+            return (
+                AiPreferences::default(),
+                Some("AI preferences file unreadable or oversized; using defaults.".to_string()),
+            );
+        }
+
+        match serde_json::from_slice::<AiPreferences>(&buf) {
+            Ok(mut prefs) => {
+                if prefs.schema_version != 1 {
+                    return (
+                        AiPreferences::default(),
+                        Some("Unsupported AI preferences version; using defaults.".to_string()),
+                    );
+                }
+                sanitize_preferences(&mut prefs);
+                (prefs, None)
+            }
+            Err(_) => (
+                AiPreferences::default(),
+                Some("Corrupt AI preferences file; using disabled defaults.".to_string()),
+            ),
+        }
+    }
+
+    pub fn save(&self, prefs: &AiPreferences) -> Result<(), AiError> {
+        let Some(ref path) = self.path else {
+            return Ok(());
+        };
+        let parent = path.parent().ok_or_else(|| {
+            AiError::new(
+                AiErrorCode::InternalError,
+                "Invalid AI preferences path.",
+                false,
+                "Check configuration directory permissions.",
+            )
+        })?;
+        if is_symlink(parent) {
+            return Err(AiError::new(
+                AiErrorCode::InternalError,
+                "Refusing to write AI preferences into a symlinked directory.",
+                false,
+                "Inspect your user configuration directory.",
+            ));
+        }
+        fs::create_dir_all(parent).map_err(|_| {
+            AiError::new(
+                AiErrorCode::InternalError,
+                "Failed to create AI preferences directory.",
+                false,
+                "Check filesystem permissions.",
+            )
+        })?;
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                return Err(AiError::new(
+                    AiErrorCode::InternalError,
+                    "Refusing to overwrite symlinked AI preferences file.",
+                    false,
+                    "Remove the symlink and retry.",
+                ));
+            }
+        }
+
+        let mut clean = prefs.clone();
+        sanitize_preferences(&mut clean);
+        let serialized = serde_json::to_vec_pretty(&clean).map_err(|_| {
+            AiError::new(
+                AiErrorCode::InternalError,
+                "Failed to serialize AI preferences.",
+                false,
+                "Retry saving settings.",
+            )
+        })?;
+
+        let tmp_name = format!(
+            ".ai_settings.tmp.{}.{}",
+            std::process::id(),
+            rand::random::<u32>()
+        );
+        let tmp_path = parent.join(tmp_name);
+        fs::write(&tmp_path, serialized).map_err(|_| {
+            AiError::new(
+                AiErrorCode::InternalError,
+                "Failed to write temporary AI preferences file.",
+                false,
+                "Check disk space and permissions.",
+            )
+        })?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+        }
+
+        fs::rename(&tmp_path, path).map_err(|_| {
+            let _ = fs::remove_file(&tmp_path);
+            AiError::new(
+                AiErrorCode::InternalError,
+                "Failed to atomically replace AI preferences file.",
+                false,
+                "Check configuration directory permissions.",
+            )
+        })?;
+
+        Ok(())
+    }
+}
+
+pub fn sanitize_preferences(prefs: &mut AiPreferences) {
+    prefs.schema_version = 1;
+    prefs.input_token_budget = prefs.input_token_budget.clamp(512, HARD_MAX_INPUT_TOKENS);
+    prefs.output_token_budget = prefs.output_token_budget.clamp(128, HARD_MAX_OUTPUT_TOKENS);
+    prefs.max_requests_per_session = prefs
+        .max_requests_per_session
+        .clamp(1, HARD_MAX_REQUESTS_PER_SESSION);
+    if let Some(ref model) = prefs.selected_model {
+        let trimmed = model.trim();
+        if trimmed.is_empty() || trimmed.len() > 128 {
+            prefs.selected_model = None;
+        } else {
+            prefs.selected_model = Some(trimmed.to_string());
+        }
+    }
+}
+
+fn is_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+fn default_preferences_path() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME").map(|h| {
+            PathBuf::from(h)
+                .join("Library")
+                .join("Application Support")
+                .join("prebase")
+                .join("ai_settings.json")
+        })
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("APPDATA")
+            .map(|a| PathBuf::from(a).join("prebase").join("ai_settings.json"))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+            Some(PathBuf::from(xdg).join("prebase").join("ai_settings.json"))
+        } else {
+            std::env::var_os("HOME").map(|h| {
+                PathBuf::from(h)
+                    .join(".config")
+                    .join("prebase")
+                    .join("ai_settings.json")
+            })
+        }
+    }
+}

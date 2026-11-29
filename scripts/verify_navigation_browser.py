@@ -172,7 +172,7 @@ def main() -> None:
                 lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
             )
 
-            page.goto(auth_url, wait_until="networkidle")
+            page.goto(auth_url, wait_until="domcontentloaded")
             expect(page.locator("canvas.network-canvas")).to_be_visible(timeout=15000)
             expect(page.locator(".search-input")).to_be_visible(timeout=10000)
             ok("1. App loaded with 3D canvas and unified search bar")

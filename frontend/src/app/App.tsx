@@ -35,6 +35,7 @@ import { ComparisonInspector } from '../inspector/ComparisonInspector';
 import { CommitInspector } from '../inspector/CommitInspector';
 import { BranchSelector, RepositoryViewContext } from '../components/BranchSelector';
 import { ComparisonBar } from '../components/ComparisonBar';
+import { AiSettingsModal } from '../components/AiSettingsModal';
 import { AreaEdge, deriveRepositoryStructure } from '../utils/repositoryAreas';
 import { deriveRepositoryFolders, reconcileFolderPath } from '../utils/repositoryFolders';
 import {
@@ -68,6 +69,7 @@ import {
   Download,
   Filter,
   SlidersHorizontal,
+  Sparkles,
   ChevronDown,
   Check,
   ZoomIn,
@@ -271,6 +273,9 @@ export const App: React.FC = () => {
   const contextAbortRef = useRef<AbortController | null>(null);
 
   const [isCompareOpen, setIsCompareOpen] = useState(false);
+  const [isAiSettingsOpen, setIsAiSettingsOpen] = useState(false);
+  const [aiEnabledBadge, setAiEnabledBadge] = useState(false);
+  const aiSettingsTriggerRef = useRef<HTMLButtonElement | null>(null);
   const isCompareOpenRef = useRef(isCompareOpen);
   isCompareOpenRef.current = isCompareOpen;
   const [compareBranches, setCompareBranches] = useState<BranchInfo[]>([]);
@@ -1569,6 +1574,17 @@ export const App: React.FC = () => {
           </div>
           <div className="header-actions">
             <button
+              ref={aiSettingsTriggerRef}
+              type="button"
+              className={`ai-settings-trigger-btn ${aiEnabledBadge ? 'ai-active' : ''}`}
+              onClick={() => setIsAiSettingsOpen(true)}
+              aria-label="AI settings"
+              title="AI settings (Gemini BYOK)"
+            >
+              <Sparkles size={13} />
+              <span className={`ai-trigger-dot ${aiEnabledBadge ? 'on' : ''}`} aria-hidden="true" />
+            </button>
+            <button
               className="theme-toggle-btn"
               onClick={toggleTheme}
               title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}
@@ -2551,6 +2567,23 @@ export const App: React.FC = () => {
       <div className="sr-only" aria-live="polite" aria-atomic="true">
         {announcement}
       </div>
+
+      <AiSettingsModal
+        isOpen={isAiSettingsOpen}
+        onClose={() => {
+          setIsAiSettingsOpen(false);
+          window.setTimeout(() => aiSettingsTriggerRef.current?.focus(), 0);
+        }}
+        viewContext={viewContext}
+        workingTreeRevision={snapshot?.revision ?? 0}
+        activeSnapshot={activeSnapshot}
+        selectedNodeId={selectedNode?.id ?? null}
+        isCompareMode={Boolean(comparison)}
+        onExitCompare={() => {
+          void handleExitCompare();
+        }}
+        onSettingsUpdated={(s) => setAiEnabledBadge(s.enabled && s.credential_state !== 'unconfigured')}
+      />
     </div>
   );
 };

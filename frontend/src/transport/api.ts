@@ -23,6 +23,16 @@ import {
   ResolvedRevision,
   ServerEvent,
 } from '../types/temporal';
+import {
+  AiApiError,
+  AiContextSelector,
+  AiErrorEnvelope,
+  AiRequestResult,
+  AiSettingsResponse,
+  CredentialPersistenceMode,
+  DiagnosticMode,
+  PreparedRequestPreview,
+} from '../types/ai';
 import { createNetworkSnapshotCoordinator } from './networkSnapshotCoordinator';
 import {
   dispatchWorkspaceNavigate,
@@ -411,4 +421,169 @@ export const api = {
       eventSource.close();
     };
   },
+
+  getAiSettings(signal?: AbortSignal): Promise<AiSettingsResponse> {
+    return aiRequest<AiSettingsResponse>('/api/v1/ai/settings', { method: 'GET', signal });
+  },
+
+  updateAiSettings(
+    payload: {
+      enabled?: boolean;
+      selected_model?: string | null;
+      input_token_budget?: number;
+      output_token_budget?: number;
+      max_requests_per_session?: number;
+      cache_enabled?: boolean;
+    },
+    signal?: AbortSignal
+  ): Promise<AiSettingsResponse> {
+    return aiRequest<AiSettingsResponse>('/api/v1/ai/settings', {
+      method: 'POST',
+      body: payload,
+      signal,
+    });
+  },
+
+  setAiCredentials(
+    apiKey: string,
+    persistence: CredentialPersistenceMode,
+    signal?: AbortSignal
+  ): Promise<AiSettingsResponse> {
+    return aiRequest<AiSettingsResponse>('/api/v1/ai/credentials', {
+      method: 'POST',
+      body: { api_key: apiKey, persistence },
+      signal,
+    });
+  },
+
+  deleteAiCredentials(signal?: AbortSignal): Promise<AiSettingsResponse> {
+    return aiRequest<AiSettingsResponse>('/api/v1/ai/credentials', {
+      method: 'DELETE',
+      signal,
+    });
+  },
+
+  testAiModels(signal?: AbortSignal): Promise<AiSettingsResponse> {
+    return aiRequest<AiSettingsResponse>('/api/v1/ai/models', {
+      method: 'POST',
+      body: {},
+      signal,
+    });
+  },
+
+  prepareAiDiagnostic(
+    payload: {
+      context: AiContextSelector;
+      target_file?: string | null;
+      mode: DiagnosticMode;
+    },
+    signal?: AbortSignal
+  ): Promise<PreparedRequestPreview> {
+    return aiRequest<PreparedRequestPreview>('/api/v1/ai/prepare', {
+      method: 'POST',
+      body: {
+        client_id: getWorkspaceClientId(),
+        ...payload,
+      },
+      signal,
+    });
+  },
+
+  executeAiDiagnostic(
+    payload: {
+      preparation_id: string;
+      payload_digest: string;
+      consent_confirmed: boolean;
+      force_regenerate?: boolean;
+    },
+    signal?: AbortSignal
+  ): Promise<AiRequestResult> {
+    return aiRequest<AiRequestResult>('/api/v1/ai/execute', {
+      method: 'POST',
+      body: {
+        client_id: getWorkspaceClientId(),
+        ...payload,
+      },
+      signal,
+    });
+  },
+
+  cancelAiRequest(requestId: string): Promise<{ canceled: boolean }> {
+    return aiRequest<{ canceled: boolean }>('/api/v1/ai/cancel', {
+      method: 'POST',
+      body: {
+        client_id: getWorkspaceClientId(),
+        request_id: requestId,
+      },
+    });
+  },
+
+  clearAiCache(signal?: AbortSignal): Promise<AiSettingsResponse> {
+    return aiRequest<AiSettingsResponse>('/api/v1/ai/cache', {
+      method: 'DELETE',
+      signal,
+    });
+  },
 };
+
+async function aiRequest<T>(
+  path: string,
+  options: { method: 'GET' | 'POST' | 'DELETE'; body?: unknown; signal?: AbortSignal }
+): Promise<T> {
+  const headers: HeadersInit = {
+    'Content-Type': 'application/json',
+    'X-Prebase-Client-Id': getWorkspaceClientId(),
+  };
+
+  const response = await fetch(path, {
+    method: options.method,
+    headers,
+    credentials: 'same-origin',
+    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    signal: options.signal,
+  });
+
+  if (!response.ok) {
+    if (response.status === 401) {
+      let maybeEnvelope: AiErrorEnvelope | null = null;
+      try {
+        maybeEnvelope = (await response.json()) as AiErrorEnvelope;
+      } catch {
+        // Fallback to auth error
+      }
+      if (maybeEnvelope && typeof maybeEnvelope.code === 'string') {
+        throw new AiApiError(maybeEnvelope);
+      }
+      throw new AiApiError({
+        code: 'unconfigured',
+        message: 'Authentication required (401). Launch PreBase from your terminal.',
+        retryable: false,
+        action: 'Reopen authenticated link.',
+      });
+    }
+
+    try {
+      const parsed = (await response.json()) as Partial<AiErrorEnvelope>;
+      if (typeof parsed.code === 'string' && typeof parsed.message === 'string') {
+        throw new AiApiError({
+          code: parsed.code,
+          message: parsed.message,
+          retryable: Boolean(parsed.retryable),
+          action: typeof parsed.action === 'string' ? parsed.action : 'Retry or check AI settings.',
+          retry_after_secs: parsed.retry_after_secs ?? null,
+        });
+      }
+    } catch (e) {
+      if (e instanceof AiApiError) throw e;
+    }
+
+    throw new AiApiError({
+      code: 'internal_error',
+      message: `AI request failed with HTTP ${response.status}.`,
+      retryable: false,
+      action: 'Check AI Settings and retry.',
+    });
+  }
+
+  return response.json() as Promise<T>;
+}

@@ -371,10 +371,22 @@ def test_repository_c_read_only_prebase(p):
     log_dir = tempfile.mkdtemp(prefix="prebase-eval-logsC-")
     log_file_path = os.path.join(log_dir, "prebase-self.log")
     log_file = open(log_file_path, "w")
+    isolated_copy = None
+    target_repo = ROOT_DIR
+    if os.path.exists(os.path.join(ROOT_DIR, ".prebase", "server.json")):
+        isolated_copy = tempfile.mkdtemp(prefix="prebase-eval-repoC-copy-")
+        shutil.copytree(
+            ROOT_DIR,
+            isolated_copy,
+            dirs_exist_ok=True,
+            ignore=shutil.ignore_patterns(".prebase", "target", "node_modules", "test-results", ".git"),
+        )
+        target_repo = isolated_copy
+        log("REPO-C", f"Active daemon detected on ROOT_DIR; evaluating faithful isolated copy at {target_repo}")
     page = None
     browser = None
     proc = None
-    cmd = [BIN, "--port", "0", "--no-open", "map", ROOT_DIR]
+    cmd = [BIN, "--port", "0", "--no-open", "map", target_repo]
     proc = subprocess.Popen(cmd, stdout=log_file, stderr=subprocess.STDOUT)
     try:
         startup_url, token = parse_startup_info(log_file_path)
@@ -422,6 +434,8 @@ def test_repository_c_read_only_prebase(p):
             proc.wait(timeout=5)
         log_file.close()
         shutil.rmtree(log_dir, ignore_errors=True)
+        if isolated_copy:
+            shutil.rmtree(isolated_copy, ignore_errors=True)
 
 def test_failure_behaviors():
     log("FAILURES", "Testing error handling & failure behaviors...")

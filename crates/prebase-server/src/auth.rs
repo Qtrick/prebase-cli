@@ -152,6 +152,7 @@ pub async fn host_and_auth_middleware(
 
     if is_api_route && !is_public_api {
         let mut authorized = false;
+        let mut used_header_auth = false;
 
         // Check 1: X-Prebase-Session header (for non-browser CLI/automation tooling)
         if let Some(header_token) = headers
@@ -160,6 +161,7 @@ pub async fn host_and_auth_middleware(
         {
             if constant_time_eq(header_token, &state.session_token) {
                 authorized = true;
+                used_header_auth = true;
             }
         }
 
@@ -178,6 +180,22 @@ pub async fn host_and_auth_middleware(
                 StatusCode::UNAUTHORIZED,
                 "Unauthorized: Invalid or missing session token",
             ));
+        }
+
+        // Fail-closed CSRF protection for state-changing/billable AI routes under cookie auth:
+        // require an explicit same-origin Origin header unless authenticated via X-Prebase-Session.
+        if !used_header_auth
+            && path.starts_with("/api/v1/ai/")
+            && matches!(*req.method(), Method::POST | Method::DELETE)
+        {
+            let has_origin = headers
+                .get(header::ORIGIN)
+                .and_then(|o| o.to_str().ok())
+                .is_some_and(|o| !o.trim().is_empty());
+            if !has_origin {
+                warn!("Rejected cookie-authenticated AI mutation missing Origin header: {path}");
+                return Err((StatusCode::FORBIDDEN, "Missing Origin for AI mutation"));
+            }
         }
     }
 

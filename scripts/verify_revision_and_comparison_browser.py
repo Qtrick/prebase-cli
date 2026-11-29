@@ -157,7 +157,7 @@ def main() -> None:
                 lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
             )
 
-            page.goto(auth_url, wait_until="networkidle")
+            page.goto(auth_url, wait_until="domcontentloaded")
             expect(page.locator("canvas.network-canvas")).to_be_visible(timeout=15000)
 
             # 1. Working tree has dirty_untracked.ts
@@ -249,7 +249,7 @@ def main() -> None:
             # 8. Multi-client isolation (second client opens same server on Working tree)
             ctx_b = browser.new_context(viewport={"width": 1280, "height": 800})
             page_b = ctx_b.new_page()
-            page_b.goto(f"http://127.0.0.1:{port}/", wait_until="networkidle")
+            page_b.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
             # Wait for client A to switch to feature/alt while page_b stays on main
             page.locator(".repo-branch-pill.interactive").click()
             popover.locator(".branch-row", has_text="feature/alt").first.click()

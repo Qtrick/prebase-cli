@@ -161,6 +161,9 @@ jobs:
       - name: Run Revision-Aware Architecture & Branch Comparison Browser Verification
         run: python3 scripts/verify_revision_and_comparison_browser.py
 
+      - name: Run AI Infrastructure Offline & Security Browser Verification
+        run: python3 scripts/verify_ai_infrastructure_browser.py
+
       - name: Run Performance Benchmarks
         run: ./scripts/benchmark.sh
 

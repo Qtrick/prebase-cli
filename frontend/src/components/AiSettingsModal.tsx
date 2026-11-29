@@ -1,0 +1,958 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { api } from '../transport/api';
+import {
+  AiApiError,
+  AiContextSelector,
+  AiRequestResult,
+  AiSettingsResponse,
+  CredentialPersistenceMode,
+  DiagnosticMode,
+  PreparedRequestPreview,
+} from '../types/ai';
+import { GraphSnapshot } from '../types/graph';
+import { RepositoryViewContext } from './BranchSelector';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  ExternalLink,
+  KeyRound,
+  Loader2,
+  RefreshCw,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+  X,
+} from 'lucide-react';
+
+interface AiSettingsModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+  viewContext: RepositoryViewContext;
+  workingTreeRevision: number;
+  activeSnapshot: GraphSnapshot | null;
+  selectedNodeId: string | null;
+  isCompareMode: boolean;
+  onExitCompare?: () => void;
+  onSettingsUpdated?: (settings: AiSettingsResponse) => void;
+}
+
+export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
+  isOpen,
+  onClose,
+  viewContext,
+  workingTreeRevision,
+  activeSnapshot,
+  selectedNodeId,
+  isCompareMode,
+  onExitCompare,
+  onSettingsUpdated,
+}) => {
+  const [settings, setSettings] = useState<AiSettingsResponse | null>(null);
+  const [loadingSettings, setLoadingSettings] = useState(false);
+  const [apiKeyInput, setApiKeyInput] = useState('');
+  const [persistence, setPersistence] = useState<CredentialPersistenceMode>('native');
+  const [savingKey, setSavingKey] = useState(false);
+  const [testingModels, setTestingModels] = useState(false);
+  const [showAdvanced, setShowAdvanced] = useState(false);
+
+  const [diagMode, setDiagMode] = useState<DiagnosticMode>('synthetic');
+  const [targetFile, setTargetFile] = useState<string>('');
+  const [preparing, setPreparing] = useState(false);
+  const [preview, setPreview] = useState<PreparedRequestPreview | null>(null);
+  const [consentChecked, setConsentChecked] = useState(false);
+  const [executing, setExecuting] = useState(false);
+  const [result, setResult] = useState<AiRequestResult | null>(null);
+  const [expandedEvidence, setExpandedEvidence] = useState<Record<string, boolean>>({});
+  const [errorInfo, setErrorInfo] = useState<{
+    message: string;
+    action?: string;
+    code?: string;
+  } | null>(null);
+
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const executeAbortRef = useRef<AbortController | null>(null);
+  const prepareAbortRef = useRef<AbortController | null>(null);
+  const reqGenRef = useRef(0);
+  const prepareGenRef = useRef(0);
+
+  const eligibleFiles = useMemo(() => {
+    if (!activeSnapshot || isCompareMode) return [];
+    return activeSnapshot.nodes
+      .filter((n) => n.analysis_status !== 'Excluded' && n.analysis_status !== 'Unsupported')
+      .map((n) => n.relative_path)
+      .sort((a, b) => a.localeCompare(b))
+      .slice(0, 120);
+  }, [activeSnapshot, isCompareMode]);
+
+  useEffect(() => {
+    if (selectedNodeId && eligibleFiles.includes(selectedNodeId)) {
+      setTargetFile(selectedNodeId);
+    }
+  }, [selectedNodeId, eligibleFiles]);
+
+  // Clear stale preview whenever context, model, mode, or target changes
+  const contextKey =
+    viewContext.kind === 'committed'
+      ? `committed:${viewContext.commitId}`
+      : `wt:${workingTreeRevision}`;
+
+  useEffect(() => {
+    prepareAbortRef.current?.abort();
+    prepareAbortRef.current = null;
+    prepareGenRef.current += 1;
+    setPreparing(false);
+    setPreview(null);
+    setConsentChecked(false);
+    setExpandedEvidence({});
+  }, [contextKey, diagMode, targetFile, settings?.selected_model, settings?.config_generation, isCompareMode]);
+
+  useEffect(() => {
+    if (!isOpen) {
+      reqGenRef.current += 1;
+      prepareGenRef.current += 1;
+      setApiKeyInput('');
+      setPreparing(false);
+      setExecuting(false);
+      if (prepareAbortRef.current) {
+        prepareAbortRef.current.abort();
+        prepareAbortRef.current = null;
+      }
+      if (executeAbortRef.current) {
+        executeAbortRef.current.abort();
+        executeAbortRef.current = null;
+      }
+      return;
+    }
+
+    const gen = ++reqGenRef.current;
+    const ctrl = new AbortController();
+    setLoadingSettings(true);
+    setErrorInfo(null);
+
+    api
+      .getAiSettings(ctrl.signal)
+      .then((res) => {
+        if (reqGenRef.current !== gen) return;
+        setSettings(res);
+        onSettingsUpdated?.(res);
+      })
+      .catch((err) => {
+        if (ctrl.signal.aborted || reqGenRef.current !== gen) return;
+        handleError(err);
+      })
+      .finally(() => {
+        if (reqGenRef.current === gen) {
+          setLoadingSettings(false);
+        }
+      });
+
+    const t = window.setTimeout(() => closeBtnRef.current?.focus(), 0);
+    return () => {
+      ctrl.abort();
+      window.clearTimeout(t);
+    };
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [isOpen, onClose]);
+
+  if (!isOpen) return null;
+
+  function handleError(err: unknown) {
+    if (err instanceof AiApiError) {
+      setErrorInfo({
+        code: err.code,
+        message: err.message,
+        action: err.action,
+      });
+    } else if (err instanceof Error) {
+      setErrorInfo({ message: err.message });
+    } else {
+      setErrorInfo({ message: 'Unexpected AI error occurred.' });
+    }
+  }
+
+  function applySettings(next: AiSettingsResponse) {
+    setSettings(next);
+    onSettingsUpdated?.(next);
+  }
+
+  async function handleSaveKey(e: React.FormEvent) {
+    e.preventDefault();
+    if (!apiKeyInput.trim()) return;
+    const keyToSubmit = apiKeyInput;
+    setApiKeyInput('');
+    setSavingKey(true);
+    setErrorInfo(null);
+    try {
+      const next = await api.setAiCredentials(keyToSubmit, persistence);
+      applySettings(next);
+      setResult(null);
+    } catch (err) {
+      handleError(err);
+    } finally {
+      setSavingKey(false);
+    }
+  }
+
+  async function handleRemoveKey() {
+    setSavingKey(true);
+    setErrorInfo(null);
+    try {
+      const next = await api.deleteAiCredentials();
+      applySettings(next);
+      setPreview(null);
+      setResult(null);
+    } catch (err) {
+      handleError(err);
+    } finally {
+      setSavingKey(false);
+    }
+  }
+
+  async function handleToggleEnabled(enabled: boolean) {
+    setErrorInfo(null);
+    try {
+      const next = await api.updateAiSettings({ enabled });
+      applySettings(next);
+      if (!enabled) {
+        setPreview(null);
+      }
+    } catch (err) {
+      handleError(err);
+    }
+  }
+
+  async function handleTestModels() {
+    setTestingModels(true);
+    setErrorInfo(null);
+    try {
+      const next = await api.testAiModels();
+      applySettings(next);
+    } catch (err) {
+      handleError(err);
+    } finally {
+      setTestingModels(false);
+    }
+  }
+
+  async function handleModelChange(modelId: string) {
+    setErrorInfo(null);
+    try {
+      const next = await api.updateAiSettings({
+        selected_model: modelId || null,
+      });
+      applySettings(next);
+    } catch (err) {
+      handleError(err);
+    }
+  }
+
+  async function handleBudgetUpdate(patch: {
+    input_token_budget?: number;
+    output_token_budget?: number;
+    max_requests_per_session?: number;
+    cache_enabled?: boolean;
+  }) {
+    setErrorInfo(null);
+    try {
+      const next = await api.updateAiSettings(patch);
+      applySettings(next);
+    } catch (err) {
+      handleError(err);
+    }
+  }
+
+  async function handleClearCache() {
+    setErrorInfo(null);
+    try {
+      const next = await api.clearAiCache();
+      applySettings(next);
+    } catch (err) {
+      handleError(err);
+    }
+  }
+
+  function buildContextSelector(): AiContextSelector {
+    if (diagMode === 'synthetic') {
+      return { kind: 'synthetic' };
+    }
+    if (viewContext.kind === 'committed') {
+      return { kind: 'committed', commit_id: viewContext.commitId };
+    }
+    return { kind: 'working_tree', published_revision: workingTreeRevision };
+  }
+
+  async function handlePrepare() {
+    prepareAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    prepareAbortRef.current = ctrl;
+    const gen = ++prepareGenRef.current;
+
+    setPreparing(true);
+    setErrorInfo(null);
+    setPreview(null);
+    setConsentChecked(false);
+    setExpandedEvidence({});
+    try {
+      const prep = await api.prepareAiDiagnostic(
+        {
+          context: buildContextSelector(),
+          target_file: diagMode === 'synthetic' ? null : targetFile || null,
+          mode: diagMode,
+        },
+        ctrl.signal
+      );
+      if (ctrl.signal.aborted || prepareGenRef.current !== gen) return;
+      setPreview(prep);
+    } catch (err) {
+      if (ctrl.signal.aborted || prepareGenRef.current !== gen) return;
+      handleError(err);
+    } finally {
+      if (prepareAbortRef.current === ctrl) {
+        prepareAbortRef.current = null;
+      }
+      if (prepareGenRef.current === gen) {
+        setPreparing(false);
+      }
+    }
+  }
+
+  async function handleExecute(forceRegenerate = false) {
+    if (!preview || !consentChecked) return;
+    const ctrl = new AbortController();
+    executeAbortRef.current = ctrl;
+    setExecuting(true);
+    setErrorInfo(null);
+    try {
+      const res = await api.executeAiDiagnostic(
+        {
+          preparation_id: preview.preparation_id,
+          payload_digest: preview.payload_digest,
+          consent_confirmed: true,
+          force_regenerate: forceRegenerate,
+        },
+        ctrl.signal
+      );
+      if (ctrl.signal.aborted) return;
+      setResult(res);
+      setPreview(null);
+      setConsentChecked(false);
+      const latest = await api.getAiSettings(ctrl.signal);
+      if (!ctrl.signal.aborted) {
+        applySettings(latest);
+      }
+    } catch (err) {
+      if (!ctrl.signal.aborted) {
+        handleError(err);
+      }
+      setPreview(null);
+      setConsentChecked(false);
+    } finally {
+      if (executeAbortRef.current === ctrl) {
+        executeAbortRef.current = null;
+      }
+      setExecuting(false);
+    }
+  }
+
+  function handleCancelExecute() {
+    if (executeAbortRef.current) {
+      executeAbortRef.current.abort();
+      executeAbortRef.current = null;
+    }
+    setExecuting(false);
+    setErrorInfo({
+      code: 'canceled',
+      message:
+        'Request canceled locally. Note: if already dispatched, Google may still have processed or billed it.',
+    });
+  }
+
+  const contextDisplayLabel =
+    diagMode === 'synthetic'
+      ? 'Synthetic (no repository data)'
+      : isCompareMode
+      ? 'Branch Comparison (select a single branch or exit compare)'
+      : viewContext.kind === 'committed'
+      ? `Committed · ${viewContext.displayRef} (${viewContext.shortCommitId})`
+      : `Working tree (r${workingTreeRevision})`;
+
+  const credLabel =
+    settings?.credential_state === 'stored'
+      ? `Stored (${settings.native_vault_backend})`
+      : settings?.credential_state === 'session_only'
+      ? 'Session-only (clears on exit)'
+      : settings?.credential_state === 'unavailable_or_locked'
+      ? 'Vault unavailable or locked'
+      : 'Not configured';
+
+  const canPrepareEvidence =
+    diagMode === 'synthetic' || (!isCompareMode && activeSnapshot !== null);
+
+  return (
+    <div
+      className="ai-modal-backdrop"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div
+        className="ai-modal-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="ai-settings-title"
+      >
+        <div className="ai-modal-header">
+          <div className="ai-modal-title-group">
+            <Sparkles size={15} className="ai-accent-icon" />
+            <h2 id="ai-settings-title">AI Settings</h2>
+            <span
+              className={`ai-status-pill ${
+                settings?.enabled && settings?.credential_state !== 'unconfigured'
+                  ? 'active'
+                  : 'muted'
+              }`}
+            >
+              {settings?.enabled ? 'Enabled' : 'Off'}
+            </span>
+          </div>
+          <button
+            ref={closeBtnRef}
+            type="button"
+            className="ai-icon-btn"
+            onClick={onClose}
+            aria-label="Close AI settings"
+          >
+            <X size={15} />
+          </button>
+        </div>
+
+        <div className="ai-modal-body">
+          <p className="ai-lead-copy">
+            Use your own Gemini Developer API key (BYOK). Repository analysis stays local unless you
+            explicitly approve an AI request.
+          </p>
+
+          {loadingSettings && !settings && (
+            <div className="ai-inline-loading">
+              <Loader2 size={14} className="spin" />
+              <span>Loading AI configuration...</span>
+            </div>
+          )}
+
+          {errorInfo && (
+            <div className="ai-error-banner" role="alert">
+              <AlertTriangle size={14} />
+              <div className="ai-error-content">
+                <div className="ai-error-msg">{errorInfo.message}</div>
+                {errorInfo.action && <div className="ai-error-action">{errorInfo.action}</div>}
+              </div>
+            </div>
+          )}
+
+          {settings && (
+            <>
+              {/* 1. Provider & Enablement */}
+              <section className="ai-section">
+                <div className="ai-section-head">
+                  <div>
+                    <h3>Provider: Google Gemini Developer API</h3>
+                    <span className="ai-sub-note">
+                      Google bills your project directly; a consumer AI subscription does not
+                      include Developer API quota.
+                    </span>
+                  </div>
+                  <label className="ai-toggle-label">
+                    <input
+                      type="checkbox"
+                      checked={settings.enabled}
+                      onChange={(e) => void handleToggleEnabled(e.target.checked)}
+                    />
+                    <span>Enable AI</span>
+                  </label>
+                </div>
+              </section>
+
+              {/* 2. Credential Management */}
+              <section className="ai-section">
+                <div className="ai-section-head">
+                  <h3>API Key ({credLabel})</h3>
+                  <div className="ai-links-inline">
+                    <a
+                      href="https://aistudio.google.com/apikey"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="ai-ext-link"
+                    >
+                      Get / Revoke Key <ExternalLink size={11} />
+                    </a>
+                    {settings.credential_state !== 'unconfigured' && (
+                      <button
+                        type="button"
+                        className="ai-danger-btn"
+                        onClick={() => void handleRemoveKey()}
+                        disabled={savingKey}
+                      >
+                        <Trash2 size={12} />
+                        <span>Remove Key</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <form className="ai-key-form" onSubmit={(e) => void handleSaveKey(e)}>
+                  <div className="ai-key-input-row">
+                    <KeyRound size={14} className="ai-muted-icon" />
+                    <input
+                      type="password"
+                      className="ai-input"
+                      value={apiKeyInput}
+                      onChange={(e) => setApiKeyInput(e.target.value)}
+                      placeholder={
+                        settings.credential_state === 'unconfigured'
+                          ? 'Paste Gemini API key...'
+                          : 'Paste new key to replace...'
+                      }
+                      autoComplete="off"
+                      spellCheck={false}
+                      aria-label="Gemini API key"
+                    />
+                    <select
+                      className="ai-select"
+                      value={persistence}
+                      onChange={(e) =>
+                        setPersistence(e.target.value as CredentialPersistenceMode)
+                      }
+                      aria-label="Key storage mode"
+                    >
+                      <option value="native">{settings.native_vault_backend}</option>
+                      <option value="session">Session-only (memory)</option>
+                    </select>
+                    <button
+                      type="submit"
+                      className="ai-primary-btn"
+                      disabled={savingKey || !apiKeyInput.trim()}
+                    >
+                      {savingKey ? 'Saving...' : 'Save Key'}
+                    </button>
+                  </div>
+                  <p className="ai-micro-note">
+                    Write-only: keys are never returned to the browser or stored in repository
+                    files. Removing locally does not revoke the key in Google Cloud.
+                  </p>
+                </form>
+              </section>
+
+              {/* 3. Model Discovery & Selection */}
+              <section className="ai-section">
+                <div className="ai-section-head">
+                  <h3>Model & Connection</h3>
+                  <button
+                    type="button"
+                    className="ai-secondary-btn"
+                    onClick={() => void handleTestModels()}
+                    disabled={testingModels || settings.credential_state === 'unconfigured'}
+                  >
+                    {testingModels ? (
+                      <Loader2 size={12} className="spin" />
+                    ) : (
+                      <RefreshCw size={12} />
+                    )}
+                    <span>Test Connection & Refresh Models</span>
+                  </button>
+                </div>
+
+                <div className="ai-model-row">
+                  <select
+                    className="ai-select ai-model-select"
+                    value={settings.selected_model ?? ''}
+                    onChange={(e) => void handleModelChange(e.target.value)}
+                    aria-label="Selected Gemini model"
+                  >
+                    <option value="">
+                      {settings.models.length === 0
+                        ? 'Run connection test to discover compatible models...'
+                        : 'Select a model...'}
+                    </option>
+                    {settings.selected_model &&
+                      !settings.models.some((m) => m.id === settings.selected_model) && (
+                        <option value={settings.selected_model}>
+                          {settings.selected_model} (saved preference)
+                        </option>
+                      )}
+                    {settings.models.map((m) => (
+                      <option
+                        key={m.id}
+                        value={m.id}
+                        disabled={!m.structured_output_supported}
+                      >
+                        {m.display_name} ({m.id})
+                        {m.is_recommended ? ' ★ Recommended' : ''}
+                        {m.is_preview ? ' [Preview]' : ''}
+                        {!m.structured_output_supported ? ' [No JSON Schema]' : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {settings.last_connection_message && (
+                  <div className="ai-connection-status">
+                    {settings.connection_status === 'metadata_verified' ||
+                    settings.connection_status === 'inference_succeeded' ? (
+                      <CheckCircle2 size={13} className="ai-ok-icon" />
+                    ) : (
+                      <AlertTriangle size={13} className="ai-warn-icon" />
+                    )}
+                    <span>{settings.last_connection_message}</span>
+                  </div>
+                )}
+              </section>
+
+              {/* 4. Diagnostic Infrastructure Slice */}
+              <section className="ai-section ai-diagnostic-section">
+                <div className="ai-section-head">
+                  <h3>Test AI Infrastructure (Diagnostic)</h3>
+                  <span className="ai-context-chip mono">{contextDisplayLabel}</span>
+                </div>
+
+                {isCompareMode && diagMode !== 'synthetic' && (
+                  <div className="ai-compare-guard">
+                    <span>
+                      Branch comparison shows a synthetic union. Switch to Synthetic mode or exit
+                      comparison to inspect a single real revision.
+                    </span>
+                    {onExitCompare && (
+                      <button
+                        type="button"
+                        className="ai-secondary-btn"
+                        onClick={onExitCompare}
+                      >
+                        Exit Compare
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                <div className="ai-diag-controls">
+                  <select
+                    className="ai-select"
+                    value={diagMode}
+                    onChange={(e) => setDiagMode(e.target.value as DiagnosticMode)}
+                    aria-label="Diagnostic mode"
+                  >
+                    <option value="synthetic">Synthetic (no repo data)</option>
+                    <option value="evidence">Bounded Evidence + Source</option>
+                    <option value="metadata_only">Metadata Only (no source)</option>
+                  </select>
+
+                  {diagMode !== 'synthetic' && !isCompareMode && (
+                    <select
+                      className="ai-select ai-target-select mono"
+                      value={targetFile}
+                      onChange={(e) => setTargetFile(e.target.value)}
+                      aria-label="Diagnostic target file"
+                    >
+                      <option value="">Auto-select first eligible file</option>
+                      {eligibleFiles.map((path) => (
+                        <option key={path} value={path}>
+                          {path}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+
+                  <button
+                    type="button"
+                    className="ai-secondary-btn"
+                    onClick={() => void handlePrepare()}
+                    disabled={preparing || !settings.enabled || !canPrepareEvidence}
+                  >
+                    {preparing ? <Loader2 size={12} className="spin" /> : null}
+                    <span>Prepare Preview</span>
+                  </button>
+                </div>
+
+                {/* Local Preparation Preview & Explicit Consent */}
+                {preview && (
+                  <div className="ai-preview-box">
+                    <div className="ai-preview-header">
+                      <ShieldCheck size={14} className="ai-accent-icon" />
+                      <strong>Local Preview Ready (Not Sent Yet)</strong>
+                      <span className="mono ai-dim">
+                        {preview.manifest.item_count} items · {preview.manifest.source_bytes} B · ~
+                        {preview.manifest.estimated_input_tokens} tokens
+                      </span>
+                    </div>
+                    <p className="ai-micro-note">
+                      Destination: <span className="mono">{preview.destination}</span> · Model:{' '}
+                      <span className="mono">{preview.model_id}</span>
+                    </p>
+                    <p className="ai-micro-note">{preview.privacy_notice}</p>
+                    {preview.manifest.context_stale_warning && (
+                      <p className="ai-warn-note">{preview.manifest.context_stale_warning}</p>
+                    )}
+                    {preview.manifest.omitted_count > 0 && (
+                      <div className="ai-omissions">
+                        Omitted ({preview.manifest.omitted_count}):{' '}
+                        {preview.manifest.omissions
+                          .map((o) => (o.label ? `${o.label} (${o.reason})` : o.reason))
+                          .join('; ')}
+                      </div>
+                    )}
+
+                    {preview.items.length > 0 && (
+                      <div className="ai-evidence-list">
+                        {preview.items.map((item) => {
+                          const expanded = Boolean(expandedEvidence[item.id]);
+                          return (
+                            <div key={item.id} className="ai-evidence-item">
+                              <button
+                                type="button"
+                                className="ai-evidence-toggle"
+                                onClick={() =>
+                                  setExpandedEvidence((prev) => ({
+                                    ...prev,
+                                    [item.id]: !prev[item.id],
+                                  }))
+                                }
+                              >
+                                {expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                                <span className="mono ai-ev-id">{item.id}</span>
+                                <span>{item.kind}</span>
+                                {item.path && <span className="mono ai-dim">{item.path}</span>}
+                                {item.start_line != null && (
+                                  <span className="mono ai-dim">
+                                    L{item.start_line}–{item.end_line}
+                                  </span>
+                                )}
+                              </button>
+                              {expanded && <pre className="ai-evidence-pre mono">{item.text}</pre>}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    <label className="ai-consent-check">
+                      <input
+                        type="checkbox"
+                        checked={consentChecked}
+                        onChange={(e) => setConsentChecked(e.target.checked)}
+                      />
+                      <span>
+                        I authorize sending this exact prepared payload to Google Gemini under my
+                        API key.
+                      </span>
+                    </label>
+
+                    <div className="ai-preview-actions">
+                      {!executing ? (
+                        <button
+                          type="button"
+                          className="ai-primary-btn"
+                          disabled={!consentChecked}
+                          onClick={() => void handleExecute(false)}
+                        >
+                          Confirm & Send to Gemini
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="ai-danger-btn"
+                          onClick={handleCancelExecute}
+                        >
+                          <Loader2 size={12} className="spin" />
+                          <span>Cancel Request</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* Validated Result */}
+                {result && (
+                  <div className="ai-result-box">
+                    <div className="ai-result-head">
+                      <span className="ai-status-pill active">AI-Generated</span>
+                      <span className="ai-status-pill muted">
+                        {result.cached ? 'Cached' : 'Fresh'}
+                      </span>
+                      <span className="mono ai-dim">
+                        {result.provenance.model_id}
+                        {result.provenance.model_version
+                          ? ` (${result.provenance.model_version})`
+                          : ''}
+                      </span>
+                      <button
+                        type="button"
+                        className="ai-icon-btn"
+                        onClick={() => setResult(null)}
+                        aria-label="Clear diagnostic result"
+                      >
+                        <X size={13} />
+                      </button>
+                    </div>
+                    <p className="ai-result-obs">{result.diagnostic.brief_observation}</p>
+                    {result.diagnostic.evidence_ids.length > 0 && (
+                      <div className="ai-result-cites">
+                        Cited: {result.diagnostic.evidence_ids.join(', ')}
+                      </div>
+                    )}
+                    {result.diagnostic.limitations.length > 0 && (
+                      <ul className="ai-result-limits">
+                        {result.diagnostic.limitations.map((lim, i) => (
+                          <li key={i}>{lim}</li>
+                        ))}
+                      </ul>
+                    )}
+                    <div className="ai-result-meta mono">
+                      <span>Context: {result.provenance.context_label}</span>
+                      <span>
+                        Usage: in={result.usage.prompt_token_count ?? 'unknown'} · out=
+                        {result.usage.candidates_token_count ?? 'unknown'} · total=
+                        {result.usage.total_token_count ?? 'unknown'}
+                      </span>
+                    </div>
+                  </div>
+                )}
+              </section>
+
+              {/* 5. Budgets, Cache & Privacy Links */}
+              <section className="ai-section">
+                <button
+                  type="button"
+                  className="ai-collapse-btn"
+                  onClick={() => setShowAdvanced((p) => !p)}
+                >
+                  {showAdvanced ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                  <span>
+                    Budgets, Local Cache ({settings.cache_stats.entry_count} entries) & Official
+                    Links
+                  </span>
+                </button>
+
+                {showAdvanced && (
+                  <div className="ai-advanced-grid">
+                    <div className="ai-budget-row">
+                      <label>
+                        Input Token Cap (max {settings.hard_max_input_tokens})
+                        <input
+                          type="number"
+                          className="ai-input-sm"
+                          min={512}
+                          max={settings.hard_max_input_tokens}
+                          value={settings.input_token_budget}
+                          onChange={(e) => {
+                            const val = Number(e.target.value);
+                            if (Number.isFinite(val) && val > 0) {
+                              void handleBudgetUpdate({ input_token_budget: val });
+                            }
+                          }}
+                        />
+                      </label>
+                      <label>
+                        Output Token Cap (max {settings.hard_max_output_tokens})
+                        <input
+                          type="number"
+                          className="ai-input-sm"
+                          min={128}
+                          max={settings.hard_max_output_tokens}
+                          value={settings.output_token_budget}
+                          onChange={(e) => {
+                            const val = Number(e.target.value);
+                            if (Number.isFinite(val) && val > 0) {
+                              void handleBudgetUpdate({ output_token_budget: val });
+                            }
+                          }}
+                        />
+                      </label>
+                      <label>
+                        Session Req Cap (max {settings.hard_max_requests_per_session})
+                        <input
+                          type="number"
+                          className="ai-input-sm"
+                          min={1}
+                          max={settings.hard_max_requests_per_session}
+                          value={settings.max_requests_per_session}
+                          onChange={(e) => {
+                            const val = Number(e.target.value);
+                            if (Number.isFinite(val) && val > 0) {
+                              void handleBudgetUpdate({ max_requests_per_session: val });
+                            }
+                          }}
+                        />
+                      </label>
+                    </div>
+                    <div className="ai-cache-row">
+                      <label className="ai-toggle-label">
+                        <input
+                          type="checkbox"
+                          checked={settings.cache_enabled}
+                          onChange={(e) =>
+                            void handleBudgetUpdate({ cache_enabled: e.target.checked })
+                          }
+                        />
+                        <span>Enable local in-memory result cache</span>
+                      </label>
+                      <span className="mono ai-dim">
+                        Attempts: {settings.session_usage.outbound_attempts}/
+                        {settings.session_usage.max_requests_per_session} · Hits:{' '}
+                        {settings.session_usage.cache_hits}
+                      </span>
+                      <button
+                        type="button"
+                        className="ai-secondary-btn"
+                        onClick={() => void handleClearCache()}
+                      >
+                        Clear Local Cache
+                      </button>
+                    </div>
+                    <div className="ai-links-inline">
+                      <a
+                        href="https://ai.google.dev/gemini-api/terms"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="ai-ext-link"
+                      >
+                        Gemini API Terms <ExternalLink size={11} />
+                      </a>
+                      <a
+                        href="https://ai.google.dev/gemini-api/docs/pricing"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="ai-ext-link"
+                      >
+                        Pricing <ExternalLink size={11} />
+                      </a>
+                      <a
+                        href="https://ai.google.dev/gemini-api/docs/rate-limits"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="ai-ext-link"
+                      >
+                        Rate Limits <ExternalLink size={11} />
+                      </a>
+                    </div>
+                  </div>
+                )}
+              </section>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

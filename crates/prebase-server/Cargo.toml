@@ -23,6 +23,11 @@ tracing = { workspace = true }
 rust-embed = { workspace = true }
 mime_guess = { workspace = true }
 rand = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+reqwest = { workspace = true }
+keyring = { workspace = true }
+zeroize = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

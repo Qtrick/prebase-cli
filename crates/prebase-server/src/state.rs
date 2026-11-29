@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::ai::AiService;
 use crate::revision::{
     analyze_committed_revision, CachedRevisionAnalysis, ComparisonCache, RevisionCache,
     MAX_CACHED_COMPARISONS, MAX_CACHED_REVISIONS,
@@ -126,6 +127,7 @@ pub struct AppState {
     pub comparison_cache: Mutex<ComparisonCache>,
     pub revision_in_flight: Mutex<HashMap<String, watch::Sender<bool>>>,
     pub revision_semaphore: Arc<tokio::sync::Semaphore>,
+    pub ai: Arc<AiService>,
 }
 
 impl AppState {
@@ -183,7 +185,13 @@ impl AppState {
             comparison_cache: Mutex::new(ComparisonCache::new(MAX_CACHED_COMPARISONS)),
             revision_in_flight: Mutex::new(HashMap::new()),
             revision_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
+            ai: Arc::new(AiService::production()),
         }
+    }
+
+    pub fn with_ai_service(mut self, ai: Arc<AiService>) -> Self {
+        self.ai = ai;
+        self
     }
 
     /// Resolves and returns (from bounded LRU cache or coalesced background analysis)
@@ -266,17 +274,22 @@ impl AppState {
                     }
                 }
             }
-            let _guard = InFlightGuard {
+            let guard = InFlightGuard {
                 state: self.clone(),
                 commit_id: commit_id.clone(),
             };
 
-            let _permit = self.revision_semaphore.acquire().await.map_err(|_| {
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "Analysis semaphore closed".into(),
-                )
-            })?;
+            let permit = self
+                .revision_semaphore
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "Analysis semaphore closed".into(),
+                    )
+                })?;
 
             let git_clone = self.git_engine.clone();
             let repo_id = self.repo_id.clone();
@@ -285,6 +298,8 @@ impl AppState {
             let shutdown_flag = self.is_shutting_down.clone();
 
             let analyzed = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let _guard = guard;
                 analyze_committed_revision(&git_clone, &repo_id, &cid_clone, &tid_clone, &|| {
                     shutdown_flag.load(Ordering::SeqCst)
                 })
@@ -562,6 +577,7 @@ impl AppState {
 
     pub fn set_shutting_down(&self) {
         self.is_shutting_down.store(true, Ordering::SeqCst);
+        self.ai.shutdown();
     }
 
     pub fn is_analyzing(&self) -> bool {
