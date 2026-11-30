@@ -137,18 +137,33 @@ def main() -> None:
             key_input.fill("")
             ok("3. Keyboard input isolation verified (`/` did not hijack search)")
 
+            # Verify clean model picker: zero disabled model options and zero [No JSON Schema] rows
+            expect(dialog.locator('select[aria-label="Selected Gemini model"] option[disabled]')).to_have_count(0)
+            expect(dialog).not_to_contain_text("[No JSON Schema]")
+            expect(dialog).to_contain_text("Only models compatible with PreBase")
+
             page.screenshot(path=os.path.join(SCREENSHOT_DIR, "01-ai-settings-dark.png"))
 
             # Escape closes modal and restores trigger focus
             page.keyboard.press("Escape")
             expect(dialog).to_be_hidden()
             expect(trigger).to_be_focused()
-            ok("4. Escape closed AI Settings and restored focus to trigger button")
+            ok("4. Escape closed AI Settings, clean model picker verified, and focus restored")
 
             # Verify inline Repository Overview AI trigger in default inspector
             repo_ai_btn = page.locator(".inspector-panel .ai-task-trigger-btn").first
             expect(repo_ai_btn).to_be_visible()
             ok("4b. Inline Repository Overview AI trigger verified")
+
+            # Select a file via unified search and verify File Intelligence trigger in single-file inspector
+            search_box = page.locator(".search-input")
+            search_box.click()
+            search_box.fill("index.ts")
+            page.locator(".search-item", has_text="index.ts").first.click()
+            expect(page.locator(".inspector-panel")).to_contain_text("index.ts")
+            expect(page.locator(".inspector-panel .ai-task-trigger-btn")).to_be_visible()
+            page.screenshot(path=os.path.join(SCREENSHOT_DIR, "03-file-inspector-ai-dark.png"))
+            ok("4c. Single-file Inspector AI trigger verified alongside deterministic file stats")
 
             # Enter Compare mode and verify comparison guard in AI Settings & inline AI trigger
             page.locator(".branch-compare-trigger-btn").click()

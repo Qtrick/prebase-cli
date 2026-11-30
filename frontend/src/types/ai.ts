@@ -27,6 +27,9 @@ export interface ModelMetadata {
   structured_output_supported: boolean;
   is_recommended: boolean;
   is_preview: boolean;
+  is_alias?: boolean;
+  protocol?: 'gemini_generate_content_json';
+  capability_evidence?: string;
 }
 
 export type AiContextSelector =
@@ -54,7 +57,8 @@ export type AiTaskKind =
   | 'repository_overview'
   | 'architectural_area_overview'
   | 'branch_comparison_summary'
-  | 'commit_comparison_summary';
+  | 'commit_comparison_summary'
+  | 'file_overview';
 
 export interface AreaScopeInput {
   area_id: string;
@@ -72,7 +76,9 @@ export type EvidenceItemKind =
   | 'manifest_or_doc'
   | 'diff_hunk'
   | 'commit_metadata'
-  | 'comparison_aggregate';
+  | 'comparison_aggregate'
+  | 'symbol_definition'
+  | 'impact_witness';
 
 export interface EvidenceItem {
   id: string;
@@ -203,12 +209,40 @@ export interface ChangeSummaryResponse {
   limitations: string[];
 }
 
+export interface FileSymbolNote {
+  name: string;
+  role: string;
+  claim_type: ClaimType;
+  evidence_ids: string[];
+}
+
+export interface FileImpactScenario {
+  change_scenario: string;
+  consequence: string;
+  claim_type: ClaimType;
+  affected_paths: string[];
+  evidence_ids: string[];
+}
+
+export interface FileOverviewResponse {
+  schema_version: string;
+  purpose: GroundedClaim;
+  product_contribution: GroundedClaim;
+  responsibilities: GroundedClaim[];
+  key_symbols: FileSymbolNote[];
+  relationship_notes: GroundedClaim[];
+  potential_impact: FileImpactScenario[];
+  verify_next: string[];
+  limitations: string[];
+}
+
 export type AiTaskOutput =
   | ({ task_kind: 'diagnostic' } & DiagnosticResponse)
   | ({ task_kind: 'repository_overview' } & RepositoryOverviewResponse)
   | ({ task_kind: 'architectural_area_overview' } & AreaOverviewResponse)
   | ({ task_kind: 'branch_comparison_summary' } & ChangeSummaryResponse)
-  | ({ task_kind: 'commit_comparison_summary' } & ChangeSummaryResponse);
+  | ({ task_kind: 'commit_comparison_summary' } & ChangeSummaryResponse)
+  | ({ task_kind: 'file_overview' } & FileOverviewResponse);
 
 export interface AiUsageMetadata {
   prompt_token_count?: number | null;

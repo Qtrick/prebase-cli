@@ -17,18 +17,22 @@ use prebase_server::ai::credentials::{
     KeyringCredentialStore, SecretString,
 };
 use prebase_server::ai::gemini::{
-    validate_model_id, BoxFuture, GeminiGenerateInput, GeminiGenerationOutput, GeminiTransport,
-    ModelCatalogPageResult, ReqwestGeminiTransport, MAX_SUCCESS_RESPONSE_BYTES,
+    evaluate_model_capability_with_rules, mark_recommended_model, normalize_model_metadata,
+    normalize_model_metadata_with_rules, validate_model_id, BoxFuture, CapabilityProfileRule,
+    GeminiGenerateInput, GeminiGenerationOutput, GeminiTransport, ModelCatalogPageResult,
+    RawModelEntry, ReqwestGeminiTransport, MAX_SUCCESS_RESPONSE_BYTES,
 };
+use prebase_server::ai::types::{FileImpactScenario, FileSymbolNote};
 use prebase_server::ai::{
-    AiContextSelector, AiError, AiErrorCode, AiPreferences, AiPrepareTaskRequest, AiService,
-    AiTaskKind, AiTaskOutput, AiUsageMetadata, AreaConnectionClaim, AreaOverviewResponse,
-    AreaScopeInput, ChangeSummaryResponse, ClaimType, ComponentContribution, ConnectionStatus,
-    CredentialPersistenceMode, CredentialSourceKind, CredentialState, DiagnosticMode,
-    DiagnosticResponse, DiagnosticStatus, GroundedClaim, ModelMetadata, PreparedRequestPreview,
+    AiContextSelector, AiError, AiErrorCode, AiPreferences, AiPrepareTaskRequest, AiProviderId,
+    AiService, AiTaskKind, AiTaskOutput, AiUsageMetadata, AreaConnectionClaim,
+    AreaOverviewResponse, AreaScopeInput, ChangeSummaryResponse, ClaimType, ComponentContribution,
+    ConnectionStatus, CredentialPersistenceMode, CredentialSourceKind, CredentialState,
+    DiagnosticMode, DiagnosticResponse, DiagnosticStatus, EvidenceItemKind, FileOverviewResponse,
+    GroundedClaim, ModelMetadata, ModelProtocolProfile, PreparedRequestPreview,
     RepositoryOverviewResponse, StartingPointSuggestion, WorkflowSummary,
     AI_AREA_OVERVIEW_SCHEMA_VERSION, AI_CHANGE_SUMMARY_SCHEMA_VERSION,
-    AI_REPO_OVERVIEW_SCHEMA_VERSION, AI_TASK_SCHEMA_VERSION,
+    AI_FILE_OVERVIEW_SCHEMA_VERSION, AI_REPO_OVERVIEW_SCHEMA_VERSION, AI_TASK_SCHEMA_VERSION,
 };
 use prebase_server::{create_router, AppState};
 use tempfile::tempdir;
@@ -204,6 +208,7 @@ struct FakeGeminiTransport {
     list_calls: AtomicUsize,
     generate_calls: AtomicUsize,
     models: Mutex<Vec<ModelMetadata>>,
+    models_partial: Mutex<bool>,
     next_generate: Mutex<Option<Result<GeminiGenerationOutput, AiError>>>,
     block_started: Option<Arc<Notify>>,
     block_release: Option<Arc<Notify>>,
@@ -225,7 +230,12 @@ impl FakeGeminiTransport {
                 structured_output_supported: true,
                 is_recommended: true,
                 is_preview: false,
+                is_alias: false,
+                protocol:
+                    prebase_server::ai::types::ModelProtocolProfile::GeminiGenerateContentJson,
+                capability_evidence: Some("gemini-2-text-structured-json".to_string()),
             }]),
+            models_partial: Mutex::new(false),
             next_generate: Mutex::new(None),
             block_started: None,
             block_release: None,
@@ -253,7 +263,7 @@ impl GeminiTransport for FakeGeminiTransport {
             self.list_calls.fetch_add(1, Ordering::SeqCst);
             Ok(ModelCatalogPageResult {
                 models: self.models.lock().unwrap().clone(),
-                partial: false,
+                partial: *self.models_partial.lock().unwrap(),
             })
         })
     }
@@ -394,6 +404,32 @@ impl GeminiTransport for FakeGeminiTransport {
                     } else {
                         AiTaskOutput::CommitComparisonSummary(summary)
                     }
+                }
+                AiTaskKind::FileOverview => {
+                    AiTaskOutput::FileOverview(prebase_server::ai::types::FileOverviewResponse {
+                        schema_version: prebase_server::ai::types::AI_FILE_OVERVIEW_SCHEMA_VERSION
+                            .to_string(),
+                        purpose: GroundedClaim {
+                            claim: "Defines module behavior for the selected file.".to_string(),
+                            claim_type: ClaimType::ObservedImplementation,
+                            evidence_ids: cite.clone(),
+                        },
+                        product_contribution: GroundedClaim {
+                            claim: "Contributes to the local component flow.".to_string(),
+                            claim_type: ClaimType::Inferred,
+                            evidence_ids: cite.clone(),
+                        },
+                        responsibilities: vec![GroundedClaim {
+                            claim: "Implements core logic.".to_string(),
+                            claim_type: ClaimType::ObservedImplementation,
+                            evidence_ids: cite.clone(),
+                        }],
+                        key_symbols: vec![],
+                        relationship_notes: vec![],
+                        potential_impact: vec![],
+                        verify_next: vec!["Inspect direct consumers and tests.".to_string()],
+                        limitations: vec!["Synthetic test transport.".to_string()],
+                    })
                 }
             };
 
@@ -569,8 +605,9 @@ async fn test_gemini_transport_duplicate_page_token_and_max_pages_cap() {
     assert!(res.partial, "duplicate pageToken must mark catalog partial");
     assert_eq!(captured.lock().unwrap().len(), 2);
 
-    // Subcase B: MAX_MODEL_PAGES (5) cap with distinct tokens
-    let pages: Vec<MockHttpResponse> = (1..=6)
+    // Subcase B: MAX_MODEL_PAGES cap with distinct tokens
+    let max_pages = prebase_server::ai::gemini::MAX_MODEL_PAGES;
+    let pages: Vec<MockHttpResponse> = (1..=max_pages + 1)
         .map(|i| {
             let body = serde_json::json!({
                 "models": [{ "name": format!("models/gemini-2.5-flash-{i}"), "supportedGenerationMethods": ["generateContent"] }],
@@ -585,7 +622,7 @@ async fn test_gemini_transport_duplicate_page_token_and_max_pages_cap() {
     handle.abort();
 
     assert!(res.partial, "hitting MAX_MODEL_PAGES must mark partial");
-    assert_eq!(captured.lock().unwrap().len(), 5);
+    assert_eq!(captured.lock().unwrap().len(), max_pages);
 }
 
 #[tokio::test]
@@ -2712,4 +2749,749 @@ fn test_keyring_credential_store_error_sanitization() {
             "KeyringCredentialStore::map_keyring_err leaked secret material: {debug_str}"
         );
     }
+}
+
+// ===========================================================================
+// Campaign 05: Model Capability, Service Authority & FileOverview
+// ===========================================================================
+
+fn raw_model_entry(name: &str, display_name: Option<&str>, methods: &[&str]) -> RawModelEntry {
+    RawModelEntry {
+        name: name.to_string(),
+        display_name: display_name.map(|s| s.to_string()),
+        version: Some("001".to_string()),
+        description: None,
+        input_token_limit: Some(1_000_000),
+        output_token_limit: Some(8192),
+        supported_generation_methods: methods.iter().map(|s| s.to_string()).collect(),
+    }
+}
+
+#[test]
+fn test_campaign05_model_capability_mixed_catalog_extensibility_and_recommended_priority() {
+    // 1. Mixed screenshot-like RawModelEntry catalog
+    let accepted_ids = [
+        "gemini-4-hydrogen",
+        "gemini-4-carbon",
+        "gemini-4-neon",
+        "gemini-4-argon",
+        "gemini-3.8-flash",
+        "gemini-2.5-flash",
+        "gemini-flash-latest",
+    ];
+    for id in accepted_ids {
+        let raw = raw_model_entry(&format!("models/{id}"), Some(id), &["generateContent"]);
+        let meta =
+            normalize_model_metadata(raw).unwrap_or_else(|| panic!("expected {id} to be accepted"));
+        assert_eq!(meta.id, id);
+        assert!(meta.structured_output_supported);
+        assert_eq!(meta.is_alias, id == "gemini-flash-latest");
+
+        // Without generateContent, all must be excluded
+        let no_gen = raw_model_entry(&format!("models/{id}"), Some(id), &["embedContent"]);
+        assert!(
+            normalize_model_metadata(no_gen).is_none(),
+            "expected {id} without generateContent to be excluded"
+        );
+    }
+
+    let excluded_entries = [
+        raw_model_entry(
+            "models/gemini-2.5-flash-image",
+            Some("Gemini 2.5 Flash Image"),
+            &["generateContent"],
+        ),
+        raw_model_entry(
+            "models/gemini-3.1-flash-image",
+            Some("Gemini 3.1 Flash Image"),
+            &["generateContent"],
+        ),
+        raw_model_entry(
+            "models/lyria-realtime-exp",
+            Some("Lyria Realtime"),
+            &["generateContent"],
+        ),
+        raw_model_entry(
+            "models/veo-3.0-generate",
+            Some("Veo 3.0"),
+            &["generateContent"],
+        ),
+        raw_model_entry(
+            "models/imagen-4.0-generate",
+            Some("Imagen 4.0"),
+            &["generateContent"],
+        ),
+        raw_model_entry(
+            "models/gemini-2.5-flash-preview-tts",
+            Some("Gemini TTS"),
+            &["generateContent"],
+        ),
+        raw_model_entry(
+            "models/gemini-3.5-transcribe",
+            Some("Gemini Transcribe"),
+            &["generateContent"],
+        ),
+        raw_model_entry(
+            "models/gemini-2.5-flash-native-audio-preview",
+            Some("Gemini Native Audio"),
+            &["generateContent"],
+        ),
+        raw_model_entry(
+            "models/gemma-3-27b-it",
+            Some("Gemma 3 27B"),
+            &["generateContent"],
+        ),
+        raw_model_entry(
+            "models/gemini-4-fake-specialized",
+            Some("Fake Specialized"),
+            &["generateContent"],
+        ),
+        raw_model_entry(
+            "models/gemini-99.9-flash",
+            Some("Fake Version"),
+            &["generateContent"],
+        ),
+        raw_model_entry(
+            "models/unverified-custom-id",
+            Some("Gemini 4 Carbon"),
+            &["generateContent"],
+        ),
+    ];
+    for raw in excluded_entries {
+        let name = raw.name.clone();
+        assert!(
+            normalize_model_metadata(raw).is_none(),
+            "expected {name} to be excluded"
+        );
+    }
+
+    // 2. Generic CapabilityProfileRule extensibility
+    let unfamiliar = raw_model_entry(
+        "models/acme-reasoner-v2",
+        Some("Acme Reasoner v2"),
+        &["generateContent"],
+    );
+    assert!(evaluate_model_capability_with_rules(&unfamiliar, &[]).is_err());
+
+    let custom_rule = CapabilityProfileRule {
+        provider: AiProviderId::Gemini,
+        exact_or_prefix_id: "acme-reasoner-v2",
+        required_method: "generateContent",
+        protocol: ModelProtocolProfile::GeminiGenerateContentJson,
+        is_alias: false,
+        evidence: "custom-acme-rule",
+    };
+    let normalized = normalize_model_metadata_with_rules(unfamiliar, &[custom_rule])
+        .expect("single CapabilityProfileRule should admit unfamiliar non-Gemini model ID");
+    assert_eq!(normalized.id, "acme-reasoner-v2");
+    assert_eq!(
+        normalized.capability_evidence.as_deref(),
+        Some("custom-acme-rule")
+    );
+
+    // 3. mark_recommended_model deterministic priority regardless of input order
+    let make_meta = |id: &str| {
+        normalize_model_metadata(raw_model_entry(
+            &format!("models/{id}"),
+            Some(id),
+            &["generateContent"],
+        ))
+        .unwrap()
+    };
+
+    let order_a = vec![
+        make_meta("gemini-2.5-flash"),
+        make_meta("gemini-4-carbon"),
+        make_meta("gemini-3.8-flash"),
+        make_meta("gemini-4-hydrogen-preview"),
+        make_meta("gemini-4-hydrogen"),
+    ];
+    let order_b = vec![
+        make_meta("gemini-4-hydrogen"),
+        make_meta("gemini-4-hydrogen-preview"),
+        make_meta("gemini-3.8-flash"),
+        make_meta("gemini-4-carbon"),
+        make_meta("gemini-2.5-flash"),
+    ];
+    for mut list in [order_a, order_b] {
+        mark_recommended_model(&mut list);
+        let recs: Vec<&str> = list
+            .iter()
+            .filter(|m| m.is_recommended)
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(recs, vec!["gemini-4-hydrogen"]);
+    }
+
+    // When gemini-4-hydrogen is absent (only preview exists), gemini-3.8-flash wins regardless of order
+    let mut fallback_a = vec![
+        make_meta("gemini-2.5-flash"),
+        make_meta("gemini-4-hydrogen-preview"),
+        make_meta("gemini-3.8-flash"),
+    ];
+    let mut fallback_b = vec![
+        make_meta("gemini-3.8-flash"),
+        make_meta("gemini-4-hydrogen-preview"),
+        make_meta("gemini-2.5-flash"),
+    ];
+    mark_recommended_model(&mut fallback_a);
+    mark_recommended_model(&mut fallback_b);
+    assert_eq!(
+        fallback_a.iter().find(|m| m.is_recommended).unwrap().id,
+        "gemini-3.8-flash"
+    );
+    assert_eq!(
+        fallback_b.iter().find(|m| m.is_recommended).unwrap().id,
+        "gemini-3.8-flash"
+    );
+}
+
+#[tokio::test]
+async fn test_campaign05_service_guardrails_cold_start_partial_and_alias_epoch() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    git_cmd(root, &["init", "-b", "main"]);
+    git_cmd(root, &["config", "user.name", "PreBase Test"]);
+    git_cmd(root, &["config", "user.email", "test@prebase.dev"]);
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/app.ts"), "export const v = 1;\n").unwrap();
+    let head = commit_all(root, "init");
+
+    let prefs_path = dir.path().join("ai_prefs.json");
+    // Pre-seed persisted preferences on disk with enabled=true and a saved model,
+    // simulating cold start before catalog refresh.
+    let pre_prefs = AiPreferences {
+        enabled: true,
+        selected_model: Some("gemini-2.5-flash".to_string()),
+        ..AiPreferences::default()
+    };
+    fs::write(&prefs_path, serde_json::to_string(&pre_prefs).unwrap()).unwrap();
+
+    let transport = Arc::new(FakeGeminiTransport::new());
+    let (service, _) = build_test_ai_service(Some(prefs_path), transport.clone());
+    let state = build_app_state(root, service.clone());
+    service
+        .set_credential(CANARY_KEY.to_string(), CredentialPersistenceMode::Session)
+        .await
+        .unwrap();
+
+    // 1. Cold-start prepare_task rejects empty catalog without missing-meta bypass
+    let cold_err = service
+        .prepare_task(
+            &state,
+            "tab-c05",
+            AiPrepareTaskRequest::Diagnostic {
+                context: AiContextSelector::Committed {
+                    commit_id: head.clone(),
+                },
+                target_file: Some("src/app.ts".to_string()),
+                mode: DiagnosticMode::Evidence,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(cold_err.code, AiErrorCode::ModelIncompatible);
+
+    // 2. Refresh models populates catalog, then update_settings rejects unverified/unsupported model
+    service.test_connection_and_refresh_models().await.unwrap();
+    let upd_err = service
+        .update_settings(
+            None,
+            Some(Some("gemini-4-fake-specialized".to_string())),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(upd_err.code, AiErrorCode::ModelIncompatible);
+
+    // 3. Partial catalog preserves saved preference even if absent; full catalog reconciles it
+    let hydrogen = normalize_model_metadata(raw_model_entry(
+        "models/gemini-4-hydrogen",
+        Some("Gemini 4 Hydrogen"),
+        &["generateContent"],
+    ))
+    .unwrap();
+    *transport.models.lock().unwrap() = vec![hydrogen.clone()];
+    *transport.models_partial.lock().unwrap() = true;
+    let partial_res = service.test_connection_and_refresh_models().await.unwrap();
+    assert_eq!(
+        partial_res.selected_model.as_deref(),
+        Some("gemini-2.5-flash"),
+        "partial catalog must preserve saved model preference"
+    );
+
+    *transport.models_partial.lock().unwrap() = false;
+    let full_res = service.test_connection_and_refresh_models().await.unwrap();
+    assert_eq!(
+        full_res.selected_model, None,
+        "full catalog must reconcile missing/unsupported saved model preference"
+    );
+
+    // 4. Floating alias cache isolation across catalog_epoch
+    let mut alias_model = normalize_model_metadata(raw_model_entry(
+        "models/gemini-flash-latest",
+        Some("Gemini Flash Latest"),
+        &["generateContent"],
+    ))
+    .unwrap();
+    alias_model.version = None;
+    assert!(alias_model.is_alias);
+    *transport.models.lock().unwrap() = vec![alias_model];
+    service.test_connection_and_refresh_models().await.unwrap();
+    service
+        .update_settings(
+            None,
+            Some(Some("gemini-flash-latest".to_string())),
+            None,
+            None,
+            None,
+            Some(true),
+        )
+        .unwrap();
+
+    let prep1 = service
+        .prepare_task(
+            &state,
+            "tab-alias",
+            AiPrepareTaskRequest::Diagnostic {
+                context: AiContextSelector::Committed {
+                    commit_id: head.clone(),
+                },
+                target_file: Some("src/app.ts".to_string()),
+                mode: DiagnosticMode::Evidence,
+            },
+        )
+        .await
+        .unwrap();
+    service
+        .execute_preparation(
+            &state,
+            "tab-alias",
+            &prep1.preparation_id,
+            &prep1.payload_digest,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(transport.generate_call_count(), 1);
+
+    // Same catalog_epoch -> cache hit
+    let prep2 = service
+        .prepare_task(
+            &state,
+            "tab-alias",
+            AiPrepareTaskRequest::Diagnostic {
+                context: AiContextSelector::Committed {
+                    commit_id: head.clone(),
+                },
+                target_file: Some("src/app.ts".to_string()),
+                mode: DiagnosticMode::Evidence,
+            },
+        )
+        .await
+        .unwrap();
+    service
+        .execute_preparation(
+            &state,
+            "tab-alias",
+            &prep2.preparation_id,
+            &prep2.payload_digest,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(transport.generate_call_count(), 1);
+
+    // Refresh models increments catalog_epoch -> floating alias must miss cache
+    service.test_connection_and_refresh_models().await.unwrap();
+    let prep3 = service
+        .prepare_task(
+            &state,
+            "tab-alias",
+            AiPrepareTaskRequest::Diagnostic {
+                context: AiContextSelector::Committed { commit_id: head },
+                target_file: Some("src/app.ts".to_string()),
+                mode: DiagnosticMode::Evidence,
+            },
+        )
+        .await
+        .unwrap();
+    service
+        .execute_preparation(
+            &state,
+            "tab-alias",
+            &prep3.preparation_id,
+            &prep3.payload_digest,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(transport.generate_call_count(), 2);
+}
+
+#[tokio::test]
+async fn test_campaign05_file_overview_cross_branch_isolation_and_evidence() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    git_cmd(root, &["init", "-b", "main"]);
+    git_cmd(root, &["config", "user.name", "PreBase Test"]);
+    git_cmd(root, &["config", "user.email", "test@prebase.dev"]);
+
+    fs::create_dir_all(root.join("src")).unwrap();
+
+    let mut main_shared = String::from("export const mainHeader = 'main';\n");
+    for i in 2..=68 {
+        main_shared.push_str(&format!("// main filler line {i}\n"));
+    }
+    main_shared.push_str("export function mainBranchOnlyExport(): string {\n  return 'main';\n}\n");
+    fs::write(root.join("src/shared.ts"), &main_shared).unwrap();
+    fs::write(
+        root.join("src/main_consumer.ts"),
+        "import { mainBranchOnlyExport } from './shared';\nexport const m = mainBranchOnlyExport();\n",
+    )
+    .unwrap();
+    let main_sha = commit_all(root, "main branch shared");
+
+    git_cmd(root, &["checkout", "-b", "feature"]);
+    fs::remove_file(root.join("src/main_consumer.ts")).unwrap();
+    let mut feature_shared = String::from("export const featureHeader = 'feature';\n");
+    for i in 2..=68 {
+        feature_shared.push_str(&format!("// feature filler line {i}\n"));
+    }
+    feature_shared
+        .push_str("export function featureBranchOnlyExport(): string {\n  return 'feature';\n}\n");
+    fs::write(root.join("src/shared.ts"), &feature_shared).unwrap();
+    fs::write(
+        root.join("src/feature_consumer_a.ts"),
+        "import { featureBranchOnlyExport } from './shared';\nexport const a = featureBranchOnlyExport();\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/feature_consumer_b.ts"),
+        "import { featureBranchOnlyExport } from './shared';\nexport const b = featureBranchOnlyExport();\n",
+    )
+    .unwrap();
+    let feature_sha = commit_all(root, "feature branch shared");
+
+    // Dirty working-tree mutation must never leak into committed FileOverview
+    fs::write(
+        root.join("src/shared.ts"),
+        "export const DIRTY_WT_MARKER_DO_NOT_LEAK = true;\n",
+    )
+    .unwrap();
+
+    let transport = Arc::new(FakeGeminiTransport::new());
+    let (service, _) = build_test_ai_service(None, transport);
+    let state = build_app_state(root, service.clone());
+    setup_enabled_service(&service, CredentialPersistenceMode::Session).await;
+
+    // Main branch FileOverview
+    let main_prev = service
+        .prepare_task(
+            &state,
+            "tab-fo-main",
+            AiPrepareTaskRequest::FileOverview {
+                context: AiContextSelector::Committed {
+                    commit_id: main_sha.clone(),
+                },
+                target_file: "src/shared.ts".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    let main_items = &main_prev.items;
+    assert!(main_items.iter().any(|it| {
+        it.kind == EvidenceItemKind::SymbolDefinition && it.text.contains("mainBranchOnlyExport")
+    }));
+    assert!(main_items.iter().any(|it| {
+        it.kind == EvidenceItemKind::ImpactWitness
+            && it.text.contains("direct_dependents=1")
+            && it.text.contains("src/main_consumer.ts")
+    }));
+    assert!(main_items.iter().any(|it| {
+        it.kind == EvidenceItemKind::SourceExcerpt
+            && it.path.as_deref() == Some("src/shared.ts")
+            && it.start_line.is_some_and(|l| l > 60)
+            && it.text.contains("mainBranchOnlyExport")
+    }));
+    assert!(main_items.iter().all(|it| {
+        !it.text.contains("featureBranchOnlyExport")
+            && !it.text.contains("DIRTY_WT_MARKER_DO_NOT_LEAK")
+    }));
+
+    let main_out = service
+        .execute_preparation(
+            &state,
+            "tab-fo-main",
+            &main_prev.preparation_id,
+            &main_prev.payload_digest,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(main_out.output, AiTaskOutput::FileOverview(_)));
+    assert!(!main_out.cited_items.is_empty());
+
+    // Feature branch FileOverview
+    let feat_prev = service
+        .prepare_task(
+            &state,
+            "tab-fo-feat",
+            AiPrepareTaskRequest::FileOverview {
+                context: AiContextSelector::Committed {
+                    commit_id: feature_sha.clone(),
+                },
+                target_file: "src/shared.ts".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    let feat_items = &feat_prev.items;
+    assert!(feat_items.iter().any(|it| {
+        it.kind == EvidenceItemKind::SymbolDefinition && it.text.contains("featureBranchOnlyExport")
+    }));
+    assert!(feat_items.iter().any(|it| {
+        it.kind == EvidenceItemKind::ImpactWitness
+            && it.text.contains("direct_dependents=2")
+            && it.text.contains("src/feature_consumer_a.ts")
+    }));
+    assert!(feat_items.iter().any(|it| {
+        it.kind == EvidenceItemKind::SourceExcerpt
+            && it.path.as_deref() == Some("src/shared.ts")
+            && it.start_line.is_some_and(|l| l > 60)
+            && it.text.contains("featureBranchOnlyExport")
+    }));
+    assert!(feat_items.iter().all(|it| {
+        !it.text.contains("mainBranchOnlyExport")
+            && !it.text.contains("DIRTY_WT_MARKER_DO_NOT_LEAK")
+    }));
+
+    let feat_out = service
+        .execute_preparation(
+            &state,
+            "tab-fo-feat",
+            &feat_prev.preparation_id,
+            &feat_prev.payload_digest,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(feat_out.output, AiTaskOutput::FileOverview(_)));
+}
+
+#[tokio::test]
+async fn test_campaign05_file_overview_rejections_canary_and_staleness() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    git_cmd(root, &["init", "-b", "main"]);
+    git_cmd(root, &["config", "user.name", "PreBase Test"]);
+    git_cmd(root, &["config", "user.email", "test@prebase.dev"]);
+
+    fs::create_dir_all(root.join("src")).unwrap();
+    let secret_src =
+        format!("export const token = '{CANARY_KEY}';\nexport function run() {{ return 1; }}\n");
+    fs::write(root.join("src/secret_target.ts"), &secret_src).unwrap();
+    let head = commit_all(root, "initial commit");
+
+    let snap = GraphSnapshot {
+        schema_version: "1.0.0".into(),
+        revision: 1,
+        repository_id: "repo-ai-test".into(),
+        nodes: vec![FileNode {
+            id: "src/secret_target.ts".into(),
+            relative_path: "src/secret_target.ts".into(),
+            filename: "secret_target.ts".into(),
+            language: "typescript".into(),
+            size_bytes: secret_src.len() as u64,
+            file_kind: FileKind::Source,
+            analysis_status: NodeAnalysisStatus::Analyzed,
+            direct_dependency_count: 0,
+            direct_dependent_count: 0,
+        }],
+        edges: vec![],
+        coverage: AnalysisCoverage::default(),
+        issues: vec![],
+        insights: None,
+    };
+    let index = GraphIndex::build(&snap);
+
+    let transport = Arc::new(FakeGeminiTransport::new());
+    let (service, _) = build_test_ai_service(None, transport);
+    let state = build_app_state(root, service.clone());
+    state.publish_network(snap, index, vec![], None).unwrap();
+    setup_enabled_service(&service, CredentialPersistenceMode::Session).await;
+
+    // 1. Reject Synthetic & BranchComparison selectors for FileOverview
+    let syn_err = service
+        .prepare_task(
+            &state,
+            "tab-fo-rej",
+            AiPrepareTaskRequest::FileOverview {
+                context: AiContextSelector::Synthetic,
+                target_file: "src/secret_target.ts".to_string(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(syn_err.code, AiErrorCode::ContextUnavailable);
+
+    let cmp_err = service
+        .prepare_task(
+            &state,
+            "tab-fo-rej",
+            AiPrepareTaskRequest::FileOverview {
+                context: AiContextSelector::BranchComparison {
+                    base_commit: head.clone(),
+                    target_commit: head.clone(),
+                    effective_base_commit: head.clone(),
+                    effective_target_commit: head.clone(),
+                    mode: prebase_git::ComparisonMode::TipToTip,
+                    selected_merge_base: None,
+                },
+                target_file: "src/secret_target.ts".to_string(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(cmp_err.code, AiErrorCode::ContextUnavailable);
+
+    // 2. Exact-key canary screening + working-tree digest staleness for FileOverview
+    let wt_prev = service
+        .prepare_task(
+            &state,
+            "tab-fo-wt",
+            AiPrepareTaskRequest::FileOverview {
+                context: AiContextSelector::WorkingTree {
+                    published_revision: 1,
+                },
+                target_file: "src/secret_target.ts".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        wt_prev.items.iter().all(|it| !it.text.contains(CANARY_KEY)),
+        "active key canary must be screened out of FileOverview evidence"
+    );
+
+    // Mutate working-tree file between prepare_task and execute_preparation
+    fs::write(
+        root.join("src/secret_target.ts"),
+        "export function run() { return 2; }\n",
+    )
+    .unwrap();
+    let stale_err = service
+        .execute_preparation(
+            &state,
+            "tab-fo-wt",
+            &wt_prev.preparation_id,
+            &wt_prev.payload_digest,
+            true,
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(stale_err.code, AiErrorCode::ContextStale);
+
+    // 3. Reject invalid affected_paths and missing evidence_ids in FileOverviewResponse
+    let invalid_path_payload = serde_json::json!({
+        "candidates": [{
+            "finishReason": "STOP",
+            "content": {
+                "parts": [{
+                    "text": serde_json::to_string(&FileOverviewResponse {
+                        schema_version: AI_FILE_OVERVIEW_SCHEMA_VERSION.to_string(),
+                        purpose: GroundedClaim {
+                            claim: "Purpose".to_string(),
+                            claim_type: ClaimType::ObservedImplementation,
+                            evidence_ids: vec!["e1".to_string()],
+                        },
+                        product_contribution: GroundedClaim {
+                            claim: "Contribution".to_string(),
+                            claim_type: ClaimType::Inferred,
+                            evidence_ids: vec!["e1".to_string()],
+                        },
+                        responsibilities: vec![],
+                        key_symbols: vec![FileSymbolNote {
+                            name: "run".to_string(),
+                            role: "Runs".to_string(),
+                            claim_type: ClaimType::ObservedImplementation,
+                            evidence_ids: vec!["e1".to_string()],
+                        }],
+                        relationship_notes: vec![],
+                        potential_impact: vec![FileImpactScenario {
+                            change_scenario: "Signature change".to_string(),
+                            consequence: "Breaks callers".to_string(),
+                            claim_type: ClaimType::Inferred,
+                            affected_paths: vec!["../etc/passwd".to_string()],
+                            evidence_ids: vec!["e1".to_string()],
+                        }],
+                        verify_next: vec![],
+                        limitations: vec![],
+                    }).unwrap()
+                }]
+            }
+        }]
+    })
+    .to_string();
+
+    let missing_ev_payload = serde_json::json!({
+        "candidates": [{
+            "finishReason": "STOP",
+            "content": {
+                "parts": [{
+                    "text": serde_json::to_string(&FileOverviewResponse {
+                        schema_version: AI_FILE_OVERVIEW_SCHEMA_VERSION.to_string(),
+                        purpose: GroundedClaim {
+                            claim: "Purpose".to_string(),
+                            claim_type: ClaimType::ObservedImplementation,
+                            evidence_ids: vec![],
+                        },
+                        product_contribution: GroundedClaim {
+                            claim: "Contribution".to_string(),
+                            claim_type: ClaimType::Inferred,
+                            evidence_ids: vec!["e1".to_string()],
+                        },
+                        responsibilities: vec![],
+                        key_symbols: vec![],
+                        relationship_notes: vec![],
+                        potential_impact: vec![],
+                        verify_next: vec![],
+                        limitations: vec![],
+                    }).unwrap()
+                }]
+            }
+        }]
+    })
+    .to_string();
+
+    let (base_url, _captured, handle) = spawn_mock_gemini_server(vec![
+        MockHttpResponse::json(200, "OK", invalid_path_payload),
+        MockHttpResponse::json(200, "OK", missing_ev_payload),
+    ])
+    .await;
+    let http_transport = ReqwestGeminiTransport::with_base_url(base_url).unwrap();
+    let key = SecretString::new(CANARY_KEY.to_string()).unwrap();
+    let mut gen_input = sample_generate_input(DiagnosticMode::Evidence, &["e1"]);
+    gen_input.task_kind = AiTaskKind::FileOverview;
+
+    let err_path = http_transport
+        .generate_diagnostic(&key, &gen_input)
+        .await
+        .unwrap_err();
+    assert_eq!(err_path.code, AiErrorCode::InvalidEvidenceCitation);
+
+    let err_ev = http_transport
+        .generate_diagnostic(&key, &gen_input)
+        .await
+        .unwrap_err();
+    assert_eq!(err_ev.code, AiErrorCode::InvalidEvidenceCitation);
+    handle.abort();
 }

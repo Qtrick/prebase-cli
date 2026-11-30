@@ -4126,6 +4126,7 @@ button:focus-visible,
 }
 
 @media (prefers-reduced-motion: reduce) {
+
   .search-dropdown-panel,
   .branch-chevron {
     animation: none;
@@ -5120,6 +5121,7 @@ button:focus-visible,
   from {
     transform: rotate(0deg);
   }
+
   to {
     transform: rotate(360deg);
   }
@@ -6457,4 +6459,45 @@ button:focus-visible,
 .commit-file-group-count {
   font-size: 11px;
   color: var(--text-muted);
+}
+
+/* ── Campaign 05: File Intelligence & Conditional Impact ──────────────────── */
+
+.ai-file-intel-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ai-symbol-name {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent-sky, #38bdf8);
+  word-break: break-word;
+}
+
+.ai-impact-card {
+  border-left: 2px solid rgba(245, 158, 11, 0.55);
+}
+
+.ai-impact-scenario {
+  font-weight: 600;
+  font-size: 11.5px;
+  color: var(--text-primary);
+}
+
+.ai-affected-paths {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.ai-verify-list {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 11.5px;
+  color: var(--text-secondary, var(--text-muted));
 }

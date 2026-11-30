@@ -10,6 +10,15 @@ pub struct ParsedImport {
     pub is_type_only: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedSymbol {
+    pub name: String,
+    pub kind: &'static str,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub is_exported: bool,
+}
+
 pub struct SourceParser {
     ts_parser: Parser,
     tsx_parser: Parser,
@@ -583,5 +592,330 @@ impl SourceParser {
             }
         }
         false
+    }
+
+    /// Bounded, on-demand symbol span extraction for a single supported source file.
+    /// Uses an iterative TreeCursor with depth/node limits and a 250ms parse timeout.
+    pub fn extract_file_symbols(
+        &mut self,
+        extension: &str,
+        source_code: &str,
+        max_symbols: usize,
+    ) -> Result<(Vec<ExtractedSymbol>, bool), String> {
+        #[derive(Clone, Copy)]
+        enum LangFamily {
+            TsJs,
+            Rust,
+            Python,
+        }
+
+        let (parser, family) = match extension {
+            ".tsx" | ".jsx" => (&mut self.tsx_parser, LangFamily::TsJs),
+            ".ts" | ".mts" | ".cts" => (&mut self.ts_parser, LangFamily::TsJs),
+            ".js" | ".mjs" | ".cjs" => (&mut self.js_parser, LangFamily::TsJs),
+            ".rs" => (&mut self.rs_parser, LangFamily::Rust),
+            ".py" | ".pyi" => (&mut self.py_parser, LangFamily::Python),
+            _ => return Ok((Vec::new(), false)),
+        };
+
+        parser.set_timeout_micros(250_000);
+        let parse_res = parser.parse(source_code, None);
+        parser.set_timeout_micros(0);
+
+        let tree = parse_res.ok_or_else(|| "Tree-sitter parse timed out or failed".to_string())?;
+        let has_syntax_errors = tree.root_node().has_error();
+        let mut symbols = Vec::new();
+        let max_symbols = max_symbols.clamp(1, 32);
+
+        let mut cursor = tree.walk();
+        let mut depth: usize = 0;
+        let mut visited: usize = 0;
+        const MAX_DEPTH: usize = 10;
+        const MAX_VISITED: usize = 4_000;
+
+        loop {
+            visited += 1;
+            if visited > MAX_VISITED || symbols.len() >= max_symbols {
+                break;
+            }
+
+            let node = cursor.node();
+            let kind = node.kind();
+
+            let extracted = match family {
+                LangFamily::TsJs => extract_ts_js_symbol(node, kind, source_code),
+                LangFamily::Rust => extract_rust_symbol(node, kind, source_code),
+                LangFamily::Python => extract_python_symbol(node, kind, source_code),
+            };
+            if let Some(sym) = extracted {
+                symbols.push(sym);
+                if symbols.len() >= max_symbols {
+                    break;
+                }
+            }
+
+            if depth < MAX_DEPTH && cursor.goto_first_child() {
+                depth += 1;
+                continue;
+            }
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() || depth == 0 {
+                    return Ok((symbols, has_syntax_errors));
+                }
+                depth -= 1;
+            }
+        }
+
+        Ok((symbols, has_syntax_errors))
+    }
+}
+
+fn safe_node_text<'a>(node: Node, source: &'a str) -> Option<&'a str> {
+    let start = node.start_byte();
+    let end = node.end_byte();
+    if start <= end && source.is_char_boundary(start) && source.is_char_boundary(end) {
+        source.get(start..end)
+    } else {
+        None
+    }
+}
+
+fn bounded_ident(raw: &str) -> Option<String> {
+    let clean: String = raw.chars().filter(|c| !c.is_control()).take(96).collect();
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn extract_ts_js_symbol(node: Node, kind: &str, source: &str) -> Option<ExtractedSymbol> {
+    let parent_is_export = node
+        .parent()
+        .is_some_and(|p| p.kind() == "export_statement");
+    let grandparent_is_export = node
+        .parent()
+        .and_then(|p| p.parent())
+        .is_some_and(|gp| gp.kind() == "export_statement");
+
+    let (sym_kind, name_node, is_exported) = match kind {
+        "function_declaration" => (
+            "function",
+            node.child_by_field_name("name")?,
+            parent_is_export,
+        ),
+        "class_declaration" => ("class", node.child_by_field_name("name")?, parent_is_export),
+        "interface_declaration" => (
+            "interface",
+            node.child_by_field_name("name")?,
+            parent_is_export,
+        ),
+        "type_alias_declaration" => ("type", node.child_by_field_name("name")?, parent_is_export),
+        "enum_declaration" => ("enum", node.child_by_field_name("name")?, parent_is_export),
+        "method_definition" => ("method", node.child_by_field_name("name")?, false),
+        "variable_declarator" if grandparent_is_export => {
+            ("const", node.child_by_field_name("name")?, true)
+        }
+        _ => return None,
+    };
+
+    let name = bounded_ident(safe_node_text(name_node, source)?)?;
+    Some(ExtractedSymbol {
+        name,
+        kind: sym_kind,
+        start_line: node.start_position().row as u32 + 1,
+        end_line: node.end_position().row as u32 + 1,
+        is_exported,
+    })
+}
+
+fn extract_rust_symbol(node: Node, kind: &str, source: &str) -> Option<ExtractedSymbol> {
+    let is_pub = {
+        let mut w = node.walk();
+        let found = node
+            .children(&mut w)
+            .any(|c| c.kind() == "visibility_modifier");
+        found
+    };
+    let (sym_kind, name_node) = match kind {
+        "function_item" => ("fn", node.child_by_field_name("name")?),
+        "struct_item" => ("struct", node.child_by_field_name("name")?),
+        "enum_item" => ("enum", node.child_by_field_name("name")?),
+        "trait_item" => ("trait", node.child_by_field_name("name")?),
+        "type_item" => ("type", node.child_by_field_name("name")?),
+        "mod_item" => ("mod", node.child_by_field_name("name")?),
+        "impl_item" => ("impl", node.child_by_field_name("type")?),
+        _ => return None,
+    };
+
+    let name = bounded_ident(safe_node_text(name_node, source)?)?;
+    Some(ExtractedSymbol {
+        name,
+        kind: sym_kind,
+        start_line: node.start_position().row as u32 + 1,
+        end_line: node.end_position().row as u32 + 1,
+        is_exported: is_pub,
+    })
+}
+
+fn extract_python_symbol(node: Node, kind: &str, source: &str) -> Option<ExtractedSymbol> {
+    let sym_kind = match kind {
+        "function_definition" => {
+            let in_class = node
+                .parent()
+                .and_then(|p| p.parent())
+                .is_some_and(|gp| gp.kind() == "class_definition");
+            if in_class {
+                "method"
+            } else {
+                "def"
+            }
+        }
+        "class_definition" => "class",
+        _ => return None,
+    };
+    let name_node = node.child_by_field_name("name")?;
+    let name = bounded_ident(safe_node_text(name_node, source)?)?;
+    let is_exported = !name.starts_with('_');
+    Some(ExtractedSymbol {
+        name,
+        kind: sym_kind,
+        start_line: node.start_position().row as u32 + 1,
+        end_line: node.end_position().row as u32 + 1,
+        is_exported,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SourceParser;
+
+    #[test]
+    fn test_extract_file_symbols_ts_exported_after_line_100() {
+        let mut src = String::new();
+        for i in 1..=105 {
+            src.push_str(&format!("// filler line {i}\n"));
+        }
+        src.push_str("function internalHelper(x: number): number { return x + 1; }\n");
+        src.push_str("export function lateExportedHandler(id: string): string {\n");
+        src.push_str("  return id.trim();\n");
+        src.push_str("}\n");
+
+        let mut parser = SourceParser::new();
+        let (syms, has_errors) = parser
+            .extract_file_symbols(".ts", &src, 16)
+            .expect("TS parse should succeed");
+        assert!(!has_errors);
+
+        let late = syms
+            .iter()
+            .find(|s| s.name == "lateExportedHandler")
+            .expect("should extract exported TS function after line 100");
+        assert_eq!(late.kind, "function");
+        assert!(late.is_exported);
+        assert!(
+            late.start_line > 100,
+            "expected start_line > 100, got {}",
+            late.start_line
+        );
+        assert!(late.end_line >= late.start_line);
+
+        let helper = syms
+            .iter()
+            .find(|s| s.name == "internalHelper")
+            .expect("should extract non-exported TS helper");
+        assert_eq!(helper.kind, "function");
+        assert!(!helper.is_exported);
+    }
+
+    #[test]
+    fn test_extract_file_symbols_rust_struct_impl_fn() {
+        let src = r#"
+pub struct Engine {
+    pub id: u64,
+}
+
+impl Engine {
+    pub fn run(&self) -> bool {
+        true
+    }
+}
+
+fn private_helper() {}
+"#;
+        let mut parser = SourceParser::new();
+        let (syms, has_errors) = parser
+            .extract_file_symbols(".rs", src, 16)
+            .expect("Rust parse should succeed");
+        assert!(!has_errors);
+
+        assert!(syms
+            .iter()
+            .any(|s| s.name == "Engine" && s.kind == "struct" && s.is_exported));
+        assert!(syms.iter().any(|s| s.name == "Engine" && s.kind == "impl"));
+        assert!(syms
+            .iter()
+            .any(|s| s.name == "run" && s.kind == "fn" && s.is_exported));
+        assert!(syms
+            .iter()
+            .any(|s| s.name == "private_helper" && s.kind == "fn" && !s.is_exported));
+    }
+
+    #[test]
+    fn test_extract_file_symbols_python_class_method_crlf() {
+        let src = "class PipelineRunner:\r\n    def execute(self):\r\n        return 1\r\n    def _internal(self):\r\n        pass\r\n\r\ndef top_level_fn():\r\n    pass\r\n";
+        let mut parser = SourceParser::new();
+        let (syms, has_errors) = parser
+            .extract_file_symbols(".py", src, 16)
+            .expect("Python CRLF parse should succeed");
+        assert!(!has_errors);
+
+        let cls = syms
+            .iter()
+            .find(|s| s.name == "PipelineRunner")
+            .expect("should extract Python class");
+        assert_eq!(cls.kind, "class");
+        assert!(cls.is_exported);
+        assert_eq!(cls.start_line, 1);
+
+        let exec_m = syms
+            .iter()
+            .find(|s| s.name == "execute")
+            .expect("should extract public Python method");
+        assert_eq!(exec_m.kind, "method");
+        assert!(exec_m.is_exported);
+        assert_eq!(exec_m.start_line, 2);
+
+        let priv_m = syms
+            .iter()
+            .find(|s| s.name == "_internal")
+            .expect("should extract private Python method");
+        assert_eq!(priv_m.kind, "method");
+        assert!(!priv_m.is_exported);
+        assert_eq!(priv_m.start_line, 4);
+
+        let top_fn = syms
+            .iter()
+            .find(|s| s.name == "top_level_fn")
+            .expect("should extract top-level Python def");
+        assert_eq!(top_fn.kind, "def");
+        assert!(top_fn.is_exported);
+        assert_eq!(top_fn.start_line, 7);
+    }
+
+    #[test]
+    fn test_extract_file_symbols_syntax_error_partial_parse_no_panic() {
+        let src = "export function validBeforeError(): number {\n  return 1;\n}\nexport function broken( { [ \n";
+        let mut parser = SourceParser::new();
+        let (syms, has_errors) = parser
+            .extract_file_symbols(".ts", src, 16)
+            .expect("syntax error should still yield partial parse without panic");
+        assert!(has_errors);
+        assert!(
+            syms.iter()
+                .any(|s| s.name == "validBeforeError" && s.is_exported),
+            "expected valid symbol before syntax error to be extracted, got: {syms:?}"
+        );
     }
 }

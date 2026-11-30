@@ -1430,6 +1430,34 @@ pub async fn handle_ai_prepare(
                 parent_index: req.parent_index,
             }
         }
+        AiTaskKind::FileOverview => {
+            let (Some(ctx), Some(target_file)) = (req.context, req.target_file) else {
+                return ai_no_store_json(
+                    StatusCode::BAD_REQUEST,
+                    &AiError::new(
+                        AiErrorCode::ContextUnavailable,
+                        "File overview requires single-revision context and target_file.",
+                        false,
+                        "Select a file in working-tree or committed context.",
+                    ),
+                );
+            };
+            if target_file.trim().is_empty() {
+                return ai_no_store_json(
+                    StatusCode::BAD_REQUEST,
+                    &AiError::new(
+                        AiErrorCode::NoEligibleEvidence,
+                        "target_file cannot be empty.",
+                        false,
+                        "Select a file.",
+                    ),
+                );
+            }
+            AiPrepareTaskRequest::FileOverview {
+                context: ctx,
+                target_file,
+            }
+        }
     };
     let res = state.ai.prepare_task(&state, &client_id, task_req).await;
     ai_result_response(res)

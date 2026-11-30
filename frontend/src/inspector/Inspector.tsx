@@ -1573,6 +1573,28 @@ export const Inspector: React.FC<InspectorProps> = ({
           </div>
         </div>
 
+        {selectedNode && snapshot && (
+          <AiTaskPanel
+            taskKey={`file:${selectedNode.relative_path}:${activeRev ?? `wt:${workingTreeRevision ?? snapshot.revision}`}`}
+            buttonLabel="Explain file"
+            prepareArgs={{
+              task_kind: 'file_overview',
+              context: activeRev
+                ? { kind: 'committed', commit_id: activeRev }
+                : { kind: 'working_tree', published_revision: workingTreeRevision ?? snapshot.revision },
+              target_file: selectedNode.relative_path,
+            }}
+            aiReady={aiReady}
+            onOpenAiSettings={onOpenAiSettings}
+            onInspectPath={(path) => {
+              const target = snapshot.nodes.find((n) => n.relative_path === path);
+              if (target && target.id !== selectedNode.id) {
+                onSelectNode(target);
+              }
+            }}
+          />
+        )}
+
         {loading ? (
           <div className="loading-state">Analyzing relationships...</div>
         ) : isUnsupported ? (

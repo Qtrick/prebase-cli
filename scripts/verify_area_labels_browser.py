@@ -52,11 +52,16 @@ def http_get(url):
 
 
 def wait_for_motion_settled(page, timeout_sec=5.0):
-    """CSP-safe polling loop that waits for all label fade/rAF transitions to settle."""
+    """CSP-safe polling loop that waits for all label fade, rAF, and inertia transitions to settle."""
     start = time.monotonic()
     while time.monotonic() - start < timeout_sec:
         snap = page.evaluate("() => window.__prebaseNetworkDebug?.getFrameSnapshot?.() || null")
-        if snap is not None and not snap.get("isAnyFadeActive", False):
+        if (
+            snap is not None
+            and not snap.get("isAnyFadeActive", False)
+            and not snap.get("rafScheduled", False)
+            and not snap.get("isInertiaActive", False)
+        ):
             return True
         time.sleep(0.025)
     return False

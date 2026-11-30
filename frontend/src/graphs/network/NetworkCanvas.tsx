@@ -361,6 +361,7 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
     fadeStates: (AreaFadeState & { id: string })[];
     isAnyFadeActive: boolean;
     rafScheduled: boolean;
+    isInertiaActive: boolean;
     isGestureHeld: boolean;
     hideGroupLabelsOnMovement: boolean;
     gestureLabelOpacity: number;
@@ -395,7 +396,10 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
             isFront: a.isFront,
             z: a.proj.z,
           })),
-        getFrameSnapshot: () => frameSnapshotRef.current,
+        getFrameSnapshot: () =>
+          frameSnapshotRef.current
+            ? { ...frameSnapshotRef.current, isInertiaActive: inertiaRafRef.current !== null }
+            : null,
         getRenderedAreaLabels: () => Array.from(renderedAreaLabelsRef.current.values()),
         getFadeStates: () =>
           Array.from(labelFadeStatesRef.current.entries()).map(([k, v]) => ({
@@ -1777,6 +1781,7 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
         })),
         isAnyFadeActive: isAnyLabelTransitionActive,
         rafScheduled,
+        isInertiaActive: inertiaRafRef.current !== null,
         isGestureHeld: isGraphGestureHeldRef.current,
         hideGroupLabelsOnMovement: hideGroupLabelsOnMovementRef.current,
         gestureLabelOpacity: gestureLabelFadeRef.current.currentOpacity,

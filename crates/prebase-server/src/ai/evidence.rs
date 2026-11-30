@@ -3,11 +3,12 @@ use std::sync::Arc;
 
 use prebase_core::index::GraphIndex;
 use prebase_core::is_safe_relative_path;
-use prebase_core::model::{FileKind, GraphSnapshot, NodeAnalysisStatus};
+use prebase_core::model::{FileKind, GraphSnapshot, NodeAnalysisStatus, PathDirection};
 use prebase_core::scanner::RepositoryScanner;
 use prebase_git::{
     is_valid_commit_hash, ComparisonFileEntry, ComparisonFileStatus, ComparisonMode, GitTreeEntry,
 };
+use prebase_parser::ast::{ExtractedSymbol, SourceParser};
 
 use crate::ai::context::{
     compute_payload_digest, contains_suspected_secret, read_committed_file_strict,
@@ -155,53 +156,610 @@ fn push_screened_excerpt(
     file_digest: String,
     reason: &str,
 ) {
-    if items.len() >= MAX_AI_EVIDENCE_ITEMS {
-        omissions.push(EvidenceOmission {
-            label: None,
-            reason: "Candidate omitted at item cap".to_string(),
-        });
-        return;
-    }
     let (excerpt, start_line, end_line) = take_bounded_line_excerpt(
         full_text,
         MAX_AI_SOURCE_EXCERPT_LINES,
         MAX_AI_SOURCE_EXCERPT_BYTES,
     );
-    if contains_suspected_secret(&excerpt, active_key_canary)
-        || contains_suspected_secret(rel_path, active_key_canary)
+    let excerpt_len = excerpt.len();
+    if push_screened_text_item(
+        items,
+        omissions,
+        total_bytes,
+        active_key_canary,
+        kind,
+        Some(rel_path.to_string()),
+        Some(start_line),
+        Some(end_line),
+        Some(file_digest.clone()),
+        excerpt,
+        reason,
+    ) {
+        *source_bytes += excerpt_len;
+        *source_file_count += 1;
+        if is_working_tree {
+            working_tree_file_digests.push((rel_path.to_string(), file_digest));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_screened_text_item(
+    items: &mut Vec<EvidenceItem>,
+    omissions: &mut Vec<EvidenceOmission>,
+    total_bytes: &mut usize,
+    active_key_canary: Option<&str>,
+    kind: EvidenceItemKind,
+    path: Option<String>,
+    start_line: Option<u32>,
+    end_line: Option<u32>,
+    content_digest: Option<String>,
+    text: String,
+    reason: &str,
+) -> bool {
+    if items.len() >= MAX_AI_EVIDENCE_ITEMS {
+        omissions.push(EvidenceOmission {
+            label: None,
+            reason: "Candidate omitted at item cap".to_string(),
+        });
+        return false;
+    }
+    if contains_suspected_secret(&text, active_key_canary)
+        || path
+            .as_deref()
+            .is_some_and(|p| contains_suspected_secret(p, active_key_canary))
     {
         omissions.push(EvidenceOmission {
             label: None,
-            reason: "Candidate excerpt withheld by secret screening".to_string(),
+            reason: "Candidate evidence withheld by secret screening".to_string(),
         });
-        return;
+        return false;
     }
-    if *total_bytes + excerpt.len() > MAX_AI_TOTAL_EVIDENCE_BYTES {
+    if *total_bytes + text.len() > MAX_AI_TOTAL_EVIDENCE_BYTES {
         omissions.push(EvidenceOmission {
-            label: Some(rel_path.to_string()),
-            reason: "Candidate excerpt exceeded byte budget".to_string(),
+            label: path,
+            reason: "Candidate evidence exceeded byte budget".to_string(),
         });
-        return;
+        return false;
     }
-    *total_bytes += excerpt.len();
-    *source_bytes += excerpt.len();
-    *source_file_count += 1;
-    if is_working_tree {
-        working_tree_file_digests.push((rel_path.to_string(), file_digest.clone()));
-    }
+    *total_bytes += text.len();
     let id = format!("e{}", items.len() + 1);
     items.push(EvidenceItem {
         id,
         kind,
-        path: Some(rel_path.to_string()),
-        start_line: Some(start_line),
-        end_line: Some(end_line),
+        path,
+        start_line,
+        end_line,
         side: None,
         commit_id: None,
-        content_digest: Some(file_digest),
-        text: excerpt,
+        content_digest,
+        text,
         reason: reason.to_string(),
     });
+    true
+}
+
+fn take_bounded_line_window(
+    text: &str,
+    start_line_1based: usize,
+    max_lines: usize,
+    max_bytes: usize,
+) -> Option<(String, u32, u32)> {
+    let all_lines: Vec<&str> = text.split_inclusive('\n').collect();
+    if all_lines.is_empty() || start_line_1based == 0 || start_line_1based > all_lines.len() {
+        return None;
+    }
+    let start_idx = start_line_1based - 1;
+    let mut out = String::new();
+    let mut lines_taken = 0usize;
+    for raw_line in &all_lines[start_idx..] {
+        if lines_taken >= max_lines {
+            break;
+        }
+        let line_clean = raw_line.trim_end_matches(&['\r', '\n'][..]);
+        let needed = if out.is_empty() {
+            line_clean.len()
+        } else {
+            line_clean.len() + 1
+        };
+        if out.len() + needed > max_bytes {
+            if out.is_empty() {
+                let mut end = max_bytes.min(line_clean.len());
+                while end > 0 && !line_clean.is_char_boundary(end) {
+                    end -= 1;
+                }
+                if end == 0 {
+                    return None;
+                }
+                out.push_str(&line_clean[..end]);
+                lines_taken = 1;
+            }
+            break;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line_clean);
+        lines_taken += 1;
+    }
+    if lines_taken == 0 {
+        return None;
+    }
+    let end_line = (start_idx + lines_taken) as u32;
+    Some((out, start_line_1based as u32, end_line))
+}
+
+fn file_area_prefix(rel_path: &str) -> String {
+    let parts: Vec<&str> = rel_path.split('/').collect();
+    if parts.len() <= 1 {
+        "(root)".to_string()
+    } else if parts.len() >= 3 && matches!(parts[0], "crates" | "packages" | "apps" | "frontend") {
+        format!("{}/{}", parts[0], parts[1])
+    } else {
+        parts[0].to_string()
+    }
+}
+
+pub async fn prepare_file_overview_bundle(
+    state: &Arc<AppState>,
+    context: &AiContextSelector,
+    target_file: &str,
+    input_token_budget: u32,
+    output_token_budget: u32,
+    active_key_canary: Option<&str>,
+) -> Result<BuiltEvidenceBundle, AiError> {
+    let trimmed = target_file.trim();
+    if trimmed.is_empty()
+        || !is_safe_relative_path(trimmed)
+        || RepositoryScanner::is_excluded_relative_path(trimmed)
+    {
+        return Err(AiError::new(
+            AiErrorCode::NoEligibleEvidence,
+            "Target file path is invalid or excluded from analysis.",
+            false,
+            "Select an analyzed repository file.",
+        ));
+    }
+
+    let resolved = resolve_single_context(state, context).await?;
+    let is_wt = matches!(resolved.context, AiContextSelector::WorkingTree { .. });
+
+    let node = resolved.index.get_file_by_path(trimmed).ok_or_else(|| {
+        AiError::new(
+            AiErrorCode::ContextStale,
+            "Selected file was not found in the active snapshot.",
+            false,
+            "Refresh or select a file present in this revision.",
+        )
+    })?;
+
+    if node.analysis_status == NodeAnalysisStatus::Excluded {
+        return Err(AiError::new(
+            AiErrorCode::NoEligibleEvidence,
+            "Excluded files cannot be sent to AI.",
+            false,
+            "Select a non-excluded file.",
+        ));
+    }
+
+    let canonical_path = node.relative_path.clone();
+    if !is_safe_relative_path(&canonical_path)
+        || RepositoryScanner::is_excluded_relative_path(&canonical_path)
+        || contains_suspected_secret(&canonical_path, active_key_canary)
+    {
+        return Err(AiError::new(
+            AiErrorCode::NoEligibleEvidence,
+            "Target file path failed security or secret screening.",
+            false,
+            "Select a non-excluded file.",
+        ));
+    }
+
+    let mut items = Vec::new();
+    let mut omissions = Vec::new();
+    let mut working_tree_file_digests = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut source_bytes = 0usize;
+    let mut source_file_count = 0usize;
+
+    let area_label = file_area_prefix(&canonical_path);
+    let mut meta_lines = vec![
+        format!("path: {canonical_path}"),
+        format!("language: {}", node.language),
+        format!("file_kind: {:?}", node.file_kind),
+        format!("analysis_status: {:?}", node.analysis_status),
+        format!("size_bytes: {}", node.size_bytes),
+        format!("structural_area_path_group: {area_label}"),
+        format!("direct_dependencies: {}", node.direct_dependency_count),
+        format!("direct_dependents: {}", node.direct_dependent_count),
+        format!("context: {}", resolved.label),
+    ];
+    if is_wt {
+        meta_lines.push("context_note: Live working tree is mutable; static graph reflects last published revision.".to_string());
+    }
+    let meta_text = meta_lines.join("\n");
+    if !push_screened_text_item(
+        &mut items,
+        &mut omissions,
+        &mut total_bytes,
+        active_key_canary,
+        EvidenceItemKind::FileMetadata,
+        Some(canonical_path.clone()),
+        None,
+        None,
+        None,
+        meta_text,
+        "Authoritative target file identity and structural metrics",
+    ) {
+        return Err(AiError::new(
+            AiErrorCode::NoEligibleEvidence,
+            "Target file metadata failed screening or budget limits.",
+            false,
+            "Select a different file.",
+        ));
+    }
+
+    let mut target_total_lines = 0usize;
+    let mut target_lines_represented = 0usize;
+    let mut symbol_parse_note = "not_applicable".to_string();
+    let mut extracted_symbols: Vec<ExtractedSymbol> = Vec::new();
+
+    match read_context_file(state, &resolved, &canonical_path).await {
+        Ok((full_text, file_digest)) => {
+            target_total_lines = full_text.lines().count().max(1);
+            if is_wt {
+                working_tree_file_digests.push((canonical_path.clone(), file_digest.clone()));
+            }
+
+            let ext = std::path::Path::new(&canonical_path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| format!(".{}", e.to_ascii_lowercase()))
+                .unwrap_or_default();
+
+            let text_for_parse = full_text.clone();
+            let ext_for_parse = ext.clone();
+            let sym_res = tokio::task::spawn_blocking(move || {
+                let mut parser = SourceParser::new();
+                parser.extract_file_symbols(&ext_for_parse, &text_for_parse, 12)
+            })
+            .await;
+
+            match sym_res {
+                Ok(Ok((syms, has_errors))) => {
+                    extracted_symbols = syms;
+                    symbol_parse_note = if extracted_symbols.is_empty() {
+                        if has_errors {
+                            "partial_syntax_no_symbols".to_string()
+                        } else {
+                            "none_detected".to_string()
+                        }
+                    } else if has_errors {
+                        format!(
+                            "{} symbols (partial syntax errors)",
+                            extracted_symbols.len()
+                        )
+                    } else {
+                        format!("{} symbols", extracted_symbols.len())
+                    };
+                }
+                Ok(Err(_)) | Err(_) => {
+                    symbol_parse_note = "parse_timeout_or_error".to_string();
+                }
+            }
+
+            // Window 1: head of target file
+            let (head_excerpt, head_start, head_end) = take_bounded_line_excerpt(
+                &full_text,
+                MAX_AI_SOURCE_EXCERPT_LINES,
+                MAX_AI_SOURCE_EXCERPT_BYTES,
+            );
+            if push_screened_text_item(
+                &mut items,
+                &mut omissions,
+                &mut total_bytes,
+                active_key_canary,
+                EvidenceItemKind::SourceExcerpt,
+                Some(canonical_path.clone()),
+                Some(head_start),
+                Some(head_end),
+                Some(file_digest.clone()),
+                head_excerpt.clone(),
+                "Target file source head excerpt",
+            ) {
+                source_bytes += head_excerpt.len();
+                source_file_count += 1;
+                target_lines_represented += (head_end - head_start + 1) as usize;
+            }
+
+            // Window 2: later meaningful symbol or definition window beyond head_end
+            if target_total_lines > head_end as usize {
+                let later_anchor = extracted_symbols
+                    .iter()
+                    .find(|s| s.start_line > head_end && s.is_exported)
+                    .or_else(|| extracted_symbols.iter().find(|s| s.start_line > head_end))
+                    .map(|s| s.start_line as usize)
+                    .unwrap_or_else(|| (head_end as usize + 1).max(target_total_lines / 2));
+                if let Some((win2, w2_start, w2_end)) = take_bounded_line_window(
+                    &full_text,
+                    later_anchor,
+                    MAX_AI_SOURCE_EXCERPT_LINES,
+                    MAX_AI_SOURCE_EXCERPT_BYTES,
+                ) {
+                    if push_screened_text_item(
+                        &mut items,
+                        &mut omissions,
+                        &mut total_bytes,
+                        active_key_canary,
+                        EvidenceItemKind::SourceExcerpt,
+                        Some(canonical_path.clone()),
+                        Some(w2_start),
+                        Some(w2_end),
+                        Some(file_digest),
+                        win2.clone(),
+                        "Target file later implementation/definition window",
+                    ) {
+                        source_bytes += win2.len();
+                        target_lines_represented += (w2_end - w2_start + 1) as usize;
+                    }
+                }
+            }
+
+            if !extracted_symbols.is_empty() {
+                let sym_lines: Vec<String> = extracted_symbols
+                    .iter()
+                    .map(|s| {
+                        format!(
+                            "{} `{}` (L{}-L{}{})",
+                            s.kind,
+                            s.name,
+                            s.start_line,
+                            s.end_line,
+                            if s.is_exported { ", exported/pub" } else { "" }
+                        )
+                    })
+                    .collect();
+                push_screened_text_item(
+                    &mut items,
+                    &mut omissions,
+                    &mut total_bytes,
+                    active_key_canary,
+                    EvidenceItemKind::SymbolDefinition,
+                    Some(canonical_path.clone()),
+                    None,
+                    None,
+                    None,
+                    sym_lines.join("\n"),
+                    "Tree-sitter extracted symbol definitions for target file",
+                );
+            }
+        }
+        Err(reason) => {
+            omissions.push(EvidenceOmission {
+                label: Some(canonical_path.clone()),
+                reason: format!("Target source unavailable: {reason}"),
+            });
+        }
+    }
+
+    // Confirmed direct incoming & outgoing edges (deterministically sorted)
+    let mut incoming_edges = resolved.index.get_incoming_edges(&node.id);
+    incoming_edges.sort_by(|a, b| a.source_file_id.cmp(&b.source_file_id));
+    let total_incoming = incoming_edges.len();
+
+    let mut outgoing_edges = resolved.index.get_outgoing_edges(&node.id);
+    outgoing_edges.sort_by(|a, b| a.target_file_id.cmp(&b.target_file_id));
+    let total_outgoing = outgoing_edges.len();
+
+    let mut edge_lines = Vec::new();
+    let mut first_consumer_path: Option<String> = None;
+    for edge in incoming_edges.iter().take(8) {
+        if let Some(src_node) = resolved.index.get_file(&edge.source_file_id) {
+            if is_safe_relative_path(&src_node.relative_path)
+                && !RepositoryScanner::is_excluded_relative_path(&src_node.relative_path)
+            {
+                if first_consumer_path.is_none() {
+                    first_consumer_path = Some(src_node.relative_path.clone());
+                }
+                let ev = edge.evidence.first();
+                edge_lines.push(format!(
+                    "INCOMING consumer: {} -> {} ({:?}, type_only={}, spec={}, L{})",
+                    src_node.relative_path,
+                    canonical_path,
+                    edge.relationship_kind,
+                    ev.is_some_and(|e| e.is_type_only),
+                    ev.map(|e| e.import_specifier.as_str()).unwrap_or("?"),
+                    ev.map(|e| e.line).unwrap_or(0),
+                ));
+            }
+        }
+    }
+    for edge in outgoing_edges.iter().take(8) {
+        if let Some(dst_node) = resolved.index.get_file(&edge.target_file_id) {
+            if is_safe_relative_path(&dst_node.relative_path)
+                && !RepositoryScanner::is_excluded_relative_path(&dst_node.relative_path)
+            {
+                let ev = edge.evidence.first();
+                edge_lines.push(format!(
+                    "OUTGOING dependency: {} -> {} ({:?}, type_only={}, spec={}, L{})",
+                    canonical_path,
+                    dst_node.relative_path,
+                    edge.relationship_kind,
+                    ev.is_some_and(|e| e.is_type_only),
+                    ev.map(|e| e.import_specifier.as_str()).unwrap_or("?"),
+                    ev.map(|e| e.line).unwrap_or(0),
+                ));
+            }
+        }
+    }
+    if !edge_lines.is_empty() {
+        push_screened_text_item(
+            &mut items,
+            &mut omissions,
+            &mut total_bytes,
+            active_key_canary,
+            EvidenceItemKind::DependencyRecord,
+            Some(canonical_path.clone()),
+            None,
+            None,
+            None,
+            edge_lines.join("\n"),
+            "Representative confirmed incoming and outgoing static dependency edges",
+        );
+    }
+
+    // Authoritative bounded reverse-reachability impact witness (depth <= 5)
+    let impact = resolved.index.analyze_impact(&node.id, 5);
+    let impact_text = if let Some(ref imp) = impact {
+        let runtime_count = imp
+            .impacted_files
+            .iter()
+            .filter(|i| !i.is_type_only)
+            .count();
+        let type_only_count = imp.impacted_files.iter().filter(|i| i.is_type_only).count();
+        let mut lines = vec![format!(
+            "authoritative_static_impact (bounded max_depth=5): direct_dependents={}, transitive_dependents={}, total_impacted={}, runtime_relevant_sampled={}, type_only_sampled={}, is_part_of_cycle={}",
+            imp.direct_dependents_count,
+            imp.transitive_dependents_count,
+            imp.total_impact_count,
+            runtime_count,
+            type_only_count,
+            imp.is_part_of_cycle
+        )];
+        for item in imp.impacted_files.iter().take(5) {
+            if is_safe_relative_path(&item.relative_path)
+                && !RepositoryScanner::is_excluded_relative_path(&item.relative_path)
+            {
+                lines.push(format!(
+                    "  impacted: {} (depth={}, type_only={})",
+                    item.relative_path, item.depth, item.is_type_only
+                ));
+                let path_res = resolved.index.find_path(
+                    &item.file_id,
+                    &node.id,
+                    PathDirection::Outgoing,
+                    true,
+                );
+                if let Some(dep_path) = path_res.path() {
+                    if dep_path.nodes.len() >= 2 {
+                        let chain_paths: Vec<String> = dep_path
+                            .nodes
+                            .iter()
+                            .filter_map(|id| resolved.index.get_file(id))
+                            .filter(|n| {
+                                is_safe_relative_path(&n.relative_path)
+                                    && !RepositoryScanner::is_excluded_relative_path(
+                                        &n.relative_path,
+                                    )
+                            })
+                            .map(|n| n.relative_path.clone())
+                            .collect();
+                        if chain_paths.len() >= 2 {
+                            lines.push(format!("    witness_path: {}", chain_paths.join(" -> ")));
+                        }
+                    }
+                }
+            }
+        }
+        lines.join("\n")
+    } else {
+        "authoritative_static_impact: No resolved internal dependents in analyzed graph and scope (static analysis only; does not prove zero runtime impact).".to_string()
+    };
+    push_screened_text_item(
+        &mut items,
+        &mut omissions,
+        &mut total_bytes,
+        active_key_canary,
+        EvidenceItemKind::ImpactWitness,
+        Some(canonical_path.clone()),
+        None,
+        None,
+        None,
+        impact_text,
+        "Authoritative bounded reverse-reachability impact and witness paths",
+    );
+
+    // Optional product context: 1 direct consumer excerpt or nearest README/manifest
+    let mut context_candidate_paths = Vec::new();
+    if let Some(consumer) = first_consumer_path {
+        context_candidate_paths.push((consumer, "Direct consumer file excerpt"));
+    }
+    if let Some(readme) = resolved.snapshot.nodes.iter().find(|n| {
+        n.relative_path.eq_ignore_ascii_case("README.md") || n.relative_path.ends_with("/README.md")
+    }) {
+        context_candidate_paths.push((
+            readme.relative_path.clone(),
+            "Repository documentation intent",
+        ));
+    }
+    for (ctx_path, ctx_reason) in context_candidate_paths.into_iter().take(2) {
+        if ctx_path == canonical_path {
+            continue;
+        }
+        if items.len() + 1 >= MAX_AI_EVIDENCE_ITEMS {
+            break;
+        }
+        if let Ok((ctx_text, ctx_digest)) = read_context_file(state, &resolved, &ctx_path).await {
+            push_screened_excerpt(
+                &mut items,
+                &mut omissions,
+                &mut working_tree_file_digests,
+                &mut total_bytes,
+                &mut source_bytes,
+                &mut source_file_count,
+                is_wt,
+                active_key_canary,
+                if ctx_path.ends_with(".md") {
+                    EvidenceItemKind::ManifestOrDoc
+                } else {
+                    EvidenceItemKind::SourceExcerpt
+                },
+                &ctx_path,
+                &ctx_text,
+                ctx_digest,
+                ctx_reason,
+            );
+        }
+    }
+
+    // Coverage & Limitations record (never crowded out)
+    let coverage_summary = format!(
+        "Target `{canonical_path}`: {target_lines_represented}/{target_total_lines} lines sampled; symbols={symbol_parse_note}; sampled_incoming={}/{total_incoming}, sampled_outgoing={}/{total_outgoing}; repo_files={}. Static graph only; runtime calls and tests not verified.",
+        total_incoming.min(8),
+        total_outgoing.min(8),
+        resolved.snapshot.nodes.len()
+    );
+    push_screened_text_item(
+        &mut items,
+        &mut omissions,
+        &mut total_bytes,
+        active_key_canary,
+        EvidenceItemKind::AnalysisCoverage,
+        Some(canonical_path.clone()),
+        None,
+        None,
+        None,
+        coverage_summary.clone(),
+        "Analysis coverage, sampling bounds, and static limitations",
+    );
+
+    finalize_bundle(
+        AiTaskKind::FileOverview,
+        DiagnosticMode::Evidence,
+        resolved.context,
+        resolved.label,
+        Some(canonical_path),
+        resolved.tree_id,
+        items,
+        omissions,
+        source_bytes,
+        source_file_count,
+        total_bytes,
+        coverage_summary,
+        input_token_budget,
+        output_token_budget,
+        working_tree_file_digests,
+    )
 }
 
 pub async fn prepare_repository_overview_bundle(
@@ -1192,7 +1750,7 @@ fn finalize_bundle(
     analysis_coverage_summary: String,
     input_token_budget: u32,
     output_token_budget: u32,
-    working_tree_file_digests: Vec<(String, String)>,
+    mut working_tree_file_digests: Vec<(String, String)>,
 ) -> Result<BuiltEvidenceBundle, AiError> {
     let estimated_input_tokens = PROMPT_OVERHEAD_TOKENS + ((total_bytes as u32) / 3).max(1);
     if estimated_input_tokens > input_token_budget {
@@ -1241,6 +1799,9 @@ fn finalize_bundle(
         &items,
     );
     let allowed_evidence_ids = items.iter().map(|i| i.id.clone()).collect();
+
+    let mut seen_digest_paths = HashSet::new();
+    working_tree_file_digests.retain(|(p, _)| seen_digest_paths.insert(p.clone()));
 
     Ok(BuiltEvidenceBundle {
         context,

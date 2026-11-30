@@ -36,6 +36,7 @@ interface AiSettingsModalProps {
   isCompareMode: boolean;
   onExitCompare?: () => void;
   onSettingsUpdated?: (settings: AiSettingsResponse) => void;
+  initialSettings?: AiSettingsResponse | null;
 }
 
 export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
@@ -48,8 +49,9 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
   isCompareMode,
   onExitCompare,
   onSettingsUpdated,
+  initialSettings = null,
 }) => {
-  const [settings, setSettings] = useState<AiSettingsResponse | null>(null);
+  const [settings, setSettings] = useState<AiSettingsResponse | null>(initialSettings);
   const [loadingSettings, setLoadingSettings] = useState(false);
   const [apiKeyInput, setApiKeyInput] = useState('');
   const [persistence, setPersistence] = useState<CredentialPersistenceMode>('native');
@@ -578,38 +580,52 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
                   </button>
                 </div>
 
-                <div className="ai-model-row">
-                  <select
-                    className="ai-select ai-model-select"
-                    value={settings.selected_model ?? ''}
-                    onChange={(e) => void handleModelChange(e.target.value)}
-                    aria-label="Selected Gemini model"
-                  >
-                    <option value="">
-                      {settings.models.length === 0
-                        ? 'Run connection test to discover compatible models...'
-                        : 'Select a model...'}
-                    </option>
-                    {settings.selected_model &&
-                      !settings.models.some((m) => m.id === settings.selected_model) && (
-                        <option value={settings.selected_model}>
-                          {settings.selected_model} (saved preference)
-                        </option>
+                {(() => {
+                  const eligibleModels = settings.models.filter(
+                    (m) => m.structured_output_supported
+                  );
+                  const hasValidSelected = Boolean(
+                    settings.selected_model &&
+                      eligibleModels.some((m) => m.id === settings.selected_model)
+                  );
+                  return (
+                    <>
+                      <div className="ai-model-row">
+                        <select
+                          className="ai-select ai-model-select"
+                          value={hasValidSelected ? settings.selected_model! : ''}
+                          onChange={(e) => void handleModelChange(e.target.value)}
+                          disabled={eligibleModels.length === 0}
+                          aria-label="Selected Gemini model"
+                        >
+                          <option value="">
+                            {eligibleModels.length === 0
+                              ? 'Run connection test to discover compatible models...'
+                              : 'Select a supported model...'}
+                          </option>
+                          {eligibleModels.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.display_name} ({m.id})
+                              {m.is_recommended ? ' ★ Recommended' : ''}
+                              {m.is_preview ? ' [Preview]' : ''}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div className="ai-field-hint">
+                        Only models compatible with PreBase&apos;s text analysis are shown. Refresh to check new availability.
+                      </div>
+                      {settings.selected_model && !hasValidSelected && (
+                        <div className="ai-connection-status" role="status">
+                          <AlertTriangle size={13} className="ai-warn-icon" />
+                          <span>
+                            Saved model <code>{settings.selected_model}</code> requires catalog verification or is not in the eligible list. Run Test Connection &amp; Refresh Models.
+                          </span>
+                        </div>
                       )}
-                    {settings.models.map((m) => (
-                      <option
-                        key={m.id}
-                        value={m.id}
-                        disabled={!m.structured_output_supported}
-                      >
-                        {m.display_name} ({m.id})
-                        {m.is_recommended ? ' ★ Recommended' : ''}
-                        {m.is_preview ? ' [Preview]' : ''}
-                        {!m.structured_output_supported ? ' [No JSON Schema]' : ''}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+                    </>
+                  );
+                })()}
 
                 {settings.last_connection_message && (
                   <div className="ai-connection-status">

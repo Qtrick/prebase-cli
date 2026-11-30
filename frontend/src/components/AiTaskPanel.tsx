@@ -27,6 +27,7 @@ import {
 export interface AiTaskPrepareArgs {
   task_kind: Exclude<AiTaskKind, 'diagnostic'>;
   context?: AiContextSelector;
+  target_file?: string | null;
   area?: AreaScopeInput;
   base_commit?: string;
   target_commit?: string;
@@ -43,6 +44,7 @@ interface AiTaskPanelProps {
   aiReady: { enabled: boolean; configured: boolean } | null;
   onOpenAiSettings: () => void;
   onInspectPath?: (path: string, side?: string | null) => void;
+  initialResult?: AiRequestResult | null;
 }
 
 const CLAIM_BADGE: Record<ClaimType, { label: string; cls: string }> = {
@@ -59,12 +61,13 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
   aiReady,
   onOpenAiSettings,
   onInspectPath,
+  initialResult = null,
 }) => {
   const [preparing, setPreparing] = useState(false);
   const [preview, setPreview] = useState<PreparedRequestPreview | null>(null);
   const [consentChecked, setConsentChecked] = useState(false);
   const [executing, setExecuting] = useState(false);
-  const [result, setResult] = useState<AiRequestResult | null>(null);
+  const [result, setResult] = useState<AiRequestResult | null>(initialResult);
   const [expandedEvidence, setExpandedEvidence] = useState<Record<string, boolean>>({});
   const [activeEvidenceId, setActiveEvidenceId] = useState<string | null>(null);
   const [showDetails, setShowDetails] = useState(true);
@@ -72,20 +75,24 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
 
   const genRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
+  const prevTaskKeyRef = useRef(taskKey);
 
   // Strict taskKey isolation: abort pending requests and clear stale state when context changes or unmounts
   useEffect(() => {
-    genRef.current += 1;
-    abortRef.current?.abort();
-    abortRef.current = null;
-    setPreparing(false);
-    setExecuting(false);
-    setPreview(null);
-    setConsentChecked(false);
-    setResult(null);
-    setActiveEvidenceId(null);
-    setExpandedEvidence({});
-    setErrorInfo(null);
+    if (prevTaskKeyRef.current !== taskKey) {
+      prevTaskKeyRef.current = taskKey;
+      genRef.current += 1;
+      abortRef.current?.abort();
+      abortRef.current = null;
+      setPreparing(false);
+      setExecuting(false);
+      setPreview(null);
+      setConsentChecked(false);
+      setResult(initialResult);
+      setActiveEvidenceId(null);
+      setExpandedEvidence({});
+      setErrorInfo(null);
+    }
     return () => {
       genRef.current += 1;
       abortRef.current?.abort();
@@ -540,6 +547,98 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
                     </div>
                   )}
                   {renderStartingPoints(result.output.inspect_next, 'Inspect Next')}
+                  {result.output.limitations.length > 0 && (
+                    <ul className="ai-result-limits">
+                      {result.output.limitations.map((l, i) => (
+                        <li key={i}>{l}</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+
+              {result.output.task_kind === 'file_overview' && (
+                <div className="ai-structured-body ai-file-intel-body">
+                  <div className="ai-subblock">
+                    <div className="ai-subblock-title">Purpose</div>
+                    {renderClaims([result.output.purpose])}
+                  </div>
+                  <div className="ai-subblock">
+                    <div className="ai-subblock-title">Product Contribution</div>
+                    {renderClaims([result.output.product_contribution])}
+                  </div>
+                  {result.output.responsibilities.length > 0 && (
+                    <div className="ai-subblock">
+                      <div className="ai-subblock-title">Responsibilities</div>
+                      {renderClaims(result.output.responsibilities)}
+                    </div>
+                  )}
+                  {result.output.key_symbols.length > 0 && (
+                    <div className="ai-subblock">
+                      <div className="ai-subblock-title">Important Definitions</div>
+                      <ul className="ai-claim-list">
+                        {result.output.key_symbols.map((sym, i) => {
+                          const badge = CLAIM_BADGE[sym.claim_type];
+                          return (
+                            <li key={i} className="ai-claim-item">
+                              <span className={`ai-claim-badge ${badge.cls}`}>{badge.label}</span>
+                              <span className="mono ai-symbol-name">{sym.name}</span>
+                              <span className="ai-claim-text">{sym.role}</span>
+                              {renderCitations(sym.evidence_ids)}
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    </div>
+                  )}
+                  {result.output.relationship_notes.length > 0 && (
+                    <div className="ai-subblock">
+                      <div className="ai-subblock-title">Relationships Context</div>
+                      {renderClaims(result.output.relationship_notes)}
+                    </div>
+                  )}
+                  {result.output.potential_impact.length > 0 && (
+                    <div className="ai-subblock">
+                      <div className="ai-subblock-title">What Changes Could Affect (Conditional)</div>
+                      <ul className="ai-claim-list">
+                        {result.output.potential_impact.map((imp, i) => {
+                          const badge = CLAIM_BADGE[imp.claim_type];
+                          return (
+                            <li key={i} className="ai-claim-item ai-impact-card">
+                              <span className={`ai-claim-badge ${badge.cls}`}>{badge.label}</span>
+                              <span className="ai-impact-scenario">{imp.change_scenario}:</span>
+                              <span className="ai-claim-text">{imp.consequence}</span>
+                              {imp.affected_paths.length > 0 && onInspectPath && (
+                                <span className="ai-affected-paths">
+                                  {imp.affected_paths.map((p) => (
+                                    <button
+                                      key={p}
+                                      type="button"
+                                      className="ai-target-link mono"
+                                      onClick={() => onInspectPath(p, null)}
+                                    >
+                                      {p}
+                                    </button>
+                                  ))}
+                                </span>
+                              )}
+                              {renderCitations(imp.evidence_ids)}
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    </div>
+                  )}
+                  {result.output.verify_next.length > 0 && (
+                    <div className="ai-subblock">
+                      <div className="ai-subblock-title">Verify Next (Suggested Checks)</div>
+                      <ul className="ai-verify-list">
+                        {result.output.verify_next.map((v, i) => (
+                          <li key={i}>{v}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
                   {result.output.limitations.length > 0 && (
                     <ul className="ai-result-limits">
                       {result.output.limitations.map((l, i) => (

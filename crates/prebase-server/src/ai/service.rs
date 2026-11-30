@@ -14,11 +14,12 @@ use crate::ai::credentials::{
 };
 use crate::ai::evidence::{
     prepare_area_overview_bundle, prepare_branch_comparison_bundle,
-    prepare_commit_comparison_bundle, prepare_repository_overview_bundle,
+    prepare_commit_comparison_bundle, prepare_file_overview_bundle,
+    prepare_repository_overview_bundle,
 };
 use crate::ai::gemini::{
-    build_generate_request_body, validate_model_id, GeminiGenerateInput, GeminiTransport,
-    ReqwestGeminiTransport,
+    build_generate_request_body, is_eligible_model, mark_recommended_model, validate_model_id,
+    GeminiGenerateInput, GeminiTransport, ReqwestGeminiTransport,
 };
 use crate::ai::types::{
     AiCacheStats, AiContextSelector, AiError, AiErrorCode, AiPreferences, AiProvenance,
@@ -76,6 +77,10 @@ pub enum AiPrepareTaskRequest {
         commit_hash: String,
         parent_index: Option<usize>,
     },
+    FileOverview {
+        context: AiContextSelector,
+        target_file: String,
+    },
 }
 
 impl AiPrepareTaskRequest {
@@ -86,6 +91,7 @@ impl AiPrepareTaskRequest {
             Self::ArchitecturalAreaOverview { .. } => AiTaskKind::ArchitecturalAreaOverview,
             Self::BranchComparisonSummary { .. } => AiTaskKind::BranchComparisonSummary,
             Self::CommitComparisonSummary { .. } => AiTaskKind::CommitComparisonSummary,
+            Self::FileOverview { .. } => AiTaskKind::FileOverview,
         }
     }
 
@@ -111,6 +117,8 @@ struct StoredPreparation {
     key_fingerprint: Option<[u8; 32]>,
     model_id: String,
     model_version: Option<String>,
+    is_alias: bool,
+    catalog_epoch: u64,
     bundle: BuiltEvidenceBundle,
     created_at: Instant,
 }
@@ -122,6 +130,7 @@ struct AiCacheKey {
     key_fingerprint: Option<[u8; 32]>,
     model_id: String,
     model_version: Option<String>,
+    alias_catalog_epoch: Option<u64>,
     task_kind: AiTaskKind,
     schema_version: &'static str,
     prompt_version: &'static str,
@@ -150,6 +159,7 @@ struct AiServiceInner {
     last_connection_message: Option<String>,
     config_generation: u64,
     cache_epoch: u64,
+    catalog_epoch: u64,
     models: Vec<ModelMetadata>,
     models_cached_at_unix: Option<u64>,
     models_partial: bool,
@@ -217,6 +227,7 @@ impl AiService {
                 last_connection_message: load_warning,
                 config_generation: 1,
                 cache_epoch: 1,
+                catalog_epoch: 1,
                 models: Vec::new(),
                 models_cached_at_unix: None,
                 models_partial: false,
@@ -245,6 +256,7 @@ impl AiService {
         cache_enabled: Option<bool>,
     ) -> Result<AiSettingsResponse, AiError> {
         let mut inner = self.inner.lock().unwrap();
+        prune_expired(&mut inner);
         let mut next_prefs = inner.prefs.clone();
         let mut invalidate_preps = false;
         let mut cancel_active = false;
@@ -260,6 +272,20 @@ impl AiService {
             match model_opt {
                 Some(m) => {
                     let valid = validate_model_id(&m)?;
+                    let eligible = inner
+                        .models
+                        .iter()
+                        .any(|cand| cand.id == valid && is_eligible_model(cand));
+                    if !eligible {
+                        return Err(AiError::new(
+                            AiErrorCode::ModelIncompatible,
+                            format!(
+                                "Model `{valid}` is not verified as compatible in the current catalog."
+                            ),
+                            false,
+                            "Run Test Connection & Refresh Models and select a listed compatible model.",
+                        ));
+                    }
                     if next_prefs.selected_model.as_deref() != Some(&valid) {
                         invalidate_preps = true;
                     }
@@ -472,25 +498,52 @@ impl AiService {
 
         match res {
             Ok(catalog) => {
-                inner.models = catalog.models;
+                let mut eligible_models: Vec<ModelMetadata> = catalog
+                    .models
+                    .into_iter()
+                    .filter(is_eligible_model)
+                    .collect();
+                eligible_models.sort_by(|a, b| a.id.cmp(&b.id));
+                eligible_models.dedup_by(|a, b| a.id == b.id);
+                mark_recommended_model(&mut eligible_models);
+
+                inner.catalog_epoch = inner.catalog_epoch.wrapping_add(1);
+                inner.models = eligible_models;
                 inner.models_cached_at_unix = Some(now_unix());
                 inner.models_partial = catalog.partial;
                 inner.connection_status = ConnectionStatus::MetadataVerified;
-                inner.last_connection_message = Some(format!(
-                    "Metadata verified ({} compatible models discovered; generation quota is verified only when running a diagnostic).",
-                    inner.models.len()
-                ));
-                if inner.prefs.selected_model.is_none() {
-                    if let Some(rec) = inner
-                        .models
-                        .iter()
-                        .find(|m| m.is_recommended)
-                        .or_else(|| inner.models.iter().find(|m| m.structured_output_supported))
-                    {
-                        inner.prefs.selected_model = Some(rec.id.clone());
-                        let _ = self.prefs_store.save(&inner.prefs);
+
+                let mut reconciled_note: Option<String> = None;
+                if let Some(saved_id) = inner.prefs.selected_model.clone() {
+                    if !inner.models.iter().any(|m| m.id == saved_id) {
+                        if !catalog.partial {
+                            inner.prefs.selected_model = None;
+                            inner.preparations.clear();
+                            let _ = self.prefs_store.save(&inner.prefs);
+                            reconciled_note = Some(format!(
+                                " Previously selected model `{saved_id}` is unsupported or unavailable in the refreshed catalog."
+                            ));
+                        } else {
+                            reconciled_note = Some(format!(
+                                " Saved model `{saved_id}` was not seen in this partial catalog; refresh again or select another compatible model."
+                            ));
+                        }
                     }
+                } else if let Some(rec) = inner.models.iter().find(|m| m.is_recommended) {
+                    inner.prefs.selected_model = Some(rec.id.clone());
+                    let _ = self.prefs_store.save(&inner.prefs);
                 }
+
+                inner.last_connection_message = Some(if inner.models.is_empty() {
+                    "Metadata verified, but no supported text analysis models were found for this key.".to_string()
+                } else {
+                    format!(
+                        "Metadata verified ({} compatible text-analysis models{}; generation quota is verified only when running an explicit request).{}",
+                        inner.models.len(),
+                        if catalog.partial { "; partial catalog" } else { "" },
+                        reconciled_note.unwrap_or_default()
+                    )
+                });
                 Ok(self.build_settings_response(&inner))
             }
             Err(err) => {
@@ -528,7 +581,15 @@ impl AiService {
         req: AiPrepareTaskRequest,
     ) -> Result<PreparedRequestPreview, AiError> {
         let task_kind = req.task_kind();
-        let (model_id, model_version, input_budget, output_budget, config_gen) = {
+        let (
+            model_id,
+            model_version,
+            is_alias,
+            catalog_epoch,
+            input_budget,
+            output_budget,
+            config_gen,
+        ) = {
             let mut inner = self.inner.lock().unwrap();
             prune_expired(&mut inner);
             if !inner.prefs.enabled {
@@ -550,28 +611,32 @@ impl AiService {
             let model_id = inner.prefs.selected_model.clone().ok_or_else(|| {
                 AiError::new(
                     AiErrorCode::ModelIncompatible,
-                    "No Gemini model is selected.",
+                    "No compatible Gemini model is selected.",
                     false,
-                    "Test connection and select a compatible model.",
+                    "Run Test Connection & Refresh Models and select a compatible model.",
                 )
             })?;
-            let model_meta = inner.models.iter().find(|m| m.id == model_id);
-            if let Some(meta) = model_meta {
-                if !meta.structured_output_supported {
-                    return Err(AiError::new(
+            let model_meta = inner
+                .models
+                .iter()
+                .find(|m| m.id == model_id && is_eligible_model(m))
+                .ok_or_else(|| {
+                    AiError::new(
                         AiErrorCode::ModelIncompatible,
                         format!(
-                            "Selected model `{model_id}` does not support structured JSON output."
+                            "Selected model `{model_id}` is not verified as compatible in the current catalog."
                         ),
                         false,
-                        "Select a compatible Gemini model.",
-                    ));
-                }
-            }
-            let model_version = model_meta.and_then(|m| m.version.clone());
+                        "Open AI Settings, run Test Connection & Refresh Models, and select a compatible model.",
+                    )
+                })?;
+            let model_version = model_meta.version.clone();
+            let is_alias = model_meta.is_alias;
             (
                 model_id,
                 model_version,
+                is_alias,
+                inner.catalog_epoch,
                 inner.prefs.input_token_budget,
                 inner.prefs.output_token_budget,
                 inner.config_generation,
@@ -619,6 +684,20 @@ impl AiService {
                 prepare_repository_overview_bundle(
                     app_state,
                     &context,
+                    input_budget,
+                    output_budget,
+                    canary,
+                )
+                .await?
+            }
+            AiPrepareTaskRequest::FileOverview {
+                context,
+                target_file,
+            } => {
+                prepare_file_overview_bundle(
+                    app_state,
+                    &context,
+                    &target_file,
                     input_budget,
                     output_budget,
                     canary,
@@ -739,6 +818,8 @@ impl AiService {
                 key_fingerprint,
                 model_id,
                 model_version,
+                is_alias,
+                catalog_epoch,
                 bundle,
                 created_at: Instant::now(),
             },
@@ -814,16 +895,37 @@ impl AiService {
                         "Prepare a fresh preview.",
                     ));
                 }
+                if !inner
+                    .models
+                    .iter()
+                    .any(|m| m.id == peek.model_id && is_eligible_model(m))
+                {
+                    return Err(AiError::new(
+                        AiErrorCode::ModelIncompatible,
+                        format!(
+                            "Model `{}` is no longer verified as compatible in the current catalog.",
+                            peek.model_id
+                        ),
+                        false,
+                        "Open AI Settings, refresh models, and prepare a fresh preview.",
+                    ));
+                }
             }
 
             let prep = inner.preparations.remove(preparation_id).unwrap();
 
+            let alias_catalog_epoch = if prep.is_alias || prep.model_version.is_none() {
+                Some(prep.catalog_epoch)
+            } else {
+                None
+            };
             let cache_key = AiCacheKey {
                 repo_id: prep.repo_id.clone(),
                 config_generation: prep.config_generation,
                 key_fingerprint: prep.key_fingerprint,
                 model_id: prep.model_id.clone(),
                 model_version: prep.model_version.clone(),
+                alias_catalog_epoch,
                 task_kind: prep.task_kind,
                 schema_version: prep.task_kind.schema_version(),
                 prompt_version: prep.task_kind.prompt_version(),
@@ -1062,12 +1164,18 @@ impl AiService {
         inner.last_connection_message = Some("Structured AI request succeeded.".to_string());
 
         if cache_enabled && inner.prefs.cache_enabled && inner.cache_epoch == cache_epoch_at_start {
+            let alias_catalog_epoch = if prep.is_alias || prep.model_version.is_none() {
+                Some(prep.catalog_epoch)
+            } else {
+                None
+            };
             let cache_key = AiCacheKey {
                 repo_id: prep.repo_id,
                 config_generation: prep.config_generation,
                 key_fingerprint: prep.key_fingerprint,
                 model_id: prep.model_id,
                 model_version: prep.model_version,
+                alias_catalog_epoch,
                 task_kind: prep.task_kind,
                 schema_version: prep.task_kind.schema_version(),
                 prompt_version: prep.task_kind.prompt_version(),
@@ -1185,6 +1293,7 @@ impl AiService {
     fn invalidate_for_credential_change(inner: &mut AiServiceInner) {
         inner.config_generation = inner.config_generation.wrapping_add(1);
         inner.cache_epoch = inner.cache_epoch.wrapping_add(1);
+        inner.catalog_epoch = inner.catalog_epoch.wrapping_add(1);
         inner.connection_status = ConnectionStatus::Untested;
         inner.last_connection_message = None;
         inner.models.clear();
@@ -1332,6 +1441,22 @@ fn collect_cited_ids(output: &AiTaskOutput) -> HashSet<String> {
             }
             for sp in &s.inspect_next {
                 ids.extend(sp.evidence_ids.iter().cloned());
+            }
+        }
+        AiTaskOutput::FileOverview(f) => {
+            ids.extend(f.purpose.evidence_ids.iter().cloned());
+            ids.extend(f.product_contribution.evidence_ids.iter().cloned());
+            for r in &f.responsibilities {
+                ids.extend(r.evidence_ids.iter().cloned());
+            }
+            for s in &f.key_symbols {
+                ids.extend(s.evidence_ids.iter().cloned());
+            }
+            for n in &f.relationship_notes {
+                ids.extend(n.evidence_ids.iter().cloned());
+            }
+            for p in &f.potential_impact {
+                ids.extend(p.evidence_ids.iter().cloned());
             }
         }
     }

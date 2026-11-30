@@ -15,6 +15,8 @@ pub const AI_AREA_OVERVIEW_SCHEMA_VERSION: &str = "prebase.area_overview.v1";
 pub const AI_AREA_OVERVIEW_PROMPT_VERSION: &str = "area_overview.v1";
 pub const AI_CHANGE_SUMMARY_SCHEMA_VERSION: &str = "prebase.change_summary.v1";
 pub const AI_CHANGE_SUMMARY_PROMPT_VERSION: &str = "change_summary.v1";
+pub const AI_FILE_OVERVIEW_SCHEMA_VERSION: &str = "prebase.file_overview.v1";
+pub const AI_FILE_OVERVIEW_PROMPT_VERSION: &str = "file_overview.v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -60,6 +62,13 @@ pub enum ConnectionStatus {
     Failed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelProtocolProfile {
+    #[default]
+    GeminiGenerateContentJson,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModelMetadata {
     pub id: String,
@@ -76,6 +85,12 @@ pub struct ModelMetadata {
     pub structured_output_supported: bool,
     pub is_recommended: bool,
     pub is_preview: bool,
+    #[serde(default)]
+    pub is_alias: bool,
+    #[serde(default)]
+    pub protocol: ModelProtocolProfile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability_evidence: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -145,6 +160,7 @@ pub enum AiTaskKind {
     ArchitecturalAreaOverview,
     BranchComparisonSummary,
     CommitComparisonSummary,
+    FileOverview,
 }
 
 impl AiTaskKind {
@@ -156,6 +172,7 @@ impl AiTaskKind {
             AiTaskKind::BranchComparisonSummary | AiTaskKind::CommitComparisonSummary => {
                 AI_CHANGE_SUMMARY_SCHEMA_VERSION
             }
+            AiTaskKind::FileOverview => AI_FILE_OVERVIEW_SCHEMA_VERSION,
         }
     }
 
@@ -167,6 +184,7 @@ impl AiTaskKind {
             AiTaskKind::BranchComparisonSummary | AiTaskKind::CommitComparisonSummary => {
                 AI_CHANGE_SUMMARY_PROMPT_VERSION
             }
+            AiTaskKind::FileOverview => AI_FILE_OVERVIEW_PROMPT_VERSION,
         }
     }
 }
@@ -199,6 +217,8 @@ pub enum EvidenceItemKind {
     DiffHunk,
     CommitMetadata,
     ComparisonAggregate,
+    SymbolDefinition,
+    ImpactWitness,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -368,6 +388,40 @@ pub struct ChangeSummaryResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FileSymbolNote {
+    pub name: String,
+    pub role: String,
+    pub claim_type: ClaimType,
+    pub evidence_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FileImpactScenario {
+    pub change_scenario: String,
+    pub consequence: String,
+    pub claim_type: ClaimType,
+    #[serde(default)]
+    pub affected_paths: Vec<String>,
+    pub evidence_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FileOverviewResponse {
+    pub schema_version: String,
+    pub purpose: GroundedClaim,
+    pub product_contribution: GroundedClaim,
+    pub responsibilities: Vec<GroundedClaim>,
+    pub key_symbols: Vec<FileSymbolNote>,
+    pub relationship_notes: Vec<GroundedClaim>,
+    pub potential_impact: Vec<FileImpactScenario>,
+    pub verify_next: Vec<String>,
+    pub limitations: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "task_kind", rename_all = "snake_case")]
 pub enum AiTaskOutput {
     Diagnostic(DiagnosticResponse),
@@ -375,6 +429,7 @@ pub enum AiTaskOutput {
     ArchitecturalAreaOverview(AreaOverviewResponse),
     BranchComparisonSummary(ChangeSummaryResponse),
     CommitComparisonSummary(ChangeSummaryResponse),
+    FileOverview(FileOverviewResponse),
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
