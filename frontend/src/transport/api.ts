@@ -29,6 +29,8 @@ import {
   AiErrorEnvelope,
   AiRequestResult,
   AiSettingsResponse,
+  AiTaskKind,
+  AreaScopeInput,
   CredentialPersistenceMode,
   DiagnosticMode,
   PreparedRequestPreview,
@@ -476,6 +478,33 @@ export const api = {
       context: AiContextSelector;
       target_file?: string | null;
       mode: DiagnosticMode;
+    },
+    signal?: AbortSignal
+  ): Promise<PreparedRequestPreview> {
+    return aiRequest<PreparedRequestPreview>('/api/v1/ai/prepare', {
+      method: 'POST',
+      body: {
+        client_id: getWorkspaceClientId(),
+        task_kind: 'diagnostic',
+        ...payload,
+      },
+      signal,
+    });
+  },
+
+  prepareAiTask(
+    payload: {
+      task_kind: AiTaskKind;
+      context?: AiContextSelector;
+      target_file?: string | null;
+      mode?: DiagnosticMode;
+      area?: AreaScopeInput;
+      base_commit?: string;
+      target_commit?: string;
+      comparison_mode?: ComparisonMode;
+      selected_merge_base?: string | null;
+      commit_hash?: string;
+      parent_index?: number | null;
     },
     signal?: AbortSignal
   ): Promise<PreparedRequestPreview> {

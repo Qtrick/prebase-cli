@@ -1,8 +1,9 @@
 pub mod context;
 pub mod credentials;
+pub mod evidence;
 pub mod gemini;
 pub mod service;
 pub mod types;
 
-pub use service::AiService;
+pub use service::{AiPrepareTaskRequest, AiService};
 pub use types::*;

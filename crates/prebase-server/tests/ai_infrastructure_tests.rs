@@ -14,17 +14,21 @@ use prebase_core::model::{
 use prebase_server::ai::context::prepare_diagnostic_bundle;
 use prebase_server::ai::credentials::{
     AiPreferencesStore, CredentialStore, CredentialStoreError, InMemoryTestCredentialStore,
-    SecretString,
+    KeyringCredentialStore, SecretString,
 };
 use prebase_server::ai::gemini::{
     validate_model_id, BoxFuture, GeminiGenerateInput, GeminiGenerationOutput, GeminiTransport,
     ModelCatalogPageResult, ReqwestGeminiTransport, MAX_SUCCESS_RESPONSE_BYTES,
 };
 use prebase_server::ai::{
-    AiContextSelector, AiError, AiErrorCode, AiPreferences, AiService, AiUsageMetadata,
-    ConnectionStatus, CredentialPersistenceMode, CredentialSourceKind, CredentialState,
-    DiagnosticMode, DiagnosticResponse, DiagnosticStatus, ModelMetadata, PreparedRequestPreview,
-    AI_TASK_SCHEMA_VERSION,
+    AiContextSelector, AiError, AiErrorCode, AiPreferences, AiPrepareTaskRequest, AiService,
+    AiTaskKind, AiTaskOutput, AiUsageMetadata, AreaConnectionClaim, AreaOverviewResponse,
+    AreaScopeInput, ChangeSummaryResponse, ClaimType, ComponentContribution, ConnectionStatus,
+    CredentialPersistenceMode, CredentialSourceKind, CredentialState, DiagnosticMode,
+    DiagnosticResponse, DiagnosticStatus, GroundedClaim, ModelMetadata, PreparedRequestPreview,
+    RepositoryOverviewResponse, StartingPointSuggestion, WorkflowSummary,
+    AI_AREA_OVERVIEW_SCHEMA_VERSION, AI_CHANGE_SUMMARY_SCHEMA_VERSION,
+    AI_REPO_OVERVIEW_SCHEMA_VERSION, AI_TASK_SCHEMA_VERSION,
 };
 use prebase_server::{create_router, AppState};
 use tempfile::tempdir;
@@ -181,8 +185,10 @@ async fn spawn_mock_gemini_server(
 
 fn sample_generate_input(mode: DiagnosticMode, allowed_ids: &[&str]) -> GeminiGenerateInput {
     GeminiGenerateInput {
+        task_kind: prebase_server::ai::AiTaskKind::Diagnostic,
         model_id: "gemini-2.5-flash".to_string(),
         mode,
+        context_note: None,
         items: vec![],
         max_output_tokens: 512,
         estimated_input_tokens: 400,
@@ -266,26 +272,133 @@ impl GeminiTransport for FakeGeminiTransport {
             if let Some(res) = self.next_generate.lock().unwrap().take() {
                 return res;
             }
-            let (status, evidence_ids) = match input.mode {
-                DiagnosticMode::Synthetic => (DiagnosticStatus::SyntheticOk, vec![]),
-                DiagnosticMode::Evidence | DiagnosticMode::MetadataOnly => {
-                    let mut ids: Vec<String> = input.allowed_evidence_ids.iter().cloned().collect();
-                    ids.sort();
-                    if let Some(first) = ids.into_iter().next() {
-                        (DiagnosticStatus::SufficientEvidence, vec![first])
+            let mut sorted_ids: Vec<String> = input.allowed_evidence_ids.iter().cloned().collect();
+            sorted_ids.sort();
+            let first_id = sorted_ids
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "e1".to_string());
+            let cite = if sorted_ids.is_empty() {
+                vec![]
+            } else {
+                vec![first_id.clone()]
+            };
+
+            let output = match input.task_kind {
+                AiTaskKind::Diagnostic => {
+                    let (status, evidence_ids) = match input.mode {
+                        DiagnosticMode::Synthetic => (DiagnosticStatus::SyntheticOk, vec![]),
+                        DiagnosticMode::Evidence | DiagnosticMode::MetadataOnly => {
+                            if sorted_ids.is_empty() {
+                                (DiagnosticStatus::InsufficientEvidence, vec![])
+                            } else {
+                                (DiagnosticStatus::SufficientEvidence, cite.clone())
+                            }
+                        }
+                    };
+                    AiTaskOutput::Diagnostic(DiagnosticResponse {
+                        schema_version: AI_TASK_SCHEMA_VERSION.to_string(),
+                        status,
+                        brief_observation: "Observed deterministic test evidence.".to_string(),
+                        evidence_ids,
+                        limitations: vec!["Synthetic test transport.".to_string()],
+                    })
+                }
+                AiTaskKind::RepositoryOverview => {
+                    AiTaskOutput::RepositoryOverview(RepositoryOverviewResponse {
+                        schema_version: AI_REPO_OVERVIEW_SCHEMA_VERSION.to_string(),
+                        summary: "Deterministic repository overview from grounded evidence."
+                            .to_string(),
+                        capabilities: vec![
+                            GroundedClaim {
+                                claim: "Documented package intent.".to_string(),
+                                claim_type: ClaimType::DocumentedIntent,
+                                evidence_ids: cite.clone(),
+                            },
+                            GroundedClaim {
+                                claim: "Observed module implementation.".to_string(),
+                                claim_type: ClaimType::ObservedImplementation,
+                                evidence_ids: cite.clone(),
+                            },
+                            GroundedClaim {
+                                claim: "Inferred architectural boundary.".to_string(),
+                                claim_type: ClaimType::Inferred,
+                                evidence_ids: cite.clone(),
+                            },
+                        ],
+                        components: vec![ComponentContribution {
+                            name: "core".to_string(),
+                            role: "Implements primary repository logic.".to_string(),
+                            evidence_ids: cite.clone(),
+                        }],
+                        workflows: vec![WorkflowSummary {
+                            title: "Primary flow".to_string(),
+                            steps: vec!["Read input".to_string(), "Emit output".to_string()],
+                            evidence_ids: cite.clone(),
+                        }],
+                        starting_points: vec![StartingPointSuggestion {
+                            target: "src/lib.rs".to_string(),
+                            reason: "Entry module.".to_string(),
+                            evidence_ids: cite.clone(),
+                        }],
+                        limitations: vec!["Synthetic test transport.".to_string()],
+                    })
+                }
+                AiTaskKind::ArchitecturalAreaOverview => {
+                    AiTaskOutput::ArchitecturalAreaOverview(AreaOverviewResponse {
+                        schema_version: AI_AREA_OVERVIEW_SCHEMA_VERSION.to_string(),
+                        summary: "Deterministic architectural area overview.".to_string(),
+                        responsibilities: vec![GroundedClaim {
+                            claim: "Area handles core domain responsibilities.".to_string(),
+                            claim_type: ClaimType::ObservedImplementation,
+                            evidence_ids: cite.clone(),
+                        }],
+                        contribution: "Contributes isolated domain logic.".to_string(),
+                        connections: vec![AreaConnectionClaim {
+                            target: "shared".to_string(),
+                            direction: "outgoing".to_string(),
+                            description: "Uses shared helpers.".to_string(),
+                            evidence_ids: cite.clone(),
+                        }],
+                        starting_points: vec![StartingPointSuggestion {
+                            target: "src/area/mod.rs".to_string(),
+                            reason: "Area entrypoint.".to_string(),
+                            evidence_ids: cite.clone(),
+                        }],
+                        limitations: vec!["Synthetic test transport.".to_string()],
+                    })
+                }
+                AiTaskKind::BranchComparisonSummary | AiTaskKind::CommitComparisonSummary => {
+                    let summary = ChangeSummaryResponse {
+                        schema_version: AI_CHANGE_SUMMARY_SCHEMA_VERSION.to_string(),
+                        headline: "Deterministic change summary.".to_string(),
+                        notable_changes: vec![GroundedClaim {
+                            claim: "Modified source module.".to_string(),
+                            claim_type: ClaimType::ObservedImplementation,
+                            evidence_ids: cite.clone(),
+                        }],
+                        functional_significance: vec![GroundedClaim {
+                            claim: "Updates behavior within bounded diff.".to_string(),
+                            claim_type: ClaimType::Inferred,
+                            evidence_ids: cite.clone(),
+                        }],
+                        inspect_next: vec![StartingPointSuggestion {
+                            target: "src/common.ts".to_string(),
+                            reason: "Changed in comparison.".to_string(),
+                            evidence_ids: cite,
+                        }],
+                        limitations: vec!["Synthetic test transport.".to_string()],
+                    };
+                    if input.task_kind == AiTaskKind::BranchComparisonSummary {
+                        AiTaskOutput::BranchComparisonSummary(summary)
                     } else {
-                        (DiagnosticStatus::InsufficientEvidence, vec![])
+                        AiTaskOutput::CommitComparisonSummary(summary)
                     }
                 }
             };
+
             Ok(GeminiGenerationOutput {
-                diagnostic: DiagnosticResponse {
-                    schema_version: AI_TASK_SCHEMA_VERSION.to_string(),
-                    status,
-                    brief_observation: "Observed deterministic test evidence.".to_string(),
-                    evidence_ids,
-                    limitations: vec!["Synthetic test transport.".to_string()],
-                },
+                output,
                 model_version: Some("001".to_string()),
                 usage: AiUsageMetadata {
                     prompt_token_count: Some(120),
@@ -1766,4 +1879,837 @@ async fn test_http_ai_auth_csrf_cache_control_and_cancel() {
     let err_json: serde_json::Value = serde_json::from_slice(&exec_bytes).unwrap();
     assert_eq!(err_json["code"], "canceled");
     release.notify_waiters();
+}
+
+// ===========================================================================
+// 7. Campaign 04 behavioral regression tests
+// ===========================================================================
+
+#[tokio::test]
+async fn test_native_vault_exact_key_canary_screening() {
+    // Use a custom non-AIza secret so only exact-key canary screening can catch it.
+    const VAULT_CANARY: &str = "prebase-vault-canary-token-77441122";
+
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    git_cmd(root, &["init", "-b", "main"]);
+    git_cmd(root, &["config", "user.name", "PreBase Test"]);
+    git_cmd(root, &["config", "user.email", "test@prebase.dev"]);
+
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("README.md"),
+        "# Canary Test Repo\nClean documentation.\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/clean.ts"), "export const cleanValue = 42;\n").unwrap();
+    fs::write(
+        root.join("src/leaked.ts"),
+        format!("export const leaked = \"{VAULT_CANARY}\";\n"),
+    )
+    .unwrap();
+    let commit_id = commit_all(root, "init with vault canary in one file");
+
+    let transport = Arc::new(FakeGeminiTransport::new());
+    let (service, cred_store) = build_test_ai_service(None, transport);
+    let state = build_app_state(root, service.clone());
+
+    service
+        .set_credential(VAULT_CANARY.to_string(), CredentialPersistenceMode::Native)
+        .await
+        .unwrap();
+    assert_eq!(cred_store.get_key().unwrap().expose(), VAULT_CANARY);
+    service
+        .update_settings(Some(true), None, None, None, None, None)
+        .unwrap();
+    service.test_connection_and_refresh_models().await.unwrap();
+
+    // 1. RepositoryOverview omits/redacts any file containing the exact native-vault canary.
+    let preview = service
+        .prepare_task(
+            &state,
+            "tab-canary",
+            AiPrepareTaskRequest::RepositoryOverview {
+                context: AiContextSelector::Committed {
+                    commit_id: commit_id.clone(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let preview_json = serde_json::to_string(&preview).unwrap();
+    assert!(
+        !preview_json.contains(VAULT_CANARY),
+        "native-vault canary leaked into prepared preview: {preview_json}"
+    );
+    assert!(
+        preview
+            .items
+            .iter()
+            .all(|item| item.path.as_deref() != Some("src/leaked.ts")),
+        "file containing exact vault canary must be excluded from preview items"
+    );
+
+    // 2. Area label containing the exact native-vault canary is rejected.
+    let area_err = service
+        .prepare_task(
+            &state,
+            "tab-canary",
+            AiPrepareTaskRequest::ArchitecturalAreaOverview {
+                context: AiContextSelector::Committed { commit_id },
+                area: AreaScopeInput {
+                    area_id: "area-1".to_string(),
+                    area_label: format!("Area {VAULT_CANARY}"),
+                    member_paths: vec!["src/clean.ts".to_string()],
+                },
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(area_err.code, AiErrorCode::NoEligibleEvidence);
+}
+
+#[tokio::test]
+async fn test_validate_before_remove_ownership_fingerprint_and_cancellation() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    git_cmd(root, &["init", "-b", "main"]);
+    git_cmd(root, &["config", "user.name", "PreBase Test"]);
+    git_cmd(root, &["config", "user.email", "test@prebase.dev"]);
+
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("README.md"), "# Ownership Test\n").unwrap();
+    fs::write(root.join("src/index.ts"), "export const ok = true;\n").unwrap();
+    let commit_id = commit_all(root, "initial commit");
+
+    let transport = Arc::new(FakeGeminiTransport::new());
+    let (service, cred_store) = build_test_ai_service(None, transport.clone());
+    let state = build_app_state(root, service.clone());
+    setup_enabled_service(&service, CredentialPersistenceMode::Native).await;
+
+    let preview = service
+        .prepare_task(
+            &state,
+            "client-a",
+            AiPrepareTaskRequest::RepositoryOverview {
+                context: AiContextSelector::Committed {
+                    commit_id: commit_id.clone(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    // 1. Wrong owner fails WITHOUT consuming the preparation.
+    let wrong_owner = service
+        .execute_preparation(
+            &state,
+            "client-b",
+            &preview.preparation_id,
+            &preview.payload_digest,
+            true,
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(wrong_owner.code, AiErrorCode::InvalidPreparation);
+
+    // 2. Wrong digest fails WITHOUT consuming the preparation.
+    let wrong_digest = service
+        .execute_preparation(
+            &state,
+            "client-a",
+            &preview.preparation_id,
+            "00000000000000000000000000000000",
+            true,
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(wrong_digest.code, AiErrorCode::InvalidPreparation);
+
+    // 3. Rightful owner can still execute the intact single-use preparation.
+    let ok_res = service
+        .execute_preparation(
+            &state,
+            "client-a",
+            &preview.preparation_id,
+            &preview.payload_digest,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(transport.generate_call_count(), 1);
+    // Post-completion cancel by request_id returns Ok(false) because ActiveReqGuard cleaned up.
+    assert!(!service
+        .cancel_request(&ok_res.request_id, "client-a")
+        .unwrap());
+
+    // 4. Settings update invalidates pending preparations via config_generation / clear.
+    let stale_preview = service
+        .prepare_task(
+            &state,
+            "client-a",
+            AiPrepareTaskRequest::RepositoryOverview {
+                context: AiContextSelector::Committed {
+                    commit_id: commit_id.clone(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    service
+        .update_settings(None, None, None, Some(1024), None, None)
+        .unwrap();
+    let stale_err = service
+        .execute_preparation(
+            &state,
+            "client-a",
+            &stale_preview.preparation_id,
+            &stale_preview.payload_digest,
+            true,
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(stale_err.code, AiErrorCode::InvalidPreparation);
+
+    // 5. Ephemeral key fingerprint rotation detection (vault mutated behind AiService's back).
+    let fp_preview = service
+        .prepare_task(
+            &state,
+            "client-a",
+            AiPrepareTaskRequest::RepositoryOverview {
+                context: AiContextSelector::Committed {
+                    commit_id: commit_id.clone(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    cred_store
+        .set_key(&SecretString::new(CANARY_KEY_2.to_string()).unwrap())
+        .unwrap();
+    let fp_err = service
+        .execute_preparation(
+            &state,
+            "client-a",
+            &fp_preview.preparation_id,
+            &fp_preview.payload_digest,
+            true,
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(fp_err.code, AiErrorCode::ConfigurationChanged);
+    assert_eq!(transport.generate_call_count(), 1);
+
+    // 6. Cancellation by preparation_id (plus wrong-client cancel rejection).
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let blocking_transport = Arc::new(FakeGeminiTransport::with_blocking(
+        started.clone(),
+        release.clone(),
+    ));
+    let (blocking_svc, _) = build_test_ai_service(None, blocking_transport);
+    let blocking_state = build_app_state(root, blocking_svc.clone());
+    setup_enabled_service(&blocking_svc, CredentialPersistenceMode::Session).await;
+
+    let cancel_preview = blocking_svc
+        .prepare_task(
+            &blocking_state,
+            "client-a",
+            AiPrepareTaskRequest::RepositoryOverview {
+                context: AiContextSelector::Committed { commit_id },
+            },
+        )
+        .await
+        .unwrap();
+    let prep_id = cancel_preview.preparation_id.clone();
+    let digest = cancel_preview.payload_digest.clone();
+    let svc_bg = blocking_svc.clone();
+    let state_bg = blocking_state.clone();
+    let exec_handle = tokio::spawn(async move {
+        svc_bg
+            .execute_preparation(&state_bg, "client-a", &prep_id, &digest, true, false)
+            .await
+    });
+
+    started.notified().await;
+    let wrong_cancel = blocking_svc
+        .cancel_request(&cancel_preview.preparation_id, "client-b")
+        .unwrap_err();
+    assert_eq!(wrong_cancel.code, AiErrorCode::InvalidPreparation);
+    assert!(blocking_svc
+        .cancel_request(&cancel_preview.preparation_id, "client-a")
+        .unwrap());
+    release.notify_waiters();
+
+    let canceled_err = exec_handle.await.unwrap().unwrap_err();
+    assert_eq!(canceled_err.code, AiErrorCode::Canceled);
+}
+
+#[tokio::test]
+async fn test_campaign04_repository_overview_grounding_and_revision_cache_isolation() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    git_cmd(root, &["init", "-b", "main"]);
+    git_cmd(root, &["config", "user.name", "PreBase Test"]);
+    git_cmd(root, &["config", "user.email", "test@prebase.dev"]);
+
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("README.md"),
+        "# Repo Alpha\nProvides deterministic indexing.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib.ts"),
+        "export function alpha(): number { return 1; }\n",
+    )
+    .unwrap();
+    let rev1 = commit_all(root, "rev1");
+
+    fs::write(
+        root.join("src/lib.ts"),
+        "export function alpha(): number { return 2; }\nexport function beta(): number { return 3; }\n",
+    )
+    .unwrap();
+    let rev2 = commit_all(root, "rev2");
+
+    let transport = Arc::new(FakeGeminiTransport::new());
+    let (service, _) = build_test_ai_service(None, transport.clone());
+    let state = build_app_state(root, service.clone());
+    setup_enabled_service(&service, CredentialPersistenceMode::Session).await;
+
+    let p1 = service
+        .prepare_task(
+            &state,
+            "tab-1",
+            AiPrepareTaskRequest::RepositoryOverview {
+                context: AiContextSelector::Committed {
+                    commit_id: rev1.clone(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(p1.task_kind, AiTaskKind::RepositoryOverview);
+
+    let r1 = service
+        .execute_preparation(
+            &state,
+            "tab-1",
+            &p1.preparation_id,
+            &p1.payload_digest,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(!r1.cached);
+    assert!(!r1.cited_items.is_empty());
+    assert_eq!(r1.provenance.task_kind, AiTaskKind::RepositoryOverview);
+    assert_eq!(
+        r1.provenance.context,
+        AiContextSelector::Committed {
+            commit_id: rev1.clone()
+        }
+    );
+    match &r1.output {
+        AiTaskOutput::RepositoryOverview(ov) => {
+            assert_eq!(ov.schema_version, AI_REPO_OVERVIEW_SCHEMA_VERSION);
+            assert!(ov
+                .capabilities
+                .iter()
+                .any(|c| c.claim_type == ClaimType::DocumentedIntent));
+            assert!(ov
+                .capabilities
+                .iter()
+                .any(|c| c.claim_type == ClaimType::ObservedImplementation));
+            assert!(ov
+                .capabilities
+                .iter()
+                .any(|c| c.claim_type == ClaimType::Inferred));
+        }
+        other => panic!("unexpected task output: {other:?}"),
+    }
+
+    // Re-preparing and executing rev1 hits cache.
+    let p1_again = service
+        .prepare_task(
+            &state,
+            "tab-1",
+            AiPrepareTaskRequest::RepositoryOverview {
+                context: AiContextSelector::Committed {
+                    commit_id: rev1.clone(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let r1_cached = service
+        .execute_preparation(
+            &state,
+            "tab-1",
+            &p1_again.preparation_id,
+            &p1_again.payload_digest,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(r1_cached.cached);
+    assert_eq!(transport.generate_call_count(), 1);
+
+    // rev2 must NOT hit rev1's cache entry.
+    let p2 = service
+        .prepare_task(
+            &state,
+            "tab-1",
+            AiPrepareTaskRequest::RepositoryOverview {
+                context: AiContextSelector::Committed {
+                    commit_id: rev2.clone(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let r2 = service
+        .execute_preparation(
+            &state,
+            "tab-1",
+            &p2.preparation_id,
+            &p2.payload_digest,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(!r2.cached);
+    assert_eq!(transport.generate_call_count(), 2);
+    assert_eq!(
+        r2.provenance.context,
+        AiContextSelector::Committed { commit_id: rev2 }
+    );
+}
+
+#[tokio::test]
+async fn test_campaign04_architectural_area_overview_scope_validation_and_execution() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    git_cmd(root, &["init", "-b", "main"]);
+    git_cmd(root, &["config", "user.name", "PreBase Test"]);
+    git_cmd(root, &["config", "user.email", "test@prebase.dev"]);
+
+    fs::create_dir_all(root.join("src/area")).unwrap();
+    fs::write(root.join("src/area/mod.ts"), "export const a = 1;\n").unwrap();
+    fs::write(
+        root.join("src/area/helper.ts"),
+        "import { a } from './mod';\nexport const b = a + 1;\n",
+    )
+    .unwrap();
+    let commit_id = commit_all(root, "area setup");
+
+    let transport = Arc::new(FakeGeminiTransport::new());
+    let (service, _) = build_test_ai_service(None, transport);
+    let state = build_app_state(root, service.clone());
+    setup_enabled_service(&service, CredentialPersistenceMode::Session).await;
+
+    let ctx = AiContextSelector::Committed {
+        commit_id: commit_id.clone(),
+    };
+
+    // 0 member paths -> NoEligibleEvidence
+    let empty_err = service
+        .prepare_task(
+            &state,
+            "tab-area",
+            AiPrepareTaskRequest::ArchitecturalAreaOverview {
+                context: ctx.clone(),
+                area: AreaScopeInput {
+                    area_id: "area-empty".to_string(),
+                    area_label: "Empty".to_string(),
+                    member_paths: vec![],
+                },
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(empty_err.code, AiErrorCode::NoEligibleEvidence);
+
+    // >200 member paths -> NoEligibleEvidence
+    let too_many_paths: Vec<String> = (0..201).map(|i| format!("src/area/f{i}.ts")).collect();
+    let over_err = service
+        .prepare_task(
+            &state,
+            "tab-area",
+            AiPrepareTaskRequest::ArchitecturalAreaOverview {
+                context: ctx.clone(),
+                area: AreaScopeInput {
+                    area_id: "area-over".to_string(),
+                    area_label: "TooMany".to_string(),
+                    member_paths: too_many_paths,
+                },
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(over_err.code, AiErrorCode::NoEligibleEvidence);
+
+    // Traversal / invalid path -> NoEligibleEvidence
+    let traversal_err = service
+        .prepare_task(
+            &state,
+            "tab-area",
+            AiPrepareTaskRequest::ArchitecturalAreaOverview {
+                context: ctx.clone(),
+                area: AreaScopeInput {
+                    area_id: "area-bad".to_string(),
+                    area_label: "Traversal".to_string(),
+                    member_paths: vec!["../outside.ts".to_string()],
+                },
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(traversal_err.code, AiErrorCode::NoEligibleEvidence);
+
+    // Excluded path (node_modules) -> NoEligibleEvidence
+    let excluded_err = service
+        .prepare_task(
+            &state,
+            "tab-area",
+            AiPrepareTaskRequest::ArchitecturalAreaOverview {
+                context: ctx.clone(),
+                area: AreaScopeInput {
+                    area_id: "area-excl".to_string(),
+                    area_label: "Excluded".to_string(),
+                    member_paths: vec!["node_modules/pkg/index.js".to_string()],
+                },
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(excluded_err.code, AiErrorCode::NoEligibleEvidence);
+
+    // Non-existent file in this revision -> ContextStale
+    let missing_err = service
+        .prepare_task(
+            &state,
+            "tab-area",
+            AiPrepareTaskRequest::ArchitecturalAreaOverview {
+                context: ctx.clone(),
+                area: AreaScopeInput {
+                    area_id: "area-missing".to_string(),
+                    area_label: "Missing".to_string(),
+                    member_paths: vec!["src/area/does_not_exist.ts".to_string()],
+                },
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(missing_err.code, AiErrorCode::ContextStale);
+
+    // Valid member paths succeed end-to-end
+    let preview = service
+        .prepare_task(
+            &state,
+            "tab-area",
+            AiPrepareTaskRequest::ArchitecturalAreaOverview {
+                context: ctx,
+                area: AreaScopeInput {
+                    area_id: "area-core".to_string(),
+                    area_label: "Core Area".to_string(),
+                    member_paths: vec![
+                        "src/area/mod.ts".to_string(),
+                        "src/area/helper.ts".to_string(),
+                    ],
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let result = service
+        .execute_preparation(
+            &state,
+            "tab-area",
+            &preview.preparation_id,
+            &preview.payload_digest,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(!result.cited_items.is_empty());
+    assert_eq!(
+        result.provenance.task_kind,
+        AiTaskKind::ArchitecturalAreaOverview
+    );
+    match result.output {
+        AiTaskOutput::ArchitecturalAreaOverview(area_resp) => {
+            assert_eq!(area_resp.schema_version, AI_AREA_OVERVIEW_SCHEMA_VERSION);
+            assert!(!area_resp.responsibilities.is_empty());
+        }
+        other => panic!("unexpected output: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn test_campaign04_branch_comparison_tip_divergence_and_citation_validation() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    git_cmd(root, &["init", "-b", "main"]);
+    git_cmd(root, &["config", "user.name", "PreBase Test"]);
+    git_cmd(root, &["config", "user.email", "test@prebase.dev"]);
+
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/common.ts"), "export const v = 0;\n").unwrap();
+    let _ancestor = commit_all(root, "ancestor");
+
+    git_cmd(root, &["checkout", "-b", "feature"]);
+    fs::write(
+        root.join("src/common.ts"),
+        "export const v = 2;\nexport const featureFlag = true;\n",
+    )
+    .unwrap();
+    let target_commit = commit_all(root, "feature change");
+
+    git_cmd(root, &["checkout", "main"]);
+    fs::write(
+        root.join("src/base_only.ts"),
+        "export const baseSide = 'main';\n",
+    )
+    .unwrap();
+    let base_commit = commit_all(root, "main advance");
+
+    let transport = Arc::new(FakeGeminiTransport::new());
+    let (service, _) = build_test_ai_service(None, transport);
+    let state = build_app_state(root, service.clone());
+    setup_enabled_service(&service, CredentialPersistenceMode::Session).await;
+
+    for mode in [
+        prebase_git::ComparisonMode::TipToTip,
+        prebase_git::ComparisonMode::CompareSinceDivergence,
+    ] {
+        let preview = service
+            .prepare_task(
+                &state,
+                "tab-cmp",
+                AiPrepareTaskRequest::BranchComparisonSummary {
+                    base_commit: base_commit.clone(),
+                    target_commit: target_commit.clone(),
+                    mode,
+                    selected_merge_base: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            preview
+                .items
+                .iter()
+                .any(|item| matches!(item.kind, prebase_server::ai::EvidenceItemKind::DiffHunk)),
+            "expected bounded DiffHunk evidence item for mode {mode:?}"
+        );
+        assert!(
+            preview.items.iter().any(|item| {
+                item.kind == prebase_server::ai::EvidenceItemKind::ComparisonAggregate
+                    && item.text.contains("base-only=")
+                    && item.text.contains("target-only=")
+            }),
+            "expected both-side comparison aggregate for mode {mode:?}"
+        );
+
+        let result = service
+            .execute_preparation(
+                &state,
+                "tab-cmp",
+                &preview.preparation_id,
+                &preview.payload_digest,
+                true,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(!result.cited_items.is_empty());
+        assert_eq!(
+            result.provenance.task_kind,
+            AiTaskKind::BranchComparisonSummary
+        );
+        assert!(matches!(
+            result.output,
+            AiTaskOutput::BranchComparisonSummary(_)
+        ));
+    }
+
+    // Citation validation via ReqwestGeminiTransport + local TcpListener:
+    // fabricated evidence_id must be rejected with InvalidEvidenceCitation.
+    let bad_payload = serde_json::json!({
+        "candidates": [{
+            "finishReason": "STOP",
+            "content": {
+                "parts": [{
+                    "text": serde_json::json!({
+                        "schema_version": AI_CHANGE_SUMMARY_SCHEMA_VERSION,
+                        "headline": "Hallucinated citation test",
+                        "notable_changes": [{
+                            "claim": "Changed file",
+                            "claim_type": "observed_implementation",
+                            "evidence_ids": ["e999_fabricated"]
+                        }],
+                        "functional_significance": [],
+                        "inspect_next": [],
+                        "limitations": []
+                    }).to_string()
+                }]
+            }
+        }]
+    })
+    .to_string();
+    let (base_url, _captured, handle) =
+        spawn_mock_gemini_server(vec![MockHttpResponse::json(200, "OK", bad_payload)]).await;
+    let http_transport = ReqwestGeminiTransport::with_base_url(base_url).unwrap();
+    let key = SecretString::new(CANARY_KEY.to_string()).unwrap();
+    let mut gen_input = sample_generate_input(DiagnosticMode::Evidence, &["e1"]);
+    gen_input.task_kind = AiTaskKind::BranchComparisonSummary;
+    let err = http_transport
+        .generate_diagnostic(&key, &gen_input)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, AiErrorCode::InvalidEvidenceCitation);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn test_campaign04_commit_comparison_parent_and_root_commit() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    git_cmd(root, &["init", "-b", "main"]);
+    git_cmd(root, &["config", "user.name", "PreBase Test"]);
+    git_cmd(root, &["config", "user.email", "test@prebase.dev"]);
+
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/init.ts"), "export const root = true;\n").unwrap();
+    let root_commit = commit_all(root, "root commit");
+
+    fs::write(
+        root.join("src/init.ts"),
+        "export const root = false;\nexport const child = true;\n",
+    )
+    .unwrap();
+    let child_commit = commit_all(root, "child commit");
+
+    let transport = Arc::new(FakeGeminiTransport::new());
+    let (service, _) = build_test_ai_service(None, transport);
+    let state = build_app_state(root, service.clone());
+    setup_enabled_service(&service, CredentialPersistenceMode::Session).await;
+
+    // 1. Root commit (is_root_commit: true, selected_parent_hash: None)
+    let root_preview = service
+        .prepare_task(
+            &state,
+            "tab-commit",
+            AiPrepareTaskRequest::CommitComparisonSummary {
+                commit_hash: root_commit.clone(),
+                parent_index: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        root_preview.manifest.context,
+        AiContextSelector::CommitComparison {
+            commit_hash: root_commit,
+            selected_parent_hash: None,
+            is_root_commit: true,
+        }
+    );
+    let root_res = service
+        .execute_preparation(
+            &state,
+            "tab-commit",
+            &root_preview.preparation_id,
+            &root_preview.payload_digest,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(!root_res.cited_items.is_empty());
+    assert!(matches!(
+        root_res.output,
+        AiTaskOutput::CommitComparisonSummary(_)
+    ));
+
+    // 2. Child commit (parent-relative, is_root_commit: false)
+    let child_preview = service
+        .prepare_task(
+            &state,
+            "tab-commit",
+            AiPrepareTaskRequest::CommitComparisonSummary {
+                commit_hash: child_commit.clone(),
+                parent_index: Some(0),
+            },
+        )
+        .await
+        .unwrap();
+    match &child_preview.manifest.context {
+        AiContextSelector::CommitComparison {
+            commit_hash,
+            selected_parent_hash,
+            is_root_commit,
+        } => {
+            assert_eq!(commit_hash, &child_commit);
+            assert!(selected_parent_hash.is_some());
+            assert!(!is_root_commit);
+        }
+        other => panic!("unexpected context: {other:?}"),
+    }
+    let child_res = service
+        .execute_preparation(
+            &state,
+            "tab-commit",
+            &child_preview.preparation_id,
+            &child_preview.payload_digest,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(!child_res.cited_items.is_empty());
+    assert_eq!(
+        child_res.provenance.task_kind,
+        AiTaskKind::CommitComparisonSummary
+    );
+}
+
+#[test]
+fn test_keyring_credential_store_error_sanitization() {
+    assert_eq!(
+        KeyringCredentialStore::map_keyring_err(keyring::Error::NoEntry),
+        CredentialStoreError::NotFound
+    );
+
+    let errors = [
+        keyring::Error::NoStorageAccess(Box::new(std::io::Error::other(format!(
+            "denied reading secret {CANARY_KEY}"
+        )))),
+        keyring::Error::PlatformFailure(Box::new(std::io::Error::other(format!(
+            "platform error containing {CANARY_KEY}"
+        )))),
+        keyring::Error::BadEncoding(CANARY_KEY.as_bytes().to_vec()),
+        keyring::Error::TooLong(CANARY_KEY.to_string(), 64),
+        keyring::Error::Invalid("password".to_string(), CANARY_KEY.to_string()),
+    ];
+
+    for err in errors {
+        let mapped = KeyringCredentialStore::map_keyring_err(err);
+        let debug_str = format!("{mapped:?}");
+        assert!(
+            !debug_str.contains(CANARY_KEY),
+            "KeyringCredentialStore::map_keyring_err leaked secret material: {debug_str}"
+        );
+    }
 }

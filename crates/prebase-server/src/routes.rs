@@ -27,7 +27,8 @@ use prebase_git::{
 };
 
 use crate::ai::{
-    AiContextSelector, AiError, AiErrorCode, CredentialPersistenceMode, DiagnosticMode,
+    AiContextSelector, AiError, AiErrorCode, AiPrepareTaskRequest, AiTaskKind, AreaScopeInput,
+    CredentialPersistenceMode, DiagnosticMode,
 };
 use crate::revision::CachedRevisionAnalysis;
 use crate::state::AppState;
@@ -1318,12 +1319,22 @@ pub async fn handle_ai_list_models(State(state): State<Arc<AppState>>) -> Respon
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PrepareAiRequest {
     pub client_id: Option<String>,
-    pub context: AiContextSelector,
+    #[serde(default)]
+    pub task_kind: AiTaskKind,
+    pub context: Option<AiContextSelector>,
     pub target_file: Option<String>,
     #[serde(default)]
     pub mode: DiagnosticMode,
+    pub area: Option<AreaScopeInput>,
+    pub base_commit: Option<String>,
+    pub target_commit: Option<String>,
+    pub comparison_mode: Option<ComparisonMode>,
+    pub selected_merge_base: Option<String>,
+    pub commit_hash: Option<String>,
+    pub parent_index: Option<usize>,
 }
 
 pub async fn handle_ai_prepare(
@@ -1335,10 +1346,92 @@ pub async fn handle_ai_prepare(
         Ok(id) => id,
         Err(err) => return ai_no_store_json(err.http_status(), &err),
     };
-    let res = state
-        .ai
-        .prepare_diagnostic(&state, &client_id, req.context, req.target_file, req.mode)
-        .await;
+    let task_req = match req.task_kind {
+        AiTaskKind::Diagnostic => {
+            let Some(ctx) = req.context else {
+                return ai_no_store_json(
+                    StatusCode::BAD_REQUEST,
+                    &AiError::new(
+                        AiErrorCode::ContextUnavailable,
+                        "Diagnostic preparation requires context.",
+                        false,
+                        "Select a context.",
+                    ),
+                );
+            };
+            AiPrepareTaskRequest::Diagnostic {
+                context: ctx,
+                target_file: req.target_file,
+                mode: req.mode,
+            }
+        }
+        AiTaskKind::RepositoryOverview => {
+            let Some(ctx) = req.context else {
+                return ai_no_store_json(
+                    StatusCode::BAD_REQUEST,
+                    &AiError::new(
+                        AiErrorCode::ContextUnavailable,
+                        "Repository overview requires context.",
+                        false,
+                        "Select working-tree or committed context.",
+                    ),
+                );
+            };
+            AiPrepareTaskRequest::RepositoryOverview { context: ctx }
+        }
+        AiTaskKind::ArchitecturalAreaOverview => {
+            let (Some(ctx), Some(area)) = (req.context, req.area) else {
+                return ai_no_store_json(
+                    StatusCode::BAD_REQUEST,
+                    &AiError::new(
+                        AiErrorCode::ContextUnavailable,
+                        "Area overview requires context and area scope.",
+                        false,
+                        "Select an architectural area.",
+                    ),
+                );
+            };
+            AiPrepareTaskRequest::ArchitecturalAreaOverview { context: ctx, area }
+        }
+        AiTaskKind::BranchComparisonSummary => {
+            let (Some(base_commit), Some(target_commit)) = (req.base_commit, req.target_commit)
+            else {
+                return ai_no_store_json(
+                    StatusCode::BAD_REQUEST,
+                    &AiError::new(
+                        AiErrorCode::ContextUnavailable,
+                        "Branch comparison summary requires base_commit and target_commit.",
+                        false,
+                        "Select two branches to compare.",
+                    ),
+                );
+            };
+            AiPrepareTaskRequest::BranchComparisonSummary {
+                base_commit,
+                target_commit,
+                mode: req.comparison_mode.unwrap_or(ComparisonMode::TipToTip),
+                selected_merge_base: req.selected_merge_base,
+            }
+        }
+        AiTaskKind::CommitComparisonSummary => {
+            let Some(commit_hash) = req.commit_hash else {
+                return ai_no_store_json(
+                    StatusCode::BAD_REQUEST,
+                    &AiError::new(
+                        AiErrorCode::ContextUnavailable,
+                        "Commit comparison summary requires commit_hash.",
+                        false,
+                        "Select a commit to summarize.",
+                    ),
+                );
+            };
+            AiPrepareTaskRequest::CommitComparisonSummary {
+                commit_hash,
+                parent_index: req.parent_index,
+            }
+        }
+    };
+    let res = state.ai.prepare_task(&state, &client_id, task_req).await;
     ai_result_response(res)
 }
 

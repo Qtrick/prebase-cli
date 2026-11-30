@@ -145,14 +145,20 @@ def main() -> None:
             expect(trigger).to_be_focused()
             ok("4. Escape closed AI Settings and restored focus to trigger button")
 
-            # Enter Compare mode and verify comparison guard in AI Settings
+            # Verify inline Repository Overview AI trigger in default inspector
+            repo_ai_btn = page.locator(".inspector-panel .ai-task-trigger-btn").first
+            expect(repo_ai_btn).to_be_visible()
+            ok("4b. Inline Repository Overview AI trigger verified")
+
+            # Enter Compare mode and verify comparison guard in AI Settings & inline AI trigger
             page.locator(".branch-compare-trigger-btn").click()
             expect(page.locator(".comparison-bar")).to_be_visible(timeout=8000)
+            expect(page.locator(".comp-unified-overview .ai-task-trigger-btn")).to_be_visible()
             trigger.click()
             expect(dialog).to_be_visible()
             dialog.get_by_label("Diagnostic mode").select_option("evidence")
             expect(dialog).to_contain_text("Branch comparison shows a synthetic union")
-            ok("5. Comparison guard verified inside AI Settings diagnostic")
+            ok("5. Comparison guard verified inside AI Settings diagnostic and inline AI trigger")
 
             # Switch to light theme and capture screenshot at 1024x768
             dialog.get_by_role("button", name="Close AI settings").click()

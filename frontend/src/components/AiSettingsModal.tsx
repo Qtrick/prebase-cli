@@ -369,6 +369,9 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
   }
 
   function handleCancelExecute() {
+    if (preview) {
+      void api.cancelAiRequest(preview.preparation_id).catch(() => {});
+    }
     if (executeAbortRef.current) {
       executeAbortRef.current.abort();
       executeAbortRef.current = null;
@@ -805,18 +808,22 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
                         <X size={13} />
                       </button>
                     </div>
-                    <p className="ai-result-obs">{result.diagnostic.brief_observation}</p>
-                    {result.diagnostic.evidence_ids.length > 0 && (
-                      <div className="ai-result-cites">
-                        Cited: {result.diagnostic.evidence_ids.join(', ')}
-                      </div>
-                    )}
-                    {result.diagnostic.limitations.length > 0 && (
-                      <ul className="ai-result-limits">
-                        {result.diagnostic.limitations.map((lim, i) => (
-                          <li key={i}>{lim}</li>
-                        ))}
-                      </ul>
+                    {result.diagnostic && (
+                      <>
+                        <p className="ai-result-obs">{result.diagnostic.brief_observation}</p>
+                        {result.diagnostic.evidence_ids.length > 0 && (
+                          <div className="ai-result-cites">
+                            Cited: {result.diagnostic.evidence_ids.join(', ')}
+                          </div>
+                        )}
+                        {result.diagnostic.limitations.length > 0 && (
+                          <ul className="ai-result-limits">
+                            {result.diagnostic.limitations.map((lim, i) => (
+                              <li key={i}>{lim}</li>
+                            ))}
+                          </ul>
+                        )}
+                      </>
                     )}
                     <div className="ai-result-meta mono">
                       <span>Context: {result.provenance.context_label}</span>

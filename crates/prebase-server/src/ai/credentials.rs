@@ -117,18 +117,16 @@ impl KeyringCredentialStore {
         Self::default()
     }
 
-    fn map_keyring_err(err: keyring::Error) -> CredentialStoreError {
+    pub fn map_keyring_err(err: keyring::Error) -> CredentialStoreError {
         match err {
             keyring::Error::NoEntry => CredentialStoreError::NotFound,
-            keyring::Error::NoStorageAccess(e) => CredentialStoreError::UnavailableOrLocked(
-                format!("OS credential store locked or unavailable: {e}"),
+            keyring::Error::NoStorageAccess(_) => CredentialStoreError::UnavailableOrLocked(
+                "OS credential store is locked or access was denied.".to_string(),
             ),
-            keyring::Error::PlatformFailure(e) => CredentialStoreError::UnavailableOrLocked(
-                format!("OS credential store unavailable: {e}"),
+            keyring::Error::PlatformFailure(_) => CredentialStoreError::UnavailableOrLocked(
+                "OS credential store is unavailable in this environment.".to_string(),
             ),
-            other => {
-                CredentialStoreError::Io(format!("Credential store operation failed: {other}"))
-            }
+            _ => CredentialStoreError::Io("OS credential store operation failed.".to_string()),
         }
     }
 }
@@ -440,6 +438,18 @@ pub fn sanitize_preferences(prefs: &mut AiPreferences) {
             prefs.selected_model = Some(trimmed.to_string());
         }
     }
+}
+
+pub fn key_ephemeral_fingerprint(process_nonce: &[u8; 16], key: &SecretString) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(process_nonce);
+    hasher.update(b":");
+    hasher.update(key.expose().as_bytes());
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
 }
 
 fn is_symlink(path: &Path) -> bool {

@@ -1,19 +1,27 @@
-import React, { useEffect, useState, useRef } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../transport/api';
 import {
   CommitSummary,
   ComparisonFileEntry,
   FileDiffPatch,
 } from '../types/temporal';
-import { ActiveComparisonState } from '../utils/comparisonGraph';
+import { ActiveComparisonState, ComparisonStatusFilter } from '../utils/comparisonGraph';
+import {
+  deriveComparisonMetrics,
+  groupChangedFilesIntoHotspots,
+} from '../utils/comparisonHotspots';
+import { AiTaskPanel } from '../components/AiTaskPanel';
 import {
   ArrowLeft,
+  ChevronDown,
   ChevronRight,
   Eye,
   FileDiff,
+  Filter,
   GitCommit,
   Loader2,
   PanelRightClose,
+  Search,
   X,
 } from 'lucide-react';
 
@@ -24,10 +32,19 @@ interface ComparisonInspectorProps {
   onSelectCommit: (commit: CommitSummary) => void;
   onBackToBranchTips: () => void;
   onOpenRevision: (commitId: string, label: string) => void;
+  statusFilter?: ComparisonStatusFilter;
+  onChangeStatusFilter?: (filter: ComparisonStatusFilter) => void;
+  graphVisibleCount?: number;
+  activeHotspotId?: string | null;
+  onSelectHotspotFilter?: (hotspotId: string | null, paths: string[] | null) => void;
+  aiReady?: { enabled: boolean; configured: boolean } | null;
+  onOpenAiSettings?: () => void;
   isCollapsed?: boolean;
   onToggleCollapse?: () => void;
   onExit: () => void;
 }
+
+const INITIAL_BUCKET_ROWS = 12;
 
 export const ComparisonInspector: React.FC<ComparisonInspectorProps> = ({
   comparison,
@@ -36,6 +53,13 @@ export const ComparisonInspector: React.FC<ComparisonInspectorProps> = ({
   onSelectCommit,
   onBackToBranchTips,
   onOpenRevision,
+  statusFilter = 'all',
+  onChangeStatusFilter,
+  graphVisibleCount,
+  activeHotspotId = null,
+  onSelectHotspotFilter,
+  aiReady = null,
+  onOpenAiSettings = () => {},
   isCollapsed = false,
   onToggleCollapse,
   onExit,
@@ -46,14 +70,28 @@ export const ComparisonInspector: React.FC<ComparisonInspectorProps> = ({
   const [contentLoading, setContentLoading] = useState(false);
   const [contentError, setContentError] = useState<string | null>(null);
 
-  const [overviewTab, setOverviewTab] = useState<'files' | 'commits'>('files');
-  const [commitSide, setCommitSide] = useState<'target' | 'base'>('target');
-  const [commits, setCommits] = useState<CommitSummary[]>([]);
-  const [hasMoreCommits, setHasMoreCommits] = useState(false);
-  const [commitsLoading, setCommitsLoading] = useState(false);
+  const [pathQuery, setPathQuery] = useState('');
+  const [hotspotSort, setHotspotSort] = useState<'count' | 'churn'>('count');
+  const [expandedBuckets, setExpandedBuckets] = useState<Record<string, boolean>>({});
+  const [showAllInBucket, setShowAllInBucket] = useState<Record<string, boolean>>({});
+
+  // Both-side divergent commit sections inside the unified overview
+  const [targetCommitsOpen, setTargetCommitsOpen] = useState(true);
+  const [baseCommitsOpen, setBaseCommitsOpen] = useState(false);
+  const [targetCommits, setTargetCommits] = useState<CommitSummary[]>([]);
+  const [baseCommits, setBaseCommits] = useState<CommitSummary[]>([]);
+  const [targetHasMore, setTargetHasMore] = useState(false);
+  const [baseHasMore, setBaseHasMore] = useState(false);
+  const [targetLoading, setTargetLoading] = useState(false);
+  const [baseLoading, setBaseLoading] = useState(false);
+  const [targetCommitErr, setTargetCommitErr] = useState<string | null>(null);
+  const [baseCommitErr, setBaseCommitErr] = useState<string | null>(null);
 
   const contentReqRef = useRef(0);
-  const commitsReqRef = useRef(0);
+  const targetCommitsReqRef = useRef(0);
+  const baseCommitsReqRef = useRef(0);
+  const targetAbortRef = useRef<AbortController | null>(null);
+  const baseAbortRef = useRef<AbortController | null>(null);
 
   const isCommitMode = comparison.selectedCommit !== null;
   const effectiveBase = isCommitMode
@@ -62,16 +100,52 @@ export const ComparisonInspector: React.FC<ComparisonInspectorProps> = ({
   const effectiveTarget = isCommitMode
     ? comparison.selectedCommit!.commit_hash
     : comparison.result.effective_target_commit;
+  const activeSummary = isCommitMode
+    ? comparison.selectedCommit!.summary
+    : comparison.result.summary;
   const activeFiles = isCommitMode
     ? comparison.selectedCommit!.files
     : comparison.result.files;
 
+  const metrics = useMemo(() => deriveComparisonMetrics(activeSummary), [activeSummary]);
+
+  const filteredFiles = useMemo(() => {
+    const q = pathQuery.trim().toLowerCase();
+    return activeFiles.filter((f) => {
+      if (statusFilter === 'Added' && f.status !== 'Added') return false;
+      if (statusFilter === 'Removed' && f.status !== 'Removed') return false;
+      if (statusFilter === 'Modified' && f.status !== 'Modified' && f.status !== 'ModeChanged' && f.status !== 'TypeChanged') {
+        return false;
+      }
+      if (statusFilter === 'Renamed' && f.status !== 'Renamed') return false;
+      if (!q) return true;
+      return (
+        f.path.toLowerCase().includes(q) ||
+        (f.old_path ? f.old_path.toLowerCase().includes(q) : false) ||
+        f.status.toLowerCase().includes(q)
+      );
+    });
+  }, [activeFiles, statusFilter, pathQuery]);
+
+  const hotspots = useMemo(
+    () => groupChangedFilesIntoHotspots(filteredFiles, hotspotSort),
+    [filteredFiles, hotspotSort]
+  );
+
+  // Reset source detail state when selection or endpoints change
   useEffect(() => {
     setSourceTab('diff');
     setDiffPatch(null);
     setBlobContent(null);
     setContentError(null);
-  }, [selectedEntry?.path, effectiveBase, effectiveTarget]);
+  }, [selectedEntry?.path, selectedEntry?.old_path, effectiveBase, effectiveTarget]);
+
+  // Reset hotspot expansions when comparison pair/commit changes
+  const pairKey = `${comparison.result.base_commit}:${comparison.result.target_commit}:${comparison.result.mode}:${comparison.selectedCommit?.commit_hash ?? ''}:${comparison.selectedCommit?.selected_parent_hash ?? ''}`;
+  useEffect(() => {
+    setExpandedBuckets({});
+    setShowAllInBucket({});
+  }, [pairKey]);
 
   // Load diff or base/target blob for selected file
   useEffect(() => {
@@ -122,7 +196,7 @@ export const ComparisonInspector: React.FC<ComparisonInspectorProps> = ({
         .catch((err: unknown) => {
           if (err instanceof Error && err.name === 'AbortError') return;
           if (reqId !== contentReqRef.current) return;
-          setContentError(err instanceof Error ? err.message : 'Source unavailable');
+          setContentError(err instanceof Error ? err.message : 'File not present on this side');
           setContentLoading(false);
         });
     }
@@ -130,389 +204,720 @@ export const ComparisonInspector: React.FC<ComparisonInspectorProps> = ({
     return () => controller.abort();
   }, [selectedEntry, sourceTab, effectiveBase, effectiveTarget]);
 
-  // Load divergent commits for Base or Target side
-  useEffect(() => {
-    if (selectedEntry || overviewTab !== 'commits') return;
-    const reqId = ++commitsReqRef.current;
-    const controller = new AbortController();
-    setCommitsLoading(true);
+  const loadCommitsForSide = (side: 'target' | 'base', offset: number) => {
+    const isTarget = side === 'target';
+    const reqRef = isTarget ? targetCommitsReqRef : baseCommitsReqRef;
+    const abortRef = isTarget ? targetAbortRef : baseAbortRef;
+    const reqId = ++reqRef.current;
+    abortRef.current?.abort();
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
+
+    if (isTarget) {
+      setTargetLoading(true);
+      setTargetCommitErr(null);
+    } else {
+      setBaseLoading(true);
+      setBaseCommitErr(null);
+    }
 
     api
       .getGitCompareCommits(
-        comparison.baseCommitId,
-        comparison.targetCommitId,
-        commitSide,
-        50,
-        0,
-        controller.signal
+        comparison.result.base_commit,
+        comparison.result.target_commit,
+        side,
+        15,
+        offset,
+        ctrl.signal
       )
-      .then((page) => {
-        if (reqId !== commitsReqRef.current) return;
-        setCommits(page.commits);
-        setHasMoreCommits(page.has_more);
-        setCommitsLoading(false);
+      .then((res) => {
+        if (reqId !== reqRef.current || ctrl.signal.aborted) return;
+        if (isTarget) {
+          setTargetCommits((prev) => (offset === 0 ? res.commits : [...prev, ...res.commits]));
+          setTargetHasMore(res.has_more);
+          setTargetLoading(false);
+        } else {
+          setBaseCommits((prev) => (offset === 0 ? res.commits : [...prev, ...res.commits]));
+          setBaseHasMore(res.has_more);
+          setBaseLoading(false);
+        }
       })
-      .catch((err: unknown) => {
-        if (err instanceof Error && err.name === 'AbortError') return;
-        if (reqId !== commitsReqRef.current) return;
-        setCommits([]);
-        setCommitsLoading(false);
-      });
-
-    return () => controller.abort();
-  }, [
-    selectedEntry,
-    overviewTab,
-    commitSide,
-    comparison.baseCommitId,
-    comparison.targetCommitId,
-  ]);
-
-  const loadMoreCommits = () => {
-    const reqId = ++commitsReqRef.current;
-    setCommitsLoading(true);
-    api
-      .getGitCompareCommits(
-        comparison.baseCommitId,
-        comparison.targetCommitId,
-        commitSide,
-        50,
-        commits.length
-      )
-      .then((page) => {
-        if (reqId !== commitsReqRef.current) return;
-        setCommits((prev) => [...prev, ...page.commits]);
-        setHasMoreCommits(page.has_more);
-        setCommitsLoading(false);
-      })
-      .catch(() => {
-        if (reqId !== commitsReqRef.current) return;
-        setCommitsLoading(false);
+      .catch((err) => {
+        if (ctrl.signal.aborted || reqId !== reqRef.current) return;
+        const msg = err instanceof Error ? err.message : 'Failed to load commits';
+        if (isTarget) {
+          setTargetCommitErr(msg);
+          setTargetLoading(false);
+        } else {
+          setBaseCommitErr(msg);
+          setBaseLoading(false);
+        }
       });
   };
 
-  return (
-    <aside className={`inspector-panel ${isCollapsed ? 'collapsed' : ''}`}>
-      <div className="inspector-header">
-        <div className="node-title-group">
-          <FileDiff size={16} className="comparison-icon" aria-hidden="true" />
-          <h3 className="file-name">
-            {selectedEntry
-              ? selectedEntry.path.split('/').pop() || selectedEntry.path
-              : isCommitMode
-                ? `Commit ${comparison.selectedCommit!.short_hash}`
-                : 'Branch Comparison'}
-          </h3>
-        </div>
-        <div className="header-action-group">
-          {onToggleCollapse && (
-            <button
-              type="button"
-              className="icon-action-btn"
-              onClick={onToggleCollapse}
-              title="Collapse inspector"
-              aria-label="Collapse inspector"
-            >
-              <PanelRightClose size={15} />
-            </button>
-          )}
+  // Load initial divergent commits for Target & Base when branch pair changes
+  useEffect(() => {
+    targetCommitsReqRef.current += 1;
+    baseCommitsReqRef.current += 1;
+    setTargetCommits([]);
+    setBaseCommits([]);
+    setTargetHasMore(false);
+    setBaseHasMore(false);
+    setTargetLoading(false);
+    setBaseLoading(false);
+    setTargetCommitErr(null);
+    setBaseCommitErr(null);
+    if (comparison.result.unique_to_target_count > 0) {
+      loadCommitsForSide('target', 0);
+    }
+    if (comparison.result.unique_to_base_count > 0) {
+      loadCommitsForSide('base', 0);
+    }
+    return () => {
+      targetCommitsReqRef.current += 1;
+      baseCommitsReqRef.current += 1;
+      targetAbortRef.current?.abort();
+      baseAbortRef.current?.abort();
+    };
+  }, [comparison.result.base_commit, comparison.result.target_commit]);
+
+  const headerNode = (
+    <div className="inspector-header">
+      <div className="node-title-group">
+        <FileDiff size={15} className="accent-icon" />
+        <h3 className="file-name">
+          {isCommitMode
+            ? `Commit ${comparison.selectedCommit!.short_hash}`
+            : 'Branch Comparison'}
+        </h3>
+      </div>
+      <div className="header-action-group">
+        {onToggleCollapse && (
+          <button
+            className="icon-action-btn"
+            onClick={onToggleCollapse}
+            title="Collapse inspector"
+            aria-label="Collapse inspector"
+          >
+            <PanelRightClose size={15} />
+          </button>
+        )}
+        <button className="close-btn" onClick={onExit} title="Exit comparison" aria-label="Exit comparison">
+          <X size={15} />
+        </button>
+      </div>
+    </div>
+  );
+
+  // Selected File Diff / Base / Target Detail View
+  if (selectedEntry) {
+    const baseShort = effectiveBase ? effectiveBase.slice(0, 7) : 'empty';
+    const targetShort = effectiveTarget.slice(0, 7);
+    const baseAvailable = Boolean(effectiveBase) && selectedEntry.status !== 'Added';
+    const targetAvailable = selectedEntry.status !== 'Removed';
+
+    return (
+      <aside className={`inspector-panel ${isCollapsed ? 'collapsed' : ''}`}>
+        {headerNode}
+        <div className="inspector-content animate-reveal">
           <button
             type="button"
-            className="close-btn"
-            onClick={selectedEntry ? () => onSelectEntry(null) : onExit}
-            title={selectedEntry ? 'Back to comparison summary' : 'Exit comparison'}
-            aria-label={selectedEntry ? 'Back to comparison summary' : 'Exit comparison'}
+            className="folder-back-btn"
+            onClick={() => onSelectEntry(null)}
           >
-            <X size={16} />
+            <ArrowLeft size={13} />
+            <span>Back to comparison overview</span>
           </button>
-        </div>
-      </div>
 
-      <div className="inspector-content animate-reveal">
-        {selectedEntry ? (
-          <>
-            <button
-              type="button"
-              className="folder-back-btn"
-              onClick={() => onSelectEntry(null)}
-            >
-              <ArrowLeft size={13} aria-hidden="true" />
-              <span>All changed files ({activeFiles.length})</span>
-            </button>
-
-            <div className="comp-file-header">
-              <span className={`comp-status-badge ${selectedEntry.status.toLowerCase()}`}>
-                {selectedEntry.status}
-              </span>
+          <div className="comp-file-header">
+            <span className={`comp-status-badge ${selectedEntry.status.toLowerCase()}`}>
+              {selectedEntry.status}
+            </span>
+            <span className="comp-stat-mono mono">
               {selectedEntry.is_binary ? (
-                <span className="comp-stat-mono mono">Binary</span>
+                'Binary'
               ) : (
-                <span className="comp-stat-mono mono">
-                  <span className="comp-add-text">+{selectedEntry.additions ?? 0}</span>{' '}
-                  <span className="comp-del-text">-{selectedEntry.deletions ?? 0}</span>
-                </span>
+                <>
+                  <span className="comp-add-text">
+                    +{selectedEntry.additions ?? '—'}
+                  </span>{' '}
+                  /{' '}
+                  <span className="comp-del-text">
+                    -{selectedEntry.deletions ?? '—'}
+                  </span>
+                </>
               )}
-            </div>
+            </span>
+          </div>
 
-            <div className="comp-file-paths mono">
-              {selectedEntry.old_path && (
-                <div className="comp-old-path">From: {selectedEntry.old_path}</div>
-              )}
-              <div>{selectedEntry.path}</div>
-            </div>
+          <div className="file-path-mono mono">{selectedEntry.path}</div>
+          {selectedEntry.old_path && (
+            <div className="comp-rename-from mono">from {selectedEntry.old_path}</div>
+          )}
+          <div className="comp-micro-provenance mono">
+            {baseShort} -&gt; {targetShort}
+          </div>
 
-            <div className="comp-revision-jumps">
-              {effectiveBase && selectedEntry.status !== 'Added' && (
-                <button
-                  type="button"
-                  className="folder-back-btn"
-                  onClick={() =>
-                    onOpenRevision(effectiveBase, `${comparison.baseName} (base)`)
-                  }
-                >
-                  <Eye size={12} aria-hidden="true" />
-                  <span>Open Base</span>
-                </button>
-              )}
-              {selectedEntry.status !== 'Removed' && (
-                <button
-                  type="button"
-                  className="folder-back-btn"
-                  onClick={() =>
-                    onOpenRevision(effectiveTarget, `${comparison.targetName} (target)`)
-                  }
-                >
-                  <Eye size={12} aria-hidden="true" />
-                  <span>Open Target</span>
-                </button>
-              )}
-            </div>
-
-            <div className="comp-tabs" role="tablist" aria-label="File diff views">
+          <div className="comp-side-switcher">
+            {effectiveBase && baseAvailable && (
               <button
                 type="button"
-                role="tab"
-                aria-selected={sourceTab === 'diff'}
-                className={`comp-tab-btn ${sourceTab === 'diff' ? 'active' : ''}`}
-                onClick={() => setSourceTab('diff')}
+                className="comp-open-rev-btn"
+                onClick={() => onOpenRevision(effectiveBase, `${baseShort}`)}
               >
-                Diff
+                <Eye size={12} />
+                <span>Open @{baseShort}</span>
               </button>
-              {effectiveBase && selectedEntry.status !== 'Added' && (
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={sourceTab === 'base'}
-                  className={`comp-tab-btn ${sourceTab === 'base' ? 'active' : ''}`}
-                  onClick={() => setSourceTab('base')}
-                >
-                  Base
-                </button>
-              )}
-              {selectedEntry.status !== 'Removed' && (
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={sourceTab === 'target'}
-                  className={`comp-tab-btn ${sourceTab === 'target' ? 'active' : ''}`}
-                  onClick={() => setSourceTab('target')}
-                >
-                  Target
-                </button>
-              )}
-            </div>
+            )}
+            {targetAvailable && (
+              <button
+                type="button"
+                className="comp-open-rev-btn"
+                onClick={() => onOpenRevision(effectiveTarget, `${targetShort}`)}
+              >
+                <Eye size={12} />
+                <span>Open @{targetShort}</span>
+              </button>
+            )}
+          </div>
 
-            {contentLoading ? (
-              <div className="branch-state-box" role="status">
-                <Loader2 size={15} className="spinner" aria-hidden="true" />
-                <span>Loading…</span>
-              </div>
-            ) : contentError ? (
-              <div className="branch-state-box error" role="alert">
-                {contentError}
-              </div>
-            ) : sourceTab === 'diff' ? (
-              diffPatch?.is_binary ? (
-                <div className="branch-state-box">Binary file changed — text diff unavailable.</div>
-              ) : !diffPatch?.patch ? (
-                <div className="branch-state-box">No textual line differences.</div>
+          <div className="comp-source-tabs" role="tablist">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={sourceTab === 'diff'}
+              className={`comp-tab-btn ${sourceTab === 'diff' ? 'active' : ''}`}
+              onClick={() => setSourceTab('diff')}
+            >
+              Diff
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={sourceTab === 'base'}
+              className={`comp-tab-btn ${sourceTab === 'base' ? 'active' : ''}`}
+              disabled={!baseAvailable}
+              onClick={() => setSourceTab('base')}
+            >
+              Base ({baseShort})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={sourceTab === 'target'}
+              className={`comp-tab-btn ${sourceTab === 'target' ? 'active' : ''}`}
+              disabled={!targetAvailable}
+              onClick={() => setSourceTab('target')}
+            >
+              Target ({targetShort})
+            </button>
+          </div>
+
+          {contentLoading && (
+            <div className="inspector-loading">
+              <Loader2 size={16} className="spin" /> Loading {sourceTab}...
+            </div>
+          )}
+
+          {contentError && <div className="inspector-error">{contentError}</div>}
+
+          {!contentLoading && !contentError && sourceTab === 'diff' && diffPatch && (
+            <div className="comp-diff-box">
+              {diffPatch.truncated && (
+                <div className="comp-diff-truncated">
+                  Diff truncated at safety limit.
+                </div>
+              )}
+              {diffPatch.is_binary ? (
+                <div className="comp-binary-note">Binary file changed.</div>
               ) : (
-                <div className="comp-diff-viewer mono">
-                  {diffPatch.truncated && (
-                    <div className="comp-diff-truncated">
-                      Patch truncated at 512 KB preview limit.
-                    </div>
-                  )}
+                <pre className="comp-diff-viewer mono">
                   {diffPatch.patch.split('\n').map((line, i) => {
                     const cls = line.startsWith('+') && !line.startsWith('+++')
                       ? 'diff-line add'
                       : line.startsWith('-') && !line.startsWith('---')
-                        ? 'diff-line del'
-                        : line.startsWith('@@')
-                          ? 'diff-line hunk'
-                          : 'diff-line';
+                      ? 'diff-line del'
+                      : line.startsWith('@@')
+                      ? 'diff-line hunk'
+                      : 'diff-line';
                     return (
                       <div key={i} className={cls}>
-                        {line || ' '}
+                        {line}
                       </div>
                     );
                   })}
-                </div>
-              )
-            ) : (
-              <pre className="comp-diff-viewer mono">{blobContent ?? ''}</pre>
-            )}
-          </>
-        ) : (
-          <>
-            {isCommitMode && (
-              <button
-                type="button"
-                className="folder-back-btn"
-                onClick={onBackToBranchTips}
-                style={{ marginBottom: '10px' }}
-              >
-                <ArrowLeft size={13} aria-hidden="true" />
-                <span>Back to branch comparison</span>
-              </button>
-            )}
-
-            {!isCommitMode && (
-              <div className="comp-ancestry-note">
-                {comparison.result.same_commit ? (
-                  <span>Both branches point to the same commit.</span>
-                ) : comparison.result.merge_bases.length === 0 ? (
-                  <span>No common ancestor found in local history.</span>
-                ) : comparison.result.merge_bases.length === 1 ? (
-                  <span>
-                    Common ancestor:{' '}
-                    <span className="mono">
-                      {comparison.result.merge_bases[0].slice(0, 7)}
-                    </span>
-                  </span>
-                ) : (
-                  <span>
-                    {comparison.result.merge_bases.length} common ancestors (criss-cross merge).
-                  </span>
-                )}
-              </div>
-            )}
-
-            <div className="comp-tabs" role="tablist">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={overviewTab === 'files'}
-                className={`comp-tab-btn ${overviewTab === 'files' ? 'active' : ''}`}
-                onClick={() => setOverviewTab('files')}
-              >
-                Files ({activeFiles.length})
-              </button>
-              {!isCommitMode && (
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={overviewTab === 'commits'}
-                  className={`comp-tab-btn ${overviewTab === 'commits' ? 'active' : ''}`}
-                  onClick={() => setOverviewTab('commits')}
-                >
-                  Commits ({comparison.result.unique_to_base_count + comparison.result.unique_to_target_count})
-                </button>
+                </pre>
               )}
             </div>
+          )}
 
-            {overviewTab === 'files' || isCommitMode ? (
-              activeFiles.length === 0 ? (
-                <div className="branch-state-box">
-                  {comparison.result.same_tree
-                    ? 'Trees are identical — no file differences.'
-                    : 'No changed files.'}
-                </div>
-              ) : (
-                <div className="area-edges-list">
-                  {activeFiles.map((entry) => (
-                    <button
-                      key={`${entry.status}:${entry.old_path || ''}:${entry.path}`}
-                      type="button"
-                      className="area-relation-btn"
-                      onClick={() => onSelectEntry(entry)}
-                    >
-                      <div className="area-rel-info">
-                        <span className="area-rel-target mono">{entry.path}</span>
-                        <span className="area-rel-meta">
-                          {entry.status}
-                          {entry.is_binary
-                            ? ' · Binary'
-                            : ` · +${entry.additions ?? 0} / -${entry.deletions ?? 0}`}
+          {!contentLoading && !contentError && sourceTab !== 'diff' && (
+            <pre className="comp-diff-viewer mono">{blobContent ?? ''}</pre>
+          )}
+        </div>
+      </aside>
+    );
+  }
+
+  // Unified Summary-First Overview (no peer Files / Commits tabs)
+  const modeLabel =
+    comparison.result.mode === 'tip'
+      ? 'Branch tips (committed; read-only)'
+      : comparison.result.mode === 'base_divergence'
+      ? 'Base since common ancestor'
+      : 'Target since common ancestor';
+
+  const shortBaseOrig = comparison.result.base_commit.slice(0, 7);
+  const shortTargetOrig = comparison.result.target_commit.slice(0, 7);
+  const shortEffBase = effectiveBase ? effectiveBase.slice(0, 7) : 'empty';
+  const shortEffTarget = effectiveTarget.slice(0, 7);
+
+  const aiTaskKey = isCommitMode
+    ? `commit:${comparison.selectedCommit!.commit_hash}:${comparison.selectedCommit!.selected_parent_hash ?? 'root'}`
+    : `branch:${comparison.result.base_commit}:${comparison.result.target_commit}:${comparison.result.mode}:${comparison.result.selected_merge_base ?? ''}`;
+
+  const aiPrepareArgs = isCommitMode
+    ? {
+        task_kind: 'commit_comparison_summary' as const,
+        commit_hash: comparison.selectedCommit!.commit_hash,
+        parent_index: comparison.selectedCommit!.selected_parent_index ?? 0,
+      }
+    : {
+        task_kind: 'branch_comparison_summary' as const,
+        base_commit: comparison.result.base_commit,
+        target_commit: comparison.result.target_commit,
+        comparison_mode: comparison.result.mode,
+        selected_merge_base: comparison.result.selected_merge_base ?? null,
+      };
+
+  const totalBar = Math.max(metrics.totalFiles, 1);
+
+  return (
+    <aside className={`inspector-panel ${isCollapsed ? 'collapsed' : ''}`}>
+      {headerNode}
+      <div className="inspector-content animate-reveal comp-unified-overview">
+        {isCommitMode && (
+          <button
+            type="button"
+            className="folder-back-btn"
+            onClick={onBackToBranchTips}
+          >
+            <ArrowLeft size={13} />
+            <span>Back to branch comparison</span>
+          </button>
+        )}
+
+        {/* 1. Endpoint & Ancestry Header */}
+        <div className="comp-overview-header">
+          {isCommitMode ? (
+            <>
+              <div className="comp-endpoints-line mono">
+                {comparison.selectedCommit!.is_root_commit
+                  ? `Empty tree -> ${comparison.selectedCommit!.short_hash}`
+                  : `Parent ${shortEffBase} -> ${comparison.selectedCommit!.short_hash}`}
+              </div>
+              <div className="comp-mode-sub">
+                {comparison.selectedCommit!.is_root_commit
+                  ? 'Root commit baseline'
+                  : comparison.selectedCommit!.parents.length > 1
+                  ? `Merge commit (parent #${(comparison.selectedCommit!.selected_parent_index ?? 0) + 1} of ${comparison.selectedCommit!.parents.length})`
+                  : 'Parent-relative commit diff'}
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="comp-endpoints-line">
+                <span className="mono">{comparison.baseRef}</span>{' '}
+                <span className="mono ai-dim">({shortBaseOrig})</span> -&gt;{' '}
+                <span className="mono">{comparison.targetRef}</span>{' '}
+                <span className="mono ai-dim">({shortTargetOrig})</span>
+              </div>
+              <div className="comp-mode-sub">
+                {modeLabel}
+                {comparison.result.mode !== 'tip' && (
+                  <span className="mono"> · {shortEffBase} -&gt; {shortEffTarget}</span>
+                )}
+              </div>
+              <div className="comp-ancestry-strip">
+                <span className="mono">
+                  {comparison.result.unique_to_base_count} base-only
+                </span>
+                <span>|</span>
+                <span className="mono">
+                  {comparison.result.unique_to_target_count} target-only
+                </span>
+                <span>|</span>
+                <span className="mono">
+                  {comparison.result.same_commit
+                    ? 'Same commit'
+                    : comparison.result.same_tree
+                    ? 'Same tree'
+                    : comparison.result.selected_merge_base
+                    ? `Ancestor ${comparison.result.selected_merge_base.slice(0, 7)}`
+                    : 'No common ancestor'}
+                </span>
+              </div>
+            </>
+          )}
+        </div>
+
+        {/* 2. Deterministic Change Metrics & Stacked Distribution Bar */}
+        <div className="comp-metrics-summary">
+          <div className="comp-metrics-line">
+            <strong>{metrics.totalFiles}</strong>{' '}
+            {metrics.totalFiles === 1 ? 'file' : 'files'} changed
+            {' · '}
+            <span className="comp-add-text mono">+{metrics.totalAdditions}</span>
+            {' / '}
+            <span className="comp-del-text mono">-{metrics.totalDeletions}</span>
+            {metrics.binaryFiles > 0 && (
+              <span className="ai-dim"> · {metrics.binaryFiles} binary</span>
+            )}
+          </div>
+
+          {metrics.totalFiles > 0 ? (
+            <div
+              className="comp-dist-bar"
+              role="group"
+              aria-label="Changed file status distribution"
+            >
+              {metrics.added > 0 && (
+                <button
+                  type="button"
+                  className={`comp-dist-seg added ${statusFilter === 'Added' ? 'active' : ''}`}
+                  style={{ width: `${(metrics.added / totalBar) * 100}%` }}
+                  title={`Added: ${metrics.added}`}
+                  aria-label={`Filter Added (${metrics.added})`}
+                  onClick={() =>
+                    onChangeStatusFilter?.(statusFilter === 'Added' ? 'all' : 'Added')
+                  }
+                />
+              )}
+              {metrics.removed > 0 && (
+                <button
+                  type="button"
+                  className={`comp-dist-seg removed ${statusFilter === 'Removed' ? 'active' : ''}`}
+                  style={{ width: `${(metrics.removed / totalBar) * 100}%` }}
+                  title={`Removed: ${metrics.removed}`}
+                  aria-label={`Filter Removed (${metrics.removed})`}
+                  onClick={() =>
+                    onChangeStatusFilter?.(statusFilter === 'Removed' ? 'all' : 'Removed')
+                  }
+                />
+              )}
+              {metrics.modified + metrics.modeOrTypeChanged > 0 && (
+                <button
+                  type="button"
+                  className={`comp-dist-seg modified ${statusFilter === 'Modified' ? 'active' : ''}`}
+                  style={{
+                    width: `${((metrics.modified + metrics.modeOrTypeChanged) / totalBar) * 100}%`,
+                  }}
+                  title={`Modified / metadata: ${metrics.modified + metrics.modeOrTypeChanged}`}
+                  aria-label={`Filter Modified (${metrics.modified + metrics.modeOrTypeChanged})`}
+                  onClick={() =>
+                    onChangeStatusFilter?.(statusFilter === 'Modified' ? 'all' : 'Modified')
+                  }
+                />
+              )}
+              {metrics.renamed > 0 && (
+                <button
+                  type="button"
+                  className={`comp-dist-seg renamed ${statusFilter === 'Renamed' ? 'active' : ''}`}
+                  style={{ width: `${(metrics.renamed / totalBar) * 100}%` }}
+                  title={`Renamed: ${metrics.renamed}`}
+                  aria-label={`Filter Renamed (${metrics.renamed})`}
+                  onClick={() =>
+                    onChangeStatusFilter?.(statusFilter === 'Renamed' ? 'all' : 'Renamed')
+                  }
+                />
+              )}
+            </div>
+          ) : (
+            <div className="comp-ancestry-note">
+              {isCommitMode
+                ? 'No file changes in this commit relative to selected parent.'
+                : comparison.result.same_tree
+                ? 'Code trees are identical; commit histories differ.'
+                : 'No file changes between these endpoints.'}
+            </div>
+          )}
+        </div>
+
+        {/* 3. Optional AI Change Summary */}
+        <AiTaskPanel
+          taskKey={aiTaskKey}
+          buttonLabel={isCommitMode ? 'Summarize this commit' : 'Summarize changes'}
+          prepareArgs={aiPrepareArgs}
+          aiReady={aiReady}
+          onOpenAiSettings={onOpenAiSettings}
+          onInspectPath={(path) => {
+            const match = activeFiles.find((f) => f.path === path || f.old_path === path);
+            if (match) onSelectEntry(match);
+          }}
+        />
+
+        {/* 4. Where Changes Are Concentrated (Hotspots + Grouped Drill-down) */}
+        <div className="comp-section-block">
+          <div className="comp-section-head">
+            <h4>Where changes are concentrated</h4>
+            <div className="comp-sort-group">
+              <button
+                type="button"
+                className={`comp-mini-btn ${hotspotSort === 'count' ? 'active' : ''}`}
+                onClick={() => setHotspotSort('count')}
+              >
+                Files
+              </button>
+              <button
+                type="button"
+                className={`comp-mini-btn ${hotspotSort === 'churn' ? 'active' : ''}`}
+                onClick={() => setHotspotSort('churn')}
+              >
+                Churn
+              </button>
+            </div>
+          </div>
+
+          <div className="comp-filter-input-wrap">
+            <Search size={12} className="ai-dim" />
+            <input
+              type="text"
+              className="comp-filter-input"
+              value={pathQuery}
+              onChange={(e) => setPathQuery(e.target.value)}
+              placeholder="Filter changed paths..."
+              aria-label="Filter changed paths"
+            />
+            {pathQuery && (
+              <button
+                type="button"
+                className="ai-icon-btn"
+                onClick={() => setPathQuery('')}
+                aria-label="Clear path filter"
+              >
+                <X size={12} />
+              </button>
+            )}
+          </div>
+
+          {activeHotspotId && onSelectHotspotFilter && (
+            <div className="comp-active-hotspot-pill">
+              <span>
+                Graph filtered to <strong className="mono">{activeHotspotId}</strong>
+              </span>
+              <button
+                type="button"
+                className="comp-mini-btn"
+                onClick={() => onSelectHotspotFilter(null, null)}
+              >
+                Clear
+              </button>
+            </div>
+          )}
+
+          {hotspots.length === 0 ? (
+            <div className="comp-empty-note">No changed files match current filters.</div>
+          ) : (
+            <div className="comp-hotspot-list">
+              {hotspots.map((bucket) => {
+                const isExpanded = Boolean(expandedBuckets[bucket.id]);
+                const showAll = Boolean(showAllInBucket[bucket.id]);
+                const visibleRows = showAll
+                  ? bucket.files
+                  : bucket.files.slice(0, INITIAL_BUCKET_ROWS);
+                const isGraphFiltered = activeHotspotId === bucket.id;
+
+                return (
+                  <div key={bucket.id} className="comp-hotspot-card">
+                    <div className="comp-hotspot-row">
+                      <button
+                        type="button"
+                        className="comp-hotspot-toggle"
+                        aria-expanded={isExpanded}
+                        onClick={() =>
+                          setExpandedBuckets((prev) => ({
+                            ...prev,
+                            [bucket.id]: !prev[bucket.id],
+                          }))
+                        }
+                      >
+                        {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                        <span className="comp-hotspot-name mono">{bucket.label}</span>
+                        <span className="comp-hotspot-count mono">
+                          {bucket.files.length}
                         </span>
-                      </div>
-                      <ChevronRight size={13} className="link-icon" aria-hidden="true" />
-                    </button>
-                  ))}
-                </div>
-              )
-            ) : (
-              <>
-                <div className="comp-side-switcher">
-                  <button
-                    type="button"
-                    className={`comp-filter-pill ${commitSide === 'target' ? 'active' : ''}`}
-                    onClick={() => setCommitSide('target')}
-                  >
-                    Unique to {comparison.targetName} ({comparison.result.unique_to_target_count})
-                  </button>
-                  <button
-                    type="button"
-                    className={`comp-filter-pill ${commitSide === 'base' ? 'active' : ''}`}
-                    onClick={() => setCommitSide('base')}
-                  >
-                    Unique to {comparison.baseName} ({comparison.result.unique_to_base_count})
-                  </button>
-                </div>
+                        <span className="comp-hotspot-churn mono">
+                          <span className="comp-add-text">+{bucket.additions}</span>/
+                          <span className="comp-del-text">-{bucket.deletions}</span>
+                        </span>
+                      </button>
+                      {onSelectHotspotFilter && (
+                        <button
+                          type="button"
+                          className={`comp-mini-btn ${isGraphFiltered ? 'active' : ''}`}
+                          title="Highlight this group on the graph"
+                          aria-label={`Highlight ${bucket.label} on graph`}
+                          onClick={() =>
+                            onSelectHotspotFilter(
+                              isGraphFiltered ? null : bucket.id,
+                              isGraphFiltered ? null : bucket.files.map((f) => f.path)
+                            )
+                          }
+                        >
+                          <Filter size={11} />
+                        </button>
+                      )}
+                    </div>
 
-                {commitsLoading && commits.length === 0 ? (
-                  <div className="branch-state-box" role="status">
-                    <Loader2 size={15} className="spinner" aria-hidden="true" />
-                    <span>Loading commits…</span>
+                    {isExpanded && (
+                      <div className="comp-hotspot-files">
+                        {visibleRows.map((f) => (
+                          <button
+                            key={`${f.status}:${f.path}:${f.old_path ?? ''}`}
+                            type="button"
+                            className="comp-file-row"
+                            onClick={() => onSelectEntry(f)}
+                          >
+                            <span
+                              className={`comp-status-dot ${f.status.toLowerCase()}`}
+                              aria-hidden="true"
+                            />
+                            <span className="comp-file-row-path mono">{f.path}</span>
+                            <span className="comp-file-row-stat mono">
+                              {f.is_binary ? 'bin' : `+${f.additions ?? '—'}/-${f.deletions ?? '—'}`}
+                            </span>
+                          </button>
+                        ))}
+                        {!showAll && bucket.files.length > INITIAL_BUCKET_ROWS && (
+                          <button
+                            type="button"
+                            className="comp-show-more-btn"
+                            onClick={() =>
+                              setShowAllInBucket((prev) => ({ ...prev, [bucket.id]: true }))
+                            }
+                          >
+                            Show all {bucket.files.length} files in {bucket.label}
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
-                ) : commits.length === 0 ? (
-                  <div className="branch-state-box">No unique commits on this side.</div>
-                ) : (
-                  <div className="area-edges-list">
-                    {commits.map((c) => (
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* 5. Divergent Commits (Both Sides in Same Overview) */}
+        {!isCommitMode && (
+          <div className="comp-section-block">
+            <h4>Commits unique to each branch</h4>
+            {(
+              [
+                {
+                  side: 'target' as const,
+                  refLabel: comparison.targetRef,
+                  uniqueCount: comparison.result.unique_to_target_count,
+                  isOpen: targetCommitsOpen,
+                  setOpen: setTargetCommitsOpen,
+                  commits: targetCommits,
+                  hasMore: targetHasMore,
+                  loading: targetLoading,
+                  err: targetCommitErr,
+                },
+                {
+                  side: 'base' as const,
+                  refLabel: comparison.baseRef,
+                  uniqueCount: comparison.result.unique_to_base_count,
+                  isOpen: baseCommitsOpen,
+                  setOpen: setBaseCommitsOpen,
+                  commits: baseCommits,
+                  hasMore: baseHasMore,
+                  loading: baseLoading,
+                  err: baseCommitErr,
+                },
+              ] as const
+            ).map((lane) => (
+              <div key={lane.side} className="comp-commit-lane">
+                <button
+                  type="button"
+                  className="comp-lane-toggle"
+                  aria-expanded={lane.isOpen}
+                  onClick={() => lane.setOpen((p) => !p)}
+                >
+                  {lane.isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                  <span>
+                    Unique to {lane.refLabel} ({lane.uniqueCount})
+                  </span>
+                </button>
+                {lane.isOpen && (
+                  <div className="comp-commit-lane-body">
+                    {lane.err && (
+                      <div className="inspector-error">
+                        {lane.err}{' '}
+                        <button
+                          type="button"
+                          className="comp-mini-btn"
+                          onClick={() => loadCommitsForSide(lane.side, lane.commits.length)}
+                        >
+                          Retry
+                        </button>
+                      </div>
+                    )}
+                    {!lane.loading && lane.commits.length === 0 && !lane.err && (
+                      <div className="comp-empty-note">
+                        No commits unique to {lane.refLabel}.
+                      </div>
+                    )}
+                    {lane.commits.map((c) => (
                       <button
                         key={c.hash}
                         type="button"
                         className="area-relation-btn"
                         onClick={() => onSelectCommit(c)}
                       >
-                        <div className="area-rel-info">
-                          <span className="area-rel-target">{c.summary}</span>
-                          <span className="area-rel-meta mono">
-                            <GitCommit size={10} style={{ display: 'inline', marginRight: 4 }} />
+                        <GitCommit size={13} />
+                        <span className="comp-commit-row-text">
+                          <span className="comp-commit-row-title">{c.summary}</span>
+                          <span className="comp-commit-row-meta mono">
                             {c.short_hash} · {c.author_name}
-                            {c.parent_hashes.length > 1 ? ' · Merge' : ''}
                           </span>
-                        </div>
-                        <ChevronRight size={13} className="link-icon" aria-hidden="true" />
+                        </span>
+                        <ChevronRight size={13} />
                       </button>
                     ))}
-                    {hasMoreCommits && (
+                    {lane.loading && (
+                      <div className="inspector-loading">
+                        <Loader2 size={13} className="spin" /> Loading commits...
+                      </div>
+                    )}
+                    {lane.hasMore && !lane.loading && (
                       <button
                         type="button"
-                        className="folder-back-btn"
-                        onClick={loadMoreCommits}
-                        disabled={commitsLoading}
+                        className="comp-show-more-btn"
+                        onClick={() => loadCommitsForSide(lane.side, lane.commits.length)}
                       >
-                        {commitsLoading ? 'Loading…' : 'Load more commits'}
+                        Load more {lane.refLabel} commits
                       </button>
                     )}
                   </div>
                 )}
-              </>
-            )}
-          </>
+              </div>
+            ))}
+          </div>
         )}
+
+        {/* 6. Scope & Limitations Footer */}
+        <div className="comp-scope-footer">
+          {graphVisibleCount !== undefined && (
+            <div>
+              Graph-visible: {graphVisibleCount} of {activeFiles.length} eligible changed files
+            </div>
+          )}
+          {metrics.excludedCount > 0 && (
+            <div>{metrics.excludedCount} excluded paths omitted for security</div>
+          )}
+        </div>
       </div>
     </aside>
   );

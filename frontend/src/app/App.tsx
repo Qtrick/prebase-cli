@@ -275,6 +275,7 @@ export const App: React.FC = () => {
   const [isCompareOpen, setIsCompareOpen] = useState(false);
   const [isAiSettingsOpen, setIsAiSettingsOpen] = useState(false);
   const [aiEnabledBadge, setAiEnabledBadge] = useState(false);
+  const [aiReady, setAiReady] = useState<{ enabled: boolean; configured: boolean } | null>(null);
   const aiSettingsTriggerRef = useRef<HTMLButtonElement | null>(null);
   const isCompareOpenRef = useRef(isCompareOpen);
   isCompareOpenRef.current = isCompareOpen;
@@ -284,6 +285,8 @@ export const App: React.FC = () => {
   const [compareTargetRef, setCompareTargetRef] = useState<string>('');
   const [compareMode, setCompareMode] = useState<ComparisonMode>('tip');
   const [compareFilter, setCompareFilter] = useState<ComparisonStatusFilter>('all');
+  const [activeHotspotId, setActiveHotspotId] = useState<string | null>(null);
+  const [hotspotPaths, setHotspotPaths] = useState<string[] | null>(null);
   const [compareLoading, setCompareLoading] = useState(false);
   const [compareError, setCompareError] = useState<string | null>(null);
   const [selectedComparisonEntry, setSelectedComparisonEntry] =
@@ -1022,6 +1025,54 @@ export const App: React.FC = () => {
     [isCompareOpen, comparison, compareFilter]
   );
 
+  useEffect(() => {
+    setActiveHotspotId(null);
+    setHotspotPaths(null);
+  }, [comparison?.baseRef, comparison?.targetRef, comparison?.mode, comparison?.selectedCommitSummary?.hash]);
+
+  const hasSnapshot = Boolean(snapshot);
+  useEffect(() => {
+    if (!hasSnapshot) return;
+    let active = true;
+    api
+      .getAiSettings()
+      .then((s) => {
+        if (!active) return;
+        const configured = s.credential_state !== 'unconfigured';
+        setAiReady({ enabled: s.enabled, configured });
+        setAiEnabledBadge(s.enabled && configured);
+      })
+      .catch(() => {
+        // Non-blocking: AiTaskPanel treats null as unconfigured until opened
+      });
+    return () => {
+      active = false;
+    };
+  }, [hasSnapshot]);
+
+  const effectiveComparisonMatchingIds = useMemo(() => {
+    if (!comparisonModel) return null;
+    if (!hotspotPaths) return comparisonModel.matchingIds;
+    const pathSet = new Set(hotspotPaths);
+    const filtered = new Set<string>();
+    for (const node of comparisonModel.snapshot.nodes) {
+      if (comparisonModel.matchingIds.has(node.id) && (pathSet.has(node.relative_path) || pathSet.has(node.id))) {
+        filtered.add(node.id);
+      }
+    }
+    return filtered;
+  }, [comparisonModel, hotspotPaths]);
+
+  const effectiveComparisonFilterActive = Boolean(
+    comparisonModel && (comparisonModel.filterActive || hotspotPaths !== null)
+  );
+
+  const graphVisibleCount = useMemo(() => {
+    if (!comparisonModel) return 0;
+    if (!effectiveComparisonFilterActive) return comparisonModel.snapshot.nodes.length;
+    return effectiveComparisonMatchingIds?.size ?? 0;
+  }, [comparisonModel, effectiveComparisonFilterActive, effectiveComparisonMatchingIds]);
+
   const activeSnapshot = useMemo(() => {
     if (comparisonModel) return comparisonModel.snapshot;
     if (viewContext.kind === 'committed' && committedSnapshot) return committedSnapshot;
@@ -1323,6 +1374,8 @@ export const App: React.FC = () => {
     setCompareLoading(false);
     setComparison(null);
     setSelectedComparisonEntry(null);
+    setActiveHotspotId(null);
+    setHotspotPaths(null);
     setCompareError(null);
     setSelectedNode(null);
   }, []);
@@ -1638,7 +1691,17 @@ export const App: React.FC = () => {
 
         <div className="sidebar-footer">
           <div className="status-indicator">
-            {status === 'Ready' ? (
+            {isCompareOpen && comparison ? (
+              <>
+                <CheckCircle2 size={15} color="#38bdf8" />
+                <span>Compare: {comparison.baseRef} → {comparison.targetRef}</span>
+              </>
+            ) : viewContext.kind === 'committed' ? (
+              <>
+                <CheckCircle2 size={15} color="#a78bfa" />
+                <span>Committed ({viewContext.displayRef})</span>
+              </>
+            ) : status === 'Ready' ? (
               <>
                 <CheckCircle2 size={15} color="#2dd4bf" />
                 <span>Index Ready (r{liveRevision})</span>
@@ -1666,11 +1729,15 @@ export const App: React.FC = () => {
               reconciliationFailed,
               isUpdating || coordinator.hasPendingNewerRevision()
             );
+            const displayWatcherText =
+              isCompareOpen || viewContext.kind === 'committed'
+                ? `Working tree: ${statusInfo.text}`
+                : statusInfo.text;
 
             return (
               <div
                 className={`live-watcher-badge ${reconciliationFailed ? 'interactive-retry' : ''}`}
-                title={reconciliationFailed ? 'Click to retry synchronization' : statusInfo.text}
+                title={reconciliationFailed ? 'Click to retry synchronization' : displayWatcherText}
                 role={reconciliationFailed ? 'button' : 'status'}
                 tabIndex={reconciliationFailed ? 0 : undefined}
                 onClick={reconciliationFailed ? handleManualReconcile : undefined}
@@ -1684,25 +1751,25 @@ export const App: React.FC = () => {
                     }
                     : undefined
                 }
-                aria-label={statusInfo.text}
+                aria-label={displayWatcherText}
               >
                 <Radio
                   size={12}
                   className={statusInfo.pulse ? 'pulse-icon' : ''}
                   color={statusInfo.color}
                 />
-                <span>{statusInfo.text}</span>
+                <span>{displayWatcherText}</span>
               </div>
             );
           })()}
 
-          {snapshot && (
+          {activeSnapshot && (
             <div className="stats-summary">
               <span className="stat-line">
-                <Layers size={13} /> {snapshot.nodes.length} files
+                <Layers size={13} /> {activeSnapshot.nodes.length} files
               </span>
               <span className="stat-line">
-                <Share2 size={13} /> {snapshot.edges.length} relationships
+                <Share2 size={13} /> {activeSnapshot.edges.length} relationships
               </span>
             </div>
           )}
@@ -2323,8 +2390,8 @@ export const App: React.FC = () => {
                       hideInternalBreadcrumb={true}
                       hideGroupLabelsOnMovement={hideGroupLabelsOnMovement}
                       comparisonNodeStatuses={comparisonModel?.nodeStatusMap ?? null}
-                      comparisonFilterActive={comparisonModel?.filterActive ?? false}
-                      comparisonMatchingIds={comparisonModel?.matchingIds ?? null}
+                      comparisonFilterActive={effectiveComparisonFilterActive}
+                      comparisonMatchingIds={effectiveComparisonMatchingIds}
                     />
                   </div>
                   <div
@@ -2464,6 +2531,8 @@ export const App: React.FC = () => {
           isLoadingMore={isLoadingMore}
           onLoadMore={handleLoadMoreCommits}
           viewContext={viewContext}
+          aiReady={aiReady}
+          onOpenAiSettings={() => setIsAiSettingsOpen(true)}
         />
       ) : isCompareOpen && comparison ? (
         <ComparisonInspector
@@ -2481,6 +2550,16 @@ export const App: React.FC = () => {
           onSelectCommit={(c) => void handleSelectComparisonCommit(c, 0)}
           onBackToBranchTips={handleBackToBranchTips}
           onOpenRevision={(commitId, label) => void openCommittedRevision(commitId, label)}
+          statusFilter={compareFilter}
+          onChangeStatusFilter={setCompareFilter}
+          graphVisibleCount={graphVisibleCount}
+          activeHotspotId={activeHotspotId}
+          onSelectHotspotFilter={(id, paths) => {
+            setActiveHotspotId(id);
+            setHotspotPaths(paths);
+          }}
+          aiReady={aiReady}
+          onOpenAiSettings={() => setIsAiSettingsOpen(true)}
           isCollapsed={inspectorCollapsed}
           onToggleCollapse={() => setInspectorCollapsed((c) => !c)}
           onExit={handleExitCompare}
@@ -2526,6 +2605,9 @@ export const App: React.FC = () => {
           onClearAreas={handleClearAreas}
           snapshot={activeSnapshot}
           activeRev={activeRev}
+          workingTreeRevision={snapshot?.revision ?? 0}
+          aiReady={aiReady}
+          onOpenAiSettings={() => setIsAiSettingsOpen(true)}
           onSelectNode={handleSelectNode}
           onClose={() => {
             setSelectedNode(null);
@@ -2582,7 +2664,11 @@ export const App: React.FC = () => {
         onExitCompare={() => {
           void handleExitCompare();
         }}
-        onSettingsUpdated={(s) => setAiEnabledBadge(s.enabled && s.credential_state !== 'unconfigured')}
+        onSettingsUpdated={(s) => {
+          const configured = s.credential_state !== 'unconfigured';
+          setAiReady({ enabled: s.enabled, configured });
+          setAiEnabledBadge(s.enabled && configured);
+        }}
       />
     </div>
   );

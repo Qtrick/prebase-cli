@@ -32,7 +32,35 @@ export interface ModelMetadata {
 export type AiContextSelector =
   | { kind: 'synthetic' }
   | { kind: 'working_tree'; published_revision: number }
-  | { kind: 'committed'; commit_id: string };
+  | { kind: 'committed'; commit_id: string }
+  | {
+      kind: 'branch_comparison';
+      base_commit: string;
+      target_commit: string;
+      effective_base_commit: string;
+      effective_target_commit: string;
+      mode: 'tip' | 'base_divergence' | 'target_divergence';
+      selected_merge_base?: string | null;
+    }
+  | {
+      kind: 'commit_comparison';
+      commit_hash: string;
+      selected_parent_hash?: string | null;
+      is_root_commit: boolean;
+    };
+
+export type AiTaskKind =
+  | 'diagnostic'
+  | 'repository_overview'
+  | 'architectural_area_overview'
+  | 'branch_comparison_summary'
+  | 'commit_comparison_summary';
+
+export interface AreaScopeInput {
+  area_id: string;
+  area_label: string;
+  member_paths: string[];
+}
 
 export type DiagnosticMode = 'synthetic' | 'evidence' | 'metadata_only';
 
@@ -40,7 +68,11 @@ export type EvidenceItemKind =
   | 'file_metadata'
   | 'source_excerpt'
   | 'dependency_record'
-  | 'analysis_coverage';
+  | 'analysis_coverage'
+  | 'manifest_or_doc'
+  | 'diff_hunk'
+  | 'commit_metadata'
+  | 'comparison_aggregate';
 
 export interface EvidenceItem {
   id: string;
@@ -48,6 +80,8 @@ export interface EvidenceItem {
   path?: string | null;
   start_line?: number | null;
   end_line?: number | null;
+  side?: string | null;
+  commit_id?: string | null;
   content_digest?: string | null;
   text: string;
   reason: string;
@@ -81,7 +115,7 @@ export interface PreparedRequestPreview {
   provider: AiProviderId;
   destination: string;
   model_id: string;
-  task_kind: 'diagnostic';
+  task_kind: AiTaskKind;
   schema_version: string;
   config_generation: number;
   expires_in_secs: number;
@@ -103,6 +137,79 @@ export interface DiagnosticResponse {
   limitations: string[];
 }
 
+export type ClaimType =
+  | 'documented_intent'
+  | 'observed_implementation'
+  | 'inferred'
+  | 'limitation';
+
+export interface GroundedClaim {
+  claim: string;
+  claim_type: ClaimType;
+  evidence_ids: string[];
+}
+
+export interface ComponentContribution {
+  name: string;
+  role: string;
+  evidence_ids: string[];
+}
+
+export interface WorkflowSummary {
+  title: string;
+  steps: string[];
+  evidence_ids: string[];
+}
+
+export interface StartingPointSuggestion {
+  target: string;
+  reason: string;
+  evidence_ids: string[];
+}
+
+export interface AreaConnectionClaim {
+  target: string;
+  direction: 'outgoing' | 'incoming';
+  description: string;
+  evidence_ids: string[];
+}
+
+export interface RepositoryOverviewResponse {
+  schema_version: string;
+  summary: string;
+  capabilities: GroundedClaim[];
+  components: ComponentContribution[];
+  workflows: WorkflowSummary[];
+  starting_points: StartingPointSuggestion[];
+  limitations: string[];
+}
+
+export interface AreaOverviewResponse {
+  schema_version: string;
+  summary: string;
+  responsibilities: GroundedClaim[];
+  contribution: string;
+  connections: AreaConnectionClaim[];
+  starting_points: StartingPointSuggestion[];
+  limitations: string[];
+}
+
+export interface ChangeSummaryResponse {
+  schema_version: string;
+  headline: string;
+  notable_changes: GroundedClaim[];
+  functional_significance: GroundedClaim[];
+  inspect_next: StartingPointSuggestion[];
+  limitations: string[];
+}
+
+export type AiTaskOutput =
+  | ({ task_kind: 'diagnostic' } & DiagnosticResponse)
+  | ({ task_kind: 'repository_overview' } & RepositoryOverviewResponse)
+  | ({ task_kind: 'architectural_area_overview' } & AreaOverviewResponse)
+  | ({ task_kind: 'branch_comparison_summary' } & ChangeSummaryResponse)
+  | ({ task_kind: 'commit_comparison_summary' } & ChangeSummaryResponse);
+
 export interface AiUsageMetadata {
   prompt_token_count?: number | null;
   candidates_token_count?: number | null;
@@ -121,7 +228,7 @@ export interface AiProvenance {
   context_label: string;
   tree_id?: string | null;
   mode: DiagnosticMode;
-  task_kind: 'diagnostic';
+  task_kind: AiTaskKind;
   schema_version: string;
   payload_digest: string;
   captured_at_unix: number;
@@ -131,7 +238,8 @@ export interface AiRequestResult {
   request_id: string;
   cached: boolean;
   ai_generated: boolean;
-  diagnostic: DiagnosticResponse;
+  diagnostic?: DiagnosticResponse | null;
+  output: AiTaskOutput;
   provenance: AiProvenance;
   usage: AiUsageMetadata;
   cited_items: EvidenceItem[];

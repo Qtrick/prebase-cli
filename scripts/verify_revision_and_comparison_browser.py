@@ -219,19 +219,32 @@ def main() -> None:
             expect(comp_bar).to_contain_text("Removed")
             expect(comp_bar).to_contain_text("Modified")
             expect(comp_bar).to_contain_text("Renamed")
+            expect(page.locator(".comp-unified-overview")).to_be_visible()
+            expect(page.locator(".comp-dist-bar")).to_be_visible()
+            expect(page.locator(".comp-hotspot-card").first).to_be_visible()
+            expect(page.locator(".comp-tab-btn")).to_have_count(0)
             page.screenshot(path=os.path.join(SCREENSHOT_DIR, "02-branch-comparison-dark.png"))
 
-            # Inspect Modified file diff (src/main.ts)
-            page.locator(".inspector-panel .area-relation-btn", has_text="src/main.ts").click()
+            # Toggle hotspot graph filter and back
+            filter_btn = page.locator(".comp-hotspot-card .comp-mini-btn").first
+            filter_btn.click()
+            expect(filter_btn).to_have_class(re.compile(r"active"))
+            filter_btn.click()
+
+            # Expand src hotspot if collapsed, then inspect Modified file diff (src/main.ts)
+            src_row = page.locator(".comp-file-row", has_text="src/main.ts")
+            if src_row.count() == 0:
+                page.locator(".comp-hotspot-toggle", has_text="src").first.click()
+            src_row.click()
             expect(page.locator(".comp-diff-viewer")).to_contain_text("-ALT")
             page.screenshot(path=os.path.join(SCREENSHOT_DIR, "03-comparison-diff-inspector.png"))
-            page.locator(".folder-back-btn", has_text="All changed files").click()
-            ok("5. Two-branch comparison graph, legend, and source diff verified")
+            page.locator(".folder-back-btn", has_text="Overview").click()
+            ok("5. Unified comparison overview, distribution bar, hotspot filter, and source diff verified")
 
-            # 6. Divergent Commits Exploration
-            page.locator(".comp-tab-btn", has_text="Commits").click()
+            # 6. Divergent Commits Exploration (directly in unified overview, no peer Commits tab)
+            expect(page.locator(".comp-commit-lane").first).to_be_visible()
             expect(page.locator(".inspector-panel")).to_contain_text("feat(alt): switch alias")
-            page.locator(".inspector-panel .area-relation-btn", has_text="feat(alt)").click()
+            page.locator(".comp-commit-lane .area-relation-btn", has_text="feat(alt)").click()
             expect(page.locator(".comparison-commit-banner")).to_be_visible()
             page.locator(".comparison-back-tips-btn").click()
             expect(page.locator(".comparison-commit-banner")).to_be_hidden()

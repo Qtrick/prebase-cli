@@ -1,0 +1,596 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { api } from '../transport/api';
+import {
+  AiApiError,
+  AiContextSelector,
+  AiRequestResult,
+  AiTaskKind,
+  AreaScopeInput,
+  ClaimType,
+  EvidenceItem,
+  GroundedClaim,
+  PreparedRequestPreview,
+  StartingPointSuggestion,
+} from '../types/ai';
+import { ComparisonMode } from '../types/temporal';
+import {
+  AlertTriangle,
+  ChevronDown,
+  ChevronRight,
+  Loader2,
+  RefreshCw,
+  ShieldCheck,
+  Sparkles,
+  X,
+} from 'lucide-react';
+
+export interface AiTaskPrepareArgs {
+  task_kind: Exclude<AiTaskKind, 'diagnostic'>;
+  context?: AiContextSelector;
+  area?: AreaScopeInput;
+  base_commit?: string;
+  target_commit?: string;
+  comparison_mode?: ComparisonMode;
+  selected_merge_base?: string | null;
+  commit_hash?: string;
+  parent_index?: number | null;
+}
+
+interface AiTaskPanelProps {
+  taskKey: string;
+  buttonLabel: string;
+  prepareArgs: AiTaskPrepareArgs;
+  aiReady: { enabled: boolean; configured: boolean } | null;
+  onOpenAiSettings: () => void;
+  onInspectPath?: (path: string, side?: string | null) => void;
+}
+
+const CLAIM_BADGE: Record<ClaimType, { label: string; cls: string }> = {
+  documented_intent: { label: 'Doc', cls: 'doc' },
+  observed_implementation: { label: 'Code', cls: 'code' },
+  inferred: { label: 'Inferred', cls: 'inferred' },
+  limitation: { label: 'Limit', cls: 'limit' },
+};
+
+export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
+  taskKey,
+  buttonLabel,
+  prepareArgs,
+  aiReady,
+  onOpenAiSettings,
+  onInspectPath,
+}) => {
+  const [preparing, setPreparing] = useState(false);
+  const [preview, setPreview] = useState<PreparedRequestPreview | null>(null);
+  const [consentChecked, setConsentChecked] = useState(false);
+  const [executing, setExecuting] = useState(false);
+  const [result, setResult] = useState<AiRequestResult | null>(null);
+  const [expandedEvidence, setExpandedEvidence] = useState<Record<string, boolean>>({});
+  const [activeEvidenceId, setActiveEvidenceId] = useState<string | null>(null);
+  const [showDetails, setShowDetails] = useState(true);
+  const [errorInfo, setErrorInfo] = useState<{ message: string; action?: string } | null>(null);
+
+  const genRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+
+  // Strict taskKey isolation: abort pending requests and clear stale state when context changes or unmounts
+  useEffect(() => {
+    genRef.current += 1;
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setPreparing(false);
+    setExecuting(false);
+    setPreview(null);
+    setConsentChecked(false);
+    setResult(null);
+    setActiveEvidenceId(null);
+    setExpandedEvidence({});
+    setErrorInfo(null);
+    return () => {
+      genRef.current += 1;
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
+  }, [taskKey]);
+
+  function handleErr(err: unknown) {
+    if (err instanceof AiApiError) {
+      setErrorInfo({ message: err.message, action: err.action });
+    } else if (err instanceof Error) {
+      setErrorInfo({ message: err.message });
+    } else {
+      setErrorInfo({ message: 'AI request failed.' });
+    }
+  }
+
+  async function handlePrepare() {
+    const gen = ++genRef.current;
+    abortRef.current?.abort();
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
+    setPreparing(true);
+    setErrorInfo(null);
+    setPreview(null);
+    setConsentChecked(false);
+    try {
+      const prep = await api.prepareAiTask(prepareArgs, ctrl.signal);
+      if (genRef.current !== gen || ctrl.signal.aborted) return;
+      setPreview(prep);
+    } catch (err) {
+      if (ctrl.signal.aborted || genRef.current !== gen) return;
+      handleErr(err);
+    } finally {
+      if (abortRef.current === ctrl) abortRef.current = null;
+      if (genRef.current === gen) setPreparing(false);
+    }
+  }
+
+  async function handleExecute(forceRegenerate = false) {
+    if (!preview || !consentChecked) return;
+    const gen = ++genRef.current;
+    abortRef.current?.abort();
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
+    setExecuting(true);
+    setErrorInfo(null);
+    try {
+      const res = await api.executeAiDiagnostic(
+        {
+          preparation_id: preview.preparation_id,
+          payload_digest: preview.payload_digest,
+          consent_confirmed: true,
+          force_regenerate: forceRegenerate,
+        },
+        ctrl.signal
+      );
+      if (genRef.current !== gen || ctrl.signal.aborted) return;
+      setResult(res);
+      setPreview(null);
+      setConsentChecked(false);
+      setShowDetails(true);
+    } catch (err) {
+      if (ctrl.signal.aborted || genRef.current !== gen) return;
+      handleErr(err);
+      setPreview(null);
+      setConsentChecked(false);
+    } finally {
+      if (abortRef.current === ctrl) abortRef.current = null;
+      if (genRef.current === gen) setExecuting(false);
+    }
+  }
+
+  function handleCancel() {
+    const wasExecuting = executing;
+    genRef.current += 1;
+    if (wasExecuting && preview) {
+      void api.cancelAiRequest(preview.preparation_id).catch(() => {});
+    }
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setExecuting(false);
+    setPreparing(false);
+    setPreview(null);
+    setConsentChecked(false);
+    if (wasExecuting) {
+      setErrorInfo({
+        message:
+          'Canceled locally. If already sent, Google may still have processed or billed the request.',
+      });
+    } else {
+      setErrorInfo(null);
+    }
+  }
+
+  const evidenceById = new Map<string, EvidenceItem>();
+  if (result) {
+    for (const item of result.cited_items) {
+      evidenceById.set(item.id, item);
+    }
+  }
+
+  const renderCitations = (ids: string[]) => (
+    <span className="ai-cite-group">
+      {ids.map((id) => {
+        const item = evidenceById.get(id);
+        return (
+          <button
+            key={id}
+            type="button"
+            className={`ai-cite-chip mono ${activeEvidenceId === id ? 'active' : ''}`}
+            aria-pressed={activeEvidenceId === id}
+            onClick={() => setActiveEvidenceId((prev) => (prev === id ? null : id))}
+            title={item ? `${item.path ?? item.kind}: ${item.reason}` : id}
+          >
+            [{id}]
+          </button>
+        );
+      })}
+    </span>
+  );
+
+  const renderClaims = (claims: GroundedClaim[]) => (
+    <ul className="ai-claim-list">
+      {claims.map((c, idx) => {
+        const badge = CLAIM_BADGE[c.claim_type];
+        return (
+          <li key={idx} className="ai-claim-item">
+            <span className={`ai-claim-badge ${badge.cls}`}>{badge.label}</span>
+            <span className="ai-claim-text">{c.claim}</span>
+            {renderCitations(c.evidence_ids)}
+          </li>
+        );
+      })}
+    </ul>
+  );
+
+  const renderStartingPoints = (points: StartingPointSuggestion[], heading: string) => {
+    if (points.length === 0) return null;
+    return (
+      <div className="ai-subblock">
+        <div className="ai-subblock-title">{heading}</div>
+        <ul className="ai-claim-list">
+          {points.map((sp, idx) => (
+            <li key={idx} className="ai-claim-item">
+              {onInspectPath ? (
+                <button
+                  type="button"
+                  className="ai-target-link mono"
+                  onClick={() => {
+                    const firstEv = sp.evidence_ids
+                      .map((id) => evidenceById.get(id))
+                      .find(Boolean);
+                    onInspectPath(sp.target, firstEv?.side ?? null);
+                  }}
+                >
+                  {sp.target}
+                </button>
+              ) : (
+                <span className="mono">{sp.target}</span>
+              )}
+              <span className="ai-claim-text">{sp.reason}</span>
+              {renderCitations(sp.evidence_ids)}
+            </li>
+          ))}
+        </ul>
+      </div>
+    );
+  };
+
+  const activeEvidence = activeEvidenceId ? evidenceById.get(activeEvidenceId) ?? null : null;
+
+  return (
+    <div className="ai-task-panel">
+      <div className="ai-task-bar">
+        {aiReady && (!aiReady.enabled || !aiReady.configured) ? (
+          <button
+            type="button"
+            className="ai-task-trigger-btn muted"
+            onClick={onOpenAiSettings}
+          >
+            <Sparkles size={12} />
+            <span>{!aiReady.configured ? 'Configure Gemini key' : 'Enable AI in Settings'}</span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="ai-task-trigger-btn"
+            onClick={() => void handlePrepare()}
+            disabled={preparing || executing}
+          >
+            {preparing ? <Loader2 size={12} className="spin" /> : <Sparkles size={12} />}
+            <span>{result ? `Refresh: ${buttonLabel}` : buttonLabel}</span>
+          </button>
+        )}
+      </div>
+
+      {errorInfo && (
+        <div className="ai-error-banner" role="alert">
+          <AlertTriangle size={13} />
+          <div className="ai-error-content">
+            <div className="ai-error-msg">{errorInfo.message}</div>
+            {errorInfo.action && <div className="ai-error-action">{errorInfo.action}</div>}
+          </div>
+        </div>
+      )}
+
+      {preview && (
+        <div className="ai-preview-box" role="region" aria-label="Prepared AI request preview">
+          <div className="ai-preview-header">
+            <ShieldCheck size={13} className="ai-accent-icon" />
+            <strong>Preview (Local Only — Not Sent Yet)</strong>
+            <span className="mono ai-dim">
+              {preview.manifest.item_count} items · {preview.manifest.source_bytes} B · ~
+              {preview.manifest.estimated_input_tokens} tok
+            </span>
+          </div>
+          <div className="ai-micro-note">
+            <span>Context: {preview.manifest.context_label}</span> ·{' '}
+            <span>Model: {preview.model_id}</span> ·{' '}
+            <span className="mono">{preview.destination}</span>
+          </div>
+          <div className="ai-micro-note">{preview.privacy_notice}</div>
+          {preview.manifest.context_stale_warning && (
+            <div className="ai-warn-note">{preview.manifest.context_stale_warning}</div>
+          )}
+          {preview.manifest.omitted_count > 0 && (
+            <div className="ai-omissions">
+              Omitted ({preview.manifest.omitted_count}):{' '}
+              {preview.manifest.omissions
+                .map((o) => (o.label ? `${o.label} (${o.reason})` : o.reason))
+                .join('; ')}
+            </div>
+          )}
+
+          {preview.items.length > 0 && (
+            <div className="ai-evidence-list">
+              {preview.items.map((item) => {
+                const expanded = Boolean(expandedEvidence[item.id]);
+                return (
+                  <div key={item.id} className="ai-evidence-item">
+                    <button
+                      type="button"
+                      className="ai-evidence-toggle"
+                      aria-expanded={expanded}
+                      onClick={() =>
+                        setExpandedEvidence((prev) => ({
+                          ...prev,
+                          [item.id]: !prev[item.id],
+                        }))
+                      }
+                    >
+                      {expanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+                      <span className="mono ai-ev-id">{item.id}</span>
+                      <span>{item.kind}</span>
+                      {item.side && <span className="mono ai-dim">[{item.side}]</span>}
+                      {item.path && <span className="mono ai-dim">{item.path}</span>}
+                      {item.start_line != null && (
+                        <span className="mono ai-dim">
+                          L{item.start_line}–{item.end_line}
+                        </span>
+                      )}
+                    </button>
+                    {expanded && <pre className="ai-evidence-pre mono">{item.text}</pre>}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          <label className="ai-consent-check">
+            <input
+              type="checkbox"
+              checked={consentChecked}
+              onChange={(e) => setConsentChecked(e.target.checked)}
+            />
+            <span>
+              I authorize sending this prepared payload to Google Gemini under my API key.
+            </span>
+          </label>
+
+          <div className="ai-preview-actions">
+            {!executing ? (
+              <>
+                <button
+                  type="button"
+                  className="ai-primary-btn"
+                  disabled={!consentChecked}
+                  onClick={() => void handleExecute(false)}
+                >
+                  Confirm & Send to Gemini
+                </button>
+                <button
+                  type="button"
+                  className="ai-secondary-btn"
+                  onClick={handleCancel}
+                >
+                  Cancel
+                </button>
+              </>
+            ) : (
+              <button type="button" className="ai-danger-btn" onClick={handleCancel}>
+                <Loader2 size={12} className="spin" />
+                <span>Cancel Request</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {result && (
+        <div className="ai-result-box" role="region" aria-label="AI explanation result">
+          <div className="ai-result-head">
+            <span className="ai-status-pill active">AI-Generated</span>
+            <span className="ai-status-pill muted">{result.cached ? 'Cached' : 'Fresh'}</span>
+            <span className="mono ai-dim">
+              {result.provenance.model_id}
+              {result.provenance.model_version ? ` (${result.provenance.model_version})` : ''}
+            </span>
+            <div className="ai-result-head-actions">
+              <button
+                type="button"
+                className="ai-icon-btn"
+                onClick={() => void handlePrepare()}
+                title="Prepare fresh regeneration"
+                aria-label="Regenerate AI summary"
+              >
+                <RefreshCw size={12} />
+              </button>
+              <button
+                type="button"
+                className="ai-icon-btn"
+                aria-expanded={showDetails}
+                onClick={() => setShowDetails((p) => !p)}
+                aria-label="Toggle AI summary details"
+              >
+                {showDetails ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+              </button>
+              <button
+                type="button"
+                className="ai-icon-btn"
+                onClick={() => setResult(null)}
+                aria-label="Dismiss AI summary"
+              >
+                <X size={13} />
+              </button>
+            </div>
+          </div>
+
+          {showDetails && (
+            <>
+              {result.output.task_kind === 'repository_overview' && (
+                <div className="ai-structured-body">
+                  <p className="ai-result-obs">{result.output.summary}</p>
+                  {result.output.capabilities.length > 0 && (
+                    <div className="ai-subblock">
+                      <div className="ai-subblock-title">Capabilities & Intent</div>
+                      {renderClaims(result.output.capabilities)}
+                    </div>
+                  )}
+                  {result.output.components.length > 0 && (
+                    <div className="ai-subblock">
+                      <div className="ai-subblock-title">Key Components</div>
+                      <ul className="ai-claim-list">
+                        {result.output.components.map((comp, i) => (
+                          <li key={i} className="ai-claim-item">
+                            <strong className="ai-comp-name">{comp.name}</strong>
+                            <span className="ai-claim-text">{comp.role}</span>
+                            {renderCitations(comp.evidence_ids)}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  {result.output.workflows.length > 0 && (
+                    <div className="ai-subblock">
+                      <div className="ai-subblock-title">Observed Workflows</div>
+                      {result.output.workflows.map((wf, i) => (
+                        <div key={i} className="ai-workflow-item">
+                          <div className="ai-workflow-title">
+                            {wf.title} {renderCitations(wf.evidence_ids)}
+                          </div>
+                          <div className="ai-workflow-steps">{wf.steps.join(' -> ')}</div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {renderStartingPoints(result.output.starting_points, 'Where to Start')}
+                  {result.output.limitations.length > 0 && (
+                    <ul className="ai-result-limits">
+                      {result.output.limitations.map((l, i) => (
+                        <li key={i}>{l}</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+
+              {result.output.task_kind === 'architectural_area_overview' && (
+                <div className="ai-structured-body">
+                  <p className="ai-result-obs">{result.output.summary}</p>
+                  {result.output.responsibilities.length > 0 && (
+                    <div className="ai-subblock">
+                      <div className="ai-subblock-title">Responsibilities</div>
+                      {renderClaims(result.output.responsibilities)}
+                    </div>
+                  )}
+                  <div className="ai-subblock">
+                    <div className="ai-subblock-title">Contribution</div>
+                    <p className="ai-claim-text">{result.output.contribution}</p>
+                  </div>
+                  {result.output.connections.length > 0 && (
+                    <div className="ai-subblock">
+                      <div className="ai-subblock-title">Static Connections</div>
+                      <ul className="ai-claim-list">
+                        {result.output.connections.map((conn, i) => (
+                          <li key={i} className="ai-claim-item">
+                            <span className="ai-claim-badge code">{conn.direction}</span>
+                            <span className="mono">{conn.target}</span>
+                            <span className="ai-claim-text">{conn.description}</span>
+                            {renderCitations(conn.evidence_ids)}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  {renderStartingPoints(result.output.starting_points, 'Inspect Next')}
+                  {result.output.limitations.length > 0 && (
+                    <ul className="ai-result-limits">
+                      {result.output.limitations.map((l, i) => (
+                        <li key={i}>{l}</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+
+              {(result.output.task_kind === 'branch_comparison_summary' ||
+                result.output.task_kind === 'commit_comparison_summary') && (
+                <div className="ai-structured-body">
+                  <p className="ai-result-obs">{result.output.headline}</p>
+                  {result.output.notable_changes.length > 0 && (
+                    <div className="ai-subblock">
+                      <div className="ai-subblock-title">Notable Changes</div>
+                      {renderClaims(result.output.notable_changes)}
+                    </div>
+                  )}
+                  {result.output.functional_significance.length > 0 && (
+                    <div className="ai-subblock">
+                      <div className="ai-subblock-title">Potential Significance</div>
+                      {renderClaims(result.output.functional_significance)}
+                    </div>
+                  )}
+                  {renderStartingPoints(result.output.inspect_next, 'Inspect Next')}
+                  {result.output.limitations.length > 0 && (
+                    <ul className="ai-result-limits">
+                      {result.output.limitations.map((l, i) => (
+                        <li key={i}>{l}</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+
+              {activeEvidence && (
+                <div className="ai-evidence-drawer">
+                  <div className="ai-evidence-drawer-head">
+                    <span className="mono ai-ev-id">[{activeEvidence.id}]</span>
+                    <span>{activeEvidence.reason}</span>
+                    {activeEvidence.path && onInspectPath && (
+                      <button
+                        type="button"
+                        className="ai-target-link mono"
+                        onClick={() =>
+                          onInspectPath(activeEvidence.path!, activeEvidence.side ?? null)
+                        }
+                      >
+                        Open {activeEvidence.path}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="ai-icon-btn"
+                      onClick={() => setActiveEvidenceId(null)}
+                      aria-label="Close evidence detail"
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
+                  <pre className="ai-evidence-pre mono">{activeEvidence.text}</pre>
+                </div>
+              )}
+
+              <div className="ai-result-meta mono">
+                <span>{result.provenance.context_label}</span>
+                <span>{result.manifest.analysis_coverage_summary}</span>
+                <span>
+                  Usage: in={result.usage.prompt_token_count ?? 'unknown'} · out=
+                  {result.usage.candidates_token_count ?? 'unknown'}
+                </span>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};

@@ -10,8 +10,8 @@ use prebase_git::{is_valid_commit_hash, GitTreeEntry, GitTreeEntryKind};
 use sha2::{Digest, Sha256};
 
 use crate::ai::types::{
-    AiContextSelector, AiError, AiErrorCode, DiagnosticMode, EvidenceItem, EvidenceItemKind,
-    EvidenceManifest, EvidenceOmission, AI_PROMPT_VERSION, AI_TASK_SCHEMA_VERSION,
+    AiContextSelector, AiError, AiErrorCode, AiTaskKind, DiagnosticMode, EvidenceItem,
+    EvidenceItemKind, EvidenceManifest, EvidenceOmission,
 };
 use crate::state::AppState;
 
@@ -62,6 +62,7 @@ pub async fn prepare_diagnostic_bundle(
             context_stale_warning: None,
         };
         let payload_digest = compute_payload_digest(
+            AiTaskKind::Diagnostic,
             DiagnosticMode::Synthetic,
             &AiContextSelector::Synthetic,
             None,
@@ -161,7 +162,14 @@ pub async fn prepare_diagnostic_bundle(
                 None,
             )
         }
-        AiContextSelector::Synthetic => unreachable!(),
+        _ => {
+            return Err(AiError::new(
+                AiErrorCode::ContextUnavailable,
+                "Diagnostic task requires Synthetic, WorkingTree, or Committed single-revision context.",
+                false,
+                "Switch to a single-revision or synthetic context.",
+            ));
+        }
     };
 
     let mut omissions: Vec<EvidenceOmission> = Vec::new();
@@ -183,6 +191,8 @@ pub async fn prepare_diagnostic_bundle(
         path: None,
         start_line: None,
         end_line: None,
+        side: None,
+        commit_id: None,
         content_digest: None,
         text: format!("Deterministic index coverage: {coverage_summary}."),
         reason: "Snapshot analysis coverage summary".to_string(),
@@ -253,6 +263,8 @@ pub async fn prepare_diagnostic_bundle(
                 path: Some(node.relative_path.clone()),
                 start_line: None,
                 end_line: None,
+                side: None,
+                commit_id: None,
                 content_digest: None,
                 text: meta_text,
                 reason: "Selected target file metadata".to_string(),
@@ -305,6 +317,8 @@ pub async fn prepare_diagnostic_bundle(
                                 path: Some(node.relative_path.clone()),
                                 start_line: Some(start_line),
                                 end_line: Some(end_line),
+                                side: None,
+                                commit_id: None,
                                 content_digest: Some(file_digest),
                                 text: excerpt,
                                 reason: "Bounded leading source excerpt of target file".to_string(),
@@ -385,6 +399,8 @@ pub async fn prepare_diagnostic_bundle(
                 path: Some(edge.source_file_id.clone()),
                 start_line: line_hint,
                 end_line: line_hint,
+                side: None,
+                commit_id: None,
                 content_digest: None,
                 text: rec_text,
                 reason: "Direct deterministic dependency record".to_string(),
@@ -438,6 +454,7 @@ pub async fn prepare_diagnostic_bundle(
     };
 
     let payload_digest = compute_payload_digest(
+        AiTaskKind::Diagnostic,
         mode,
         &resolved_context,
         tree_id.as_deref(),
@@ -457,7 +474,7 @@ pub async fn prepare_diagnostic_bundle(
     })
 }
 
-async fn read_committed_file_strict(
+pub(crate) async fn read_committed_file_strict(
     state: &Arc<AppState>,
     entries: &HashMap<String, GitTreeEntry>,
     rel_path: &str,
@@ -487,7 +504,7 @@ async fn read_committed_file_strict(
     Ok((text, digest))
 }
 
-fn read_working_tree_file_strict(
+pub(crate) fn read_working_tree_file_strict(
     root_path: &std::path::Path,
     rel_path: &str,
 ) -> Result<(String, String), String> {
@@ -514,7 +531,11 @@ pub fn verify_working_tree_freshness(
     true
 }
 
-fn take_bounded_line_excerpt(text: &str, max_lines: usize, max_bytes: usize) -> (String, u32, u32) {
+pub(crate) fn take_bounded_line_excerpt(
+    text: &str,
+    max_lines: usize,
+    max_bytes: usize,
+) -> (String, u32, u32) {
     let mut out = String::new();
     let mut line_count: u32 = 0;
     for line in text.split_inclusive('\n') {
@@ -579,7 +600,8 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn compute_payload_digest(
+pub(crate) fn compute_payload_digest(
+    task_kind: AiTaskKind,
     mode: DiagnosticMode,
     context: &AiContextSelector,
     tree_id: Option<&str>,
@@ -593,8 +615,9 @@ fn compute_payload_digest(
         h.update((val.len() as u64).to_le_bytes());
         h.update(val.as_bytes());
     };
-    update_field(&mut hasher, "schema", AI_TASK_SCHEMA_VERSION);
-    update_field(&mut hasher, "prompt", AI_PROMPT_VERSION);
+    update_field(&mut hasher, "task", &format!("{task_kind:?}"));
+    update_field(&mut hasher, "schema", task_kind.schema_version());
+    update_field(&mut hasher, "prompt", task_kind.prompt_version());
     update_field(&mut hasher, "mode", &format!("{mode:?}"));
     update_field(
         &mut hasher,
@@ -607,6 +630,12 @@ fn compute_payload_digest(
         update_field(&mut hasher, "id", &item.id);
         update_field(&mut hasher, "kind", &format!("{:?}", item.kind));
         update_field(&mut hasher, "path", item.path.as_deref().unwrap_or(""));
+        update_field(&mut hasher, "side", item.side.as_deref().unwrap_or(""));
+        update_field(
+            &mut hasher,
+            "commit",
+            item.commit_id.as_deref().unwrap_or(""),
+        );
         update_field(
             &mut hasher,
             "range",

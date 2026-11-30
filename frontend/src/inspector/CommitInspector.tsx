@@ -1,9 +1,11 @@
-import React, { useEffect, useState, useRef } from 'react';
+import React, { useEffect, useMemo, useState, useRef } from 'react';
 import { CommitDetails, CommitSummary, FileChange, GitStatus } from '../types/temporal';
 import { RepositoryViewContext } from '../components/BranchSelector';
 import { FileNode, GraphSnapshot } from '../types/graph';
 import { api } from '../transport/api';
 import { useCopyFeedback } from '../utils/clipboard';
+import { AiTaskPanel } from '../components/AiTaskPanel';
+import { deriveHotspotBucketId } from '../utils/comparisonHotspots';
 import {
   X,
   GitCommit,
@@ -18,6 +20,8 @@ import {
   Loader2,
   AlertCircle,
   PanelRightClose,
+  ChevronDown,
+  ChevronRight,
 } from 'lucide-react';
 
 interface CommitInspectorProps {
@@ -36,6 +40,8 @@ interface CommitInspectorProps {
   isLoadingMore?: boolean;
   onLoadMore?: () => void;
   viewContext?: RepositoryViewContext;
+  aiReady?: { enabled: boolean; configured: boolean } | null;
+  onOpenAiSettings?: () => void;
 }
 
 export const CommitInspector: React.FC<CommitInspectorProps> = ({
@@ -54,12 +60,15 @@ export const CommitInspector: React.FC<CommitInspectorProps> = ({
   isLoadingMore = false,
   onLoadMore,
   viewContext = { kind: 'working-tree' },
+  aiReady = null,
+  onOpenAiSettings,
 }) => {
   const [details, setDetails] = useState<CommitDetails | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const { copied, copy } = useCopyFeedback();
   const [notice, setNotice] = useState<string | null>(null);
+  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
 
   const requestTokenRef = useRef(0);
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -83,6 +92,7 @@ export const CommitInspector: React.FC<CommitInspectorProps> = ({
     setDetails(null);
     setError(null);
     setNotice(null);
+    setExpandedGroups({});
 
     api
       .getCommitDetails(selectedCommit.hash, abortController.signal)
@@ -129,12 +139,32 @@ export const CommitInspector: React.FC<CommitInspectorProps> = ({
       if (noticeTimerRef.current) {
         clearTimeout(noticeTimerRef.current);
       }
-      setNotice(`"${file.path}" is a historical file not present in the current working tree.`);
+      const contextLabel =
+        viewContext.kind === 'committed'
+          ? `the ${viewContext.displayRef} branch snapshot`
+          : 'the current working tree';
+      setNotice(`"${file.path}" is a historical commit path not present in ${contextLabel}.`);
       noticeTimerRef.current = setTimeout(() => {
         setNotice(null);
         noticeTimerRef.current = null;
       }, 4000);
     }
+  };
+
+  const groupedFiles = useMemo(() => {
+    if (!details || details.files.length === 0) return [];
+    const groups = new Map<string, FileChange[]>();
+    for (const file of details.files) {
+      const bucket = deriveHotspotBucketId(file.path);
+      const list = groups.get(bucket);
+      if (list) list.push(file);
+      else groups.set(bucket, [file]);
+    }
+    return Array.from(groups.entries()).sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]));
+  }, [details]);
+
+  const toggleGroup = (bucket: string, currentlyExpanded: boolean) => {
+    setExpandedGroups((prev) => ({ ...prev, [bucket]: !currentlyExpanded }));
   };
 
   if (!selectedCommit) {
@@ -384,6 +414,34 @@ export const CommitInspector: React.FC<CommitInspectorProps> = ({
               </div>
             </div>
 
+            {onOpenAiSettings && selectedCommit && (
+              <AiTaskPanel
+                taskKey={`commit:${selectedCommit.hash}`}
+                buttonLabel="Summarize this commit"
+                prepareArgs={{
+                  task_kind: 'commit_comparison_summary',
+                  context: {
+                    kind: 'commit_comparison',
+                    commit_hash: selectedCommit.hash,
+                    selected_parent_hash: details.parent_hashes?.[0] ?? null,
+                    is_root_commit: (details.parent_hashes?.length ?? 0) === 0,
+                  },
+                  commit_hash: selectedCommit.hash,
+                }}
+                aiReady={aiReady}
+                onOpenAiSettings={onOpenAiSettings}
+                onInspectPath={(path) => {
+                  const matchedFile = details.files.find((f) => f.path === path);
+                  if (matchedFile) {
+                    handleFileClick(matchedFile);
+                  } else if (snapshot) {
+                    const node = snapshot.nodes.find((n) => n.id === path || n.relative_path === path);
+                    if (node) onNavigateToNetwork(node);
+                  }
+                }}
+              />
+            )}
+
             {/* Changed Files */}
             <div className="relations-section">
               <div className="section-title">
@@ -394,51 +452,72 @@ export const CommitInspector: React.FC<CommitInspectorProps> = ({
               {details.files.length === 0 ? (
                 <p className="dim empty-text">No file changes recorded for this commit.</p>
               ) : (
-                <ul className="file-changes-list">
-                  {details.files.map((file, idx) => {
-                    const existsInNetwork = snapshot?.nodes.some(
-                      (n) => n.id === file.path || n.relative_path === file.path
-                    );
-
+                <div className="commit-file-groups">
+                  {groupedFiles.map(([bucket, files], groupIdx) => {
+                    const isExpanded = expandedGroups[bucket] ?? (groupedFiles.length <= 2 || groupIdx === 0);
                     return (
-                      <li
-                        key={idx}
-                        className={`file-change-item ${existsInNetwork ? 'interactive' : 'historical'}`}
-                        tabIndex={existsInNetwork ? 0 : undefined}
-                        role={existsInNetwork ? 'button' : undefined}
-                        onClick={() => handleFileClick(file)}
-                        onKeyDown={(e) => {
-                          if (existsInNetwork && (e.key === 'Enter' || e.key === ' ')) {
-                            e.preventDefault();
-                            handleFileClick(file);
-                          }
-                        }}
-                        title={
-                          existsInNetwork
-                            ? 'Click to locate file in Network Graph'
-                            : 'Historical file not present in current working tree'
-                        }
-                      >
-                        <span className={`status-badge ${file.status.toLowerCase()}`}>
-                          {file.status[0]}
-                        </span>
+                      <div key={bucket} className="commit-file-group">
+                        <button
+                          type="button"
+                          className="commit-file-group-header"
+                          onClick={() => toggleGroup(bucket, isExpanded)}
+                          aria-expanded={isExpanded}
+                        >
+                          {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                          <span className="commit-file-group-name mono">{bucket}</span>
+                          <span className="commit-file-group-count">{files.length}</span>
+                        </button>
+                        {isExpanded && (
+                          <ul className="file-changes-list">
+                            {files.map((file, idx) => {
+                              const existsInNetwork = snapshot?.nodes.some(
+                                (n) => n.id === file.path || n.relative_path === file.path
+                              );
 
-                        <div className="file-change-paths">
-                          <span className="file-path mono">{file.path}</span>
-                          {file.old_path && (
-                            <span className="file-old-path mono">from {file.old_path}</span>
-                          )}
-                        </div>
+                              return (
+                                <li
+                                  key={`${bucket}:${idx}`}
+                                  className={`file-change-item ${existsInNetwork ? 'interactive' : 'historical'}`}
+                                  tabIndex={existsInNetwork ? 0 : undefined}
+                                  role={existsInNetwork ? 'button' : undefined}
+                                  onClick={() => handleFileClick(file)}
+                                  onKeyDown={(e) => {
+                                    if (existsInNetwork && (e.key === 'Enter' || e.key === ' ')) {
+                                      e.preventDefault();
+                                      handleFileClick(file);
+                                    }
+                                  }}
+                                  title={
+                                    existsInNetwork
+                                      ? 'Click to locate file in Network Graph'
+                                      : 'Historical commit path not present in active snapshot'
+                                  }
+                                >
+                                  <span className={`status-badge ${file.status.toLowerCase()}`}>
+                                    {file.status[0]}
+                                  </span>
 
-                        {existsInNetwork && (
-                          <span className="jump-hint">
-                            <ArrowRight size={13} />
-                          </span>
+                                  <div className="file-change-paths">
+                                    <span className="file-path mono">{file.path}</span>
+                                    {file.old_path && (
+                                      <span className="file-old-path mono">from {file.old_path}</span>
+                                    )}
+                                  </div>
+
+                                  {existsInNetwork && (
+                                    <span className="jump-hint">
+                                      <ArrowRight size={13} />
+                                    </span>
+                                  )}
+                                </li>
+                              );
+                            })}
+                          </ul>
                         )}
-                      </li>
+                      </div>
                     );
                   })}
-                </ul>
+                </div>
               )}
             </div>
           </>

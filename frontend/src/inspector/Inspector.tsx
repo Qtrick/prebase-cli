@@ -20,6 +20,8 @@ import { computeAreaMonograms } from '../utils/monogramDisambiguation';
 import { useCopyFeedback } from '../utils/clipboard';
 import { PathExplorer } from './PathExplorer';
 import { CycleGroupInspector } from './CycleGroupInspector';
+import { AiTaskPanel } from '../components/AiTaskPanel';
+import { AiContextSelector } from '../types/ai';
 import {
   X,
   ArrowRight,
@@ -79,6 +81,9 @@ interface InspectorProps {
   onToggleCollapse?: () => void;
   theme?: 'dark' | 'light';
   activeRev?: string | null;
+  workingTreeRevision?: number;
+  aiReady?: { enabled: boolean; configured: boolean } | null;
+  onOpenAiSettings?: () => void;
 }
 
 export function getNodeRelationshipSentence(
@@ -155,6 +160,9 @@ export const Inspector: React.FC<InspectorProps> = ({
   onToggleCollapse,
   theme = 'dark',
   activeRev = null,
+  workingTreeRevision,
+  aiReady = null,
+  onOpenAiSettings = () => {},
 }) => {
   const [inspection, setInspection] = useState<FileInspection | null>(null);
   const [loading, setLoading] = useState(false);
@@ -669,6 +677,33 @@ export const Inspector: React.FC<InspectorProps> = ({
             </div>
           </div>
 
+          {snapshot && (
+            <AiTaskPanel
+              taskKey={`area:${selectedAreaId}:${activeRev ?? `wt:${workingTreeRevision ?? snapshot.revision}`}`}
+              buttonLabel="Explain area"
+              prepareArgs={{
+                task_kind: 'architectural_area_overview',
+                context: activeRev
+                  ? { kind: 'committed', commit_id: activeRev }
+                  : { kind: 'working_tree', published_revision: workingTreeRevision ?? snapshot.revision },
+                area: {
+                  area_id: selectedAreaId,
+                  area_label: currentArea?.name || selectedAreaId,
+                  member_paths: snapshot.nodes
+                    .filter((n) => getAreaIdForPath(n.relative_path) === selectedAreaId)
+                    .map((n) => n.relative_path)
+                    .slice(0, 200),
+                },
+              }}
+              aiReady={aiReady}
+              onOpenAiSettings={onOpenAiSettings}
+              onInspectPath={(path) => {
+                const target = snapshot.nodes.find((n) => n.relative_path === path);
+                if (target) onSelectNode(target);
+              }}
+            />
+          )}
+
           {/* Outgoing Area Dependencies */}
           <div className="relations-section" style={{ marginTop: '10px' }}>
             <div className="section-title">
@@ -827,6 +862,28 @@ export const Inspector: React.FC<InspectorProps> = ({
             PreBase discovered {totalDiscovered} files across {repoStructure?.areas.length || 0} areas ({totalAnalyzed} analyzed
             {unsupportedCount > 0 ? `, ${unsupportedCount} unsupported files excluded` : ''}).
           </p>
+
+          <AiTaskPanel
+            taskKey={`repo:${snapshot.repository_id}:${activeRev ?? `wt:${workingTreeRevision ?? snapshot.revision}`}`}
+            buttonLabel="Understand repository"
+            prepareArgs={{
+              task_kind: 'repository_overview',
+              context: (activeRev
+                ? { kind: 'committed', commit_id: activeRev }
+                : { kind: 'working_tree', published_revision: workingTreeRevision ?? snapshot.revision }) as AiContextSelector,
+            }}
+            aiReady={aiReady}
+            onOpenAiSettings={onOpenAiSettings}
+            onInspectPath={(path) => {
+              const target = snapshot.nodes.find((n) => n.relative_path === path);
+              if (target) {
+                onSelectNode(target);
+              } else if (repoStructure) {
+                const area = repoStructure.areas.find((a) => a.id === path || a.name === path);
+                if (area) onSelectArea?.(area.id);
+              }
+            }}
+          />
 
           {/* Quick Action: Dependency Path Explorer */}
           <div style={{ marginBottom: '14px' }}>

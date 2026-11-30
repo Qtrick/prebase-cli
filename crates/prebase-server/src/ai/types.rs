@@ -9,6 +9,12 @@ pub const DEFAULT_MAX_REQUESTS_PER_SESSION: u32 = 20;
 
 pub const AI_TASK_SCHEMA_VERSION: &str = "prebase.diagnostic.v1";
 pub const AI_PROMPT_VERSION: &str = "diagnostic.v1";
+pub const AI_REPO_OVERVIEW_SCHEMA_VERSION: &str = "prebase.repo_overview.v1";
+pub const AI_REPO_OVERVIEW_PROMPT_VERSION: &str = "repo_overview.v1";
+pub const AI_AREA_OVERVIEW_SCHEMA_VERSION: &str = "prebase.area_overview.v1";
+pub const AI_AREA_OVERVIEW_PROMPT_VERSION: &str = "area_overview.v1";
+pub const AI_CHANGE_SUMMARY_SCHEMA_VERSION: &str = "prebase.change_summary.v1";
+pub const AI_CHANGE_SUMMARY_PROMPT_VERSION: &str = "change_summary.v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -107,8 +113,27 @@ impl Default for AiPreferences {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AiContextSelector {
     Synthetic,
-    WorkingTree { published_revision: u64 },
-    Committed { commit_id: String },
+    WorkingTree {
+        published_revision: u64,
+    },
+    Committed {
+        commit_id: String,
+    },
+    BranchComparison {
+        base_commit: String,
+        target_commit: String,
+        effective_base_commit: String,
+        effective_target_commit: String,
+        mode: prebase_git::ComparisonMode,
+        #[serde(default)]
+        selected_merge_base: Option<String>,
+    },
+    CommitComparison {
+        commit_hash: String,
+        #[serde(default)]
+        selected_parent_hash: Option<String>,
+        is_root_commit: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -116,6 +141,42 @@ pub enum AiContextSelector {
 pub enum AiTaskKind {
     #[default]
     Diagnostic,
+    RepositoryOverview,
+    ArchitecturalAreaOverview,
+    BranchComparisonSummary,
+    CommitComparisonSummary,
+}
+
+impl AiTaskKind {
+    pub fn schema_version(self) -> &'static str {
+        match self {
+            AiTaskKind::Diagnostic => AI_TASK_SCHEMA_VERSION,
+            AiTaskKind::RepositoryOverview => AI_REPO_OVERVIEW_SCHEMA_VERSION,
+            AiTaskKind::ArchitecturalAreaOverview => AI_AREA_OVERVIEW_SCHEMA_VERSION,
+            AiTaskKind::BranchComparisonSummary | AiTaskKind::CommitComparisonSummary => {
+                AI_CHANGE_SUMMARY_SCHEMA_VERSION
+            }
+        }
+    }
+
+    pub fn prompt_version(self) -> &'static str {
+        match self {
+            AiTaskKind::Diagnostic => AI_PROMPT_VERSION,
+            AiTaskKind::RepositoryOverview => AI_REPO_OVERVIEW_PROMPT_VERSION,
+            AiTaskKind::ArchitecturalAreaOverview => AI_AREA_OVERVIEW_PROMPT_VERSION,
+            AiTaskKind::BranchComparisonSummary | AiTaskKind::CommitComparisonSummary => {
+                AI_CHANGE_SUMMARY_PROMPT_VERSION
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AreaScopeInput {
+    pub area_id: String,
+    pub area_label: String,
+    pub member_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -134,6 +195,10 @@ pub enum EvidenceItemKind {
     SourceExcerpt,
     DependencyRecord,
     AnalysisCoverage,
+    ManifestOrDoc,
+    DiffHunk,
+    CommitMetadata,
+    ComparisonAggregate,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -146,6 +211,10 @@ pub struct EvidenceItem {
     pub start_line: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub end_line: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub side: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content_digest: Option<String>,
     pub text: String,
@@ -213,6 +282,101 @@ pub struct DiagnosticResponse {
     pub limitations: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaimType {
+    DocumentedIntent,
+    ObservedImplementation,
+    Inferred,
+    Limitation,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GroundedClaim {
+    pub claim: String,
+    pub claim_type: ClaimType,
+    pub evidence_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ComponentContribution {
+    pub name: String,
+    pub role: String,
+    pub evidence_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowSummary {
+    pub title: String,
+    pub steps: Vec<String>,
+    pub evidence_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct StartingPointSuggestion {
+    pub target: String,
+    pub reason: String,
+    pub evidence_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AreaConnectionClaim {
+    pub target: String,
+    pub direction: String,
+    pub description: String,
+    pub evidence_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RepositoryOverviewResponse {
+    pub schema_version: String,
+    pub summary: String,
+    pub capabilities: Vec<GroundedClaim>,
+    pub components: Vec<ComponentContribution>,
+    pub workflows: Vec<WorkflowSummary>,
+    pub starting_points: Vec<StartingPointSuggestion>,
+    pub limitations: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AreaOverviewResponse {
+    pub schema_version: String,
+    pub summary: String,
+    pub responsibilities: Vec<GroundedClaim>,
+    pub contribution: String,
+    pub connections: Vec<AreaConnectionClaim>,
+    pub starting_points: Vec<StartingPointSuggestion>,
+    pub limitations: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeSummaryResponse {
+    pub schema_version: String,
+    pub headline: String,
+    pub notable_changes: Vec<GroundedClaim>,
+    pub functional_significance: Vec<GroundedClaim>,
+    pub inspect_next: Vec<StartingPointSuggestion>,
+    pub limitations: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "task_kind", rename_all = "snake_case")]
+pub enum AiTaskOutput {
+    Diagnostic(DiagnosticResponse),
+    RepositoryOverview(RepositoryOverviewResponse),
+    ArchitecturalAreaOverview(AreaOverviewResponse),
+    BranchComparisonSummary(ChangeSummaryResponse),
+    CommitComparisonSummary(ChangeSummaryResponse),
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AiUsageMetadata {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -251,7 +415,9 @@ pub struct AiRequestResult {
     pub request_id: String,
     pub cached: bool,
     pub ai_generated: bool,
-    pub diagnostic: DiagnosticResponse,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<DiagnosticResponse>,
+    pub output: AiTaskOutput,
     pub provenance: AiProvenance,
     pub usage: AiUsageMetadata,
     pub cited_items: Vec<EvidenceItem>,
