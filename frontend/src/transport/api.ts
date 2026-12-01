@@ -530,6 +530,7 @@ export const api = {
       payload_digest: string;
       consent_confirmed: boolean;
       force_regenerate?: boolean;
+      remember_for_repo?: boolean;
     },
     signal?: AbortSignal
   ): Promise<AiRequestResult> {
@@ -563,7 +564,64 @@ export const api = {
       signal,
     });
   },
+
+  compareMultiBranch(
+    payload: {
+      reference_commit: string;
+      reference_label?: string;
+      candidates: Array<{ branch_id: string; label: string; commit: string }>;
+      mode?: 'tip' | 'base_divergence' | 'target_divergence';
+    },
+    signal?: AbortSignal
+  ): Promise<MultiBranchComparisonResponse> {
+    return aiRequest<MultiBranchComparisonResponse>('/api/v1/git/compare/multi-branch', {
+      method: 'POST',
+      body: payload,
+      signal,
+    });
+  },
 };
+
+export interface MultiBranchOverlap {
+  key: string;
+  branch_ids: string[];
+}
+
+export interface MultiBranchCandidateResult {
+  branch_id: string;
+  label: string;
+  commit: string;
+  effective_base_commit: string;
+  effective_target_commit: string;
+  changed_file_count: number;
+  added_files: number;
+  removed_files: number;
+  modified_files: number;
+  renamed_files: number;
+  total_additions: number;
+  total_deletions: number;
+  relationship_counts: {
+    added: number;
+    removed: number;
+    changed: number;
+    unchanged: number;
+    uncertain: number;
+  };
+  changed_area_ids: string[];
+  cycle_change_count: number;
+}
+
+export interface MultiBranchComparisonResponse {
+  repository_id: string;
+  reference_commit: string;
+  reference_label?: string | null;
+  semantics: string;
+  candidates: MultiBranchCandidateResult[];
+  shared_paths: MultiBranchOverlap[];
+  shared_areas: MultiBranchOverlap[];
+  shared_edges: MultiBranchOverlap[];
+  computation_ms: number;
+}
 
 async function aiRequest<T>(
   path: string,

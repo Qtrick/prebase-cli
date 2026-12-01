@@ -12,6 +12,7 @@ import {
 } from '../utils/comparisonHotspots';
 import { AiTaskPanel } from '../components/AiTaskPanel';
 import { ArchitectureComparison } from './ArchitectureComparison';
+import { MultiBranchPanel } from './MultiBranchPanel';
 import { ArchitectureComparison as ArchitectureData, ArchitectureLens, ArchitectureSelection } from '../types/architecture';
 import {
   ArrowLeft,
@@ -666,33 +667,41 @@ export const ComparisonInspector: React.FC<ComparisonInspectorProps> = ({
           )}
         </div>
 
-        <ArchitectureComparison
-          comparison={comparison}
-          lens={architectureLens}
-          selection={architectureSelection}
-          showUnchanged={architectureShowUnchanged}
-          onData={onArchitectureLoaded}
-          onLensChange={onArchitectureLensChange}
-          onSelectionChange={onArchitectureSelectionChange}
-          onShowUnchangedChange={onArchitectureShowUnchangedChange}
-          onOpenRevision={onOpenRevision}
-        />
+        {!isCommitMode &&
+        comparison.result.effective_base_commit === comparison.result.effective_target_commit ? (
+          <div className="comp-empty-note" role="status">
+            Both branches point to the same commit (
+            <span className="mono">{comparison.result.effective_base_commit.slice(0, 7)}</span>).
+          </div>
+        ) : (
+          <>
+            <ArchitectureComparison
+              comparison={comparison}
+              lens={architectureLens}
+              selection={architectureSelection}
+              showUnchanged={architectureShowUnchanged}
+              onData={onArchitectureLoaded}
+              onLensChange={onArchitectureLensChange}
+              onSelectionChange={onArchitectureSelectionChange}
+              onShowUnchangedChange={onArchitectureShowUnchangedChange}
+              onOpenRevision={onOpenRevision}
+            />
 
-        {/* 3. Optional AI Change Summary */}
-        <AiTaskPanel
-          taskKey={aiTaskKey}
-          buttonLabel={isCommitMode ? 'Summarize this commit' : 'Summarize changes'}
-          prepareArgs={aiPrepareArgs}
-          aiReady={aiReady}
-          onOpenAiSettings={onOpenAiSettings}
-          onInspectPath={(path) => {
-            const match = activeFiles.find((f) => f.path === path || f.old_path === path);
-            if (match) onSelectEntry(match);
-          }}
-        />
+            {/* 3. Optional AI Change Summary */}
+            <AiTaskPanel
+              taskKey={aiTaskKey}
+              buttonLabel={isCommitMode ? 'Summarize this commit' : 'Summarize changes'}
+              prepareArgs={aiPrepareArgs}
+              aiReady={aiReady}
+              onOpenAiSettings={onOpenAiSettings}
+              onInspectPath={(path) => {
+                const match = activeFiles.find((f) => f.path === path || f.old_path === path);
+                if (match) onSelectEntry(match);
+              }}
+            />
 
-        {/* 4. Where Changes Are Concentrated (Hotspots + Grouped Drill-down) */}
-        <div className="comp-section-block">
+            {/* 4. Where Changes Are Concentrated (Hotspots + Grouped Drill-down) */}
+            <div className="comp-section-block">
           <div className="comp-section-head">
             <h4>Where changes are concentrated</h4>
             <div className="comp-sort-group">
@@ -940,6 +949,23 @@ export const ComparisonInspector: React.FC<ComparisonInspectorProps> = ({
               </div>
             ))}
           </div>
+        )}
+          </>
+        )}
+
+        {!isCommitMode && (
+          <MultiBranchPanel
+            referenceCommit={comparison.baseCommitId}
+            referenceRef={comparison.baseRef}
+            mode={comparison.mode}
+            aiReady={aiReady}
+            onOpenAiSettings={onOpenAiSettings}
+            onOpenCandidate={(_branchRef, commitId, label) => onOpenRevision(commitId, label)}
+            onInspectPath={(path) => {
+              const match = activeFiles.find((f) => f.path === path || f.old_path === path);
+              if (match) onSelectEntry(match);
+            }}
+          />
         )}
 
         {/* 6. Scope & Limitations Footer */}

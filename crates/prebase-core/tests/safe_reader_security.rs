@@ -1,7 +1,11 @@
+#[cfg(unix)]
 use prebase_core::{safe_read_file_to_string, SafeReadError};
 use std::fs;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
 use std::sync::Arc;
+#[cfg(unix)]
 use std::thread;
 use tempfile::tempdir;
 

@@ -2008,20 +2008,30 @@ body,
 }
 
 .pulse-icon {
-  animation: pulse-glow 2s infinite ease-in-out;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  animation: reconnect-fade 1.8s infinite ease-in-out;
 }
 
-@keyframes pulse-glow {
-
+@keyframes reconnect-fade {
   0%,
   100% {
-    opacity: 0.5;
-    transform: scale(0.95);
+    opacity: 0.35;
   }
 
   50% {
     opacity: 1;
-    transform: scale(1.05);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pulse-icon {
+    animation: none;
+    opacity: 1;
   }
 }
 
@@ -5000,8 +5010,9 @@ button:focus-visible,
 
 .ai-evidence-toggle {
   width: 100%;
-  display: flex;
-  align-items: center;
+  display: grid;
+  grid-template-columns: 14px minmax(2.4rem, max-content) minmax(0, 1fr);
+  align-items: start;
   gap: 6px;
   padding: 5px 8px;
   background: transparent;
@@ -5013,8 +5024,52 @@ button:focus-visible,
 }
 
 .ai-ev-id {
+  white-space: nowrap;
   font-weight: 600;
   color: var(--accent-brand);
+}
+
+.ai-ev-main {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 6px;
+  min-width: 0;
+  align-items: baseline;
+}
+
+.ai-pending-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.ai-compact-cancel {
+  padding: 2px 8px;
+  font-size: 11px;
+}
+
+.ai-tech-details {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.ai-tech-details summary {
+  cursor: pointer;
+  user-select: none;
+  color: var(--text-secondary);
+}
+
+.ai-inline-link {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--accent-brand);
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
 }
 
 .ai-evidence-pre {

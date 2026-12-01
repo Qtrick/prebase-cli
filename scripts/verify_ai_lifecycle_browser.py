@@ -51,8 +51,8 @@ def main():
             def prepare_and_confirm():
                 panel.get_by_role('button', name='Understand repository', exact=True).click()
                 expect(panel.get_by_role('region', name='Prepared AI request preview')).to_be_visible()
-                panel.get_by_role('checkbox').check()
-                panel.get_by_role('button', name='Confirm & Send to Gemini').click()
+                expect(panel.get_by_role('checkbox')).not_to_be_checked()
+                panel.get_by_role('button', name='Send to Gemini').click()
                 expect(panel.locator('.ai-operation-status')).to_contain_text('Generating explanation')
 
             prepare_and_confirm()
@@ -62,10 +62,11 @@ def main():
             page.keyboard.press('Escape')
             expect(panel.get_by_role('region', name='AI explanation result')).to_contain_text('Deterministic repository overview', timeout=15000)
             expect(panel.locator('.ai-captured-context')).to_be_visible()
-            expect(panel.locator('.ai-result-box > div[hidden]')).to_have_count(1)
+            expect(panel.locator('.ai-result-box > div[hidden]')).to_have_count(0)
+            expect(panel).to_contain_text('Documented package intent.')
             page.screenshot(path=str(OUT / '01-review-success-captured.png'))
             panel.get_by_role('button', name='Toggle AI summary details').click()
-            expect(panel).to_contain_text('Documented package intent.')
+            expect(panel.locator('.ai-result-box > div[hidden]')).to_have_count(1)
             page.screenshot(path=str(OUT / '02-result-details.png'))
 
             def policy(auto):
@@ -90,7 +91,7 @@ def main():
             policy(True)
             panel.get_by_role('button', name='Understand repository', exact=True).click()
             expect(panel.locator('.ai-operation-status')).to_contain_text('Generating explanation')
-            panel.get_by_role('button', name='Cancel Request', exact=True).click()
+            panel.get_by_role('button', name='Cancel', exact=True).click()
             expect(panel.get_by_role('alert')).to_contain_text('Canceled locally')
             expect(panel.get_by_role('region', name='AI explanation result')).to_have_count(0)
             page.screenshot(path=str(OUT / '05-canceled.png'))

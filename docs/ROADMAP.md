@@ -17,8 +17,8 @@ This document tracks PreBase's internal development roadmap and campaign handoff
   - Directed relationships/evidence, validated rename continuity, area membership/coupling and per-side SCC deltas. Contract: `GET /api/v1/git/compare/architecture`, pinned SHA pair or selected commit/parent; `canonical-static-v1` includes side coverage/uncertainty and canonical edge references. Source retrieval always uses that side's exact commit and edge/file identity.
   - Frontend extension points: `ArchitectureComparison`, `architectureQuery`, `architectureMatchesPair`, `canonicalComparisonSnapshots`, and display-only `buildArchitecturePresentation`; synthetic graph IDs are never canonical evidence.
   - Native Windows runtime and live Gemini verification remain separate acceptance gates. See [Campaign 07 evidence](implementation/CAMPAIGN_07.md).
-- **Campaign 08 — AI Branch Intelligence and Multi-Branch Analysis**:
-  - AI-assisted multi-branch architectural explanations grounded in Campaign 07's deterministic branch deltas.
+- **Campaign 08 — Branch Intelligence, AI Reliability, and Product Polish**:
+  - 3-platform CI recovery, `maxItems` schema alignment & bounded overflow condensation, stage latency instrumentation, durable per-repo `"Don't ask again for this repository"` approvals, preview/pending/status/analysis/identical-comparison UI polish, canonical structural evidence in branch/commit AI, deterministic multi-branch analysis (up to 4 candidate branches), and optional `prebase.multi_branch_overview.v1` AI synthesis.
 
 ## Post-Campaign-08 Future Plan Reminder
 

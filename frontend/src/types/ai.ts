@@ -50,6 +50,12 @@ export type AiContextSelector =
       commit_hash: string;
       selected_parent_hash?: string | null;
       is_root_commit: boolean;
+    }
+  | {
+      kind: 'multi_branch_comparison';
+      reference_commit: string;
+      candidate_commits: string[];
+      semantics: string;
     };
 
 export type AiTaskKind =
@@ -59,7 +65,8 @@ export type AiTaskKind =
   | 'branch_comparison_summary'
   | 'commit_comparison_summary'
   | 'file_overview'
-  | 'relationship_overview';
+  | 'relationship_overview'
+  | 'multi_branch_overview';
 
 export interface AreaScopeInput {
   area_id: string;
@@ -274,6 +281,22 @@ export interface RelationshipOverviewResponse {
   limitations: string[];
 }
 
+export interface MultiBranchHighlight {
+  branch_id: string;
+  claim: string;
+  claim_type: ClaimType;
+  evidence_ids: string[];
+}
+
+export interface MultiBranchOverviewResponse {
+  schema_version: string;
+  summary: GroundedClaim;
+  branch_highlights: MultiBranchHighlight[];
+  cross_branch_overlaps: GroundedClaim[];
+  inspect_next: StartingPointSuggestion[];
+  limitations: string[];
+}
+
 export type AiTaskOutput =
   | ({ task_kind: 'diagnostic' } & DiagnosticResponse)
   | ({ task_kind: 'repository_overview' } & RepositoryOverviewResponse)
@@ -281,7 +304,8 @@ export type AiTaskOutput =
   | ({ task_kind: 'branch_comparison_summary' } & ChangeSummaryResponse)
   | ({ task_kind: 'commit_comparison_summary' } & ChangeSummaryResponse)
   | ({ task_kind: 'file_overview' } & FileOverviewResponse)
-  | ({ task_kind: 'relationship_overview' } & RelationshipOverviewResponse);
+  | ({ task_kind: 'relationship_overview' } & RelationshipOverviewResponse)
+  | ({ task_kind: 'multi_branch_overview' } & MultiBranchOverviewResponse);
 
 export interface AiUsageMetadata {
   prompt_token_count?: number | null;
@@ -342,6 +366,7 @@ export interface AiSettingsResponse {
   model_selection?: ModelSelection;
   budget_selection?: BudgetSelection;
   transmission_policy?: TransmissionPolicy;
+  approved_auto_send_repos?: string[];
   effective_model_id?: string | null;
   effective_model_reason?: string | null;
   credential_state: CredentialState;

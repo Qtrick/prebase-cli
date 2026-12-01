@@ -62,6 +62,11 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             "/git/compare/architecture",
             get(crate::architecture::handle_architecture_compare),
         )
+        .route(
+            "/git/compare/multi-branch",
+            axum::routing::post(crate::architecture::handle_multi_branch_compare)
+                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
         .route("/git/compare/commits", get(handle_git_compare_commits))
         .route("/git/compare/commit", get(handle_git_compare_commit))
         .route("/git/compare/diff", get(handle_git_compare_diff))

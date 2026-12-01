@@ -322,7 +322,7 @@ impl AiPreferencesStore {
 
         match serde_json::from_slice::<AiPreferences>(&buf) {
             Ok(mut prefs) => {
-                if prefs.schema_version != 1 && prefs.schema_version != 2 {
+                if !matches!(prefs.schema_version, 1..=3) {
                     return (
                         AiPreferences::default(),
                         Some("Unsupported AI preferences version; using defaults.".to_string()),
@@ -446,9 +446,10 @@ pub fn sanitize_preferences(prefs: &mut AiPreferences) {
             }
         };
         prefs.transmission_policy = TransmissionPolicy::ReviewEachRequest;
+        prefs.approved_auto_send_repos.clear();
     }
 
-    prefs.schema_version = 2;
+    prefs.schema_version = 3;
     prefs.input_token_budget = prefs.input_token_budget.clamp(512, HARD_MAX_INPUT_TOKENS);
     prefs.output_token_budget = prefs.output_token_budget.clamp(128, HARD_MAX_OUTPUT_TOKENS);
     prefs.max_requests_per_session = prefs
@@ -491,6 +492,23 @@ pub fn sanitize_preferences(prefs: &mut AiPreferences) {
             *repo_id = trimmed;
         }
     }
+
+    let mut clean_repos = Vec::new();
+    for repo in prefs.approved_auto_send_repos.drain(..) {
+        let trimmed = repo.trim().to_string();
+        if !trimmed.is_empty() && trimmed.len() <= 256 && !clean_repos.contains(&trimmed) {
+            clean_repos.push(trimmed);
+            if clean_repos.len() >= 64 {
+                break;
+            }
+        }
+    }
+    if let TransmissionPolicy::SendOnRequestedAction { ref repo_id } = prefs.transmission_policy {
+        if !clean_repos.contains(repo_id) && clean_repos.len() < 64 {
+            clean_repos.push(repo_id.clone());
+        }
+    }
+    prefs.approved_auto_send_repos = clean_repos;
 
     if let Some(ref model) = prefs.selected_model {
         let trimmed = model.trim();

@@ -35,6 +35,10 @@ export interface AiTaskPrepareArgs {
   selected_merge_base?: string | null;
   commit_hash?: string;
   parent_index?: number | null;
+  reference_commit?: string;
+  reference_label?: string;
+  candidates?: Array<{ branch_id: string; label: string; commit: string }>;
+  semantics?: string;
 }
 
 interface AiTaskPanelProps {
@@ -74,17 +78,17 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
   const { preview, result, error: errorInfo } = state;
   const preparing = state.phase === 'preparing';
   const executing = state.phase === 'executing';
-  const [consentChecked, setConsentChecked] = useState(false);
+  const [rememberRepo, setRememberRepo] = useState(false);
   const [expandedEvidence, setExpandedEvidence] = useState<Record<string, boolean>>({});
   const [activeEvidenceId, setActiveEvidenceId] = useState<string | null>(null);
-  const [showDetails, setShowDetails] = useState(false);
+  const [showDetails, setShowDetails] = useState(true);
   const [elapsed, setElapsed] = useState(0);
   operation.setAutoSendAllowed(Boolean(aiReady?.enabled && aiReady.configured && aiReady.sendOnRequestedAction));
   useEffect(() => {
     if (aiReady && (!aiReady.enabled || !aiReady.configured)) operation.invalidate();
   }, [aiReady?.enabled, aiReady?.configured, operation]);
   useEffect(() => {
-    setConsentChecked(false);
+    setRememberRepo(false);
     setActiveEvidenceId(null);
     setExpandedEvidence({});
   }, [operation, preview?.preparation_id]);
@@ -97,7 +101,7 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
   }, [preparing, executing, state.startedAt]);
   function handlePrepare(forceRegenerate = false) {
     if (!aiReady || !aiReady.enabled || !aiReady.configured) { onOpenAiSettings(); return; }
-    setShowDetails(false);
+    setShowDetails(true);
     void operation.prepare(prepareArgs, forceRegenerate, aiReady.repoId);
   }
   function handleCancel() { operation.cancel(); }
@@ -183,7 +187,7 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
   };
 
   const resultSummary = result ? (result.output.task_kind === 'file_overview' ? result.output.purpose.claim :
-    result.output.task_kind === 'relationship_overview' ? result.output.summary.claim :
+    result.output.task_kind === 'relationship_overview' || result.output.task_kind === 'multi_branch_overview' ? result.output.summary.claim :
     result.output.task_kind === 'branch_comparison_summary' || result.output.task_kind === 'commit_comparison_summary' ? result.output.headline :
     result.output.task_kind === 'diagnostic' ? result.output.brief_observation : result.output.summary) : '';
 
@@ -201,15 +205,6 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
             <Sparkles size={12} />
             <span>{!aiReady ? 'Check AI Settings' : !aiReady.configured ? 'Configure Gemini key' : 'Enable AI in Settings'}</span>
           </button>
-        ) : (preparing || executing) && aiReady?.sendOnRequestedAction ? (
-          <button
-            type="button"
-            className="ai-danger-btn"
-            onClick={handleCancel}
-          >
-            <Loader2 size={12} className="spin" />
-            <span>{preparing ? 'Preparing...' : 'Cancel Request'}</span>
-          </button>
         ) : (
           <button
             type="button"
@@ -223,8 +218,17 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
         )}
       </div>
 
-      {executing && !aiReady?.sendOnRequestedAction && <button type="button" className="ai-secondary-btn" onClick={handleCancel}>Cancel request</button>}
-      {(preparing || executing) && <p className="ai-operation-status" role="status">{preparing ? 'Preparing local evidence' : 'Generating explanation'} · {elapsed}s</p>}
+      {(preparing || executing) && (
+        <div className="ai-pending-row" role="status">
+          <span className="ai-operation-status">
+            <Loader2 size={12} className="spin" />
+            <span>{preparing ? 'Preparing local evidence' : 'Generating explanation'} · {elapsed}s</span>
+          </span>
+          <button type="button" className="ai-secondary-btn ai-compact-cancel" onClick={handleCancel}>
+            Cancel
+          </button>
+        </div>
+      )}
 
       {errorInfo && (
         <div className="ai-error-banner" role="alert">
@@ -240,24 +244,28 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
         <div className="ai-preview-box" role="region" aria-label="Prepared AI request preview">
           <div className="ai-preview-header">
             <ShieldCheck size={13} className="ai-accent-icon" />
-            <strong>{executing ? 'Request in progress · Captured evidence' : 'Preview (Local Only — Not Sent Yet)'}</strong>
+            <strong>Preview (Local Only — Not Sent Yet)</strong>
             <span className="mono ai-dim">
-              {preview.manifest.item_count} items · {preview.manifest.source_bytes} B · ~
-              {preview.manifest.estimated_input_tokens} tok
+              {preview.manifest.item_count} items · ~{preview.manifest.estimated_input_tokens} tok · {preview.model_id}
             </span>
           </div>
           <div className="ai-micro-note">
-            <span>Context: {preview.manifest.context_label}</span> ·{' '}
-            <span>Model: {preview.model_id}</span> ·{' '}
-            <span className="mono">{preview.destination}</span>
+            <span>Context: {preview.manifest.context_label}</span>
           </div>
-          {preview.execution_plan && (
+          <details className="ai-tech-details">
+            <summary>Technical details</summary>
             <div className="ai-micro-note">
-              <span>{preview.execution_plan.selection_reason}</span> ·{' '}
-              <span>Max out: {preview.execution_plan.planned_output_tokens} tok</span>
-              {preview.execution_plan.thinking_config ? ` · ${preview.execution_plan.thinking_config}` : ''}
+              <span>{preview.manifest.source_bytes} B</span> ·{' '}
+              <span className="mono">{preview.destination}</span>
+              {preview.execution_plan && (
+                <>
+                  {' '}· <span>{preview.execution_plan.selection_reason}</span> ·{' '}
+                  <span>Max out: {preview.execution_plan.planned_output_tokens} tok</span>
+                  {preview.execution_plan.thinking_config ? ` · ${preview.execution_plan.thinking_config}` : ''}
+                </>
+              )}
             </div>
-          )}
+          </details>
           <div className="ai-micro-note">{preview.privacy_notice}</div>
           {preview.manifest.context_stale_warning && (
             <div className="ai-warn-note">{preview.manifest.context_stale_warning}</div>
@@ -290,14 +298,16 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
                     >
                       {expanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
                       <span className="mono ai-ev-id">{item.id}</span>
-                      <span>{item.kind.replace(/_/g, ' ')}</span>
-                      {item.side && <span className="mono ai-dim">[{item.side}]</span>}
-                      {item.path && <span className="mono ai-dim">{item.path}</span>}
-                      {item.start_line != null && (
-                        <span className="mono ai-dim">
-                          L{item.start_line}–{item.end_line}
-                        </span>
-                      )}
+                      <span className="ai-ev-main">
+                        <span>{item.kind.replace(/_/g, ' ')}</span>
+                        {item.side && <span className="mono ai-dim">[{item.side}]</span>}
+                        {item.path && <span className="mono ai-dim">{item.path}</span>}
+                        {item.start_line != null && (
+                          <span className="mono ai-dim">
+                            L{item.start_line}–{item.end_line}
+                          </span>
+                        )}
+                      </span>
                     </button>
                     {expanded && <pre className="ai-evidence-pre mono">{item.text}</pre>}
                   </div>
@@ -310,39 +320,33 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
           <label className="ai-consent-check">
             <input
               type="checkbox"
-              checked={consentChecked}
-              onChange={(e) => setConsentChecked(e.target.checked)}
+              checked={rememberRepo}
+              onChange={(e) => setRememberRepo(e.target.checked)}
             />
-            <span>
-              I authorize sending this prepared payload to Google Gemini under my API key.
-            </span>
+            <span>Don&apos;t ask again for this repository</span>
           </label>
-
+          <p className="ai-micro-note">
+            Sends immediately when you trigger AI in this repository. Change anytime in{' '}
+            <button type="button" className="ai-inline-link" onClick={onOpenAiSettings}>
+              AI Settings
+            </button>.
+          </p>
           <div className="ai-preview-actions">
-            {!executing ? (
-              <>
-                <button
-                  type="button"
-                  className="ai-primary-btn"
-                  disabled={!consentChecked || reviewStale}
-                  onClick={() => void operation.execute(true)}
-                >
-                  Confirm &amp; Send to Gemini
-                </button>
-                <button
-                  type="button"
-                  className="ai-secondary-btn"
-                  onClick={handleCancel}
-                >
-                  Cancel
-                </button>
-              </>
-            ) : (
-              <button type="button" className="ai-danger-btn" onClick={handleCancel}>
-                <Loader2 size={12} className="spin" />
-                <span>Cancel Request</span>
-              </button>
-            )}
+            <button
+              type="button"
+              className="ai-primary-btn"
+              disabled={reviewStale}
+              onClick={() => void operation.execute(true, rememberRepo)}
+            >
+              Send to Gemini
+            </button>
+            <button
+              type="button"
+              className="ai-secondary-btn"
+              onClick={handleCancel}
+            >
+              Cancel
+            </button>
           </div>
         </div>
       )}
@@ -354,7 +358,10 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
             <span className="ai-status-pill muted">{result.cached ? 'Cached' : 'Fresh'}</span>
             <span className="mono ai-dim">
               {result.provenance.model_id}
-              {result.provenance.model_version ? ` (${result.provenance.model_version})` : ''}
+              {result.provenance.model_version &&
+              result.provenance.model_version !== result.provenance.model_id
+                ? ` (${result.provenance.model_version})`
+                : ''}
             </span>
             <div className="ai-result-head-actions">
               <button
@@ -441,6 +448,7 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
               )}
 
 
+
               {result.output.task_kind === 'architectural_area_overview' && (
                 <div className="ai-structured-body">
 
@@ -481,6 +489,7 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
               )}
 
 
+
               {(result.output.task_kind === 'branch_comparison_summary' ||
                 result.output.task_kind === 'commit_comparison_summary') && (
                 <div className="ai-structured-body">
@@ -507,6 +516,7 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
                   )}
                 </div>
               )}
+
 
 
               {result.output.task_kind === 'file_overview' && (
@@ -602,6 +612,7 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
               )}
 
 
+
               {result.output.task_kind === 'relationship_overview' && (
                 <div className="ai-structured-body">
                   <div className="ai-subblock">
@@ -640,6 +651,44 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
                       </ul>
                     </div>
                   )}
+                  {result.output.limitations.length > 0 && (
+                    <ul className="ai-result-limits">
+                      {result.output.limitations.map((l, i) => (
+                        <li key={i}>{l}</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+
+
+              {result.output.task_kind === 'multi_branch_overview' && (
+                <div className="ai-structured-body">
+                  {result.output.branch_highlights.length > 0 && (
+                    <div className="ai-subblock">
+                      <div className="ai-subblock-title">Branch Highlights</div>
+                      <ul className="ai-claim-list">
+                        {result.output.branch_highlights.map((bh, idx) => {
+                          const badge = CLAIM_BADGE[bh.claim_type];
+                          return (
+                            <li key={idx} className="ai-claim-item">
+                              <span className={`ai-claim-badge ${badge.cls}`}>{badge.label}</span>
+                              <span className="mono ai-dim">{bh.branch_id}</span>
+                              <span className="ai-claim-text">{bh.claim}</span>
+                              {renderCitations(bh.evidence_ids)}
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    </div>
+                  )}
+                  {result.output.cross_branch_overlaps.length > 0 && (
+                    <div className="ai-subblock">
+                      <div className="ai-subblock-title">Cross-Branch Overlaps</div>
+                      {renderClaims(result.output.cross_branch_overlaps)}
+                    </div>
+                  )}
+                  {renderStartingPoints(result.output.inspect_next, 'Inspect Next')}
                   {result.output.limitations.length > 0 && (
                     <ul className="ai-result-limits">
                       {result.output.limitations.map((l, i) => (

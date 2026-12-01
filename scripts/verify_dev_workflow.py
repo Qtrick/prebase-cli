@@ -446,10 +446,11 @@ def test_G_corrupted_dist_self_healing(ctx: VerifyContext) -> None:
     ensure_dev_built(ctx)
 
     # Case 1: Delete a referenced asset from dist/assets while keeping stamp intact
-    assets_dir = ctx.dist_dir / "assets"
-    asset_files = sorted(assets_dir.glob("*")) if assets_dir.is_dir() else []
-    check(len(asset_files) > 0, f"Expected built files in {assets_dir}")
-    victim = asset_files[0]
+    index_html = ctx.dist_dir / "index.html"
+    refs = re.findall(r'(?:src|href)="(/assets/[^"]+)"', index_html.read_text(encoding="utf-8"))
+    check(len(refs) > 0, f"Expected referenced assets in {index_html}")
+    victim = ctx.dist_dir / refs[0].lstrip("/")
+    check(victim.is_file(), f"Expected referenced asset {victim}")
     victim.unlink()
 
     res1 = run_cmd([str(ctx.build_sh), "--dev"], cwd=ctx.isolated_repo, env=ctx.base_env, timeout=300)

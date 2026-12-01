@@ -47,14 +47,14 @@ export function resolveWatcherStatusInfo(
     return {
       text: liveRevision > 0 ? `Updating graph (rev ${liveRevision})...` : 'Updating graph...',
       color: '#2dd4bf',
-      pulse: true,
+      pulse: false,
     };
   }
   if (sseState === 'connected') {
     return {
       text: liveRevision > 0 ? `Live (rev ${liveRevision})` : 'Live Watcher Active',
       color: '#2dd4bf',
-      pulse: true,
+      pulse: false,
     };
   }
   if (sseState === 'reconnecting') {
@@ -79,7 +79,7 @@ export function resolveWatcherStatusInfo(
       liveRevision > 0
         ? `Live updates offline — graph remains available (rev ${liveRevision})`
         : 'Live updates offline — graph remains available',
-    color: '#f59e0b',
+    color: '#ef4444',
     pulse: false,
   };
 }

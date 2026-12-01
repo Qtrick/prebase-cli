@@ -164,6 +164,9 @@ jobs:
       - name: Run AI Infrastructure Offline & Security Browser Verification
         run: python3 scripts/verify_ai_infrastructure_browser.py
 
+      - name: Run AI Request Lifecycle Browser Verification
+        run: python3 scripts/verify_ai_lifecycle_browser.py
+
       - name: Run Canonical Architecture Browser Verification
         run: python3 scripts/verify_architecture_comparison_browser.py
 

@@ -1321,11 +1321,16 @@ pub async fn handle_ai_update_settings(
         req.input_token_budget,
         req.output_token_budget,
         req.budget_selection,
-        req.transmission_policy,
+        req.transmission_policy.clone(),
         req.max_requests_per_session,
         req.cache_enabled,
     );
-    ai_settings_result_response(&state, res)
+    if res.is_ok() {
+        if let Some(TransmissionPolicy::ReviewEachRequest) = req.transmission_policy {
+            let _ = state.ai.set_repo_auto_send(&state.repo_id, false);
+        }
+    }
+    ai_settings_result_response(&state, res.map(|_| state.ai.get_settings()))
 }
 
 #[derive(Deserialize)]
@@ -1372,6 +1377,10 @@ pub struct PrepareAiRequest {
     pub selected_merge_base: Option<String>,
     pub commit_hash: Option<String>,
     pub parent_index: Option<usize>,
+    pub reference_commit: Option<String>,
+    pub reference_label: Option<String>,
+    pub candidates: Option<Vec<crate::architecture::MultiBranchCandidateInput>>,
+    pub semantics: Option<String>,
 }
 
 pub async fn handle_ai_prepare(
@@ -1516,6 +1525,26 @@ pub async fn handle_ai_prepare(
                 include_type_only: req.include_type_only.unwrap_or(true),
             }
         }
+        AiTaskKind::MultiBranchOverview => {
+            let (Some(reference_commit), Some(candidates)) = (req.reference_commit, req.candidates)
+            else {
+                return ai_no_store_json(
+                    StatusCode::BAD_REQUEST,
+                    &AiError::new(
+                        AiErrorCode::ContextUnavailable,
+                        "Multi-branch overview requires reference_commit and candidates.",
+                        false,
+                        "Select a reference branch and up to 4 candidate branches.",
+                    ),
+                );
+            };
+            AiPrepareTaskRequest::MultiBranchOverview {
+                reference_commit,
+                reference_label: req.reference_label,
+                candidates,
+                semantics: req.semantics,
+            }
+        }
     };
     let res = state.ai.prepare_task(&state, &client_id, task_req).await;
     ai_result_response(res)
@@ -1531,6 +1560,8 @@ pub struct ExecuteAiRequest {
     pub consent_confirmed: bool,
     #[serde(default)]
     pub force_regenerate: bool,
+    #[serde(default)]
+    pub remember_for_repo: bool,
 }
 
 pub async fn handle_ai_execute(
@@ -1544,13 +1575,14 @@ pub async fn handle_ai_execute(
     };
     let res = state
         .ai
-        .execute_preparation(
+        .execute_preparation_with_remember(
             &state,
             &client_id,
             &req.preparation_id,
             &req.payload_digest,
             req.consent_confirmed,
             req.force_regenerate,
+            req.remember_for_repo,
         )
         .await;
     ai_result_response(res)

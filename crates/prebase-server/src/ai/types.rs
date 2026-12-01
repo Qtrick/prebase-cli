@@ -19,6 +19,8 @@ pub const AI_FILE_OVERVIEW_SCHEMA_VERSION: &str = "prebase.file_overview.v1";
 pub const AI_FILE_OVERVIEW_PROMPT_VERSION: &str = "file_overview.v1";
 pub const AI_RELATIONSHIP_OVERVIEW_SCHEMA_VERSION: &str = "prebase.relationship_overview.v1";
 pub const AI_RELATIONSHIP_OVERVIEW_PROMPT_VERSION: &str = "relationship_overview.v1";
+pub const AI_MULTI_BRANCH_OVERVIEW_SCHEMA_VERSION: &str = "prebase.multi_branch_overview.v1";
+pub const AI_MULTI_BRANCH_OVERVIEW_PROMPT_VERSION: &str = "multi_branch_overview.v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -144,6 +146,8 @@ pub struct AiPreferences {
     pub budget_selection: BudgetSelection,
     #[serde(default)]
     pub transmission_policy: TransmissionPolicy,
+    #[serde(default)]
+    pub approved_auto_send_repos: Vec<String>,
     #[serde(default = "default_max_requests")]
     pub max_requests_per_session: u32,
     #[serde(default = "default_true")]
@@ -171,7 +175,7 @@ fn default_true() -> bool {
 impl Default for AiPreferences {
     fn default() -> Self {
         Self {
-            schema_version: 2,
+            schema_version: 3,
             enabled: false,
             provider: AiProviderId::Gemini,
             selected_model: None,
@@ -180,10 +184,21 @@ impl Default for AiPreferences {
             output_token_budget: DEFAULT_OUTPUT_TOKENS,
             budget_selection: BudgetSelection::Automatic,
             transmission_policy: TransmissionPolicy::ReviewEachRequest,
+            approved_auto_send_repos: Vec::new(),
             max_requests_per_session: DEFAULT_MAX_REQUESTS_PER_SESSION,
             cache_enabled: true,
             has_stored_credential_hint: false,
         }
+    }
+}
+
+impl AiPreferences {
+    pub fn allows_auto_send_for(&self, repo_id: &str) -> bool {
+        self.approved_auto_send_repos.iter().any(|r| r == repo_id)
+            || matches!(
+                &self.transmission_policy,
+                TransmissionPolicy::SendOnRequestedAction { repo_id: r } if r == repo_id
+            )
     }
 }
 
@@ -212,6 +227,11 @@ pub enum AiContextSelector {
         selected_parent_hash: Option<String>,
         is_root_commit: bool,
     },
+    MultiBranchComparison {
+        reference_commit: String,
+        candidate_commits: Vec<String>,
+        semantics: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -225,6 +245,7 @@ pub enum AiTaskKind {
     CommitComparisonSummary,
     FileOverview,
     RelationshipOverview,
+    MultiBranchOverview,
 }
 
 impl AiTaskKind {
@@ -238,6 +259,7 @@ impl AiTaskKind {
             }
             AiTaskKind::FileOverview => AI_FILE_OVERVIEW_SCHEMA_VERSION,
             AiTaskKind::RelationshipOverview => AI_RELATIONSHIP_OVERVIEW_SCHEMA_VERSION,
+            AiTaskKind::MultiBranchOverview => AI_MULTI_BRANCH_OVERVIEW_SCHEMA_VERSION,
         }
     }
 
@@ -251,6 +273,7 @@ impl AiTaskKind {
             }
             AiTaskKind::FileOverview => AI_FILE_OVERVIEW_PROMPT_VERSION,
             AiTaskKind::RelationshipOverview => AI_RELATIONSHIP_OVERVIEW_PROMPT_VERSION,
+            AiTaskKind::MultiBranchOverview => AI_MULTI_BRANCH_OVERVIEW_PROMPT_VERSION,
         }
     }
 }
@@ -514,6 +537,26 @@ pub struct RelationshipOverviewResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MultiBranchHighlight {
+    pub branch_id: String,
+    pub claim: String,
+    pub claim_type: ClaimType,
+    pub evidence_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MultiBranchOverviewResponse {
+    pub schema_version: String,
+    pub summary: GroundedClaim,
+    pub branch_highlights: Vec<MultiBranchHighlight>,
+    pub cross_branch_overlaps: Vec<GroundedClaim>,
+    pub inspect_next: Vec<StartingPointSuggestion>,
+    pub limitations: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "task_kind", rename_all = "snake_case")]
 pub enum AiTaskOutput {
     Diagnostic(DiagnosticResponse),
@@ -523,6 +566,7 @@ pub enum AiTaskOutput {
     CommitComparisonSummary(ChangeSummaryResponse),
     FileOverview(FileOverviewResponse),
     RelationshipOverview(RelationshipOverviewResponse),
+    MultiBranchOverview(MultiBranchOverviewResponse),
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -607,6 +651,8 @@ pub struct AiSettingsResponse {
     pub model_selection: ModelSelection,
     pub budget_selection: BudgetSelection,
     pub transmission_policy: TransmissionPolicy,
+    #[serde(default)]
+    pub approved_auto_send_repos: Vec<String>,
     pub effective_model_id: Option<String>,
     pub effective_model_reason: Option<String>,
     pub credential_state: CredentialState,

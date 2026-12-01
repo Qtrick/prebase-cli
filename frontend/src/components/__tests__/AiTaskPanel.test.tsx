@@ -338,4 +338,84 @@ describe('AiTaskPanel RelationshipOverview rendering', () => {
     expect(html).not.toContain('Verify Next');
     expect(html).not.toContain('ai-result-limits');
   });
+
+  it('defaults structured details open, deduplicates identical model_version, and renders multi_branch_overview', () => {
+    const base = makeFileOverviewResult();
+    const dedupResult: AiRequestResult = {
+      ...base,
+      provenance: {
+        ...base.provenance,
+        model_id: 'gemini-4-hydrogen-pro',
+        model_version: 'gemini-4-hydrogen-pro',
+      },
+    };
+    const fileHtml = renderToStaticMarkup(
+      <AiTaskPanel
+        taskKey="file:wt:1:src/auth/session.ts"
+        buttonLabel="Explain this file"
+        prepareArgs={{ task_kind: 'file_overview', target_file: 'src/auth/session.ts' }}
+        aiReady={{ enabled: true, configured: true }}
+        onOpenAiSettings={() => {}}
+        initialResult={dedupResult}
+      />
+    );
+    expect(fileHtml).toContain('aria-expanded="true"');
+    expect(fileHtml).toContain('gemini-4-hydrogen-pro');
+    expect(fileHtml).not.toContain('gemini-4-hydrogen-pro (gemini-4-hydrogen-pro)');
+
+    const mbResult: AiRequestResult = {
+      ...base,
+      output: {
+        task_kind: 'multi_branch_overview',
+        schema_version: 'prebase.multi_branch_overview.v1',
+        summary: {
+          claim: 'Both candidate branches touch the auth module.',
+          claim_type: 'observed_implementation',
+          evidence_ids: ['e1'],
+        },
+        branch_highlights: [
+          {
+            branch_id: 'feat-a',
+            claim: 'Adds token refresh helper.',
+            claim_type: 'observed_implementation',
+            evidence_ids: ['e1'],
+          },
+        ],
+        cross_branch_overlaps: [
+          {
+            claim: 'src/auth/session.ts changed in feat-a and feat-b.',
+            claim_type: 'observed_implementation',
+            evidence_ids: ['e1'],
+          },
+        ],
+        inspect_next: [
+          {
+            target: 'src/auth/session.ts',
+            reason: 'Shared file modified by both branches.',
+            evidence_ids: ['e1'],
+          },
+        ],
+        limitations: [],
+      },
+      provenance: {
+        ...base.provenance,
+        task_kind: 'multi_branch_overview',
+        schema_version: 'prebase.multi_branch_overview.v1',
+      },
+    };
+    const mbHtml = renderToStaticMarkup(
+      <AiTaskPanel
+        taskKey="multi_branch:abc:feat-a,feat-b"
+        buttonLabel="Summarize multi-branch"
+        prepareArgs={{ task_kind: 'multi_branch_overview' }}
+        aiReady={{ enabled: true, configured: true }}
+        onOpenAiSettings={() => {}}
+        initialResult={mbResult}
+      />
+    );
+    expect(mbHtml).toContain('Branch Highlights');
+    expect(mbHtml).toContain('feat-a');
+    expect(mbHtml).toContain('Cross-Branch Overlaps');
+    expect(mbHtml).toContain('Inspect Next');
+  });
 });

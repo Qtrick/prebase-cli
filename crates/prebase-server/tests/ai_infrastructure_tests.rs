@@ -17,8 +17,9 @@ use prebase_server::ai::credentials::{
     KeyringCredentialStore, SecretString,
 };
 use prebase_server::ai::gemini::{
-    evaluate_model_capability_with_rules, mark_recommended_model, normalize_model_metadata,
-    normalize_model_metadata_with_rules, plan_execution_for_model, select_model_for_task,
+    build_generate_request_body, evaluate_model_capability_with_rules, mark_recommended_model,
+    normalize_model_metadata, normalize_model_metadata_with_rules,
+    parse_and_validate_generate_response, plan_execution_for_model, select_model_for_task,
     validate_model_id, BoxFuture, CapabilityProfileRule, GeminiGenerateInput,
     GeminiGenerationOutput, GeminiTransport, ModelCatalogPageResult, RawModelEntry,
     ReqwestGeminiTransport, MAX_SUCCESS_RESPONSE_BYTES,
@@ -504,6 +505,39 @@ impl GeminiTransport for FakeGeminiTransport {
                             },
                             conceptual_or_uncertain_link: None,
                             verify_next: vec!["Inspect runtime call sites.".to_string()],
+                            limitations: vec!["Synthetic test transport.".to_string()],
+                        },
+                    )
+                }
+                AiTaskKind::MultiBranchOverview => {
+                    let branch_id = input
+                        .items
+                        .iter()
+                        .find_map(|item| {
+                            item.text
+                                .strip_prefix("branch_id=")
+                                .and_then(|rest| rest.split_whitespace().next())
+                                .map(str::to_string)
+                        })
+                        .unwrap_or_else(|| "branch-1".to_string());
+                    AiTaskOutput::MultiBranchOverview(
+                        prebase_server::ai::MultiBranchOverviewResponse {
+                            schema_version:
+                                prebase_server::ai::AI_MULTI_BRANCH_OVERVIEW_SCHEMA_VERSION
+                                    .to_string(),
+                            summary: GroundedClaim {
+                                claim: "Multi-branch structural comparison summary.".to_string(),
+                                claim_type: ClaimType::ObservedImplementation,
+                                evidence_ids: cite.clone(),
+                            },
+                            branch_highlights: vec![prebase_server::ai::MultiBranchHighlight {
+                                branch_id,
+                                claim: "Modified files and structural delta observed.".to_string(),
+                                claim_type: ClaimType::ObservedImplementation,
+                                evidence_ids: cite.clone(),
+                            }],
+                            cross_branch_overlaps: vec![],
+                            inspect_next: vec![],
                             limitations: vec!["Synthetic test transport.".to_string()],
                         },
                     )
@@ -4509,7 +4543,7 @@ fn test_campaign06_preferences_v1_to_v2_migration() {
     .unwrap();
     let (prefs1, warn1) = AiPreferencesStore::with_path(Some(p1)).load();
     assert!(warn1.is_none());
-    assert_eq!(prefs1.schema_version, 2);
+    assert_eq!(prefs1.schema_version, 3);
     assert_eq!(prefs1.budget_selection, BudgetSelection::Automatic);
     assert_eq!(prefs1.model_selection, ModelSelection::Automatic);
     assert_eq!(
@@ -4537,7 +4571,8 @@ fn test_campaign06_preferences_v1_to_v2_migration() {
     .unwrap();
     let (prefs2, warn2) = AiPreferencesStore::with_path(Some(p2)).load();
     assert!(warn2.is_none());
-    assert_eq!(prefs2.schema_version, 2);
+    assert_eq!(prefs2.schema_version, 3);
+    assert!(prefs2.approved_auto_send_repos.is_empty());
     assert_eq!(prefs2.budget_selection, BudgetSelection::Automatic);
     assert_eq!(
         prefs2.model_selection,
@@ -4569,7 +4604,7 @@ fn test_campaign06_preferences_v1_to_v2_migration() {
     .unwrap();
     let (prefs3, warn3) = AiPreferencesStore::with_path(Some(p3)).load();
     assert!(warn3.is_none());
-    assert_eq!(prefs3.schema_version, 2);
+    assert_eq!(prefs3.schema_version, 3);
     assert_eq!(
         prefs3.budget_selection,
         BudgetSelection::Manual {
@@ -4717,4 +4752,830 @@ async fn campaign07_ai_browser_fixture_server() {
         })
         .await
         .unwrap();
+}
+
+fn wrap_gemini_json_text(text: &str) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "candidates": [{
+            "finishReason": "STOP",
+            "content": {
+                "parts": [{ "text": text }]
+            }
+        }],
+        "usageMetadata": {
+            "promptTokenCount": 120,
+            "candidatesTokenCount": 80,
+            "totalTokenCount": 200
+        }
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn test_campaign08_schema_max_items_and_bounded_overflow_condensation() {
+    let mut allowed = std::collections::HashSet::new();
+    allowed.insert("e1".to_string());
+    allowed.insert("e2".to_string());
+
+    let make_input =
+        |task_kind: AiTaskKind, items: Vec<prebase_server::ai::EvidenceItem>| GeminiGenerateInput {
+            model_id: "gemini-2.5-flash".to_string(),
+            task_kind,
+            mode: DiagnosticMode::Evidence,
+            context_note: None,
+            items,
+            allowed_evidence_ids: allowed.clone(),
+            max_output_tokens: 4096,
+            estimated_input_tokens: 400,
+            thinking_budget: Some(1024),
+            thinking_level: None,
+        };
+
+    // 1. Verify serialized request schemas carry maxItems matching authoritative validator caps
+    let repo_body: serde_json::Value = serde_json::from_slice(
+        &build_generate_request_body(&make_input(AiTaskKind::RepositoryOverview, vec![])).unwrap(),
+    )
+    .unwrap();
+    let repo_props = &repo_body["generationConfig"]["responseSchema"]["properties"];
+    assert_eq!(repo_props["capabilities"]["maxItems"], 6);
+    assert_eq!(repo_props["components"]["maxItems"], 6);
+    assert_eq!(repo_props["workflows"]["maxItems"], 3);
+    assert_eq!(
+        repo_props["workflows"]["items"]["properties"]["steps"]["maxItems"],
+        6
+    );
+    assert_eq!(repo_props["starting_points"]["maxItems"], 5);
+    assert_eq!(repo_props["limitations"]["maxItems"], 8);
+
+    let area_body: serde_json::Value = serde_json::from_slice(
+        &build_generate_request_body(&make_input(AiTaskKind::ArchitecturalAreaOverview, vec![]))
+            .unwrap(),
+    )
+    .unwrap();
+    let area_props = &area_body["generationConfig"]["responseSchema"]["properties"];
+    assert_eq!(area_props["responsibilities"]["maxItems"], 6);
+    assert_eq!(area_props["connections"]["maxItems"], 8);
+    assert_eq!(area_props["starting_points"]["maxItems"], 5);
+
+    let change_body: serde_json::Value = serde_json::from_slice(
+        &build_generate_request_body(&make_input(AiTaskKind::BranchComparisonSummary, vec![]))
+            .unwrap(),
+    )
+    .unwrap();
+    let change_props = &change_body["generationConfig"]["responseSchema"]["properties"];
+    assert_eq!(change_props["notable_changes"]["maxItems"], 6);
+    assert_eq!(change_props["functional_significance"]["maxItems"], 4);
+    assert_eq!(change_props["inspect_next"]["maxItems"], 5);
+
+    let file_body: serde_json::Value = serde_json::from_slice(
+        &build_generate_request_body(&make_input(AiTaskKind::FileOverview, vec![])).unwrap(),
+    )
+    .unwrap();
+    let file_props = &file_body["generationConfig"]["responseSchema"]["properties"];
+    assert_eq!(file_props["responsibilities"]["maxItems"], 6);
+    assert_eq!(file_props["relationship_notes"]["maxItems"], 6);
+    assert_eq!(file_props["key_symbols"]["maxItems"], 6);
+    assert_eq!(file_props["potential_impact"]["maxItems"], 4);
+    assert_eq!(file_props["verify_next"]["maxItems"], 5);
+
+    let rel_body: serde_json::Value = serde_json::from_slice(
+        &build_generate_request_body(&make_input(AiTaskKind::RelationshipOverview, vec![]))
+            .unwrap(),
+    )
+    .unwrap();
+    let rel_props = &rel_body["generationConfig"]["responseSchema"]["properties"];
+    assert_eq!(rel_props["symbol_and_import_usage"]["maxItems"], 8);
+    assert_eq!(rel_props["data_and_control_influence"]["maxItems"], 8);
+    assert_eq!(rel_props["verify_next"]["maxItems"], 8);
+
+    // 2. 7 capabilities (within 6 + 6 allowance) condenses cleanly and records note
+    let seven_caps: Vec<serde_json::Value> = (1..=7)
+        .map(|i| {
+            serde_json::json!({
+                "claim": format!("Capability {i}"),
+                "claim_type": "observed_implementation",
+                "evidence_ids": ["e1"]
+            })
+        })
+        .collect();
+    let repo_ok_json = serde_json::json!({
+        "schema_version": AI_REPO_OVERVIEW_SCHEMA_VERSION,
+        "summary": "Valid repo summary.",
+        "capabilities": seven_caps,
+        "components": [],
+        "workflows": [],
+        "starting_points": [],
+        "limitations": []
+    })
+    .to_string();
+    let repo_input = make_input(AiTaskKind::RepositoryOverview, vec![]);
+    let parsed_repo =
+        parse_and_validate_generate_response(&wrap_gemini_json_text(&repo_ok_json), &repo_input)
+            .unwrap();
+    match parsed_repo.output {
+        AiTaskOutput::RepositoryOverview(out) => {
+            assert_eq!(out.capabilities.len(), 6);
+            assert!(out
+                .limitations
+                .iter()
+                .any(|l| l == "Condensed extra grounded items to fit view limits."));
+        }
+        other => panic!("unexpected output: {other:?}"),
+    }
+
+    // 3. Invalid citation in the overflow tail (item #7) is STILL rejected
+    let mut bad_tail_caps: Vec<serde_json::Value> = (1..=6)
+        .map(|i| {
+            serde_json::json!({
+                "claim": format!("Capability {i}"),
+                "claim_type": "observed_implementation",
+                "evidence_ids": ["e1"]
+            })
+        })
+        .collect();
+    bad_tail_caps.push(serde_json::json!({
+        "claim": "Capability 7 bad",
+        "claim_type": "observed_implementation",
+        "evidence_ids": ["e999"]
+    }));
+    let repo_bad_tail_json = serde_json::json!({
+        "schema_version": AI_REPO_OVERVIEW_SCHEMA_VERSION,
+        "summary": "Valid repo summary.",
+        "capabilities": bad_tail_caps,
+        "components": [],
+        "workflows": [],
+        "starting_points": [],
+        "limitations": []
+    })
+    .to_string();
+    let tail_err = parse_and_validate_generate_response(
+        &wrap_gemini_json_text(&repo_bad_tail_json),
+        &repo_input,
+    )
+    .unwrap_err();
+    assert_eq!(tail_err.code, AiErrorCode::InvalidEvidenceCitation);
+
+    // 4. > max + 6 (13 capabilities) is rejected with concise user-facing message
+    let thirteen_caps: Vec<serde_json::Value> = (1..=13)
+        .map(|i| {
+            serde_json::json!({
+                "claim": format!("Capability {i}"),
+                "claim_type": "observed_implementation",
+                "evidence_ids": ["e1"]
+            })
+        })
+        .collect();
+    let repo_excess_json = serde_json::json!({
+        "schema_version": AI_REPO_OVERVIEW_SCHEMA_VERSION,
+        "summary": "Valid repo summary.",
+        "capabilities": thirteen_caps,
+        "components": [],
+        "workflows": [],
+        "starting_points": [],
+        "limitations": []
+    })
+    .to_string();
+    let excess_err = parse_and_validate_generate_response(
+        &wrap_gemini_json_text(&repo_excess_json),
+        &repo_input,
+    )
+    .unwrap_err();
+    assert_eq!(excess_err.code, AiErrorCode::InvalidStructuredResponse);
+    assert_eq!(
+        excess_err.message,
+        "The model returned more detail than this view can display."
+    );
+
+    // 5. Bounded overflow across Area, ChangeSummary, FileOverview, RelationshipOverview
+    let area_json = serde_json::json!({
+        "schema_version": AI_AREA_OVERVIEW_SCHEMA_VERSION,
+        "summary": "Area summary.",
+        "contribution": "Core routing.",
+        "responsibilities": (1..=7).map(|i| serde_json::json!({
+            "claim": format!("Resp {i}"),
+            "claim_type": "observed_implementation",
+            "evidence_ids": ["e1"]
+        })).collect::<Vec<_>>(),
+        "connections": [],
+        "starting_points": [],
+        "limitations": []
+    })
+    .to_string();
+    let area_parsed = parse_and_validate_generate_response(
+        &wrap_gemini_json_text(&area_json),
+        &make_input(AiTaskKind::ArchitecturalAreaOverview, vec![]),
+    )
+    .unwrap();
+    if let AiTaskOutput::ArchitecturalAreaOverview(out) = area_parsed.output {
+        assert_eq!(out.responsibilities.len(), 6);
+        assert!(!out.limitations.is_empty());
+    } else {
+        panic!("expected AreaOverview");
+    }
+
+    let change_json = serde_json::json!({
+        "schema_version": AI_CHANGE_SUMMARY_SCHEMA_VERSION,
+        "headline": "Change headline.",
+        "notable_changes": (1..=7).map(|i| serde_json::json!({
+            "claim": format!("Change {i}"),
+            "claim_type": "observed_implementation",
+            "evidence_ids": ["e1"]
+        })).collect::<Vec<_>>(),
+        "functional_significance": [],
+        "inspect_next": [],
+        "limitations": []
+    })
+    .to_string();
+    let change_parsed = parse_and_validate_generate_response(
+        &wrap_gemini_json_text(&change_json),
+        &make_input(AiTaskKind::BranchComparisonSummary, vec![]),
+    )
+    .unwrap();
+    if let AiTaskOutput::BranchComparisonSummary(out) = change_parsed.output {
+        assert_eq!(out.notable_changes.len(), 6);
+        assert!(!out.limitations.is_empty());
+    } else {
+        panic!("expected BranchComparisonSummary");
+    }
+
+    let file_evidence = vec![prebase_server::ai::EvidenceItem {
+        id: "e1".to_string(),
+        kind: EvidenceItemKind::SourceExcerpt,
+        path: Some("src/lib.ts".to_string()),
+        start_line: Some(1),
+        end_line: Some(10),
+        side: None,
+        commit_id: None,
+        content_digest: None,
+        text: "export const a = 1;".to_string(),
+        reason: "test excerpt".to_string(),
+    }];
+    let file_json = serde_json::json!({
+        "schema_version": AI_FILE_OVERVIEW_SCHEMA_VERSION,
+        "purpose": { "claim": "Purpose", "claim_type": "observed_implementation", "evidence_ids": ["e1"] },
+        "product_contribution": { "claim": "Contribution", "claim_type": "observed_implementation", "evidence_ids": ["e1"] },
+        "responsibilities": [],
+        "relationship_notes": [],
+        "key_symbols": [],
+        "potential_impact": (1..=5).map(|i| serde_json::json!({
+            "change_scenario": format!("Scenario {i}"),
+            "consequence": "Consequence",
+            "claim_type": "observed_implementation",
+            "affected_paths": ["src/lib.ts"],
+            "evidence_ids": ["e1"]
+        })).collect::<Vec<_>>(),
+        "verify_next": [],
+        "limitations": []
+    })
+    .to_string();
+    let file_parsed = parse_and_validate_generate_response(
+        &wrap_gemini_json_text(&file_json),
+        &make_input(AiTaskKind::FileOverview, file_evidence),
+    )
+    .unwrap();
+    if let AiTaskOutput::FileOverview(out) = file_parsed.output {
+        assert_eq!(out.potential_impact.len(), 4);
+        assert!(!out.limitations.is_empty());
+    } else {
+        panic!("expected FileOverview");
+    }
+
+    let rel_json = serde_json::json!({
+        "schema_version": AI_RELATIONSHIP_OVERVIEW_SCHEMA_VERSION,
+        "summary": { "claim": "Rel summary", "claim_type": "observed_implementation", "evidence_ids": ["e1"] },
+        "product_significance": { "claim": "Rel prod", "claim_type": "observed_implementation", "evidence_ids": ["e1"] },
+        "symbol_and_import_usage": (1..=9).map(|i| serde_json::json!({
+            "claim": format!("Usage {i}"),
+            "claim_type": "observed_implementation",
+            "evidence_ids": ["e1"]
+        })).collect::<Vec<_>>(),
+        "data_and_control_influence": [],
+        "conceptual_or_uncertain_link": null,
+        "verify_next": [],
+        "limitations": []
+    })
+    .to_string();
+    let rel_parsed = parse_and_validate_generate_response(
+        &wrap_gemini_json_text(&rel_json),
+        &make_input(AiTaskKind::RelationshipOverview, vec![]),
+    )
+    .unwrap();
+    if let AiTaskOutput::RelationshipOverview(out) = rel_parsed.output {
+        assert_eq!(out.symbol_and_import_usage.len(), 8);
+        assert!(!out.limitations.is_empty());
+    } else {
+        panic!("expected RelationshipOverview");
+    }
+
+    // 6. Canary leak inside overflow tail (item #7) is STILL caught by canary screening
+    let fixture = tempdir().unwrap();
+    fs::create_dir_all(fixture.path().join("src")).unwrap();
+    fs::write(fixture.path().join("src/lib.ts"), "export const x = 1;\n").unwrap();
+    let transport = Arc::new(FakeGeminiTransport::new());
+    let (service, _prefs_dir) = build_test_ai_service(None, transport.clone());
+    setup_enabled_service(&service, CredentialPersistenceMode::Session).await;
+    let state = Arc::new(
+        AppState::new(
+            fixture.path().to_path_buf(),
+            "Canary tail".into(),
+            "repo-canary-tail".into(),
+            TEST_SESSION_TOKEN.into(),
+            None,
+            0,
+            false,
+        )
+        .with_ai_service(service.clone()),
+    );
+    let snapshot = GraphSnapshot {
+        schema_version: "1.0.0".into(),
+        revision: 0,
+        repository_id: "repo-canary-tail".into(),
+        nodes: vec![FileNode {
+            id: "src/lib.ts".into(),
+            relative_path: "src/lib.ts".into(),
+            filename: "lib.ts".into(),
+            language: "typescript".into(),
+            size_bytes: 20,
+            file_kind: FileKind::Source,
+            analysis_status: NodeAnalysisStatus::Analyzed,
+            direct_dependency_count: 0,
+            direct_dependent_count: 0,
+        }],
+        edges: vec![],
+        coverage: AnalysisCoverage {
+            total_discovered: 1,
+            total_analyzed: 1,
+            is_complete: true,
+            ..AnalysisCoverage::default()
+        },
+        issues: vec![],
+        insights: None,
+    };
+    state
+        .publish_network(snapshot.clone(), GraphIndex::build(&snapshot), vec![], None)
+        .unwrap();
+
+    let published_rev = state.get_published().unwrap().revision;
+    let preview = service
+        .prepare_task(
+            &state,
+            "tab-canary",
+            AiPrepareTaskRequest::RepositoryOverview {
+                context: AiContextSelector::WorkingTree {
+                    published_revision: published_rev,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let ev_id = preview.items[0].id.clone();
+    let mut canary_caps: Vec<GroundedClaim> = (1..=6)
+        .map(|i| GroundedClaim {
+            claim: format!("Cap {i}"),
+            claim_type: ClaimType::ObservedImplementation,
+            evidence_ids: vec![ev_id.clone()],
+        })
+        .collect();
+    canary_caps.push(GroundedClaim {
+        claim: format!("Leaked {CANARY_KEY}"),
+        claim_type: ClaimType::ObservedImplementation,
+        evidence_ids: vec![ev_id],
+    });
+    transport
+        .queued_generates
+        .lock()
+        .unwrap()
+        .push_back(Ok(GeminiGenerationOutput {
+            output: AiTaskOutput::RepositoryOverview(RepositoryOverviewResponse {
+                schema_version: AI_REPO_OVERVIEW_SCHEMA_VERSION.to_string(),
+                summary: "Summary".to_string(),
+                capabilities: canary_caps,
+                components: vec![],
+                workflows: vec![],
+                starting_points: vec![],
+                limitations: vec![],
+            }),
+            model_version: Some("001".to_string()),
+            usage: AiUsageMetadata::default(),
+        }));
+    let canary_err = service
+        .execute_preparation(
+            &state,
+            "tab-canary",
+            &preview.preparation_id,
+            &preview.payload_digest,
+            true,
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(canary_err.code, AiErrorCode::InvalidStructuredResponse);
+}
+
+#[tokio::test]
+async fn test_campaign08_remember_for_repo_and_multi_repo_isolation() {
+    let fixture = tempdir().unwrap();
+    let prefs_path = fixture.path().join("ai_settings.json");
+    let transport = Arc::new(FakeGeminiTransport::new());
+    let cred_store = Arc::new(InMemoryTestCredentialStore::default());
+    let service = Arc::new(AiService::new(
+        cred_store.clone(),
+        transport.clone(),
+        AiPreferencesStore::with_path(Some(prefs_path.clone())),
+    ));
+    setup_enabled_service(&service, CredentialPersistenceMode::Session).await;
+
+    let make_state = |repo_id: &str, svc: Arc<AiService>| {
+        Arc::new(
+            AppState::new(
+                fixture.path().to_path_buf(),
+                "Test".into(),
+                repo_id.into(),
+                TEST_SESSION_TOKEN.into(),
+                None,
+                0,
+                false,
+            )
+            .with_ai_service(svc),
+        )
+    };
+    let state_a = make_state("repo-alpha", service.clone());
+    let state_b = make_state("repo-beta", service.clone());
+    let ctx = AiContextSelector::WorkingTree {
+        published_revision: 0,
+    };
+
+    // 1. In repo-alpha: prepare -> execute with consent_confirmed=true AND remember_for_repo=true
+    let prep_a1 = service
+        .prepare_task(
+            &state_a,
+            "tab-a",
+            AiPrepareTaskRequest::Diagnostic {
+                context: ctx.clone(),
+                mode: DiagnosticMode::Synthetic,
+                target_file: None,
+            },
+        )
+        .await
+        .unwrap();
+    let res_a1 = service
+        .execute_preparation_with_remember(
+            &state_a,
+            "tab-a",
+            &prep_a1.preparation_id,
+            &prep_a1.payload_digest,
+            true,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(!res_a1.cached);
+    assert!(service
+        .get_settings()
+        .approved_auto_send_repos
+        .contains(&"repo-alpha".to_string()));
+
+    // 2. Subsequent request in repo-alpha succeeds WITHOUT consent_confirmed
+    let prep_a2 = service
+        .prepare_task(
+            &state_a,
+            "tab-a",
+            AiPrepareTaskRequest::Diagnostic {
+                context: ctx.clone(),
+                mode: DiagnosticMode::Synthetic,
+                target_file: None,
+            },
+        )
+        .await
+        .unwrap();
+    let res_a2 = service
+        .execute_preparation_with_remember(
+            &state_a,
+            "tab-a",
+            &prep_a2.preparation_id,
+            &prep_a2.payload_digest,
+            false,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(!res_a2.cached);
+
+    // 3. Switching to repo-beta STILL requires explicit consent
+    let prep_b = service
+        .prepare_task(
+            &state_b,
+            "tab-b",
+            AiPrepareTaskRequest::Diagnostic {
+                context: ctx.clone(),
+                mode: DiagnosticMode::Synthetic,
+                target_file: None,
+            },
+        )
+        .await
+        .unwrap();
+    let err_b = service
+        .execute_preparation_with_remember(
+            &state_b,
+            "tab-b",
+            &prep_b.preparation_id,
+            &prep_b.payload_digest,
+            false,
+            false,
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_b.code, AiErrorCode::ConsentRequired);
+
+    // 4. Simulated daemon restart reloads repo-alpha approval from disk
+    let restarted_service = Arc::new(AiService::new(
+        cred_store,
+        transport.clone(),
+        AiPreferencesStore::with_path(Some(prefs_path)),
+    ));
+    restarted_service
+        .set_credential(CANARY_KEY.to_string(), CredentialPersistenceMode::Session)
+        .await
+        .unwrap();
+    restarted_service
+        .test_connection_and_refresh_models()
+        .await
+        .unwrap();
+    assert!(restarted_service
+        .get_settings()
+        .approved_auto_send_repos
+        .contains(&"repo-alpha".to_string()));
+    let state_a_restarted = make_state("repo-alpha", restarted_service.clone());
+    let prep_a3 = restarted_service
+        .prepare_task(
+            &state_a_restarted,
+            "tab-a",
+            AiPrepareTaskRequest::Diagnostic {
+                context: ctx,
+                mode: DiagnosticMode::Synthetic,
+                target_file: None,
+            },
+        )
+        .await
+        .unwrap();
+    let res_a3 = restarted_service
+        .execute_preparation_with_remember(
+            &state_a_restarted,
+            "tab-a",
+            &prep_a3.preparation_id,
+            &prep_a3.payload_digest,
+            false,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(!res_a3.cached);
+
+    // 5. Revoking repo-alpha restores ConsentRequired
+    restarted_service
+        .set_repo_auto_send("repo-alpha", false)
+        .unwrap();
+    assert!(!restarted_service
+        .get_settings()
+        .approved_auto_send_repos
+        .contains(&"repo-alpha".to_string()));
+}
+
+#[tokio::test]
+async fn test_campaign08_canonical_branch_ai_and_multi_branch_comparison() {
+    let repo = tempdir().unwrap();
+    let root = repo.path();
+    git_cmd(root, &["init", "-b", "main"]);
+    git_cmd(root, &["config", "user.email", "test@prebase.local"]);
+    git_cmd(root, &["config", "user.name", "PreBase Test"]);
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/shared.ts"), "export const v = 1;\n").unwrap();
+    fs::write(
+        root.join("src/entry.ts"),
+        "import { v } from './shared';\nexport const run = () => v;\n",
+    )
+    .unwrap();
+    commit_all(root, "base commit");
+    let main_sha = git_cmd(root, &["rev-parse", "HEAD"]).trim().to_string();
+
+    // Branch feat-a modifies src/shared.ts and src/entry.ts
+    git_cmd(root, &["checkout", "-b", "feat-a"]);
+    fs::write(root.join("src/shared.ts"), "export const v = 2;\n").unwrap();
+    fs::write(
+        root.join("src/entry.ts"),
+        "import { v } from './shared';\nexport const run = () => v + 1;\n",
+    )
+    .unwrap();
+    commit_all(root, "feat-a change");
+    let feat_a_sha = git_cmd(root, &["rev-parse", "HEAD"]).trim().to_string();
+
+    // Branch feat-b also modifies src/shared.ts and adds src/extra.ts importing shared.ts
+    git_cmd(root, &["checkout", "main"]);
+    git_cmd(root, &["checkout", "-b", "feat-b"]);
+    fs::write(root.join("src/shared.ts"), "export const v = 3;\n").unwrap();
+    fs::write(
+        root.join("src/extra.ts"),
+        "import { v } from './shared';\nexport const extra = () => v;\n",
+    )
+    .unwrap();
+    commit_all(root, "feat-b change");
+    let feat_b_sha = git_cmd(root, &["rev-parse", "HEAD"]).trim().to_string();
+
+    let transport = Arc::new(FakeGeminiTransport::new());
+    let (service, _prefs_dir) = build_test_ai_service(None, transport.clone());
+    setup_enabled_service(&service, CredentialPersistenceMode::Session).await;
+    let state = Arc::new(
+        AppState::new(
+            root.to_path_buf(),
+            "Multi-branch test".into(),
+            "repo-mb-test".into(),
+            TEST_SESSION_TOKEN.into(),
+            None,
+            TEST_PORT,
+            false,
+        )
+        .with_ai_service(service.clone()),
+    );
+
+    // 1. Canonical structural delta in BranchComparisonSummary (with base_divergence caveat)
+    let branch_preview = service
+        .prepare_task(
+            &state,
+            "tab-mb",
+            AiPrepareTaskRequest::BranchComparisonSummary {
+                base_commit: main_sha.clone(),
+                target_commit: feat_b_sha.clone(),
+                mode: prebase_git::ComparisonMode::BaseSinceDivergence,
+                selected_merge_base: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(branch_preview
+        .items
+        .iter()
+        .any(|it| it.text.contains("Canonical structural delta")
+            && it.text.contains("base-since-divergence")));
+
+    // 2. Canonical structural delta in CommitComparisonSummary
+    let commit_preview = service
+        .prepare_task(
+            &state,
+            "tab-mb",
+            AiPrepareTaskRequest::CommitComparisonSummary {
+                commit_hash: feat_b_sha.clone(),
+                parent_index: Some(0),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(commit_preview
+        .items
+        .iter()
+        .any(|it| it.text.contains("Canonical structural delta")));
+
+    // 3. POST /api/v1/git/compare/multi-branch validates bounds (0 or 5 -> 400) and computes overlaps
+    let app = create_router(state.clone());
+    let origin = format!("http://127.0.0.1:{TEST_PORT}");
+    let bad_empty = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/git/compare/multi-branch")
+                .header(header::HOST, host_header())
+                .header(header::COOKIE, session_cookie())
+                .header(header::ORIGIN, origin.as_str())
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "reference_commit": main_sha,
+                        "candidates": []
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_empty.status(), StatusCode::BAD_REQUEST);
+
+    let ok_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/git/compare/multi-branch")
+                .header(header::HOST, host_header())
+                .header(header::COOKIE, session_cookie())
+                .header(header::ORIGIN, origin)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "reference_commit": main_sha,
+                        "reference_label": "main",
+                        "candidates": [
+                            { "branch_id": "feat-a", "label": "feat-a", "commit": feat_a_sha },
+                            { "branch_id": "feat-b", "label": "feat-b", "commit": feat_b_sha }
+                        ],
+                        "mode": "tip"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    let body_bytes = axum::body::to_bytes(ok_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+    assert_eq!(parsed["candidates"].as_array().unwrap().len(), 2);
+    assert!(parsed["shared_paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|o| o["key"] == "src/shared.ts"));
+
+    // 4. MultiBranchOverview AI rejects unknown branch_id and accepts valid branch_ids
+    let mb_preview = service
+        .prepare_task(
+            &state,
+            "tab-mb",
+            AiPrepareTaskRequest::MultiBranchOverview {
+                reference_commit: main_sha,
+                reference_label: Some("main".to_string()),
+                candidates: vec![
+                    prebase_server::architecture::MultiBranchCandidateInput {
+                        branch_id: "feat-a".to_string(),
+                        label: "feat-a".to_string(),
+                        commit: feat_a_sha,
+                    },
+                    prebase_server::architecture::MultiBranchCandidateInput {
+                        branch_id: "feat-b".to_string(),
+                        label: "feat-b".to_string(),
+                        commit: feat_b_sha,
+                    },
+                ],
+                semantics: Some("tip".to_string()),
+            },
+        )
+        .await
+        .unwrap();
+
+    // 4. MultiBranchOverview AI rejects unknown branch_id (via parser/validator) and accepts valid branch_ids
+    let bad_mb_json = serde_json::json!({
+        "schema_version": prebase_server::ai::AI_MULTI_BRANCH_OVERVIEW_SCHEMA_VERSION,
+        "summary": {
+            "claim": "Summary",
+            "claim_type": "observed_implementation",
+            "evidence_ids": ["e1"]
+        },
+        "branch_highlights": [{
+            "branch_id": "unknown-branch",
+            "claim": "Bogus",
+            "claim_type": "observed_implementation",
+            "evidence_ids": ["e1"]
+        }],
+        "cross_branch_overlaps": [],
+        "inspect_next": [],
+        "limitations": []
+    })
+    .to_string();
+    let mb_gen_input = GeminiGenerateInput {
+        model_id: "gemini-2.5-flash".to_string(),
+        task_kind: AiTaskKind::MultiBranchOverview,
+        mode: DiagnosticMode::Evidence,
+        context_note: None,
+        items: mb_preview.items.clone(),
+        allowed_evidence_ids: mb_preview.items.iter().map(|i| i.id.clone()).collect(),
+        max_output_tokens: 4096,
+        estimated_input_tokens: 400,
+        thinking_budget: Some(1024),
+        thinking_level: None,
+    };
+    let parse_err =
+        parse_and_validate_generate_response(&wrap_gemini_json_text(&bad_mb_json), &mb_gen_input)
+            .unwrap_err();
+    assert_eq!(parse_err.code, AiErrorCode::InvalidEvidenceCitation);
+
+    let mb_res = service
+        .execute_preparation(
+            &state,
+            "tab-mb",
+            &mb_preview.preparation_id,
+            &mb_preview.payload_digest,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        mb_res.output,
+        AiTaskOutput::MultiBranchOverview(_)
+    ));
 }

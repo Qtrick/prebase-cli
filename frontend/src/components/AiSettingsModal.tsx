@@ -660,8 +660,19 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
                   const hasValidSelected = Boolean(
                     preferredId && eligibleModels.some((m) => m.id === preferredId)
                   );
-                  const reviewEach =
-                    settings.transmission_policy?.mode !== 'send_on_requested_action';
+                  const effectiveRepoId =
+                    repoId?.trim() ||
+                    settings.repo_id ||
+                    (settings.transmission_policy?.mode === 'send_on_requested_action'
+                      ? settings.transmission_policy.repo_id
+                      : '');
+                  const autoApprovedForRepo = Boolean(
+                    effectiveRepoId &&
+                      (settings.approved_auto_send_repos?.includes(effectiveRepoId) ||
+                        (settings.transmission_policy?.mode === 'send_on_requested_action' &&
+                          settings.transmission_policy.repo_id === effectiveRepoId))
+                  );
+                  const reviewEach = !autoApprovedForRepo;
                   return (
                     <>
                       <div className="ai-model-row">

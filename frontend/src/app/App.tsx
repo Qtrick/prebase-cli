@@ -1095,10 +1095,16 @@ export const App: React.FC = () => {
         if (!active) return;
         setAiConfigGeneration(s.config_generation);
         const configured = s.credential_state === 'stored' || s.credential_state === 'session_only';
+        const autoSendForRepo = Boolean(
+          s.repo_id &&
+            (s.approved_auto_send_repos?.includes(s.repo_id) ||
+              (s.transmission_policy?.mode === 'send_on_requested_action' &&
+                s.transmission_policy.repo_id === s.repo_id))
+        );
         setAiReady({
           enabled: s.enabled,
           configured,
-          sendOnRequestedAction: s.transmission_policy?.mode === 'send_on_requested_action',
+          sendOnRequestedAction: autoSendForRepo,
           repoId: s.repo_id,
         });
         setAiEnabledBadge(s.enabled && configured);
@@ -2806,10 +2812,16 @@ export const App: React.FC = () => {
             onSettingsUpdated={(s) => {
               setAiConfigGeneration(s.config_generation);
               const configured = s.credential_state === 'stored' || s.credential_state === 'session_only';
+              const autoSendForRepo = Boolean(
+                s.repo_id &&
+                  (s.approved_auto_send_repos?.includes(s.repo_id) ||
+                    (s.transmission_policy?.mode === 'send_on_requested_action' &&
+                      s.transmission_policy.repo_id === s.repo_id))
+              );
               setAiReady({
                 enabled: s.enabled,
                 configured,
-                sendOnRequestedAction: s.transmission_policy?.mode === 'send_on_requested_action',
+                sendOnRequestedAction: autoSendForRepo,
                 repoId: s.repo_id,
               });
               setAiEnabledBadge(s.enabled && configured);

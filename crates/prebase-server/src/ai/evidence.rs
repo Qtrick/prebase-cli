@@ -1741,6 +1741,54 @@ pub async fn prepare_branch_comparison_bundle(
         reason: "Authoritative Git comparison summary".to_string(),
     });
 
+    let arch_semantics = match cmp.mode {
+        ComparisonMode::TipToTip => "tip",
+        ComparisonMode::BaseSinceDivergence => "base_divergence",
+        ComparisonMode::CompareSinceDivergence => "target_divergence",
+    };
+    let direction_note = match cmp.mode {
+        ComparisonMode::TipToTip => format!("tip-to-tip ({short_b} -> {short_t})"),
+        ComparisonMode::BaseSinceDivergence => format!(
+            "base-since-divergence ({short_b} -> {short_t}; changes unique to base since common ancestor, do not invert direction)"
+        ),
+        ComparisonMode::CompareSinceDivergence => format!(
+            "target-since-divergence ({short_b} -> {short_t}; changes unique to target since common ancestor)"
+        ),
+    };
+    match crate::architecture::compute_architecture_for_pair(
+        state,
+        Some(cmp.effective_base_commit.clone()),
+        cmp.effective_target_commit.clone(),
+        cmp.files.clone(),
+        arch_semantics.to_string(),
+        None,
+    )
+    .await
+    {
+        Ok(arch) => {
+            let arch_text = format_architecture_delta_evidence(&arch.delta, &direction_note);
+            total_bytes += arch_text.len();
+            items.push(EvidenceItem {
+                id: format!("e{}", items.len() + 1),
+                kind: EvidenceItemKind::DependencyRecord,
+                path: None,
+                start_line: None,
+                end_line: None,
+                side: None,
+                commit_id: None,
+                content_digest: None,
+                text: arch_text,
+                reason: "Canonical structural dependency & architecture delta".to_string(),
+            });
+        }
+        Err((_, msg)) => {
+            omissions.push(EvidenceOmission {
+                label: Some("Canonical structural delta".to_string()),
+                reason: msg,
+            });
+        }
+    }
+
     collect_comparison_diff_evidence(
         state,
         &cmp.files,
@@ -1943,6 +1991,41 @@ pub async fn prepare_commit_comparison_bundle(
         }
     }
 
+    let direction_note = format!("parent-to-commit ({parent_desc} -> {short_c})");
+    match crate::architecture::compute_architecture_for_pair(
+        state,
+        cmp.selected_parent_hash.clone(),
+        cmp.commit_hash.clone(),
+        cmp.files.clone(),
+        "parent_to_commit".to_string(),
+        cmp.selected_parent_index,
+    )
+    .await
+    {
+        Ok(arch) => {
+            let arch_text = format_architecture_delta_evidence(&arch.delta, &direction_note);
+            total_bytes += arch_text.len();
+            items.push(EvidenceItem {
+                id: format!("e{}", items.len() + 1),
+                kind: EvidenceItemKind::DependencyRecord,
+                path: None,
+                start_line: None,
+                end_line: None,
+                side: Some("commit".to_string()),
+                commit_id: Some(cmp.commit_hash.clone()),
+                content_digest: None,
+                text: arch_text,
+                reason: "Canonical structural dependency & architecture delta".to_string(),
+            });
+        }
+        Err((_, msg)) => {
+            omissions.push(EvidenceOmission {
+                label: Some("Canonical structural delta".to_string()),
+                reason: msg,
+            });
+        }
+    }
+
     collect_comparison_diff_evidence(
         state,
         &cmp.files,
@@ -1977,6 +2060,241 @@ pub async fn prepare_commit_comparison_bundle(
         source_bytes,
         total_bytes,
         coverage_summary,
+        input_token_budget,
+        output_token_budget,
+        Vec::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_architecture_delta_evidence(
+    delta: &prebase_core::architecture::ArchitectureDelta,
+    direction_note: &str,
+) -> String {
+    let rc = &delta.relationship_counts;
+    let changed_areas: Vec<String> = delta
+        .areas
+        .iter()
+        .filter(|a| a.changed)
+        .take(8)
+        .map(|a| {
+            format!(
+                "{}(+{} -{})",
+                a.area_id,
+                a.members_entered.len(),
+                a.members_left.len()
+            )
+        })
+        .collect();
+    let changed_couplings: Vec<String> = delta
+        .couplings
+        .iter()
+        .filter(|c| c.changed)
+        .take(8)
+        .map(|c| {
+            format!(
+                "{}->{}({}->{})",
+                c.source_area,
+                c.target_area,
+                c.base_relationships.len(),
+                c.target_relationships.len()
+            )
+        })
+        .collect();
+    let cycle_changes: Vec<String> = delta
+        .cycles
+        .iter()
+        .filter(|c| c.status != "retained")
+        .take(5)
+        .map(|c| c.status.clone())
+        .collect();
+    format!(
+        "Canonical structural delta [{}]: relationships +{} added, -{} removed, ~{} changed ({} uncertain); areas_changed={}; couplings_changed={}; cycle_changes={}.",
+        direction_note,
+        rc.added,
+        rc.removed,
+        rc.changed,
+        rc.uncertain,
+        if changed_areas.is_empty() { "none".to_string() } else { changed_areas.join(", ") },
+        if changed_couplings.is_empty() { "none".to_string() } else { changed_couplings.join(", ") },
+        if cycle_changes.is_empty() { "none".to_string() } else { cycle_changes.join(", ") },
+    )
+}
+
+pub async fn prepare_multi_branch_bundle(
+    state: &Arc<AppState>,
+    req: crate::architecture::MultiBranchCompareRequest,
+    input_token_budget: u32,
+    output_token_budget: u32,
+    active_key_canary: Option<&str>,
+) -> Result<BuiltEvidenceBundle, AiError> {
+    let mb = crate::architecture::compute_multi_branch_comparison(state, req)
+        .await
+        .map_err(|(_, msg)| {
+            AiError::new(
+                AiErrorCode::ContextUnavailable,
+                msg,
+                false,
+                "Select valid reference and candidate branches and retry.",
+            )
+        })?;
+
+    let context = AiContextSelector::MultiBranchComparison {
+        reference_commit: mb.reference_commit.clone(),
+        candidate_commits: mb.candidates.iter().map(|c| c.commit.clone()).collect(),
+        semantics: mb.semantics.clone(),
+    };
+    let short_ref = &mb.reference_commit[..mb.reference_commit.len().min(7)];
+    let ref_name = mb.reference_label.as_deref().unwrap_or(short_ref);
+    let context_label = format!(
+        "Multi-branch ({}) vs {} ({} branches)",
+        mb.semantics,
+        ref_name,
+        mb.candidates.len()
+    );
+
+    let mut items = Vec::new();
+    let mut total_bytes = 0usize;
+    let allowed_ids_list: Vec<String> = mb.candidates.iter().map(|c| c.branch_id.clone()).collect();
+    let agg_text = format!(
+        "{context_label}. Reference commit={short_ref}. Allowed branch_ids=[{}]. Shared paths={}, shared areas={}, shared dependency edges={}.",
+        allowed_ids_list.join(", "),
+        mb.shared_paths.len(),
+        mb.shared_areas.len(),
+        mb.shared_edges.len(),
+    );
+    let mut omissions = Vec::new();
+    if !contains_suspected_secret(&agg_text, active_key_canary) {
+        total_bytes += agg_text.len();
+        items.push(EvidenceItem {
+            id: "e1".to_string(),
+            kind: EvidenceItemKind::ComparisonAggregate,
+            path: None,
+            start_line: None,
+            end_line: None,
+            side: None,
+            commit_id: None,
+            content_digest: None,
+            text: agg_text,
+            reason: "Authoritative multi-branch comparison summary".to_string(),
+        });
+    } else {
+        omissions.push(EvidenceOmission {
+            label: Some("Multi-branch summary".to_string()),
+            reason: "Omitted suspected secret or credential material".to_string(),
+        });
+    }
+
+    for cand in &mb.candidates {
+        let rc = &cand.relationship_counts;
+        let areas_str = if cand.changed_area_ids.is_empty() {
+            "none".to_string()
+        } else {
+            cand.changed_area_ids
+                .iter()
+                .take(8)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let cand_text = format!(
+            "branch_id={} label={} commit={} changed_files={} (+{} -{} ~{} R{}) line_churn=+{}/-{} rels(+{} -{} ~{}) areas=[{}] cycle_changes={}.",
+            cand.branch_id,
+            cand.label,
+            &cand.commit[..cand.commit.len().min(7)],
+            cand.changed_file_count,
+            cand.added_files,
+            cand.removed_files,
+            cand.modified_files,
+            cand.renamed_files,
+            cand.total_additions,
+            cand.total_deletions,
+            rc.added,
+            rc.removed,
+            rc.changed,
+            areas_str,
+            cand.cycle_change_count,
+        );
+        if contains_suspected_secret(&cand_text, active_key_canary) {
+            omissions.push(EvidenceOmission {
+                label: Some(cand.label.clone()),
+                reason: "Omitted suspected secret or credential material".to_string(),
+            });
+            continue;
+        }
+        if total_bytes + cand_text.len() > MAX_AI_TOTAL_EVIDENCE_BYTES {
+            break;
+        }
+        total_bytes += cand_text.len();
+        items.push(EvidenceItem {
+            id: format!("e{}", items.len() + 1),
+            kind: EvidenceItemKind::DependencyRecord,
+            path: None,
+            start_line: None,
+            end_line: None,
+            side: None,
+            commit_id: Some(cand.commit.clone()),
+            content_digest: None,
+            text: cand_text,
+            reason: format!("Candidate branch `{}` structural & file delta", cand.label),
+        });
+    }
+
+    if !mb.shared_paths.is_empty() || !mb.shared_areas.is_empty() || !mb.shared_edges.is_empty() {
+        let fmt_overlaps =
+            |list: &[crate::architecture::MultiBranchOverlap], cap: usize| -> String {
+                if list.is_empty() {
+                    "none".to_string()
+                } else {
+                    list.iter()
+                        .take(cap)
+                        .map(|o| format!("{} [{}]", o.key, o.branch_ids.join(",")))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                }
+            };
+        let overlap_text = format!(
+            "Cross-branch overlaps (deterministic): shared_paths={}; shared_areas={}; shared_edges={}.",
+            fmt_overlaps(&mb.shared_paths, 12),
+            fmt_overlaps(&mb.shared_areas, 8),
+            fmt_overlaps(&mb.shared_edges, 8),
+        );
+        if contains_suspected_secret(&overlap_text, active_key_canary) {
+            omissions.push(EvidenceOmission {
+                label: Some("Cross-branch overlaps".to_string()),
+                reason: "Omitted suspected secret or credential material".to_string(),
+            });
+        } else if total_bytes + overlap_text.len() <= MAX_AI_TOTAL_EVIDENCE_BYTES {
+            total_bytes += overlap_text.len();
+            items.push(EvidenceItem {
+                id: format!("e{}", items.len() + 1),
+                kind: EvidenceItemKind::DependencyRecord,
+                path: None,
+                start_line: None,
+                end_line: None,
+                side: None,
+                commit_id: None,
+                content_digest: None,
+                text: overlap_text,
+                reason: "Deterministic cross-branch path, area, and edge overlaps".to_string(),
+            });
+        }
+    }
+
+    let omitted_count = omissions.len();
+    finalize_bundle(
+        AiTaskKind::MultiBranchOverview,
+        DiagnosticMode::Evidence,
+        context,
+        context_label,
+        None,
+        None,
+        items,
+        omissions,
+        omitted_count,
+        total_bytes,
+        0,
+        "Deterministic multi-branch comparison across pinned Git commits.".to_string(),
         input_token_budget,
         output_token_budget,
         Vec::new(),

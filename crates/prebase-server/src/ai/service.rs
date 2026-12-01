@@ -14,7 +14,7 @@ use crate::ai::credentials::{
 };
 use crate::ai::evidence::{
     prepare_area_overview_bundle, prepare_branch_comparison_bundle,
-    prepare_commit_comparison_bundle, prepare_file_overview_bundle,
+    prepare_commit_comparison_bundle, prepare_file_overview_bundle, prepare_multi_branch_bundle,
     prepare_relationship_overview_bundle, prepare_repository_overview_bundle,
 };
 use crate::ai::gemini::{
@@ -90,6 +90,12 @@ pub enum AiPrepareTaskRequest {
         target_file: String,
         include_type_only: bool,
     },
+    MultiBranchOverview {
+        reference_commit: String,
+        reference_label: Option<String>,
+        candidates: Vec<crate::architecture::MultiBranchCandidateInput>,
+        semantics: Option<String>,
+    },
 }
 
 impl AiPrepareTaskRequest {
@@ -102,6 +108,7 @@ impl AiPrepareTaskRequest {
             Self::CommitComparisonSummary { .. } => AiTaskKind::CommitComparisonSummary,
             Self::FileOverview { .. } => AiTaskKind::FileOverview,
             Self::RelationshipOverview { .. } => AiTaskKind::RelationshipOverview,
+            Self::MultiBranchOverview { .. } => AiTaskKind::MultiBranchOverview,
         }
     }
 
@@ -197,6 +204,13 @@ pub struct AiService {
     refresh_lock: tokio::sync::Mutex<()>,
     execution_semaphore: Arc<Semaphore>,
     inner: Mutex<AiServiceInner>,
+}
+
+#[derive(Debug, Default)]
+struct AiStageTimings {
+    key_ms: u128,
+    provider_ms: u128,
+    validate_ms: u128,
 }
 
 impl AiService {
@@ -453,14 +467,27 @@ impl AiService {
             }
         }
         if let Some(tp) = transmission_policy {
-            if let TransmissionPolicy::SendOnRequestedAction { ref repo_id } = tp {
-                if repo_id.trim().is_empty() {
-                    return Err(AiError::new(
-                        AiErrorCode::InvalidPreparation,
-                        "Automatic transmission policy requires a valid repository ID.",
-                        false,
-                        "Keep review before sending enabled.",
-                    ));
+            match &tp {
+                TransmissionPolicy::SendOnRequestedAction { repo_id } => {
+                    if repo_id.trim().is_empty() {
+                        return Err(AiError::new(
+                            AiErrorCode::InvalidPreparation,
+                            "Automatic transmission policy requires a valid repository ID.",
+                            false,
+                            "Keep review before sending enabled.",
+                        ));
+                    }
+                    let trimmed = repo_id.trim().to_string();
+                    if !next_prefs.approved_auto_send_repos.contains(&trimmed) {
+                        next_prefs.approved_auto_send_repos.push(trimmed);
+                    }
+                }
+                TransmissionPolicy::ReviewEachRequest => {
+                    if let TransmissionPolicy::SendOnRequestedAction { ref repo_id } =
+                        next_prefs.transmission_policy
+                    {
+                        next_prefs.approved_auto_send_repos.retain(|r| r != repo_id);
+                    }
                 }
             }
             if next_prefs.transmission_policy != tp {
@@ -809,6 +836,8 @@ impl AiService {
         client_id: &str,
         req: AiPrepareTaskRequest,
     ) -> Result<PreparedRequestPreview, AiError> {
+        let prep_start = Instant::now();
+        let mut catalog_ms: u128 = 0;
         let task_kind = req.task_kind();
         if !req.is_synthetic() {
             {
@@ -830,7 +859,9 @@ impl AiService {
                     ));
                 }
             }
+            let cat_start = Instant::now();
             self.ensure_eligible_catalog().await?;
+            catalog_ms = cat_start.elapsed().as_millis();
         }
         let (
             selected_model_meta,
@@ -1016,6 +1047,26 @@ impl AiService {
                 )
                 .await?
             }
+            AiPrepareTaskRequest::MultiBranchOverview {
+                reference_commit,
+                reference_label,
+                candidates,
+                semantics,
+            } => {
+                prepare_multi_branch_bundle(
+                    app_state,
+                    crate::architecture::MultiBranchCompareRequest {
+                        reference_commit,
+                        reference_label,
+                        candidates,
+                        mode: semantics,
+                    },
+                    input_budget,
+                    output_budget,
+                    canary,
+                )
+                .await?
+            }
         };
 
         let planned = plan_execution_for_model(
@@ -1119,7 +1170,47 @@ impl AiService {
             },
         );
 
+        let prep_ms = prep_start.elapsed().as_millis();
+        tracing::debug!(
+            preparation_id = %preview.preparation_id,
+            task_kind = ?task_kind,
+            catalog_ms,
+            prep_ms,
+            "AI preparation completed"
+        );
         Ok(preview)
+    }
+
+    pub fn set_repo_auto_send(&self, repo_id: &str, approved: bool) -> Result<(), AiError> {
+        let trimmed = repo_id.trim();
+        if trimmed.is_empty() || trimmed.len() > 256 {
+            return Ok(());
+        }
+        let mut inner = self.inner.lock().unwrap();
+        let mut next_prefs = inner.prefs.clone();
+        if approved {
+            if !next_prefs
+                .approved_auto_send_repos
+                .iter()
+                .any(|r| r == trimmed)
+            {
+                next_prefs
+                    .approved_auto_send_repos
+                    .push(trimmed.to_string());
+            }
+        } else {
+            next_prefs.approved_auto_send_repos.retain(|r| r != trimmed);
+            if matches!(
+                &next_prefs.transmission_policy,
+                TransmissionPolicy::SendOnRequestedAction { repo_id: r } if r == trimmed
+            ) {
+                next_prefs.transmission_policy = TransmissionPolicy::ReviewEachRequest;
+            }
+        }
+        sanitize_preferences(&mut next_prefs);
+        self.prefs_store.save(&next_prefs)?;
+        inner.prefs = next_prefs;
+        Ok(())
     }
 
     pub async fn execute_preparation(
@@ -1130,6 +1221,29 @@ impl AiService {
         payload_digest: &str,
         consent_confirmed: bool,
         force_regenerate: bool,
+    ) -> Result<AiRequestResult, AiError> {
+        self.execute_preparation_with_remember(
+            app_state,
+            client_id,
+            preparation_id,
+            payload_digest,
+            consent_confirmed,
+            force_regenerate,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_preparation_with_remember(
+        &self,
+        app_state: &Arc<AppState>,
+        client_id: &str,
+        preparation_id: &str,
+        payload_digest: &str,
+        consent_confirmed: bool,
+        force_regenerate: bool,
+        remember_for_repo: bool,
     ) -> Result<AiRequestResult, AiError> {
         let request_id = random_token_id("req");
         let prep_cancel_id = preparation_id.to_string();
@@ -1188,12 +1302,8 @@ impl AiService {
                         "Prepare a fresh preview under the current settings.",
                     ));
                 }
-                let policy_allows_auto = matches!(
-                    &inner.prefs.transmission_policy,
-                    TransmissionPolicy::SendOnRequestedAction { repo_id }
-                        if repo_id == &app_state.repo_id
-                            && peek.transmission_policy_at_prep == inner.prefs.transmission_policy
-                );
+                let policy_allows_auto = inner.prefs.allows_auto_send_for(&app_state.repo_id)
+                    && peek.transmission_policy_at_prep == inner.prefs.transmission_policy;
                 if !consent_confirmed && !policy_allows_auto {
                     return Err(AiError::new(
                         AiErrorCode::ConsentRequired,
@@ -1227,6 +1337,25 @@ impl AiService {
                 }
             }
 
+            if remember_for_repo && consent_confirmed {
+                let trimmed_repo = app_state.repo_id.trim();
+                if !trimmed_repo.is_empty()
+                    && trimmed_repo.len() <= 256
+                    && !inner
+                        .prefs
+                        .approved_auto_send_repos
+                        .iter()
+                        .any(|r| r == trimmed_repo)
+                {
+                    let mut next_prefs = inner.prefs.clone();
+                    next_prefs
+                        .approved_auto_send_repos
+                        .push(trimmed_repo.to_string());
+                    sanitize_preferences(&mut next_prefs);
+                    self.prefs_store.save(&next_prefs)?;
+                    inner.prefs = next_prefs;
+                }
+            }
             let prep = inner.preparations.remove(preparation_id).unwrap();
             // Register cancellation atomically with consuming the preparation, before key/vault awaits.
             inner.active_requests.insert(
@@ -1303,12 +1432,17 @@ impl AiService {
             }
         }
 
+        let key_start = Instant::now();
         let (api_key, key_gen) = tokio::select! {
             biased;
             _ = cancel_rx.changed() => return Err(AiError::new(
                 AiErrorCode::Canceled, "Request canceled before dispatch.", false, "Prepare again when ready.",
             )),
             result = self.resolve_active_key() => result?,
+        };
+        let mut timings = AiStageTimings {
+            key_ms: key_start.elapsed().as_millis(),
+            ..AiStageTimings::default()
         };
         if key_gen != prep.config_generation {
             return Err(AiError::new(
@@ -1394,6 +1528,7 @@ impl AiService {
         let mut plan_summary = prep.plan_summary.clone();
         let mut attempts_used: u32 = 1;
 
+        let provider_start = Instant::now();
         let first_res = tokio::select! {
             biased;
             _ = cancel_rx.changed() => {
@@ -1468,6 +1603,8 @@ impl AiService {
             Err(err) => return Err(err),
         };
         output.usage.attempts_used = attempts_used;
+        timings.provider_ms = provider_start.elapsed().as_millis();
+        let validate_start = Instant::now();
         if *cancel_rx.borrow() {
             return Err(AiError::new(
                 AiErrorCode::Canceled,
@@ -1564,6 +1701,16 @@ impl AiService {
             insert_cache(&mut inner.cache, cache_key, result.clone());
         }
 
+        timings.validate_ms = validate_start.elapsed().as_millis();
+        tracing::debug!(
+            request_id = %result.request_id,
+            task_kind = ?prep.task_kind,
+            attempts_used,
+            key_ms = timings.key_ms,
+            provider_ms = timings.provider_ms,
+            validate_ms = timings.validate_ms,
+            "AI execution completed"
+        );
         Ok(result)
     }
 
@@ -1720,6 +1867,7 @@ impl AiService {
             model_selection: inner.prefs.model_selection.clone(),
             budget_selection: inner.prefs.budget_selection.clone(),
             transmission_policy: inner.prefs.transmission_policy.clone(),
+            approved_auto_send_repos: inner.prefs.approved_auto_send_repos.clone(),
             effective_model_id,
             effective_model_reason,
             credential_state: inner.credential_state,
@@ -1881,6 +2029,18 @@ fn collect_cited_ids(output: &AiTaskOutput) -> HashSet<String> {
             }
             if let Some(ref link) = r.conceptual_or_uncertain_link {
                 ids.extend(link.evidence_ids.iter().cloned());
+            }
+        }
+        AiTaskOutput::MultiBranchOverview(m) => {
+            ids.extend(m.summary.evidence_ids.iter().cloned());
+            for h in &m.branch_highlights {
+                ids.extend(h.evidence_ids.iter().cloned());
+            }
+            for c in &m.cross_branch_overlaps {
+                ids.extend(c.evidence_ids.iter().cloned());
+            }
+            for sp in &m.inspect_next {
+                ids.extend(sp.evidence_ids.iter().cloned());
             }
         }
     }

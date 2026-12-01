@@ -223,12 +223,12 @@ describe('Live Snapshot Stability and SSE Status', () => {
       const initialStatus = resolveWatcherStatusInfo('active', 'connected', 0, false);
       expect(initialStatus.text).toBe('Live Watcher Active');
       expect(initialStatus.color).toBe('#2dd4bf');
-      expect(initialStatus.pulse).toBe(true);
+      expect(initialStatus.pulse).toBe(false);
 
       const liveStatus = resolveWatcherStatusInfo('active', 'connected', 14, false);
       expect(liveStatus.text).toBe('Live (rev 14)');
       expect(liveStatus.color).toBe('#2dd4bf');
-      expect(liveStatus.pulse).toBe(true);
+      expect(liveStatus.pulse).toBe(false);
     });
 
     it('SSE error/reconnecting: during grace period (<2s), does not display permanent failure or disconnect watcher', () => {
@@ -250,7 +250,7 @@ describe('Live Snapshot Stability and SSE Status', () => {
     it('SSE offline/error -> "Live updates offline — graph remains available (rev X)"', () => {
       const offlineStatus = resolveWatcherStatusInfo('active', 'error', 14, false);
       expect(offlineStatus.text).toBe('Live updates offline — graph remains available (rev 14)');
-      expect(offlineStatus.color).toBe('#f59e0b');
+      expect(offlineStatus.color).toBe('#ef4444');
       expect(offlineStatus.pulse).toBe(false);
 
       const offlineNoRev = resolveWatcherStatusInfo('active', 'error', 0, false);

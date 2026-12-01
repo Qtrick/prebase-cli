@@ -32,11 +32,11 @@ Launched from your terminal, PreBase discovers your repository, analyzes source 
 - **Revision-Aware Architecture**: Inspect committed Git revisions non-destructively without checking out branches or disturbing your working tree.
 - **Commit Ancestry DAG & History**: Topological lane allocation, anchor-based cursor pagination, merge first-parent diffs, and rename-aware file lineage.
 - **Structural comparison**: Inspect directed relationship changes, renamed file continuity, area membership and coupling shifts, and static cycle changes. Compare pinned branch endpoints or a commit against a selected parent; evidence stays tied to its source revision. Incomplete coverage remains explicit.
-- **Two-Branch Visual Comparison**: Compare branch tips or divergence from common ancestor with unified file/commit lanes, hotspot filters, and inline diff inspection.
+- **Two-Branch & Multi-Branch Visual Comparison**: Compare branch tips or divergence from common ancestor with unified file/commit lanes, hotspot filters, inline diff inspection, and deterministic multi-branch comparison (up to 4 candidate branches) highlighting shared paths, areas, and dependency edges.
 
 ### 3. Workspace settings, analysis and navigation
 - **Settings**: Open the gear or Settings navigation entry for AI/privacy, appearance, graph behavior, and optional indicators/help. Browser preferences never grant AI transmission permission.
-- **Analysis**: Inspect coverage and filter parser/import issues separately from the repository overview, including Base/Target diagnostics during comparison.
+- **Analysis**: Inspect static dependency analysis coverage (discovered, analyzed, partial, unsupported, unresolved imports) and filter parser/import issues separately from the repository overview, including Base/Target diagnostics during comparison.
 - **AI results**: Requests retain captured revision provenance across live updates and inspector navigation. A captured explanation is not automatically current; refresh explicitly after source changes.
 
 ### Unified search
@@ -50,8 +50,8 @@ AI features are **disabled by default** and **off unless you configure your own 
 
 - **Zero Background Transmission**: No repository data leaves `127.0.0.1` unless you enable AI, supply an API key, and initiate an AI action.
 - **Transmission Policy**:
-  - **Review data before sending (default)**: Every AI action prepares a bounded local evidence preview (file paths, structural metadata, screened excerpts, and token estimate) that you review and explicitly confirm before transmission.
-  - **Send on requested action (opt-in per repository)**: You may opt in for a specific repository so clicking an AI action sends the bounded payload directly without a second confirmation dialog.
+  - **Review data before sending (default)**: Every AI action prepares a bounded local evidence preview (file paths, structural metadata, screened excerpts, and token estimate) that you review and confirm before transmission.
+  - **Send on requested action (opt-in per repository)**: You may check *"Don't ask again for this repository"* in the preview or enable it in AI Settings so clicking an AI action sends the bounded payload directly for that repository without a second confirmation dialog. Other repositories still prompt unless explicitly opted in.
 - **Adaptive Routing & Secret Screening**:
   - **Automatic model & budget routing**: Selects Gemini Flash or Pro based on task complexity and plans model-specific output/thinking budgets, with bounded single-retry recovery on `MAX_TOKENS` truncation.
   - **Local screening**: `.env`, private keys/PEMs, token patterns, excluded directories, and exact-key canaries are screened out locally before preview or transmission.

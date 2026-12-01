@@ -51,6 +51,10 @@ export function validateAiResult(value: unknown): AiRequestResult {
       valid = claim(output.summary) && claim(output.product_significance) && list(output.symbol_and_import_usage, claim) &&
         list(output.data_and_control_influence, claim) && strings(output.verify_next) &&
         (output.conceptual_or_uncertain_link == null || claim(output.conceptual_or_uncertain_link)); break;
+    case 'multi_branch_overview':
+      valid = claim(output.summary) &&
+        list(output.branch_highlights, (item) => record(item) && nonempty(item.branch_id) && claim(item)) &&
+        list(output.cross_branch_overlaps, claim) && list(output.inspect_next, start); break;
   }
   if (!valid) return bad();
   return value as unknown as AiRequestResult;

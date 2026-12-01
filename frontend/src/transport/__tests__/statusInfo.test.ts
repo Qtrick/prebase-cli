@@ -307,11 +307,11 @@ describe('Live Snapshot Reconciliation Helpers (statusInfo)', () => {
     it('handles sse connected at rev 0 vs rev > 0', () => {
       const infoRev0 = resolveWatcherStatusInfo('active', 'connected', 0, false);
       expect(infoRev0.text).toBe('Live Watcher Active');
-      expect(infoRev0.pulse).toBe(true);
+      expect(infoRev0.pulse).toBe(false);
 
       const infoRev3 = resolveWatcherStatusInfo('active', 'connected', 3, false);
       expect(infoRev3.text).toBe('Live (rev 3)');
-      expect(infoRev3.pulse).toBe(true);
+      expect(infoRev3.pulse).toBe(false);
     });
 
     it('handles reconnecting grace period vs delayed reconnecting', () => {
@@ -331,7 +331,7 @@ describe('Live Snapshot Reconciliation Helpers (statusInfo)', () => {
     it('handles terminal offline error', () => {
       const errorInfo = resolveWatcherStatusInfo('active', 'error', 7, false);
       expect(errorInfo.text).toBe('Live updates offline — graph remains available (rev 7)');
-      expect(errorInfo.color).toBe('#f59e0b');
+      expect(errorInfo.color).toBe('#ef4444');
       expect(errorInfo.pulse).toBe(false);
     });
 

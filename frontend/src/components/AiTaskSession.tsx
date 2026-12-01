@@ -71,7 +71,7 @@ export class AiTaskOperation {
       if (this.controller === controller) this.controller = null;
     }
   }
-  async execute(consentConfirmed: boolean) {
+  async execute(consentConfirmed: boolean, rememberForRepo = false) {
     const preview = this.state.preview;
     if (!preview || this.state.phase !== 'review' || (!consentConfirmed && !this.autoSendAllowed)) return;
     const generation = ++this.generation;
@@ -81,7 +81,8 @@ export class AiTaskOperation {
     try {
       const result = await api.executeAiDiagnostic({ preparation_id: preview.preparation_id,
         payload_digest: preview.payload_digest, consent_confirmed: consentConfirmed,
-        force_regenerate: this.state.forceRegenerate }, controller.signal);
+        force_regenerate: this.state.forceRegenerate,
+        remember_for_repo: rememberForRepo }, controller.signal);
       if (generation !== this.generation) return;
       if (result.output.task_kind !== preview.task_kind || result.provenance.task_kind !== preview.task_kind ||
           result.provenance.payload_digest !== preview.payload_digest ||
