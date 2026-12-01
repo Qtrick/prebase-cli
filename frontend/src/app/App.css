@@ -5132,10 +5132,10 @@ button:focus-visible,
 
 .ai-task-panel {
   margin: 10px 0 12px;
-  padding: 10px 12px;
-  border-radius: 10px;
-  border: 1px solid var(--border-subtle);
-  background: var(--surface-card, rgba(255, 255, 255, 0.03));
+  padding: 0;
+  min-width: 0;
+  border: 0;
+  background: transparent;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -5155,8 +5155,8 @@ button:focus-visible,
   gap: 6px;
   padding: 6px 11px;
   border-radius: 8px;
-  border: 1px solid rgba(56, 189, 248, 0.45);
-  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
   color: var(--text-primary);
   font-size: 12px;
   font-weight: 600;
@@ -5165,8 +5165,8 @@ button:focus-visible,
 }
 
 .ai-task-trigger-btn:hover:not(:disabled) {
-  background: rgba(56, 189, 248, 0.22);
-  border-color: rgba(56, 189, 248, 0.7);
+  background: var(--bg-hover);
+  border-color: var(--border-active);
 }
 
 .ai-task-trigger-btn:disabled {
@@ -5578,7 +5578,7 @@ button:focus-visible,
 .comp-dist-pill.active {
   border-color: var(--accent-sky, #38bdf8);
   color: var(--text-primary);
-  background: rgba(56, 189, 248, 0.12);
+  background: var(--bg-surface);
 }
 
 .comp-hotspot-controls {
@@ -6051,7 +6051,7 @@ button:focus-visible,
 .comp-dist-pill.active {
   border-color: var(--accent-sky, #38bdf8);
   color: var(--text-primary);
-  background: rgba(56, 189, 248, 0.12);
+  background: var(--bg-surface);
 }
 
 .comp-hotspot-controls {

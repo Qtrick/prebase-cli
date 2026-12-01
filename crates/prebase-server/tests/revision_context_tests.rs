@@ -2,6 +2,7 @@ use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use prebase_core::model::GraphSnapshot;
 use prebase_git::{BranchComparisonResult, CommitComparisonResult, FileDiffPatch, HistoryPage};
+use prebase_server::architecture::ArchitectureComparison;
 use prebase_server::{create_router, AppState};
 use std::fs;
 use std::path::Path;
@@ -173,6 +174,134 @@ fn build_state(root: &Path) -> Arc<AppState> {
         TEST_PORT,
         false,
     ))
+}
+
+#[tokio::test]
+async fn test_architecture_pair_alias_resolution_root_security_and_read_only() {
+    let repo = setup_divergent_repo();
+    let before = git_cmd(
+        &repo.root,
+        &["status", "--porcelain=v1", "--untracked-files=all"],
+    );
+    let head_before = git_cmd(&repo.root, &["rev-parse", "HEAD"]);
+    let state = build_state(&repo.root);
+    let app = create_router(state);
+    let uri = format!(
+        "/api/v1/git/compare/architecture?base={}&target={}",
+        repo.main_commit, repo.alt_commit
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(unauthed_get(&uri))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    for invalid in [
+        "/api/v1/git/compare/architecture?base=main&target=feature/alt",
+        "/api/v1/git/compare/architecture?commit=HEAD",
+    ] {
+        assert_eq!(
+            app.clone()
+                .oneshot(authed_get(invalid))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    for extra in [
+        "mode=tip",
+        "merge_base=0000000000000000000000000000000000000000",
+    ] {
+        let invalid = format!(
+            "/api/v1/git/compare/architecture?commit={}&{extra}",
+            repo.alt_commit
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(authed_get(&invalid))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let read = |uri: String| {
+        let app = app.clone();
+        async move {
+            let response = app.oneshot(authed_get(&uri)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            serde_json::from_slice::<ArchitectureComparison>(&bytes).unwrap()
+        }
+    };
+    let cmp = read(uri.clone()).await;
+    assert_eq!(
+        cmp.effective_base_commit.as_deref(),
+        Some(repo.main_commit.as_str())
+    );
+    assert_eq!(cmp.effective_target_commit, repo.alt_commit);
+    assert!(cmp.delta.files.iter().all(
+        |f| f.base_path.as_deref() != Some(".env") && f.target_path.as_deref() != Some(".env")
+    ));
+    assert!(cmp.delta.relationship_counts.added > 0);
+    assert!(cmp.delta.relationship_counts.removed > 0);
+    let main_id = cmp
+        .delta
+        .files
+        .iter()
+        .find(|f| f.target_path.as_deref() == Some("src/main.ts"))
+        .unwrap()
+        .id;
+    let impl_b = cmp
+        .delta
+        .files
+        .iter()
+        .find(|f| f.target_path.as_deref() == Some("src/impl_b.ts"))
+        .unwrap()
+        .id;
+    assert!(cmp
+        .delta
+        .relationships
+        .iter()
+        .any(|r| r.source == main_id && r.target == impl_b && r.target_edge_id.is_some()));
+    assert_eq!(
+        read(uri).await.delta,
+        cmp.delta,
+        "immutable cache reproduces exact facts"
+    );
+    let root = read(format!(
+        "/api/v1/git/compare/architecture?commit={}",
+        repo.main_commit
+    ))
+    .await;
+    assert_eq!(root.effective_base_commit, None);
+    assert_eq!(root.delta.base_coverage.total_discovered, 0);
+    assert!(root
+        .delta
+        .relationships
+        .iter()
+        .all(|r| r.base_edge_id.is_none()));
+    let same = read(format!(
+        "/api/v1/git/compare/architecture?base={0}&target={0}",
+        repo.main_commit
+    ))
+    .await;
+    assert_eq!(same.delta.relationship_counts.added, 0);
+    assert_eq!(same.delta.relationship_counts.removed, 0);
+    assert_eq!(same.delta.relationship_counts.changed, 0);
+    assert_eq!(git_cmd(&repo.root, &["rev-parse", "HEAD"]), head_before);
+    assert_eq!(
+        git_cmd(
+            &repo.root,
+            &["status", "--porcelain=v1", "--untracked-files=all"]
+        ),
+        before
+    );
 }
 
 #[tokio::test]

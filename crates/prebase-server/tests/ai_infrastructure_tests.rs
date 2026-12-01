@@ -4582,3 +4582,139 @@ fn test_campaign06_preferences_v1_to_v2_migration() {
         TransmissionPolicy::ReviewEachRequest
     );
 }
+
+/// Test-only HTTP server for the production frontend. There is no production provider override.
+#[tokio::test]
+#[ignore = "interactive browser fixture; run with --ignored --nocapture and PREBASE_AI_BROWSER_PORT"]
+async fn campaign07_ai_browser_fixture_server() {
+    struct BrowserTransport {
+        inner: FakeGeminiTransport,
+        state: Mutex<Option<std::sync::Weak<AppState>>>,
+        calls: AtomicUsize,
+    }
+    impl GeminiTransport for BrowserTransport {
+        fn list_models<'a>(
+            &'a self,
+            key: &'a SecretString,
+        ) -> BoxFuture<'a, Result<ModelCatalogPageResult, AiError>> {
+            self.inner.list_models(key)
+        }
+        fn generate_diagnostic<'a>(
+            &'a self,
+            key: &'a SecretString,
+            input: &'a GeminiGenerateInput,
+        ) -> BoxFuture<'a, Result<GeminiGenerationOutput, AiError>> {
+            Box::pin(async move {
+                let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                let state = self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(std::sync::Weak::upgrade)
+                    .unwrap();
+                // Genuine SSE publication after dispatch, with an unrelated unindexed file change.
+                fs::write(
+                    state.root_path.join("browser-noise.txt"),
+                    format!("publication {call}"),
+                )
+                .unwrap();
+                let snapshot = (*state.get_published().unwrap().snapshot).clone();
+                let index = GraphIndex::build(&snapshot);
+                state
+                    .publish_network(snapshot, index, vec!["browser-noise.txt".into()], None)
+                    .unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(1800)).await;
+                if call == 3 {
+                    return Err(AiError::new(
+                        AiErrorCode::ContextStale,
+                        "Deterministic delayed fixture failure.",
+                        false,
+                        "Prepare a fresh request.",
+                    ));
+                }
+                self.inner.generate_diagnostic(key, input).await
+            })
+        }
+    }
+    let fixture = tempdir().unwrap();
+    fs::create_dir(fixture.path().join("src")).unwrap();
+    fs::write(
+        fixture.path().join("README.md"),
+        "# Browser fixture\nSynthetic repository for AI lifecycle verification.\n",
+    )
+    .unwrap();
+    let source = "export function helper() { return 42; }\n";
+    fs::write(fixture.path().join("src/lib.ts"), source).unwrap();
+    git_cmd(fixture.path(), &["init", "-b", "main"]);
+    git_cmd(
+        fixture.path(),
+        &["config", "user.email", "fixture@prebase.local"],
+    );
+    git_cmd(
+        fixture.path(),
+        &["config", "user.name", "PreBase browser fixture"],
+    );
+    commit_all(fixture.path(), "initial synthetic fixture");
+    let transport = Arc::new(BrowserTransport {
+        inner: FakeGeminiTransport::new(),
+        state: Mutex::new(None),
+        calls: AtomicUsize::new(0),
+    });
+    let (service, _) = build_test_ai_service(None, transport.clone());
+    setup_enabled_service(&service, CredentialPersistenceMode::Session).await;
+    let port: u16 = std::env::var("PREBASE_AI_BROWSER_PORT")
+        .unwrap_or_else(|_| "18761".into())
+        .parse()
+        .unwrap();
+    let state = Arc::new(
+        AppState::new(
+            fixture.path().to_path_buf(),
+            "Browser fixture".into(),
+            "repo-ai-test".into(),
+            TEST_SESSION_TOKEN.into(),
+            Some("campaign07-synthetic-browser-bootstrap".into()),
+            port,
+            false,
+        )
+        .with_ai_service(service),
+    );
+    *transport.state.lock().unwrap() = Some(Arc::downgrade(&state));
+    let snapshot = GraphSnapshot {
+        schema_version: "1.0.0".into(),
+        revision: 0,
+        repository_id: "repo-ai-test".into(),
+        nodes: vec![FileNode {
+            id: "src/lib.ts".into(),
+            relative_path: "src/lib.ts".into(),
+            filename: "lib.ts".into(),
+            language: "typescript".into(),
+            size_bytes: source.len() as u64,
+            file_kind: FileKind::Source,
+            analysis_status: NodeAnalysisStatus::Analyzed,
+            direct_dependency_count: 0,
+            direct_dependent_count: 0,
+        }],
+        edges: vec![],
+        coverage: AnalysisCoverage {
+            total_discovered: 1,
+            total_analyzed: 1,
+            is_complete: true,
+            ..AnalysisCoverage::default()
+        },
+        issues: vec![],
+        insights: None,
+    };
+    state
+        .publish_network(snapshot.clone(), GraphIndex::build(&snapshot), vec![], None)
+        .unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    println!("CAMPAIGN07_AI_BROWSER_READY http://127.0.0.1:{port}/?bootstrap=campaign07-synthetic-browser-bootstrap");
+    axum::serve(listener, create_router(state))
+        .with_graceful_shutdown(async {
+            tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+        })
+        .await
+        .unwrap();
+}

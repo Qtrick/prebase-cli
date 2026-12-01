@@ -316,8 +316,8 @@ impl RepositoryAnalyzer {
                 }
             };
 
-            let (parsed_imports, has_syntax_errors) =
-                match parser.parse_file_with_diagnostics(&file.extension, &content) {
+            let (parsed_imports, parse_location) =
+                match parser.parse_file_with_location(&file.extension, &content) {
                     Ok(res) => res,
                     Err(e) => {
                         warn!("Parser error in {}: {e}", file.relative_path);
@@ -335,13 +335,13 @@ impl RepositoryAnalyzer {
                     }
                 };
 
-            if has_syntax_errors {
+            if let Some(location) = parse_location {
                 issues.push(AnalysisIssue {
                     file_path: file.relative_path.clone(),
                     issue_kind: "SyntaxWarning".to_string(),
-                    message: "Source file contains syntax errors or unparseable tokens; partial AST analyzed".to_string(),
-                    line: None,
-                    column: None,
+                    message: format!("Parser could not fully parse this source (recovery span {}:{}–{}:{}); partial AST analyzed. This may indicate invalid syntax or a grammar limitation; compiler validity is not determined by this analysis.", location.line, location.column, location.end_line, location.end_column),
+                    line: Some(location.line),
+                    column: Some(location.column),
                 });
                 if let Some(node) = graph.get_node_mut(&file.relative_path) {
                     node.analysis_status = NodeAnalysisStatus::PartiallyAnalyzed;

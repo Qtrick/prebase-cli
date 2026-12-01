@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 
 interface ComparisonBarProps {
+  standalone?: boolean;
   branches: BranchInfo[];
   comparison: ActiveComparisonState | null;
   pendingBaseRef: string;
@@ -35,6 +36,7 @@ interface ComparisonBarProps {
 }
 
 export const ComparisonBar: React.FC<ComparisonBarProps> = ({
+  standalone = false,
   branches,
   comparison,
   pendingBaseRef,
@@ -66,6 +68,7 @@ export const ComparisonBar: React.FC<ComparisonBarProps> = ({
       <div className="comparison-bar-top">
         <div className="comparison-endpoints">
           <GitCompare size={14} className="comparison-icon" aria-hidden="true" />
+          {standalone ? <span>Commit → selected parent comparison</span> : <>
           <label className="sr-only" htmlFor="compare-base-select">
             Base branch
           </label>
@@ -135,6 +138,7 @@ export const ComparisonBar: React.FC<ComparisonBarProps> = ({
               Compare since divergence
             </option>
           </select>
+          </>}
         </div>
 
         <div className="comparison-actions">
@@ -169,7 +173,7 @@ export const ComparisonBar: React.FC<ComparisonBarProps> = ({
             onClick={onBackToBranchTips}
           >
             <ArrowLeft size={12} aria-hidden="true" />
-            <span>Back to branch tips</span>
+            <span>{standalone ? 'Back to History' : 'Back to branch tips'}</span>
           </button>
           <span className="comparison-commit-badge mono">
             <GitCommit size={12} aria-hidden="true" />

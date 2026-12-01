@@ -128,11 +128,27 @@ describe('buildComparisonGraphModel', () => {
   });
 
   it('filters matchingIds accurately per status filter', () => {
+    const all = buildComparisonGraphModel(baseComp, 'all');
+    expect(all.matchingIds.has('src/removed.ts')).toBe(true);
+    expect(all.matchingIds.has('src/common.ts')).toBe(true);
     const removedOnly = buildComparisonGraphModel(baseComp, 'Removed');
     expect(removedOnly.filterActive).toBe(true);
     expect(Array.from(removedOnly.matchingIds)).toEqual(['src/removed.ts']);
 
     const changedOnly = buildComparisonGraphModel(baseComp, 'changed');
     expect(changedOnly.matchingIds.size).toBe(4);
+  });
+
+  it('root comparison has an empty base and never borrows branch files', () => {
+    const comp:ActiveComparisonState = {...baseComp, selectedCommit:{commit_hash:'c'.repeat(40),short_hash:'ccccccc',parents:[],is_root_commit:true,summary:baseComp.result.summary,files:[]},commitBaseSnapshot:null,commitTargetSnapshot:makeSnap(['initial.ts'])};
+    const model=buildComparisonGraphModel(comp,'all');
+    expect(model.effectiveBaseCommit).toBeNull();
+    expect(model.snapshot.nodes.map(n=>n.relative_path)).toEqual(['initial.ts']);
+    expect(model.snapshot.edges).toEqual([]);
+  });
+
+  it('missing selected commit graphs cannot silently reuse branch snapshots', () => {
+    const comp:ActiveComparisonState = {...baseComp,selectedCommit:{commit_hash:'c'.repeat(40),short_hash:'ccccccc',parents:['a'.repeat(40)],selected_parent_hash:'a'.repeat(40),is_root_commit:false,summary:baseComp.result.summary,files:[]}};
+    expect(()=>buildComparisonGraphModel(comp,'all')).toThrow('unavailable');
   });
 });

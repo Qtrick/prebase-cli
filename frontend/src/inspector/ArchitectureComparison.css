@@ -1,0 +1,31 @@
+.architecture-section { border-top: 1px solid var(--border-subtle); padding-top: 18px; margin-top: 16px; min-width: 0; color: var(--text-secondary); font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; }
+.architecture-section h4,.architecture-section h5 { color: var(--text-primary); font-size: 13px; font-weight: 600; }
+.architecture-section h5 { margin: 10px 0 6px; }
+.architecture-heading,.architecture-side-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.architecture-provenance { font-size: 11px; color: var(--text-muted); }
+.architecture-summary { margin-top: 8px; color: var(--text-primary); }
+.architecture-status { font-size: 11px; font-weight: 600; text-transform: capitalize; }
+.architecture-status.added { color: var(--semantic-added); }
+.architecture-status.removed { color: var(--semantic-removed); }
+.architecture-status.changed { color: var(--semantic-warning); }
+.architecture-caveat { border-left: 2px solid var(--semantic-warning); padding: 5px 8px; margin-top: 8px; }
+.architecture-section details { border-top: 1px solid var(--border-subtle); padding: 10px 0; }
+.architecture-section details>summary { cursor: pointer; color: var(--text-primary); font-weight: 500; }
+.architecture-section details>p { margin-top: 8px; }
+.architecture-section .architecture-coverage { border-top: 0; }
+.architecture-lenses { display: flex; flex-wrap: wrap; gap: 4px; padding: 8px 0; }
+.architecture-list { list-style: none; padding: 5px 0 0; }
+.architecture-list li { border-bottom: 1px solid var(--border-subtle); }
+.architecture-list button { width: 100%; background: transparent; border: 0; color: var(--text-primary); padding: 9px 4px; font: inherit; text-align: left; display: flex; flex-direction: column; align-items: flex-start; gap: 2px; cursor: pointer; overflow-wrap: anywhere; }
+.architecture-list button:hover { background: var(--bg-hover); }
+.architecture-list small { color: var(--text-secondary); font-size: 11px; }
+.architecture-checkbox { display: flex; align-items: center; gap: 7px; margin: 10px 0 3px; }
+.architecture-checkbox input { accent-color: var(--accent-brand); }
+.architecture-detail { margin: 8px 0; padding: 12px 0; border-top: 1px solid var(--border-strong); }
+.architecture-side { margin-top: 10px; padding: 10px 0; border-top: 1px solid var(--border-subtle); }
+.architecture-side p { margin-top: 5px; }
+.architecture-side ul { padding-left: 16px; }
+.architecture-side li { margin: 5px 0; }
+.architecture-side li span { display: block; color: var(--text-muted); }
+.architecture-side code { font-family: var(--font-mono); color: var(--text-primary); white-space: pre-wrap; }
+.architecture-section :is(button,summary,input):focus-visible { outline: 2px solid var(--accent-brand); outline-offset: 2px; border-radius: var(--radius-sm); }

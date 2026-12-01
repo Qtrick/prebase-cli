@@ -19,6 +19,15 @@ pub struct ExtractedSymbol {
     pub is_exported: bool,
 }
 
+/// First parser recovery span, using one-based source coordinates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseLocation {
+    pub line: usize,
+    pub column: usize,
+    pub end_line: usize,
+    pub end_column: usize,
+}
+
 pub struct SourceParser {
     ts_parser: Parser,
     tsx_parser: Parser,
@@ -83,6 +92,15 @@ impl SourceParser {
         extension: &str,
         source_code: &str,
     ) -> Result<(Vec<ParsedImport>, bool), String> {
+        self.parse_file_with_location(extension, source_code)
+            .map(|(imports, location)| (imports, location.is_some()))
+    }
+
+    pub fn parse_file_with_location(
+        &mut self,
+        extension: &str,
+        source_code: &str,
+    ) -> Result<(Vec<ParsedImport>, Option<ParseLocation>), String> {
         let (tree, is_rust, is_python) = match extension {
             ".tsx" | ".jsx" => (
                 self.tsx_parser
@@ -121,7 +139,27 @@ impl SourceParser {
             ),
         };
 
-        let has_syntax_errors = tree.root_node().has_error();
+        let mut location = None;
+        let mut pending = vec![tree.root_node()];
+        while let Some(node) = pending.pop() {
+            if node.is_error() || node.is_missing() {
+                let start = node.start_position();
+                let end = node.end_position();
+                location = Some(ParseLocation {
+                    line: start.row + 1,
+                    column: start.column + 1,
+                    end_line: end.row + 1,
+                    end_column: end.column + 1,
+                });
+                break;
+            }
+            if node.has_error() {
+                let mut cursor = node.walk();
+                // Reverse so diagnostics identify the first error in source order.
+                let children: Vec<_> = node.children(&mut cursor).collect();
+                pending.extend(children.into_iter().rev());
+            }
+        }
         let mut imports = Vec::new();
         if is_rust {
             self.traverse_rust_node(tree.root_node(), source_code.as_bytes(), &mut imports);
@@ -135,7 +173,7 @@ impl SourceParser {
         } else {
             self.traverse_node(tree.root_node(), source_code.as_bytes(), &mut imports);
         }
-        Ok((imports, has_syntax_errors))
+        Ok((imports, location))
     }
 
     fn traverse_node(&self, node: Node, source: &[u8], imports: &mut Vec<ParsedImport>) {
@@ -917,5 +955,41 @@ fn private_helper() {}
                 .any(|s| s.name == "validBeforeError" && s.is_exported),
             "expected valid symbol before syntax error to be extracted, got: {syms:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod recovery_location_tests {
+    use super::*;
+    #[test]
+    fn jsx_ampersand_grammar_limitation_is_reported_without_losing_imports() {
+        let mut parser = SourceParser::new();
+        let raw = "import { x } from './x';\nexport const View = () => <span>Capabilities & Intent</span>;";
+        let (imports, location) = parser.parse_file_with_location(".tsx", raw).unwrap();
+        assert_eq!(imports.len(), 1);
+        assert_eq!(imports[0].specifier, "./x");
+        assert_eq!(imports[0].line, 1);
+        let location = location.expect("Pinned TSX grammar does not accept raw ampersands");
+        assert_eq!(location.line, 2);
+        assert!(location.column > 1);
+        let escaped = raw.replace(" & ", " &amp; ");
+        let (escaped_imports, location) =
+            parser.parse_file_with_location(".tsx", &escaped).unwrap();
+        assert!(location.is_none());
+        assert_eq!(imports, escaped_imports);
+        let (symbols, errors) = parser.extract_file_symbols(".tsx", &escaped, 100).unwrap();
+        assert!(!errors);
+        assert!(symbols.iter().any(|symbol| symbol.name == "View"));
+    }
+    #[test]
+    fn malformed_source_keeps_partial_status_and_one_based_location() {
+        let mut parser = SourceParser::new();
+        let (imports, location) = parser
+            .parse_file_with_location(".tsx", "import './safe';\nconst broken = <div>{")
+            .unwrap();
+        assert_eq!(imports[0].specifier, "./safe");
+        let location = location.unwrap();
+        assert!(location.line >= 1 && location.column >= 1);
+        assert!(location.end_line >= location.line);
     }
 }

@@ -27,7 +27,6 @@ import {
   ArrowRight,
   FileCode,
   Layers,
-  AlertTriangle,
   ExternalLink,
   Clock,
   LocateFixed,
@@ -178,8 +177,6 @@ export const Inspector: React.FC<InspectorProps> = ({
   const [showAllDeps, setShowAllDeps] = useState<boolean>(false);
   const [showAllDependents, setShowAllDependents] = useState<boolean>(false);
   const [isImpactExpanded, setIsImpactExpanded] = useState<boolean>(true);
-  const [diagnosticsFilterCategory, setDiagnosticsFilterCategory] = useState<string>('all');
-  const [isDiagnosticsExpanded, setIsDiagnosticsExpanded] = useState<boolean>(false);
   const { copied: copiedPath, copy: copyPath } = useCopyFeedback();
   const { copied: copiedCode, copy: copyCode } = useCopyFeedback();
   const [internalFocusedAreaEdge, setInternalFocusedAreaEdge] = useState<AreaEdge | null>(null);
@@ -872,7 +869,7 @@ export const Inspector: React.FC<InspectorProps> = ({
           </div>
           <p className="beginner-card-text overview-subtle-hint">
             PreBase discovered {totalDiscovered} files across {repoStructure?.areas.length || 0} areas ({totalAnalyzed} analyzed
-            {unsupportedCount > 0 ? `, ${unsupportedCount} unsupported files excluded` : ''}).
+            {unsupportedCount > 0 ? `, ${unsupportedCount} unsupported files represented without dependency analysis` : ''}).
           </p>
 
           <AiTaskPanel
@@ -1034,7 +1031,7 @@ export const Inspector: React.FC<InspectorProps> = ({
                 <div className="cycle-groups-list">
                   <p className="insight-warning-text">
                     {snapshot.insights.cycle_groups.length} cycle group(s) involving{' '}
-                    {snapshot.insights.total_cycle_files} files (click group to inspect & highlight):
+                    {snapshot.insights.total_cycle_files} files (click group to inspect &amp; highlight):
                   </p>
                   {snapshot.insights.cycle_groups.map((cg) => {
                     const classification =
@@ -1167,161 +1164,7 @@ export const Inspector: React.FC<InspectorProps> = ({
             </div>
           )}
 
-          {/* Architectural Insights: Diagnostics Summary */}
-          {snapshot.insights && (
-            <div className="diagnostics-summary-box">
-              <div className="section-title">
-                <Info size={14} color="#94a3b8" />
-                <h4>Analysis Diagnostics</h4>
-              </div>
-              <div className="diagnostics-grid">
-                <div className="diag-stat">
-                  <span className="diag-label">Discovered</span>
-                  <span className="diag-val">{snapshot.insights.diagnostics_summary.total_discovered}</span>
-                </div>
-                <div className="diag-stat">
-                  <span className="diag-label">Analyzed</span>
-                  <span className="diag-val">{snapshot.insights.diagnostics_summary.total_analyzed}</span>
-                </div>
-                {snapshot.insights.diagnostics_summary.total_fully_analyzed !== undefined && (
-                  <div className="diag-stat">
-                    <span className="diag-label">Fully Analyzed</span>
-                    <span className="diag-val">{snapshot.insights.diagnostics_summary.total_fully_analyzed}</span>
-                  </div>
-                )}
-                <div className="diag-stat">
-                  <span className="diag-label">Partially Analyzed</span>
-                  <span className="diag-val">{snapshot.insights.diagnostics_summary.total_partially_analyzed}</span>
-                </div>
-                <div className="diag-stat">
-                  <span className="diag-label">Unsupported</span>
-                  <span className="diag-val">{snapshot.insights.diagnostics_summary.total_unsupported}</span>
-                </div>
-                <div className="diag-stat">
-                  <span className="diag-label">Failed</span>
-                  <span className="diag-val">{snapshot.insights.diagnostics_summary.total_failed}</span>
-                </div>
-                <div className="diag-stat">
-                  <span className="diag-label">Unresolved Imports</span>
-                  <span className="diag-val">{snapshot.insights.diagnostics_summary.total_unresolved_imports}</span>
-                </div>
-              </div>
 
-              {snapshot.issues.length > 0 && (
-                <div style={{ marginTop: '10px' }}>
-                  <button
-                    type="button"
-                    className="btn-text text-xs"
-                    onClick={() => setIsDiagnosticsExpanded(!isDiagnosticsExpanded)}
-                    style={{ cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px' }}
-                  >
-                    {isDiagnosticsExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
-                    {isDiagnosticsExpanded
-                      ? 'Hide issues list'
-                      : `View all ${snapshot.issues.length} issues`}
-                  </button>
-
-                  {isDiagnosticsExpanded && (
-                    <div style={{ marginTop: '8px' }}>
-                      <div style={{ marginBottom: '6px' }}>
-                        <select
-                          className="text-xs"
-                          value={diagnosticsFilterCategory}
-                          onChange={(e) => setDiagnosticsFilterCategory(e.target.value)}
-                          style={{
-                            padding: '3px 6px',
-                            borderRadius: '4px',
-                            background: 'var(--bg-surface)',
-                            border: '1px solid var(--border-subtle)',
-                            color: 'var(--text-primary)',
-                          }}
-                        >
-                          <option value="all">All Issues ({snapshot.issues.length})</option>
-                          <option value="UnresolvedImport">Unresolved Imports</option>
-                          <option value="UnresolvedInternalTarget">Unresolved Internal Targets</option>
-                          <option value="UnsupportedImport">Unsupported Imports</option>
-                        </select>
-                      </div>
-
-                      <ul className="issues-list" style={{ maxHeight: '180px', overflowY: 'auto' }}>
-                        {snapshot.issues
-                          .filter(
-                            (iss) =>
-                              diagnosticsFilterCategory === 'all' ||
-                              iss.issue_kind === diagnosticsFilterCategory
-                          )
-                          .map((iss, i) => (
-                            <li key={i} style={{ fontSize: '11px', marginBottom: '4px' }}>
-                              <button
-                                type="button"
-                                className="clickable mono"
-                                style={{
-                                  background: 'none',
-                                  border: 'none',
-                                  color: '#38bdf8',
-                                  textAlign: 'left',
-                                  padding: 0,
-                                  cursor: 'pointer',
-                                }}
-                                onClick={() => {
-                                  const node = snapshot.nodes.find(
-                                    (n) => n.id === iss.file_path || n.relative_path === iss.file_path
-                                  );
-                                  if (node) onSelectNode(node);
-                                }}
-                              >
-                                {iss.file_path}
-                                {iss.line ? `:${iss.line}` : ''}:
-                              </button>{' '}
-                              <span className="text-muted">{iss.message}</span>
-                            </li>
-                          ))}
-                      </ul>
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* Analysis boundaries and honest limitations */}
-          <div className="limitations-box">
-            <div className="limitations-title">
-              <Info size={14} color="#94a3b8" />
-              <span>Coverage</span>
-            </div>
-            <p className="limitations-desc">
-              PreBase maps verified static internal imports between files. External libraries (npm/crates), standard
-              libraries, and dynamic runtime reflection are excluded from internal dependency lines.
-            </p>
-          </div>
-
-          {/* Issues Box if present */}
-          {snapshot.issues.length > 0 && (
-            <div className="issues-box">
-              <div className="issues-title">
-                <AlertTriangle size={15} color="#f59e0b" />
-                <span>Issues & Unresolved Imports ({snapshot.issues.length})</span>
-              </div>
-              <ul className="issues-list">
-                {snapshot.issues.slice(0, 5).map((iss, i) => (
-                  <li key={i}>
-                    <strong>{iss.file_path}:</strong> {iss.message}
-                  </li>
-                ))}
-                {snapshot.issues.length > 5 && (
-                  <li className="dim">...and {snapshot.issues.length - 5} more issues</li>
-                )}
-              </ul>
-            </div>
-          )}
-
-          <div className="guide-box">
-            <h4>Quick Navigation</h4>
-            <p>Click any file node on the 3D orb to inspect its code relations.</p>
-            <p>Click any connection line to inspect the exact import statement.</p>
-            <p className="mono hint">Press "/" anywhere to search files quickly.</p>
-          </div>
         </div>
       </aside>
     );

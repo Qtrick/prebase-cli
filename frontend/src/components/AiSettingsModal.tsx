@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../transport/api';
+import { createAiSessionLifetime } from './AiTaskSession';
 import {
   AiApiError,
   AiContextSelector,
@@ -28,6 +29,9 @@ import {
 
 interface AiSettingsModalProps {
   isOpen: boolean;
+  embedded?: boolean;
+  visible?: boolean;
+  keyResetToken?: number;
   onClose: () => void;
   viewContext: RepositoryViewContext;
   workingTreeRevision: number;
@@ -43,6 +47,9 @@ interface AiSettingsModalProps {
 
 export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
   isOpen,
+  embedded = false,
+  visible = isOpen,
+  keyResetToken = 0,
   onClose,
   viewContext,
   workingTreeRevision,
@@ -82,6 +89,30 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
   const prepareAbortRef = useRef<AbortController | null>(null);
   const reqGenRef = useRef(0);
   const prepareGenRef = useRef(0);
+  const executingPreparationRef = useRef<string | null>(null);
+  const latestPreviewRef = useRef<PreparedRequestPreview | null>(null);
+  latestPreviewRef.current = preview;
+  const previousConfigRef = useRef<number | undefined>(settings?.config_generation);
+  const lifetime = useRef(createAiSessionLifetime(() => {
+    prepareAbortRef.current?.abort(); executeAbortRef.current?.abort();
+    const preparationId = executingPreparationRef.current ?? latestPreviewRef.current?.preparation_id;
+    if (preparationId) void api.cancelAiRequest(preparationId).catch(() => {});
+  }));
+  useEffect(() => lifetime.current(), []);
+  useEffect(() => { setApiKeyInput(''); }, [visible, keyResetToken]);
+  useEffect(() => {
+    const generation = settings?.config_generation;
+    if (generation !== undefined && previousConfigRef.current !== undefined && generation !== previousConfigRef.current) {
+      const preparationId = executingPreparationRef.current ?? latestPreviewRef.current?.preparation_id;
+      if (preparationId) void api.cancelAiRequest(preparationId).catch(() => {});
+      executeAbortRef.current?.abort();
+      executeAbortRef.current = null;
+      executingPreparationRef.current = null;
+      setExecuting(false); setResult(null);
+      if (preparationId) setErrorInfo({ message: 'AI configuration changed. Prepare a fresh diagnostic.' });
+    }
+    previousConfigRef.current = generation;
+  }, [settings?.config_generation]);
 
   const eligibleFiles = useMemo(() => {
     if (!activeSnapshot || isCompareMode) return [];
@@ -102,7 +133,7 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
   const contextKey =
     viewContext.kind === 'committed'
       ? `committed:${viewContext.commitId}`
-      : `wt:${workingTreeRevision}`;
+      : 'working_tree';
 
   useEffect(() => {
     prepareAbortRef.current?.abort();
@@ -132,10 +163,10 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
       return;
     }
 
+    if (!visible) return;
     const gen = ++reqGenRef.current;
     const ctrl = new AbortController();
     setLoadingSettings(true);
-    setErrorInfo(null);
 
     api
       .getAiSettings(ctrl.signal)
@@ -159,10 +190,10 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
       ctrl.abort();
       window.clearTimeout(t);
     };
-  }, [isOpen]);
+  }, [isOpen, visible]);
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen || !visible || embedded) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -172,7 +203,7 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [isOpen, onClose]);
+  }, [isOpen, visible, onClose, embedded]);
 
   if (!isOpen) return null;
 
@@ -326,6 +357,8 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
   }
 
   async function handlePrepare() {
+    if (preparing || executing) return;
+    if (preview) void api.cancelAiRequest(preview.preparation_id).catch(() => {});
     prepareAbortRef.current?.abort();
     const ctrl = new AbortController();
     prepareAbortRef.current = ctrl;
@@ -361,9 +394,10 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
   }
 
   async function handleExecute(forceRegenerate = false) {
-    if (!preview || !consentChecked) return;
+    if (!preview || !consentChecked || executing) return;
     const ctrl = new AbortController();
     executeAbortRef.current = ctrl;
+    executingPreparationRef.current = preview.preparation_id;
     setExecuting(true);
     setErrorInfo(null);
     try {
@@ -377,6 +411,9 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
         ctrl.signal
       );
       if (ctrl.signal.aborted) return;
+      if (res.output.task_kind !== 'diagnostic' || res.provenance.payload_digest !== preview.payload_digest || res.provenance.model_id !== preview.model_id) {
+        throw new AiApiError({ code: 'invalid_response', message: 'Diagnostic response did not match its prepared request.', retryable: false, action: 'Prepare a fresh diagnostic.' });
+      }
       setResult(res);
       setPreview(null);
       setConsentChecked(false);
@@ -393,20 +430,22 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
     } finally {
       if (executeAbortRef.current === ctrl) {
         executeAbortRef.current = null;
+        executingPreparationRef.current = null;
+        setExecuting(false);
       }
-      setExecuting(false);
     }
   }
 
   function handleCancelExecute() {
-    if (preview) {
-      void api.cancelAiRequest(preview.preparation_id).catch(() => {});
-    }
+    const preparationId = executingPreparationRef.current ?? preview?.preparation_id;
+    if (preparationId) void api.cancelAiRequest(preparationId).catch(() => {});
+    executingPreparationRef.current = null;
     if (executeAbortRef.current) {
       executeAbortRef.current.abort();
       executeAbortRef.current = null;
     }
     setExecuting(false);
+    setPreview(null); setConsentChecked(false);
     setErrorInfo({
       code: 'canceled',
       message:
@@ -437,18 +476,18 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
 
   return (
     <div
-      className="ai-modal-backdrop"
+      className={embedded ? "ai-settings-embedded" : "ai-modal-backdrop"}
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (!embedded && e.target === e.currentTarget) onClose();
       }}
     >
       <div
-        className="ai-modal-dialog"
-        role="dialog"
-        aria-modal="true"
+        className={embedded ? "ai-settings-content" : "ai-modal-dialog"}
+        role={embedded ? undefined : "dialog"}
+        aria-modal={embedded ? undefined : true}
         aria-labelledby="ai-settings-title"
       >
-        <div className="ai-modal-header">
+        {!embedded && <div className="ai-modal-header">
           <div className="ai-modal-title-group">
             <Sparkles size={15} className="ai-accent-icon" />
             <h2 id="ai-settings-title">AI Settings</h2>
@@ -473,6 +512,7 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
           </button>
         </div>
 
+        }
         <div className="ai-modal-body">
           <p className="ai-lead-copy">
             Use your own Gemini Developer API key (BYOK). Repository analysis stays local unless you
@@ -833,7 +873,7 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
                           disabled={!consentChecked}
                           onClick={() => void handleExecute(false)}
                         >
-                          Confirm & Send to Gemini
+                          Confirm &amp; Send to Gemini
                         </button>
                       ) : (
                         <button
@@ -910,7 +950,7 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
                 >
                   {showAdvanced ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                   <span>
-                    Budgets, Local Cache ({settings.cache_stats.entry_count} entries) & Official
+                    Budgets, Local Cache ({settings.cache_stats.entry_count} entries) &amp; Official
                     Links
                   </span>
                 </button>

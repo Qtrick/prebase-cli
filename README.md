@@ -23,17 +23,23 @@ Launched from your terminal, PreBase discovers your repository, analyzes source 
 ## Core Capabilities
 
 ### 1. Network Graph (3D Overview & 2D Relationship Explorer)
-- **3D Architectural Overview**: Force-directed 3D layout with architectural group rings, collision-free area monograms, depth attenuation, unrestricted 360° rotation, cursor-anchored zoom, and live filesystem sync over authenticated SSE.
+- **3D Architectural Overview**: Deterministic 3D layout with architectural group rings, collision-free area monograms, depth attenuation, unrestricted 360° rotation, cursor-anchored zoom, and live filesystem sync over authenticated SSE.
 - **Contextual 2D Relationship Explorer**: Deterministic directional neighborhood view (`Dependents -> Focus File -> Dependencies`) with 1-hop/2-hop depth, type-only edge filtering, Bézier routing, and focus history trail.
 - **Two-File Relationship Intelligence**: Inspect direct edges, indirect paths, shared dependencies/consumers, cycle membership, and optional AI explanations for both connected and unconnected file pairs.
-- **Multi-Language Static Analysis**: Tree-sitter parsing across TypeScript/JavaScript (`.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.mts`, `.cts`), Rust, Python, Go, Java, and C/C++ with `tsconfig.json` alias and extensionless resolution.
+- **Multi-Language Static Analysis**: Tree-sitter parsing across TypeScript/JavaScript (`.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.mts`, `.cts`), Rust and Python with `tsconfig.json` alias and extensionless resolution.
 
 ### 2. Git-Powered Temporal & Branch Intelligence
 - **Revision-Aware Architecture**: Inspect committed Git revisions non-destructively without checking out branches or disturbing your working tree.
 - **Commit Ancestry DAG & History**: Topological lane allocation, anchor-based cursor pagination, merge first-parent diffs, and rename-aware file lineage.
+- **Structural comparison**: Inspect directed relationship changes, renamed file continuity, area membership and coupling shifts, and static cycle changes. Compare pinned branch endpoints or a commit against a selected parent; evidence stays tied to its source revision. Incomplete coverage remains explicit.
 - **Two-Branch Visual Comparison**: Compare branch tips or divergence from common ancestor with unified file/commit lanes, hotspot filters, and inline diff inspection.
 
-### 3. Unified Navigation & Search
+### 3. Workspace settings, analysis and navigation
+- **Settings**: Open the gear or Settings navigation entry for AI/privacy, appearance, graph behavior, and optional indicators/help. Browser preferences never grant AI transmission permission.
+- **Analysis**: Inspect coverage and filter parser/import issues separately from the repository overview, including Base/Target diagnostics during comparison.
+- **AI results**: Requests retain captured revision provenance across live updates and inspector navigation. A captured explanation is not automatically current; refresh explicitly after source changes.
+
+### Unified search
 - **Unified Search (`/` or `⌘K`)**: Search files, folders, and architectural groups across active revisions with keyboard navigation.
 
 ---
@@ -52,11 +58,11 @@ AI features are **disabled by default** and **off unless you configure your own 
 - **Credential Storage**:
   - Keys can be stored in your OS native credential vault (macOS Keychain, Linux Secret Service, Windows Credential Manager) or kept in memory for the current session only.
   - Keys are write-only and never returned to the browser or written into any repository file.
-- **Google Gemini Developer API Terms & Billing** *(reviewed November 30, 2026)*:
+- **Google Gemini Developer API Terms & Billing** *(reviewed December 1, 2026)*:
   - **Separate API Billing**: Google bills your Google Cloud / AI Studio project directly for Gemini Developer API usage; a consumer Gemini AI subscription does not include Developer API quota.
   - **Paid Tier**: Prompts and responses on paid-tier projects (with active Cloud Billing) are not used by Google to train models.
   - **Unpaid / Free Tier**: Outside the EEA, UK, and Switzerland, Google may use unpaid-tier API prompts and responses for product improvement and human review. Inside the EEA, UK, and Switzerland, unpaid-tier prompts/responses are not used for model training.
-  - **Safety & Abuse Logging**: Google retains API prompts and responses for a limited period (up to 55 days) for abuse and policy-violation monitoring regardless of tier.
+  - **Provider logging**: Google separately retains limited safety/abuse logs under its terms. Developer-owned API logging can also retain prompts and responses; it is enabled by default for Generate Content projects created on or after October 26, 2026, with configurable retention and optional dataset sharing. Review your project settings before sending confidential source.
   - Official Google references: [Gemini API Terms](https://ai.google.dev/gemini-api/terms), [Gemini API Data Logging & Privacy](https://ai.google.dev/gemini-api/docs/logs-policy), [Gemini API Pricing](https://ai.google.dev/gemini-api/docs/pricing).
 
 ---

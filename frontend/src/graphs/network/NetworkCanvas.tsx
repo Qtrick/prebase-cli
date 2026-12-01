@@ -119,6 +119,10 @@ interface NetworkCanvasProps {
   theme?: 'dark' | 'light';
   hideInternalBreadcrumb?: boolean;
   hideGroupLabelsOnMovement?: boolean;
+  showNavigationTips?: boolean;
+  onDismissNavigationTips?: () => void;
+  comparisonEdgeStatuses?: ReadonlyMap<string, 'added' | 'removed' | 'changed' | 'unchanged'>;
+  comparisonUncertainEdges?: ReadonlySet<string>;
   comparisonNodeStatuses?: ReadonlyMap<string, ComparisonFileStatus> | null;
   comparisonFilterActive?: boolean;
   comparisonMatchingIds?: ReadonlySet<string> | null;
@@ -159,6 +163,10 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
   theme = 'dark',
   hideInternalBreadcrumb = false,
   hideGroupLabelsOnMovement = false,
+  showNavigationTips = true,
+  onDismissNavigationTips,
+  comparisonEdgeStatuses,
+  comparisonUncertainEdges,
   comparisonNodeStatuses = null,
   comparisonFilterActive = false,
   comparisonMatchingIds = null,
@@ -227,7 +235,7 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
 
   useEffect(() => {
     requestRender();
-  }, [comparisonNodeStatuses, comparisonFilterActive, comparisonMatchingIds, requestRender]);
+  }, [comparisonNodeStatuses, comparisonEdgeStatuses, comparisonUncertainEdges, comparisonFilterActive, comparisonMatchingIds, requestRender]);
 
   // Cache for projection output
   const projectedDataRef = useRef<ProjectedGraph | null>(null);
@@ -909,7 +917,7 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
         projectedAreaAnchorsRef.current = areaAnchorsMap;
 
         // 2. Draw Edges based on scope
-        if (scope === 'overview' && !isSmallRepo) {
+        if (scope === 'overview' && !isSmallRepo && !comparisonEdgeStatuses) {
           // OVERVIEW SCOPE: Draw aggregated area edges between area anchors!
           for (let i = 0; i < repoStructure.areaEdges.length; i++) {
             const aEdge = repoStructure.areaEdges[i];
@@ -969,7 +977,7 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
               p2: { screenX: p2.screenX, screenY: p2.screenY },
             });
           }
-        } else if (scope === 'file') {
+        } else if (scope === 'file' && !comparisonEdgeStatuses) {
           // FILE SCOPE: Draw incident edges to selectedNodeId (or hoveredNodeId)
           const targetId = selectedNodeId || hoveredNodeId;
           const edgesToDraw = [];
@@ -1081,7 +1089,10 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
               hoveredNodeId,
               camera.zoom,
               entryCandidate?.nodeId,
-              theme
+              theme,
+              undefined,
+              comparisonEdgeStatuses?.get(edge.id),
+              comparisonUncertainEdges?.has(edge.id)
             );
             if (!desc) continue;
 
@@ -1165,7 +1176,10 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
               activeHighlightId,
               camera.zoom,
               entryCandidate?.nodeId,
-              theme
+              theme,
+              undefined,
+              comparisonEdgeStatuses?.get(edge.id),
+              comparisonUncertainEdges?.has(edge.id)
             );
             if (!desc) continue;
 
@@ -1251,7 +1265,7 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
         }
 
         // 3. Draw Area Anchor Badges & Overview Area Labels (Overview Mode Architectural Underlay)
-        if (scope === 'overview' && !isSmallRepo) {
+        if (scope === 'overview' && !isSmallRepo && !comparisonEdgeStatuses) {
           const sortedAnchors = Array.from(areaAnchorsMap.values()).sort((a, b) => b.proj.z - a.proj.z);
           for (let i = 0; i < sortedAnchors.length; i++) {
             const pAnchor = sortedAnchors[i];
@@ -1464,7 +1478,7 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
         isAnyLabelTransitionActive = false;
         renderedAreaLabelsRef.current.clear();
 
-        if (scope === 'overview' && !isSmallRepo) {
+        if (scope === 'overview' && !isSmallRepo && !comparisonEdgeStatuses) {
           const now = timestamp || performance.now();
           const fadeMap = labelFadeStatesRef.current;
           const metricsCache = areaLabelMetricsCacheRef.current;
@@ -2182,7 +2196,7 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
     }
 
     // Hover hit test with hysteresis based on scope
-    if (scope === 'overview' && !isSmallRepo) {
+    if (scope === 'overview' && !isSmallRepo && !comparisonEdgeStatuses) {
       const hitArea = findAreaAnchorAtPoint(e.clientX, e.clientY);
       if (hitArea) {
         if (hoveredAreaId !== hitArea.id) {
@@ -2295,7 +2309,7 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
         return;
       }
 
-      if (scope === 'overview' && !isSmallRepo) {
+      if (scope === 'overview' && !isSmallRepo && !comparisonEdgeStatuses) {
         const hitArea = findAreaAnchorAtPoint(e.clientX, e.clientY);
         if (hitArea) {
           onSelectArea?.(hitArea.id);
@@ -2734,7 +2748,7 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
       />
 
       {/* Floating Beginner Legend & Guide Toggle Button */}
-      <button
+      {showNavigationTips && <button
         type="button"
         className={`graph-legend-toggle-btn ${showLegend ? 'active' : ''}`}
         onClick={() => setShowLegend((prev) => !prev)}
@@ -2744,10 +2758,10 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
       >
         <Lightbulb size={13} className="legend-icon" aria-hidden="true" />
         <span>Graph Guide</span>
-      </button>
+      </button>}
 
       {/* Dismissible Graph Legend Card */}
-      {showLegend && (
+      {showNavigationTips && showLegend && (
         <div
           className="graph-legend-card"
           role="region"
@@ -2755,6 +2769,7 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
         >
           <div className="graph-legend-header">
             <h4>Codebase Architecture Guide</h4>
+            {onDismissNavigationTips && <button type="button" className="graph-legend-close" onClick={onDismissNavigationTips}>Hide tips</button>}
             <button
               type="button"
               className="graph-legend-close"
@@ -2836,7 +2851,7 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
       )}
 
       <div
-        className={`interaction-hint-badge ${hasInteracted ? 'hidden' : ''}`}
+        className={`interaction-hint-badge ${hasInteracted || !showNavigationTips || !showLegend ? 'hidden' : ''}`}
         aria-hidden="true"
       >
         <div className="hint-dot" />

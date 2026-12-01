@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback, useRef, useMemo } from 'react';
+import React, { Suspense, lazy, useEffect, useState, useCallback, useRef, useMemo } from 'react';
 import {
   DependencyEdge,
   FileNode,
@@ -27,15 +27,23 @@ import {
   popFocusHistory,
   resolveBackTargetName,
 } from '../graphs/relationship/relationshipHistory';
-import { TemporalCanvas } from '../graphs/temporal/TemporalCanvas';
+const TemporalCanvas = lazy(() =>
+  import('../graphs/temporal/TemporalCanvas').then((m) => ({ default: m.TemporalCanvas }))
+);
 import { SearchBox } from '../search/SearchBox';
 import { Inspector } from '../inspector/Inspector';
 import { FolderInspector } from '../inspector/FolderInspector';
-import { ComparisonInspector } from '../inspector/ComparisonInspector';
-import { CommitInspector } from '../inspector/CommitInspector';
+const ComparisonInspector = lazy(() =>
+  import('../inspector/ComparisonInspector').then((m) => ({ default: m.ComparisonInspector }))
+);
+const CommitInspector = lazy(() =>
+  import('../inspector/CommitInspector').then((m) => ({ default: m.CommitInspector }))
+);
 import { BranchSelector, RepositoryViewContext } from '../components/BranchSelector';
 import { ComparisonBar } from '../components/ComparisonBar';
-import { AiSettingsModal } from '../components/AiSettingsModal';
+const AiSettingsModal = lazy(() =>
+  import('../components/AiSettingsModal').then((m) => ({ default: m.AiSettingsModal }))
+);
 import { AreaEdge, deriveRepositoryStructure } from '../utils/repositoryAreas';
 import { deriveRepositoryFolders, reconcileFolderPath } from '../utils/repositoryFolders';
 import {
@@ -69,18 +77,25 @@ import {
   Download,
   Filter,
   SlidersHorizontal,
-  Sparkles,
   ChevronDown,
   Check,
   ZoomIn,
   ZoomOut,
+  Settings,
+  FileWarning,
 } from 'lucide-react';
 import { PreBaseMark } from './PreBaseMark';
 import {
   readHideGroupLabelsPreference,
   writeHideGroupLabelsPreference,
 } from '../utils/graphPreferences';
+import { SettingsPage, readWorkspacePreferences, writeWorkspacePreferences, WorkspacePreferences, SettingsCategory } from '../components/SettingsPage';
+import { AiTaskSessionProvider, AiTaskSessionStatus } from '../components/AiTaskSession';
+import { ArchitectureComparison, ArchitectureLens, ArchitectureSelection } from '../types/architecture';
+import { architectureMatchesPair, architectureQuery, buildArchitecturePresentation, canonicalComparisonSnapshots } from '../utils/architectureComparison';
+import { AnalysisPage } from '../components/AnalysisPage';
 import './App.css';
+import './Workspace.css';
 
 export interface InitialUrlParams {
   activeTab: 'network' | 'temporal';
@@ -214,8 +229,7 @@ export const App: React.FC = () => {
 
   // Theme state
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
-    const stored = localStorage.getItem('prebase_theme');
-    return stored === 'light' ? 'light' : 'dark';
+    try { return localStorage.getItem('prebase_theme') === 'light' ? 'light' : 'dark'; } catch { return 'dark'; }
   });
 
   // 3D Network Graph preference: hide group labels while holding the graph
@@ -234,7 +248,7 @@ export const App: React.FC = () => {
   const toggleTheme = useCallback(() => {
     setTheme((prev) => {
       const next = prev === 'dark' ? 'light' : 'dark';
-      localStorage.setItem('prebase_theme', next);
+      try { localStorage.setItem('prebase_theme', next); } catch { /* Keep the session preference. */ }
       document.documentElement.setAttribute('data-theme', next);
       return next;
     });
@@ -273,7 +287,33 @@ export const App: React.FC = () => {
   const contextAbortRef = useRef<AbortController | null>(null);
 
   const [isCompareOpen, setIsCompareOpen] = useState(false);
+  const [standaloneCommitComparison, setStandaloneCommitComparison] = useState(false);
+  const [suspendedComparison, setSuspendedComparison] = useState<ActiveComparisonState | null>(null);
+  const [architectureData, setArchitectureData] = useState<ArchitectureComparison | null>(null);
+  const [architectureLens, setArchitectureLens] = useState<ArchitectureLens>('files');
+  const [architectureSelection, setArchitectureSelection] = useState<ArchitectureSelection>(null);
+  const [architectureShowUnchanged, setArchitectureShowUnchanged] = useState(false);
+  const [comparisonSide, setComparisonSide] = useState<'base' | 'target'>('target');
   const [isAiSettingsOpen, setIsAiSettingsOpen] = useState(false);
+  const [hasOpenedSettings, setHasOpenedSettings] = useState(false);
+  const [settingsKeyResetToken, setSettingsKeyResetToken] = useState(0);
+  useEffect(() => { if (isAiSettingsOpen) setHasOpenedSettings(true); }, [isAiSettingsOpen]);
+  const [settingsCategory, setSettingsCategory] = useState<SettingsCategory>('ai');
+  const [isAnalysisOpen, setIsAnalysisOpen] = useState(false);
+  const [workspacePreferences, setWorkspacePreferences] = useState(readWorkspacePreferences);
+  const [preferencePersistenceError, setPreferencePersistenceError] = useState(false);
+  const updateWorkspacePreferences = (next: WorkspacePreferences) => {
+    setWorkspacePreferences(next);
+    setPreferencePersistenceError(!writeWorkspacePreferences(next));
+  };
+  const workspaceDestinationOpenRef = useRef(false);
+  workspaceDestinationOpenRef.current = isAiSettingsOpen || isAnalysisOpen;
+  useEffect(() => {
+    const background = document.querySelectorAll<HTMLElement>('.main-content, .inspector-panel');
+    background.forEach(element => { element.inert = isAiSettingsOpen || isAnalysisOpen; });
+    return () => background.forEach(element => { element.inert = false; });
+  }, [isAiSettingsOpen, isAnalysisOpen]);
+  const [aiConfigGeneration, setAiConfigGeneration] = useState<number | null>(null);
   const [aiEnabledBadge, setAiEnabledBadge] = useState(false);
   const [aiReady, setAiReady] = useState<{
     enabled: boolean;
@@ -964,7 +1004,7 @@ export const App: React.FC = () => {
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       // 1. Ignore if typing in editable element, dialog, or during IME composition
-      if (shouldIgnoreGlobalShortcut(e)) return;
+      if (workspaceDestinationOpenRef.current || shouldIgnoreGlobalShortcut(e)) return;
 
       // 2. Escape key clears selection
       if (e.key === 'Escape') {
@@ -1035,6 +1075,16 @@ export const App: React.FC = () => {
     setHotspotPaths(null);
   }, [comparison?.baseRef, comparison?.targetRef, comparison?.mode, comparison?.selectedCommitSummary?.hash]);
 
+  const architecturePair = comparison ? architectureQuery(comparison) : '';
+  useEffect(() => { setArchitectureData(null); setArchitectureSelection(null); setArchitectureLens('files'); setComparisonSide('target'); }, [architecturePair]);
+  const architecturePresentation = useMemo(() => {
+    if (!comparison || !architectureData || architectureLens === 'files' || !architectureMatchesPair(architectureData, comparison)) return null;
+    const sides = canonicalComparisonSnapshots(comparison);
+    return buildArchitecturePresentation(architectureData, sides.base, sides.target, architectureLens, architectureSelection, architectureShowUnchanged);
+  }, [comparison, architectureData, architectureLens, architectureSelection, architectureShowUnchanged]);
+  const comparisonCanonical = useMemo(() => comparison ? canonicalComparisonSnapshots(comparison) : null, [comparison]);
+  const comparisonSideSnapshot = comparisonCanonical?.[comparisonSide] ?? null;
+
   const hasSnapshot = Boolean(snapshot);
   useEffect(() => {
     if (!hasSnapshot) return;
@@ -1043,15 +1093,13 @@ export const App: React.FC = () => {
       .getAiSettings()
       .then((s) => {
         if (!active) return;
-        const configured = s.credential_state !== 'unconfigured';
+        setAiConfigGeneration(s.config_generation);
+        const configured = s.credential_state === 'stored' || s.credential_state === 'session_only';
         setAiReady({
           enabled: s.enabled,
           configured,
           sendOnRequestedAction: s.transmission_policy?.mode === 'send_on_requested_action',
-          repoId:
-            s.transmission_policy?.mode === 'send_on_requested_action'
-              ? s.transmission_policy.repo_id
-              : undefined,
+          repoId: s.repo_id,
         });
         setAiEnabledBadge(s.enabled && configured);
       })
@@ -1087,10 +1135,11 @@ export const App: React.FC = () => {
   }, [comparisonModel, effectiveComparisonFilterActive, effectiveComparisonMatchingIds]);
 
   const activeSnapshot = useMemo(() => {
+    if (architecturePresentation) return architecturePresentation.snapshot;
     if (comparisonModel) return comparisonModel.snapshot;
     if (viewContext.kind === 'committed' && committedSnapshot) return committedSnapshot;
     return snapshot;
-  }, [comparisonModel, viewContext, committedSnapshot, snapshot]);
+  }, [architecturePresentation, comparisonModel, viewContext, committedSnapshot, snapshot]);
 
   const handleRefocusNode2D = useCallback(
     (newNodeId: string) => {
@@ -1276,7 +1325,8 @@ export const App: React.FC = () => {
       targetRef: string,
       mode: ComparisonMode,
       branchesList: BranchInfo[],
-      mergeBase?: string | null
+      mergeBase?: string | null,
+      pinnedPair?: [string, string]
     ) => {
       compareAbortRef.current?.abort();
       const controller = new AbortController();
@@ -1289,8 +1339,8 @@ export const App: React.FC = () => {
 
       try {
         const result = await api.compareGitBranches(
-          baseRef,
-          targetRef,
+          pinnedPair?.[0] ?? baseRef,
+          pinnedPair?.[1] ?? targetRef,
           mode,
           mergeBase,
           controller.signal
@@ -1340,6 +1390,8 @@ export const App: React.FC = () => {
     const reqGen = ++compareReqGenRef.current;
 
     setActiveTab('network');
+    setStandaloneCommitComparison(false);
+    setSuspendedComparison(null);
     setIsCompareOpen(true);
     setCompareFilter('all');
     setCompareError(null);
@@ -1443,7 +1495,37 @@ export const App: React.FC = () => {
     [comparison]
   );
 
+  const handleCompareHistoryCommit = useCallback(async (commit: CommitSummary) => {
+    compareAbortRef.current?.abort();
+    const controller = new AbortController();
+    compareAbortRef.current = controller;
+    const generation = ++compareReqGenRef.current;
+    setActiveTab('network'); setIsCompareOpen(true); setCompareLoading(true); setCompareError(null);
+    setSelectedComparisonEntry(null); setSelectedNode(null); setSelectedEdge(null); setSelectedAreaIds([]); setSelectedFolderPath(null);
+    try {
+      const [commitResult, pair] = await Promise.all([
+        api.getGitCommitComparison(commit.hash, 0, controller.signal),
+        api.compareGitBranches(commit.hash, commit.hash, 'tip', undefined, controller.signal),
+      ]);
+      const [target, base] = await Promise.all([
+        api.getNetwork(controller.signal, commitResult.commit_hash),
+        commitResult.selected_parent_hash ? api.getNetwork(controller.signal, commitResult.selected_parent_hash) : Promise.resolve(null),
+      ]);
+      if (generation !== compareReqGenRef.current) return;
+      setStandaloneCommitComparison(true); setInspectorCollapsed(false); setCompareFilter('all');
+      setComparison({ baseRef: commit.hash, baseName: 'Commit parent', baseCommitId: commit.hash,
+        targetRef: commit.hash, targetName: commit.hash.slice(0, 8), targetCommitId: commit.hash,
+        mode: 'tip', selectedMergeBase: null, result: pair, baseSnapshot: target, targetSnapshot: target,
+        selectedCommit: commitResult, selectedCommitSummary: commit, commitBaseSnapshot: base, commitTargetSnapshot: target });
+      setCompareLoading(false);
+    } catch (error) {
+      if (controller.signal.aborted || generation !== compareReqGenRef.current) return;
+      setCompareLoading(false); setCompareError(error instanceof Error ? error.message : 'Commit comparison failed.');
+    }
+  }, []);
+
   const handleBackToBranchTips = useCallback(() => {
+    if (standaloneCommitComparison) { setIsCompareOpen(false); setComparison(null); setActiveTab('temporal'); return; }
     compareAbortRef.current?.abort();
     compareReqGenRef.current += 1;
     setCompareLoading(false);
@@ -1459,7 +1541,7 @@ export const App: React.FC = () => {
         }
         : null
     );
-  }, []);
+  }, [standaloneCommitComparison]);
 
   // Selection handlers (Decoupled from camera focus!)
   const handleSelectFolder = useCallback((folderPath: string | null) => {
@@ -1630,7 +1712,7 @@ export const App: React.FC = () => {
   }, []);
 
   return (
-    <div className="app-shell">
+    <AiTaskSessionProvider configGeneration={aiConfigGeneration}><div className="app-shell">
       {/* 1. Left Sidebar */}
       <aside className="sidebar">
         <div className="brand-header">
@@ -1643,11 +1725,11 @@ export const App: React.FC = () => {
               ref={aiSettingsTriggerRef}
               type="button"
               className={`ai-settings-trigger-btn ${aiEnabledBadge ? 'ai-active' : ''}`}
-              onClick={() => setIsAiSettingsOpen(true)}
-              aria-label="AI settings"
-              title="AI settings (Gemini BYOK)"
+              onClick={() => { setSettingsCategory('ai'); setIsAnalysisOpen(false); setIsAiSettingsOpen(true); }}
+              aria-label="Open settings"
+              title="Settings"
             >
-              <Sparkles size={13} />
+              <Settings size={14} />
               <span className={`ai-trigger-dot ${aiEnabledBadge ? 'on' : ''}`} aria-hidden="true" />
             </button>
             <button
@@ -1685,24 +1767,27 @@ export const App: React.FC = () => {
 
         <nav className="nav-menu" aria-label="Main Navigation">
           <button
-            className={`nav-item ${activeTab === 'network' ? 'active' : ''}`}
-            onClick={() => setActiveTab('network')}
+            className={`nav-item ${activeTab === 'network' && !isAiSettingsOpen && !isAnalysisOpen ? 'active' : ''}`}
+            onClick={() => { setIsAiSettingsOpen(false); setIsAnalysisOpen(false); setActiveTab('network'); }}
             aria-label="Network"
           >
             <Share2 size={16} />
             <span>Network</span>
           </button>
           <button
-            className={`nav-item ${activeTab === 'temporal' ? 'active' : ''}`}
-            onClick={() => setActiveTab('temporal')}
+            className={`nav-item ${activeTab === 'temporal' && !isAiSettingsOpen && !isAnalysisOpen ? 'active' : ''}`}
+            onClick={() => { setIsAiSettingsOpen(false); setIsAnalysisOpen(false); setActiveTab('temporal'); }}
             aria-label="History"
           >
             <Clock size={16} />
             <span>History</span>
           </button>
+          <button className={`nav-item ${isAnalysisOpen ? 'active' : ''}`} type="button" onClick={() => { setIsAiSettingsOpen(false); setIsAnalysisOpen(true); }} aria-label="Analysis"><FileWarning size={16} /><span>Analysis</span>{workspacePreferences.showAnalysisIndicators && <span className="nav-count">{(comparison ? (comparison.selectedCommit ? comparison.commitTargetSnapshot : comparison.targetSnapshot) : activeSnapshot)?.issues.length ?? '—'}</span>}</button>
+          <button className={`nav-item ${isAiSettingsOpen ? 'active' : ''}`} type="button" onClick={() => { setSettingsCategory('ai'); setIsAnalysisOpen(false); setIsAiSettingsOpen(true); }} aria-label="Settings"><Settings size={16} /><span>Settings</span></button>
         </nav>
 
         <div className="sidebar-footer">
+          <AiTaskSessionStatus />
           <div className="status-indicator">
             {isCompareOpen && comparison ? (
               <>
@@ -2259,7 +2344,7 @@ export const App: React.FC = () => {
         </div>
 
         {/* Live sync toast notification */}
-        {liveNotice && (
+        {liveNotice && workspacePreferences.showLiveNotices && (
           <div className="live-toast" role="status" aria-live="polite">
             <Radio size={14} color="#2dd4bf" />
             <span>{liveNotice}</span>
@@ -2304,8 +2389,10 @@ export const App: React.FC = () => {
           </div>
         ) : activeTab === 'network' ? (
           <div className="graph-container">
+            {suspendedComparison && !isCompareOpen && <div className="comparison-return"><button type="button" className="workspace-button" onClick={() => { setComparison(suspendedComparison); setSuspendedComparison(null); setIsCompareOpen(true); setSelectedNode(null); setSelectedEdge(null); }}>Return to comparison</button></div>}
             {isCompareOpen && (
               <ComparisonBar
+                standalone={standaloneCommitComparison}
                 branches={compareBranches}
                 comparison={comparison}
                 pendingBaseRef={compareBaseRef}
@@ -2327,11 +2414,11 @@ export const App: React.FC = () => {
                   const nextTarget = compareBaseRef;
                   setCompareBaseRef(nextBase);
                   setCompareTargetRef(nextTarget);
-                  void runComparison(nextBase, nextTarget, compareMode, compareBranches);
+                  void runComparison(nextBase, nextTarget, compareMode, compareBranches, undefined, comparison ? [comparison.result.target_commit, comparison.result.base_commit] : undefined);
                 }}
                 onChangeMode={(newMode) => {
                   setCompareMode(newMode);
-                  void runComparison(compareBaseRef, compareTargetRef, newMode, compareBranches);
+                  void runComparison(compareBaseRef, compareTargetRef, newMode, compareBranches, undefined, comparison ? [comparison.result.base_commit, comparison.result.target_commit] : undefined);
                 }}
                 onChangeFilter={setCompareFilter}
                 onSelectMergeParent={(parentIdx) => {
@@ -2341,7 +2428,8 @@ export const App: React.FC = () => {
                 }}
                 onBackToBranchTips={handleBackToBranchTips}
                 onRefresh={() => {
-                  void runComparison(compareBaseRef, compareTargetRef, compareMode, compareBranches);
+                  if (comparison?.selectedCommitSummary) void handleSelectComparisonCommit(comparison.selectedCommitSummary, comparison.selectedCommit?.selected_parent_index ?? 0);
+                  else void runComparison(compareBaseRef, compareTargetRef, compareMode, compareBranches);
                 }}
                 onExit={handleExitCompare}
               />
@@ -2370,13 +2458,15 @@ export const App: React.FC = () => {
                       selectedEdgeId={selectedEdge?.id || null}
                       selectedAreaId={selectedAreaId}
                       selectedAreaIds={selectedAreaIds}
-                      onSelectArea={handleSelectArea}
+                      onSelectArea={id => { if (architecturePresentation && id) { setArchitectureLens('areas'); setArchitectureSelection({ kind: 'area', id }); setSelectedComparisonEntry(null); } else handleSelectArea(id); }}
                       selectedAreaEdge={selectedAreaEdge}
                       onSelectAreaEdge={handleSelectAreaEdge}
                       languageFilter={selectedLanguageFilter}
                       sourceOnlyFilter={sourceOnlyFilter}
-                      highlightedNodeIds={highlightedNodeIds}
-                      highlightedEdgeIds={highlightedEdgeIds}
+                      highlightedNodeIds={architecturePresentation && architecturePresentation.highlightedNodeIds.size ? architecturePresentation.highlightedNodeIds : highlightedNodeIds}
+                      highlightedEdgeIds={architecturePresentation && architecturePresentation.highlightedEdgeIds.size ? architecturePresentation.highlightedEdgeIds : highlightedEdgeIds}
+                      comparisonEdgeStatuses={architecturePresentation?.edgeStatus}
+                      comparisonUncertainEdges={architectureData ? new Set(architectureData.delta.relationships.filter(r => r.uncertain).map(r => `architecture:${r.id}`)) : undefined}
                       onSelectNode={(node) => {
                         if (isCompareOpen && comparisonModel) {
                           setSelectedNode(node);
@@ -2388,7 +2478,14 @@ export const App: React.FC = () => {
                         }
                         handleSelectNode(node);
                       }}
-                      onSelectEdge={handleSelectEdge}
+                      onSelectEdge={edge => {
+                        if (architecturePresentation && edge) {
+                          const id = architecturePresentation.deltaByEdgeId.get(edge.id);
+                          if (id !== undefined) { setArchitectureSelection({ kind: 'relationship', id }); setSelectedComparisonEntry(null); setSelectedNode(null); setSelectedEdge(edge); setInspectorCollapsed(false); }
+                          return;
+                        }
+                        handleSelectEdge(edge);
+                      }}
                       revealRequest={revealRequest}
                       fitViewTrigger={fitViewCounter}
                       resetViewTrigger={resetViewCounter}
@@ -2396,12 +2493,14 @@ export const App: React.FC = () => {
                       zoomOutTrigger={zoomOutCounter}
                       keepGraphCentered={keepGraphCentered}
                       onToggleCenterLock={() => setKeepGraphCentered((prev) => !prev)}
-                      isVisible={networkViewMode === '3d'}
+                      isVisible={networkViewMode === '3d' && !isAiSettingsOpen && !isAnalysisOpen}
                       insets={networkInsets}
                       onAnnounce={setAnnouncement}
                       theme={theme}
                       hideInternalBreadcrumb={true}
                       hideGroupLabelsOnMovement={hideGroupLabelsOnMovement}
+                      showNavigationTips={workspacePreferences.showGraphTips}
+                      onDismissNavigationTips={() => updateWorkspacePreferences({ ...workspacePreferences, showGraphTips: false })}
                       comparisonNodeStatuses={comparisonModel?.nodeStatusMap ?? null}
                       comparisonFilterActive={effectiveComparisonFilterActive}
                       comparisonMatchingIds={effectiveComparisonMatchingIds}
@@ -2411,14 +2510,20 @@ export const App: React.FC = () => {
                     className={`canvas-view-layer ${networkViewMode === '2d' ? 'active' : 'inactive'}`}
                     aria-hidden={networkViewMode !== '2d'}
                   >
+                    {comparison && <div className="comparison-side-picker"><span>Canonical relationships:</span><button type="button" className="workspace-button" disabled={!comparisonCanonical?.base} aria-pressed={comparisonSide === 'base'} onClick={() => setComparisonSide('base')}>Base</button><button type="button" className="workspace-button" aria-pressed={comparisonSide === 'target'} onClick={() => setComparisonSide('target')}>Target</button></div>}
                     <RelationshipCanvas
-                      snapshot={activeSnapshot}
+                      snapshot={comparison ? comparisonSideSnapshot ?? comparisonCanonical!.target : activeSnapshot}
                       focusNodeId={focusNodeId}
                       selectedNodeId={selectedNode?.id || null}
                       selectedEdgeId={selectedEdge?.id || null}
                       languageFilter={selectedLanguageFilter}
                       onSelectNode={handleSelectNode}
-                      onSelectEdge={handleSelectEdge}
+                      onSelectEdge={edge => {
+                        if (comparison && edge && architectureData) {
+                          const delta = architectureData.delta.relationships.find(r => (comparisonSide === 'base' ? r.base_edge_id : r.target_edge_id) === edge.id);
+                          if (delta) { setArchitectureLens('relationships'); setArchitectureSelection({ kind: 'relationship', id: delta.id }); setSelectedComparisonEntry(null); setInspectorCollapsed(false); }
+                        } else handleSelectEdge(edge);
+                      }}
                       onRefocusNode={handleRefocusNode2D}
                       onBackFocus={handleBackFocus2D}
                       canGoBack={focusHistory.length > 0}
@@ -2432,7 +2537,7 @@ export const App: React.FC = () => {
                       missingFocusPath={missingFocusPath}
                       theme={theme}
                       onAnnounce={setAnnouncement}
-                      isVisible={networkViewMode === '2d'}
+                      isVisible={networkViewMode === '2d' && !isAiSettingsOpen && !isAnalysisOpen}
                     />
                   </div>
                 </div>
@@ -2485,15 +2590,17 @@ export const App: React.FC = () => {
                     </button>
                   </div>
                 )}
-                <TemporalCanvas
-                  commits={commits}
-                  selectedCommitHash={selectedCommit?.hash || null}
-                  onSelectCommit={setSelectedCommit}
-                  isFiltered={Boolean(temporalFilterPath)}
-                  fitViewTrigger={fitViewCounter}
-                  resetViewTrigger={resetViewCounter}
-                  theme={theme}
-                />
+                <Suspense fallback={null}>
+                  <TemporalCanvas
+                    commits={commits}
+                    selectedCommitHash={selectedCommit?.hash || null}
+                    onSelectCommit={setSelectedCommit}
+                    isFiltered={Boolean(temporalFilterPath)}
+                    fitViewTrigger={fitViewCounter}
+                    resetViewTrigger={resetViewCounter}
+                    theme={theme}
+                  />
+                </Suspense>
 
                 {/* Reserved Bottom Pagination Bar */}
                 {hasMoreCommits && (
@@ -2528,55 +2635,68 @@ export const App: React.FC = () => {
 
       {/* 3. Right Inspector (Network Inspector or Temporal Commit Inspector / Overview) */}
       {activeTab === 'temporal' ? (
-        <CommitInspector
-          selectedCommit={selectedCommit}
-          snapshot={activeSnapshot}
-          onClose={() => setSelectedCommit(null)}
-          onNavigateToNetwork={handleNavigateToNetwork}
-          isCollapsed={inspectorCollapsed}
-          onToggleCollapse={() => setInspectorCollapsed((c) => !c)}
-          gitStatus={gitStatus}
-          totalCommits={totalCommits}
-          loadedCommitsCount={commits.length}
-          temporalFilterPath={temporalFilterPath}
-          onClearFilter={() => setTemporalFilterPath(null)}
-          hasMoreCommits={hasMoreCommits}
-          isLoadingMore={isLoadingMore}
-          onLoadMore={handleLoadMoreCommits}
-          viewContext={viewContext}
-          aiReady={aiReady}
-          onOpenAiSettings={() => setIsAiSettingsOpen(true)}
-        />
+        <Suspense fallback={null}>
+          <CommitInspector
+            selectedCommit={selectedCommit}
+            snapshot={activeSnapshot}
+            onClose={() => setSelectedCommit(null)}
+            onNavigateToNetwork={handleNavigateToNetwork}
+            onCompareCommit={commit => void handleCompareHistoryCommit(commit)}
+            isCollapsed={inspectorCollapsed}
+            onToggleCollapse={() => setInspectorCollapsed((c) => !c)}
+            gitStatus={gitStatus}
+            totalCommits={totalCommits}
+            loadedCommitsCount={commits.length}
+            temporalFilterPath={temporalFilterPath}
+            onClearFilter={() => setTemporalFilterPath(null)}
+            hasMoreCommits={hasMoreCommits}
+            isLoadingMore={isLoadingMore}
+            onLoadMore={handleLoadMoreCommits}
+            viewContext={viewContext}
+            aiReady={aiReady}
+            onOpenAiSettings={() => setIsAiSettingsOpen(true)}
+          />
+        </Suspense>
       ) : isCompareOpen && comparison ? (
-        <ComparisonInspector
-          comparison={comparison}
-          selectedEntry={selectedComparisonEntry}
-          onSelectEntry={(entry) => {
-            setSelectedComparisonEntry(entry);
-            if (entry && activeSnapshot) {
-              const matched = activeSnapshot.nodes.find((n) => n.relative_path === entry.path) ?? null;
-              setSelectedNode(matched);
-            } else {
-              setSelectedNode(null);
-            }
-          }}
-          onSelectCommit={(c) => void handleSelectComparisonCommit(c, 0)}
-          onBackToBranchTips={handleBackToBranchTips}
-          onOpenRevision={(commitId, label) => void openCommittedRevision(commitId, label)}
-          statusFilter={compareFilter}
-          onChangeStatusFilter={setCompareFilter}
-          graphVisibleCount={graphVisibleCount}
-          activeHotspotId={activeHotspotId}
-          onSelectHotspotFilter={(id, paths) => {
-            setActiveHotspotId(id);
-            setHotspotPaths(paths);
-          }}
-          aiReady={aiReady}
-          onOpenAiSettings={() => setIsAiSettingsOpen(true)}
-          isCollapsed={inspectorCollapsed}
-          onToggleCollapse={() => setInspectorCollapsed((c) => !c)}
-          onExit={handleExitCompare}
-        />
+        <Suspense fallback={null}>
+          <ComparisonInspector
+            standalone={standaloneCommitComparison}
+            comparison={comparison}
+            architectureLens={architectureLens}
+            architectureSelection={architectureSelection}
+            architectureShowUnchanged={architectureShowUnchanged}
+            onArchitectureLoaded={setArchitectureData}
+            onArchitectureLensChange={lens => { setArchitectureLens(lens); setArchitectureSelection(null); setSelectedComparisonEntry(null); setSelectedNode(null); setSelectedEdge(null); }}
+            onArchitectureSelectionChange={selection => { setArchitectureSelection(selection); if (selection) setArchitectureLens(selection.kind === 'relationship' ? 'relationships' : selection.kind === 'cycle' ? 'cycles' : 'areas'); setSelectedComparisonEntry(null); }}
+            onArchitectureShowUnchangedChange={setArchitectureShowUnchanged}
+            selectedEntry={selectedComparisonEntry}
+            onSelectEntry={(entry) => {
+              setSelectedComparisonEntry(entry);
+              if (entry && activeSnapshot) {
+                const matched = activeSnapshot.nodes.find((n) => n.relative_path === entry.path) ?? null;
+                setSelectedNode(matched);
+              } else {
+                setSelectedNode(null);
+              }
+            }}
+            onSelectCommit={(c) => void handleSelectComparisonCommit(c, 0)}
+            onBackToBranchTips={handleBackToBranchTips}
+            onOpenRevision={(commitId, label) => { setSuspendedComparison(comparison); void openCommittedRevision(commitId, label); }}
+            statusFilter={compareFilter}
+            onChangeStatusFilter={setCompareFilter}
+            graphVisibleCount={graphVisibleCount}
+            activeHotspotId={activeHotspotId}
+            onSelectHotspotFilter={(id, paths) => {
+              setActiveHotspotId(id);
+              setHotspotPaths(paths);
+            }}
+            aiReady={aiReady}
+            onOpenAiSettings={() => setIsAiSettingsOpen(true)}
+            isCollapsed={inspectorCollapsed}
+            onToggleCollapse={() => setInspectorCollapsed((c) => !c)}
+            onExit={handleExitCompare}
+          />
+        </Suspense>
       ) : !selectedNode &&
         !selectedEdge &&
         !selectedAreaEdge &&
@@ -2663,34 +2783,43 @@ export const App: React.FC = () => {
         {announcement}
       </div>
 
-      <AiSettingsModal
-        isOpen={isAiSettingsOpen}
-        onClose={() => {
-          setIsAiSettingsOpen(false);
-          window.setTimeout(() => aiSettingsTriggerRef.current?.focus(), 0);
-        }}
-        viewContext={viewContext}
-        workingTreeRevision={snapshot?.revision ?? 0}
-        activeSnapshot={activeSnapshot}
-        selectedNodeId={selectedNode?.id ?? null}
-        isCompareMode={Boolean(comparison)}
-        onExitCompare={() => {
-          void handleExitCompare();
-        }}
-        onSettingsUpdated={(s) => {
-          const configured = s.credential_state !== 'unconfigured';
-          setAiReady({
-            enabled: s.enabled,
-            configured,
-            sendOnRequestedAction: s.transmission_policy?.mode === 'send_on_requested_action',
-            repoId:
-              s.transmission_policy?.mode === 'send_on_requested_action'
-                ? s.transmission_policy.repo_id
-                : undefined,
-          });
-          setAiEnabledBadge(s.enabled && configured);
-        }}
-      />
-    </div>
+      {hasOpenedSettings && (
+        <Suspense fallback={null}><div hidden={!isAiSettingsOpen}>
+          <SettingsPage visible={isAiSettingsOpen} onCategoryChange={() => setSettingsKeyResetToken(value => value + 1)} initialCategory={settingsCategory} onClose={() => { setIsAiSettingsOpen(false); window.setTimeout(() => aiSettingsTriggerRef.current?.focus(), 0); }} theme={theme} toggleTheme={toggleTheme} hideLabels={hideGroupLabelsOnMovement} toggleHideLabels={toggleHideGroupLabelsOnMovement} preferences={workspacePreferences} persistenceError={preferencePersistenceError} onPreferences={updateWorkspacePreferences} onOpenAnalysis={() => { setIsAiSettingsOpen(false); setIsAnalysisOpen(true); }}>
+          <AiSettingsModal
+            embedded
+            visible={isAiSettingsOpen}
+            keyResetToken={settingsKeyResetToken}
+            isOpen={true}
+            onClose={() => {
+              setIsAiSettingsOpen(false);
+              window.setTimeout(() => aiSettingsTriggerRef.current?.focus(), 0);
+            }}
+            viewContext={viewContext}
+            workingTreeRevision={snapshot?.revision ?? 0}
+            activeSnapshot={activeSnapshot}
+            selectedNodeId={selectedNode?.id ?? null}
+            isCompareMode={Boolean(comparison)}
+            onExitCompare={() => {
+              void handleExitCompare();
+            }}
+            onSettingsUpdated={(s) => {
+              setAiConfigGeneration(s.config_generation);
+              const configured = s.credential_state === 'stored' || s.credential_state === 'session_only';
+              setAiReady({
+                enabled: s.enabled,
+                configured,
+                sendOnRequestedAction: s.transmission_policy?.mode === 'send_on_requested_action',
+                repoId: s.repo_id,
+              });
+              setAiEnabledBadge(s.enabled && configured);
+            }}
+          />
+          </SettingsPage>
+        </div></Suspense>
+      )}
+      {isAnalysisOpen && <AnalysisPage snapshot={viewContext.kind === 'committed' ? committedSnapshot : snapshot} contextLabel={viewContext.kind === 'committed' ? `Committed ${viewContext.commitId}` : `Working tree r${snapshot?.revision ?? 0}`} onClose={() => setIsAnalysisOpen(false)} onInspect={node => { setIsAnalysisOpen(false); setActiveTab('network'); handleSelectNode(node); }} sides={comparison ? { base: (comparison.selectedCommit ? comparison.commitBaseSnapshot : comparison.baseSnapshot) ?? null, target: (comparison.selectedCommit ? comparison.commitTargetSnapshot : comparison.targetSnapshot) ?? comparison.targetSnapshot, baseLabel: `Base ${comparison.selectedCommit ? comparison.selectedCommit.selected_parent_hash ?? 'empty root tree' : comparison.result.effective_base_commit}`, targetLabel: `Target ${comparison.selectedCommit ? comparison.selectedCommit.commit_hash : comparison.result.effective_target_commit}` } : undefined} onInspectSide={(node, side) => { const commit = comparison?.selectedCommit ? (side === 'base' ? comparison.selectedCommit.selected_parent_hash : comparison.selectedCommit.commit_hash) : (side === 'base' ? comparison?.result.effective_base_commit : comparison?.result.effective_target_commit); if (commit) { void openCommittedRevision(commit, commit.slice(0, 8)).then(() => { setIsAnalysisOpen(false); setActiveTab('network'); handleSelectNode(node); }); } }} />}
+
+    </div></AiTaskSessionProvider>
   );
 };

@@ -47,6 +47,7 @@ interface CommitInspectorProps {
     repoId?: string;
   } | null;
   onOpenAiSettings?: () => void;
+  onCompareCommit?: (commit: CommitSummary) => void;
 }
 
 export const CommitInspector: React.FC<CommitInspectorProps> = ({
@@ -67,6 +68,7 @@ export const CommitInspector: React.FC<CommitInspectorProps> = ({
   viewContext = { kind: 'working-tree' },
   aiReady = null,
   onOpenAiSettings,
+  onCompareCommit,
 }) => {
   const [details, setDetails] = useState<CommitDetails | null>(null);
   const [loading, setLoading] = useState(false);
@@ -385,7 +387,7 @@ export const CommitInspector: React.FC<CommitInspectorProps> = ({
         {loading ? (
           <div className="loading-box">
             <Loader2 size={24} className="spinner" color="#38bdf8" />
-            <span>Loading changed files & diff stats...</span>
+            <span>Loading changed files &amp; diff stats...</span>
           </div>
         ) : error ? (
           <div className="error-box">
@@ -419,6 +421,7 @@ export const CommitInspector: React.FC<CommitInspectorProps> = ({
               </div>
             </div>
 
+            {onCompareCommit && selectedCommit && <button type="button" className="secondary-action full-width" onClick={() => onCompareCommit(selectedCommit)}><GitBranch size={14} /> Compare architecture with parent</button>}
             {onOpenAiSettings && selectedCommit && (
               <AiTaskPanel
                 taskKey={`commit:${selectedCommit.hash}`}

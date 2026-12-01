@@ -35,6 +35,7 @@ import {
   DiagnosticMode,
   PreparedRequestPreview,
 } from '../types/ai';
+import { validateAiResult } from './aiResponse';
 import { createNetworkSnapshotCoordinator } from './networkSnapshotCoordinator';
 import {
   dispatchWorkspaceNavigate,
@@ -532,13 +533,17 @@ export const api = {
     },
     signal?: AbortSignal
   ): Promise<AiRequestResult> {
-    return aiRequest<AiRequestResult>('/api/v1/ai/execute', {
+    return aiRequest<unknown>('/api/v1/ai/execute', {
       method: 'POST',
       body: {
         client_id: getWorkspaceClientId(),
         ...payload,
       },
       signal,
+    }).then(validateAiResult).catch((error: unknown) => {
+      if (error instanceof SyntaxError) throw new AiApiError({ code: 'invalid_response',
+        message: 'The AI server returned invalid JSON.', retryable: false, action: 'Prepare a fresh request.' });
+      throw error;
     });
   },
 

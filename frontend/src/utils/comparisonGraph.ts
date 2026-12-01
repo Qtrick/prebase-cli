@@ -59,11 +59,15 @@ export function buildComparisonGraphModel(
     : comp.result.effective_target_commit;
 
   const baseSnap = isCommitMode
-    ? comp.commitBaseSnapshot ?? comp.baseSnapshot
+    ? comp.selectedCommit!.is_root_commit
+      ? { ...comp.targetSnapshot, nodes: [], edges: [], issues: [], insights: undefined,
+          coverage: { total_discovered: 0, total_analyzed: 0, total_excluded: 0, total_issues: 0, is_complete: true } }
+      : comp.commitBaseSnapshot
     : comp.baseSnapshot;
   const targetSnap = isCommitMode
-    ? comp.commitTargetSnapshot ?? comp.targetSnapshot
+    ? comp.commitTargetSnapshot
     : comp.targetSnapshot;
+  if (!baseSnap || !targetSnap) throw new Error('The selected comparison revision graph is unavailable.');
 
   const baseNodeMap = new Map<string, FileNode>();
   for (const n of baseSnap.nodes) {
@@ -109,6 +113,9 @@ export function buildComparisonGraphModel(
   }
 
   const filterActive = filter !== 'all';
+  if (!filterActive) {
+    for (const node of unionNodes) matchingIds.add(node.id);
+  }
   if (filterActive) {
     for (const [id, status] of nodeStatusMap.entries()) {
       if (filter === 'changed') {

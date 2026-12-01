@@ -1,3 +1,4 @@
+pub mod architecture;
 pub mod graph;
 pub mod index;
 pub mod insights;

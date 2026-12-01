@@ -976,7 +976,7 @@ describe('Unrestricted Continuous 3D Rotation, Native Zoom & Inspector Metric Re
       expect(html).toContain('<span class="overview-metric-value">2</span><span class="overview-metric-label">Connections</span>');
     });
 
-    it('accurately counts multi-area repository structure and unsupported file exclusions', () => {
+    it('accurately counts multi-area repository structure and unsupported files', () => {
       const nodes: FileNode[] = [
         createTestNode('src/api/route.ts', 'src/api/route.ts', 1, 'Analyzed'),
         createTestNode('src/core/engine.ts', 'src/core/engine.ts', 1, 'Analyzed'),
@@ -1004,8 +1004,8 @@ describe('Unrestricted Continuous 3D Rotation, Native Zoom & Inspector Metric Re
       expect(html).toContain('<span class="overview-metric-value">4</span><span class="overview-metric-label">Files</span>');
       expect(html).toContain('<span class="overview-metric-value">3</span><span class="overview-metric-label">Analyzed</span>');
       expect(html).toContain('<span class="overview-metric-value">0</span><span class="overview-metric-label">Connections</span>');
-      // Subtle hint informs of exclusion
-      expect(html).toContain('1 unsupported files excluded');
+      // Unsupported nodes remain represented without dependency analysis
+      expect(html).toContain('1 unsupported files represented without dependency analysis');
     });
 
     it('handles empty snapshot gracefully displaying 0 across all metric items', () => {

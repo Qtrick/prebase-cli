@@ -274,7 +274,7 @@ impl AiPreferencesStore {
         }
         match fs::symlink_metadata(path) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_file() {
+                if is_link_or_reparse(&meta) || !meta.is_file() {
                     return (
                         AiPreferences::default(),
                         Some("Ignored unsafe non-regular AI preferences file.".to_string()),
@@ -367,7 +367,7 @@ impl AiPreferencesStore {
             )
         })?;
         if let Ok(meta) = fs::symlink_metadata(path) {
-            if meta.file_type().is_symlink() {
+            if is_link_or_reparse(&meta) {
                 return Err(AiError::new(
                     AiErrorCode::InternalError,
                     "Refusing to overwrite symlinked AI preferences file.",
@@ -514,9 +514,21 @@ pub fn key_ephemeral_fingerprint(process_nonce: &[u8; 16], key: &SecretString) -
     out
 }
 
+fn is_link_or_reparse(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_type().is_symlink() || metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
 fn is_symlink(path: &Path) -> bool {
     fs::symlink_metadata(path)
-        .map(|m| m.file_type().is_symlink())
+        .map(|m| is_link_or_reparse(&m))
         .unwrap_or(false)
 }
 

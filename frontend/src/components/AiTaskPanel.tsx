@@ -1,7 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { api } from '../transport/api';
+import React, { useEffect, useState } from 'react';
+import { aiLogicalTaskKey, useAiTaskOperation } from './AiTaskSession';
 import {
-  AiApiError,
   AiContextSelector,
   AiRequestResult,
   AiTaskKind,
@@ -9,7 +8,6 @@ import {
   ClaimType,
   EvidenceItem,
   GroundedClaim,
-  PreparedRequestPreview,
   StartingPointSuggestion,
 } from '../types/ai';
 import { ComparisonMode } from '../types/temporal';
@@ -70,152 +68,44 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
   onInspectPath,
   initialResult = null,
 }) => {
-  const [preparing, setPreparing] = useState(false);
-  const [preview, setPreview] = useState<PreparedRequestPreview | null>(null);
+  const { operation, state } = useAiTaskOperation(
+    aiLogicalTaskKey(taskKey, prepareArgs, aiReady?.repoId), initialResult
+  );
+  const { preview, result, error: errorInfo } = state;
+  const preparing = state.phase === 'preparing';
+  const executing = state.phase === 'executing';
   const [consentChecked, setConsentChecked] = useState(false);
-  const [executing, setExecuting] = useState(false);
-  const [result, setResult] = useState<AiRequestResult | null>(initialResult);
   const [expandedEvidence, setExpandedEvidence] = useState<Record<string, boolean>>({});
   const [activeEvidenceId, setActiveEvidenceId] = useState<string | null>(null);
-  const [showDetails, setShowDetails] = useState(true);
-  const [errorInfo, setErrorInfo] = useState<{ message: string; action?: string } | null>(null);
-
-  const genRef = useRef(0);
-  const abortRef = useRef<AbortController | null>(null);
-  const prevTaskKeyRef = useRef(taskKey);
-
-  // Strict taskKey isolation: abort pending requests and clear stale state when context changes or unmounts
+  const [showDetails, setShowDetails] = useState(false);
+  const [elapsed, setElapsed] = useState(0);
+  operation.setAutoSendAllowed(Boolean(aiReady?.enabled && aiReady.configured && aiReady.sendOnRequestedAction));
   useEffect(() => {
-    if (prevTaskKeyRef.current !== taskKey) {
-      prevTaskKeyRef.current = taskKey;
-      genRef.current += 1;
-      abortRef.current?.abort();
-      abortRef.current = null;
-      setPreparing(false);
-      setExecuting(false);
-      setPreview(null);
-      setConsentChecked(false);
-      setResult(initialResult);
-      setActiveEvidenceId(null);
-      setExpandedEvidence({});
-      setErrorInfo(null);
-    }
-    return () => {
-      genRef.current += 1;
-      abortRef.current?.abort();
-      abortRef.current = null;
-    };
-  }, [taskKey]);
-
-  function handleErr(err: unknown) {
-    if (err instanceof AiApiError) {
-      setErrorInfo({ message: err.message, action: err.action });
-    } else if (err instanceof Error) {
-      setErrorInfo({ message: err.message });
-    } else {
-      setErrorInfo({ message: 'AI request failed.' });
-    }
-  }
-
-  async function handlePrepare(forceRegenerate = false) {
-    const gen = ++genRef.current;
-    abortRef.current?.abort();
-    const ctrl = new AbortController();
-    abortRef.current = ctrl;
-    setPreparing(true);
-    setErrorInfo(null);
-    setPreview(null);
+    if (aiReady && (!aiReady.enabled || !aiReady.configured)) operation.invalidate();
+  }, [aiReady?.enabled, aiReady?.configured, operation]);
+  useEffect(() => {
     setConsentChecked(false);
-    try {
-      const prep = await api.prepareAiTask(prepareArgs, ctrl.signal);
-      if (genRef.current !== gen || ctrl.signal.aborted) return;
-      setPreview(prep);
-
-      if (aiReady?.sendOnRequestedAction) {
-        setPreparing(false);
-        setExecuting(true);
-        const res = await api.executeAiDiagnostic(
-          {
-            preparation_id: prep.preparation_id,
-            payload_digest: prep.payload_digest,
-            consent_confirmed: false,
-            force_regenerate: forceRegenerate,
-          },
-          ctrl.signal
-        );
-        if (genRef.current !== gen || ctrl.signal.aborted) return;
-        setResult(res);
-        setPreview(null);
-        setShowDetails(true);
-      }
-    } catch (err) {
-      if (ctrl.signal.aborted || genRef.current !== gen) return;
-      handleErr(err);
-      setPreview(null);
-    } finally {
-      if (abortRef.current === ctrl) abortRef.current = null;
-      if (genRef.current === gen) {
-        setPreparing(false);
-        setExecuting(false);
-      }
-    }
+    setActiveEvidenceId(null);
+    setExpandedEvidence({});
+  }, [operation, preview?.preparation_id]);
+  useEffect(() => {
+    if (!preparing && !executing) return;
+    const tick = () => setElapsed(Math.floor((Date.now() - (state.startedAt ?? Date.now())) / 1000));
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, [preparing, executing, state.startedAt]);
+  function handlePrepare(forceRegenerate = false) {
+    if (!aiReady || !aiReady.enabled || !aiReady.configured) { onOpenAiSettings(); return; }
+    setShowDetails(false);
+    void operation.prepare(prepareArgs, forceRegenerate, aiReady.repoId);
   }
-
-  async function handleExecute(forceRegenerate = false) {
-    if (!preview || !consentChecked) return;
-    const gen = ++genRef.current;
-    abortRef.current?.abort();
-    const ctrl = new AbortController();
-    abortRef.current = ctrl;
-    setExecuting(true);
-    setErrorInfo(null);
-    try {
-      const res = await api.executeAiDiagnostic(
-        {
-          preparation_id: preview.preparation_id,
-          payload_digest: preview.payload_digest,
-          consent_confirmed: true,
-          force_regenerate: forceRegenerate,
-        },
-        ctrl.signal
-      );
-      if (genRef.current !== gen || ctrl.signal.aborted) return;
-      setResult(res);
-      setPreview(null);
-      setConsentChecked(false);
-      setShowDetails(true);
-    } catch (err) {
-      if (ctrl.signal.aborted || genRef.current !== gen) return;
-      handleErr(err);
-      setPreview(null);
-      setConsentChecked(false);
-    } finally {
-      if (abortRef.current === ctrl) abortRef.current = null;
-      if (genRef.current === gen) setExecuting(false);
-    }
-  }
-
-  function handleCancel() {
-    const wasExecuting = executing;
-    genRef.current += 1;
-    if (wasExecuting && preview) {
-      void api.cancelAiRequest(preview.preparation_id).catch(() => {});
-    }
-    abortRef.current?.abort();
-    abortRef.current = null;
-    setExecuting(false);
-    setPreparing(false);
-    setPreview(null);
-    setConsentChecked(false);
-    if (wasExecuting) {
-      setErrorInfo({
-        message:
-          'Canceled locally. If already sent, Google may still have processed or billed the request.',
-      });
-    } else {
-      setErrorInfo(null);
-    }
-  }
+  function handleCancel() { operation.cancel(); }
+  const capturedRevision = result?.provenance.context.kind === 'working_tree'
+    ? result.provenance.context.published_revision : null;
+  const currentRevision = prepareArgs.context?.kind === 'working_tree' ? prepareArgs.context.published_revision : null;
+  const reviewStale = preview?.manifest.context.kind === 'working_tree' &&
+    currentRevision !== null && preview.manifest.context.published_revision !== currentRevision;
 
   const evidenceById = new Map<string, EvidenceItem>();
   if (result) {
@@ -292,19 +182,24 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
     );
   };
 
+  const resultSummary = result ? (result.output.task_kind === 'file_overview' ? result.output.purpose.claim :
+    result.output.task_kind === 'relationship_overview' ? result.output.summary.claim :
+    result.output.task_kind === 'branch_comparison_summary' || result.output.task_kind === 'commit_comparison_summary' ? result.output.headline :
+    result.output.task_kind === 'diagnostic' ? result.output.brief_observation : result.output.summary) : '';
+
   const activeEvidence = activeEvidenceId ? evidenceById.get(activeEvidenceId) ?? null : null;
 
   return (
     <div className="ai-task-panel">
       <div className="ai-task-bar">
-        {aiReady && (!aiReady.enabled || !aiReady.configured) ? (
+        {!aiReady || !aiReady.enabled || !aiReady.configured ? (
           <button
             type="button"
             className="ai-task-trigger-btn muted"
             onClick={onOpenAiSettings}
           >
             <Sparkles size={12} />
-            <span>{!aiReady.configured ? 'Configure Gemini key' : 'Enable AI in Settings'}</span>
+            <span>{!aiReady ? 'Check AI Settings' : !aiReady.configured ? 'Configure Gemini key' : 'Enable AI in Settings'}</span>
           </button>
         ) : (preparing || executing) && aiReady?.sendOnRequestedAction ? (
           <button
@@ -328,6 +223,9 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
         )}
       </div>
 
+      {executing && !aiReady?.sendOnRequestedAction && <button type="button" className="ai-secondary-btn" onClick={handleCancel}>Cancel request</button>}
+      {(preparing || executing) && <p className="ai-operation-status" role="status">{preparing ? 'Preparing local evidence' : 'Generating explanation'} · {elapsed}s</p>}
+
       {errorInfo && (
         <div className="ai-error-banner" role="alert">
           <AlertTriangle size={13} />
@@ -338,11 +236,11 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
         </div>
       )}
 
-      {preview && !aiReady?.sendOnRequestedAction && (
+      {preview && !aiReady?.sendOnRequestedAction && !executing && (
         <div className="ai-preview-box" role="region" aria-label="Prepared AI request preview">
           <div className="ai-preview-header">
             <ShieldCheck size={13} className="ai-accent-icon" />
-            <strong>Preview (Local Only — Not Sent Yet)</strong>
+            <strong>{executing ? 'Request in progress · Captured evidence' : 'Preview (Local Only — Not Sent Yet)'}</strong>
             <span className="mono ai-dim">
               {preview.manifest.item_count} items · {preview.manifest.source_bytes} B · ~
               {preview.manifest.estimated_input_tokens} tok
@@ -392,7 +290,7 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
                     >
                       {expanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
                       <span className="mono ai-ev-id">{item.id}</span>
-                      <span>{item.kind}</span>
+                      <span>{item.kind.replace(/_/g, ' ')}</span>
                       {item.side && <span className="mono ai-dim">[{item.side}]</span>}
                       {item.path && <span className="mono ai-dim">{item.path}</span>}
                       {item.start_line != null && (
@@ -408,6 +306,7 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
             </div>
           )}
 
+          {reviewStale && <p className="ai-warn-note" role="status">Working tree changed before sending. Cancel and prepare a fresh request.</p>}
           <label className="ai-consent-check">
             <input
               type="checkbox"
@@ -425,10 +324,10 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
                 <button
                   type="button"
                   className="ai-primary-btn"
-                  disabled={!consentChecked}
-                  onClick={() => void handleExecute(false)}
+                  disabled={!consentChecked || reviewStale}
+                  onClick={() => void operation.execute(true)}
                 >
-                  Confirm & Send to Gemini
+                  Confirm &amp; Send to Gemini
                 </button>
                 <button
                   type="button"
@@ -461,6 +360,7 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
               <button
                 type="button"
                 className="ai-icon-btn"
+                disabled={preparing || executing || Boolean(preview)}
                 onClick={() => void handlePrepare(true)}
                 title="Prepare fresh regeneration"
                 aria-label="Regenerate AI summary"
@@ -479,7 +379,7 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
               <button
                 type="button"
                 className="ai-icon-btn"
-                onClick={() => setResult(null)}
+                onClick={() => operation.dismissResult()}
                 aria-label="Dismiss AI summary"
               >
                 <X size={13} />
@@ -487,14 +387,18 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
             </div>
           </div>
 
-          {showDetails && (
-            <>
+          {capturedRevision !== null && currentRevision !== null && capturedRevision !== currentRevision && (
+            <p className="ai-captured-context" role="status">From working tree r{capturedRevision}; current r{currentRevision}. Refresh to explain the latest context.</p>
+          )}
+          <p className="ai-micro-note">Captured context: {result.provenance.context_label}</p>
+          <p className="ai-result-obs">{resultSummary}</p>
+          <div hidden={!showDetails}>
               {result.output.task_kind === 'repository_overview' && (
                 <div className="ai-structured-body">
-                  <p className="ai-result-obs">{result.output.summary}</p>
+
                   {result.output.capabilities.length > 0 && (
                     <div className="ai-subblock">
-                      <div className="ai-subblock-title">Capabilities & Intent</div>
+                      <div className="ai-subblock-title">Capabilities &amp; Intent</div>
                       {renderClaims(result.output.capabilities)}
                     </div>
                   )}
@@ -539,7 +443,7 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
 
               {result.output.task_kind === 'architectural_area_overview' && (
                 <div className="ai-structured-body">
-                  <p className="ai-result-obs">{result.output.summary}</p>
+
                   {result.output.responsibilities.length > 0 && (
                     <div className="ai-subblock">
                       <div className="ai-subblock-title">Responsibilities</div>
@@ -580,7 +484,7 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
               {(result.output.task_kind === 'branch_comparison_summary' ||
                 result.output.task_kind === 'commit_comparison_summary') && (
                 <div className="ai-structured-body">
-                  <p className="ai-result-obs">{result.output.headline}</p>
+
                   {result.output.notable_changes.length > 0 && (
                     <div className="ai-subblock">
                       <div className="ai-subblock-title">Notable Changes</div>
@@ -786,8 +690,7 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
                     : ''}
                 </span>
               </div>
-            </>
-          )}
+          </div>
         </div>
       )}
     </div>

@@ -125,6 +125,8 @@ pub struct AppState {
     pub launch_pending_until: Mutex<Option<Instant>>,
     pub revision_cache: Mutex<RevisionCache>,
     pub comparison_cache: Mutex<ComparisonCache>,
+    pub architecture_cache:
+        Mutex<crate::revision::RevisionLruCache<Arc<crate::architecture::ArchitectureComparison>>>,
     pub revision_in_flight: Mutex<HashMap<String, watch::Sender<bool>>>,
     pub revision_semaphore: Arc<tokio::sync::Semaphore>,
     pub ai: Arc<AiService>,
@@ -183,6 +185,9 @@ impl AppState {
             launch_pending_until: Mutex::new(None),
             revision_cache: Mutex::new(RevisionCache::new(MAX_CACHED_REVISIONS)),
             comparison_cache: Mutex::new(ComparisonCache::new(MAX_CACHED_COMPARISONS)),
+            architecture_cache: Mutex::new(crate::revision::RevisionLruCache::new(
+                MAX_CACHED_COMPARISONS,
+            )),
             revision_in_flight: Mutex::new(HashMap::new()),
             revision_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
             ai: Arc::new(AiService::production()),

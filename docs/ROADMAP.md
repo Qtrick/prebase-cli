@@ -11,12 +11,15 @@ This document tracks PreBase's internal development roadmap and campaign handoff
 - **Campaign 06**: Adaptive AI Model/Budget Routing, Per-Repo Optional Confirmation Policy, Two-Dimensional Relationship Intelligence (`RelationshipOverview`), Native Windows x86_64 Support, and Public README Rewrite.
 
 ## Upcoming Campaigns
-- **Campaign 07 — Visual Branch and Architectural Comparison**:
-  - Advanced deterministic architectural deltas across branches (added/removed/changed edges, area coupling shifts, cycle introductions/resolutions, and structural diffs).
+- **Campaign 07 — Workspace reliability and architectural comparison (implemented, verification tracked separately)**:
+  - Bounded AI operation lifetime, captured revision results, cancellation and response validation.
+  - Dedicated Settings and canonical Analysis destinations, authored path/comparison controls, optional navigation help.
+  - Directed relationships/evidence, validated rename continuity, area membership/coupling and per-side SCC deltas. Contract: `GET /api/v1/git/compare/architecture`, pinned SHA pair or selected commit/parent; `canonical-static-v1` includes side coverage/uncertainty and canonical edge references. Source retrieval always uses that side's exact commit and edge/file identity.
+  - Frontend extension points: `ArchitectureComparison`, `architectureQuery`, `architectureMatchesPair`, `canonicalComparisonSnapshots`, and display-only `buildArchitecturePresentation`; synthetic graph IDs are never canonical evidence.
+  - Native Windows runtime and live Gemini verification remain separate acceptance gates. See [Campaign 07 evidence](implementation/CAMPAIGN_07.md).
 - **Campaign 08 — AI Branch Intelligence and Multi-Branch Analysis**:
   - AI-assisted multi-branch architectural explanations grounded in Campaign 07's deterministic branch deltas.
 
 ## Post-Campaign-08 Future Plan Reminder
 
-> **Important Post-Campaign-08 Future Plan Reminder:**  
-> Revisit the Git/branch visualization design after Campaign 08 to evaluate an interactive **branch similarity graph** where branch/commit similarity is computed deterministically from structural/file/architecture diffs and visually clustered or linked in 2D/3D space (distinct from chronological DAG lanes), so developers can compare how closely related branches are at a glance.
+Revisit the multi-branch divergence and similarity graph requested by the user. Visualize all or selected branches spatially, with nearer branches representing greater measured similarity and farther branches representing greater measured divergence. Research ancestry, source-content and architectural similarity separately, including rebases/cherry-picks and layout distortion, before choosing metrics and implementation.

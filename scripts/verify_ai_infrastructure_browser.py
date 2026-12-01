@@ -20,8 +20,8 @@ import time
 from playwright.sync_api import expect, sync_playwright
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-RELEASE_BIN = os.path.join(ROOT_DIR, "target", "release", "prebase")
-DEBUG_BIN = os.path.join(ROOT_DIR, "target", "debug", "prebase")
+RELEASE_BIN = os.path.join(ROOT_DIR, "target", "release", "prebase.exe" if os.name == "nt" else "prebase")
+DEBUG_BIN = os.path.join(ROOT_DIR, "target", "debug", "prebase.exe" if os.name == "nt" else "prebase")
 BIN = os.environ.get("PREBASE_BIN") or (RELEASE_BIN if os.path.exists(RELEASE_BIN) else DEBUG_BIN)
 SCREENSHOT_DIR = os.path.join(ROOT_DIR, "test-results", "ai-infrastructure-screenshots")
 
@@ -101,6 +101,10 @@ def main() -> None:
             page = context.new_page()
 
             external_urls = []
+            ai_preparations = []
+            browser_errors = []
+            page.on("pageerror", lambda error: browser_errors.append(str(error)))
+            page.on("request", lambda req: ai_preparations.append(req.url.split("?")[0]) if req.method == "POST" and ("/ai/prepare" in req.url or "/ai/execute" in req.url) else None)
             page.on(
                 "request",
                 lambda req: external_urls.append(req.url)
@@ -121,11 +125,11 @@ def main() -> None:
             expect(trigger).to_be_visible()
             trigger.click()
 
-            dialog = page.get_by_role("dialog", name="AI Settings")
+            dialog = page.get_by_role("region", name="Settings", exact=True)
             expect(dialog).to_be_visible(timeout=5000)
             expect(dialog).to_contain_text("Google Gemini Developer API")
             expect(dialog).to_contain_text("Off")
-            ok("2. AI Settings modal opened with truthful Off/Unconfigured state")
+            ok("2. Settings page opened with truthful Off/Unconfigured state")
 
             # Ensure `/` in password input does NOT hijack to search box
             key_input = dialog.get_by_label("Gemini API key")
@@ -177,7 +181,7 @@ def main() -> None:
             ok("5. Comparison guard verified inside AI Settings diagnostic and inline AI trigger")
 
             # Switch to light theme and capture screenshot at 1024x768
-            dialog.get_by_role("button", name="Close AI settings").click()
+            dialog.get_by_role("button", name="Back to workspace").click()
             expect(dialog).to_be_hidden()
             page.locator(".theme-toggle-btn").click()
             page.wait_for_function(
@@ -190,6 +194,165 @@ def main() -> None:
             page.screenshot(path=os.path.join(SCREENSHOT_DIR, "02-ai-settings-light.png"))
             ok("6. Light theme and 1024x768 responsive AI Settings screenshot captured")
 
+            dialog.get_by_role("button", name="Appearance", exact=True).click()
+            expect(dialog.get_by_role("checkbox", name="Light theme")).to_be_checked()
+            dialog.get_by_role("button", name="Analysis & help", exact=True).click()
+            indicators = dialog.get_by_role("checkbox", name="Show analysis counts in navigation")
+            indicators.uncheck()
+            dialog.get_by_role("checkbox", name="Show graph navigation tips").uncheck()
+            dialog.get_by_role("button", name="Open Analysis", exact=True).click()
+            analysis = page.get_by_role("region", name="Analysis", exact=True)
+            expect(analysis).to_be_visible()
+            expect(analysis).to_contain_text("No analysis issues in this revision")
+            expect(analysis.get_by_label("Issue category")).to_be_visible()
+            assert page.locator('.nav-item[aria-label="Analysis"] .nav-count').count() == 0
+            analysis.get_by_role("button", name="Back to workspace").click()
+            expect(page.locator(".graph-help")).to_have_count(0)
+            # Return to the live tree before ordinary path discovery (no synthetic union).
+            page.locator('.comparison-bar').get_by_role('button', name='Exit', exact=True).click()
+            page.get_by_role("button", name="Explore Dependency Paths", exact=True).click()
+            panel = page.locator(".path-explorer-panel")
+            source = panel.get_by_role("combobox", name="From (Source)")
+            target = panel.get_by_role("combobox", name="To (Destination)")
+            source.fill("src/index.ts")
+            source.press("Enter")
+            target.fill("src/helper.ts")
+            target.press("Enter")
+            expect(panel).to_contain_text("1 hop")
+            panel.get_by_role("button", name="Evidence", exact=True).first.click()
+            expect(panel).to_contain_text("./helper")
+            for theme in ("light", "dark"):
+                if page.locator("html").get_attribute("data-theme") != theme:
+                    page.locator(".theme-toggle-btn").click()
+                for width in (1024, 1280, 1440, 1920):
+                    page.set_viewport_size({"width": width, "height": 900})
+                    expect(panel).to_be_visible()
+                    styles = source.evaluate("el => ({background:getComputedStyle(el).backgroundColor,color:getComputedStyle(el).color,padding:parseFloat(getComputedStyle(el).paddingTop)})")
+                    assert styles["background"] != "rgb(255, 255, 255)" if theme == "dark" else styles["color"] != "rgb(255, 255, 255)"
+                    assert styles["padding"] >= 7
+                    assert panel.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+                page.screenshot(path=os.path.join(SCREENSHOT_DIR, f"path-evidence-{theme}.png"))
+            panel.get_by_role("button", name="Swap endpoints").click()
+            expect(panel).to_contain_text("No dependency path found")
+            panel.get_by_role("button", name="Close", exact=True).click()
+            expect(page.locator(".inspector-panel .diagnostics-summary-box")).to_have_count(0)
+            expect(page.locator(".inspector-panel .guide-box")).to_have_count(0)
+            ok("8. Settings persistence, Analysis, themed path controls, keyboard path, evidence and swap verified")
+
+            # A real response deliberately delivered late must not repopulate a cleared path.
+            page.get_by_role("button", name="Explore Dependency Paths", exact=True).click()
+            page.evaluate("""() => {
+              const original = window.fetch.bind(window);
+              window.__heldPath = false;
+              window.fetch = async (...args) => {
+                const response = await original(...args);
+                if (String(args[0]).includes('/api/v1/dependency-path') && !window.__heldPath) {
+                  window.__heldPath = true;
+                  await new Promise(resolve => { window.__releasePath = resolve; });
+                }
+                return response;
+              };
+              window.__restorePathFetch = () => { window.fetch = original; };
+            }""")
+            source.fill("src/index.ts")
+            source.press("Enter")
+            target.fill("src/helper.ts")
+            target.press("Enter")
+            page.wait_for_function("() => window.__heldPath === true")
+            expect(panel.get_by_role("status")).to_contain_text("Tracing dependency path")
+            target.fill("not-a-selected-file")
+            page.evaluate("() => { window.__releasePath(); window.__restorePathFetch(); }")
+            expect(panel.locator(".path-summary-banner")).to_have_count(0)
+            expect(panel.locator(".path-loading-state")).to_have_count(0)
+            target.fill("src/index.ts")
+            target.press("Enter")
+            expect(panel).to_contain_text("same file (0 hops)")
+            panel.get_by_role("button", name="Close", exact=True).click()
+            ok("9. Real delayed path response cannot overwrite cleared selection; same-file transition verified")
+
+            # Real malformed fixture files publish dynamic issue categories through the watcher.
+            problem_path = os.path.join(repo, "src", "problem.tsx")
+            with open(problem_path, "w") as problem:
+                problem.write("import { absent } from './absent';\nexport const Broken = () => <div>{\n")
+            page.wait_for_function("""async () => {
+              const snapshot = await (await fetch('/api/v1/network')).json();
+              return snapshot.issues.some(issue => issue.file_path === 'src/problem.tsx');
+            }""")
+            page.get_by_role("button", name="Analysis", exact=True).click()
+            expect(analysis).to_be_visible()
+            expect(analysis).to_contain_text("problem.tsx")
+            snapshot = page.evaluate("async () => (await fetch('/api/v1/network')).json()")
+            kinds = sorted({issue["issue_kind"] for issue in snapshot["issues"]})
+            category = analysis.get_by_label("Issue category")
+            for kind in kinds:
+                expected_count = sum(issue["issue_kind"] == kind for issue in snapshot["issues"])
+                category.select_option(kind)
+                expect(analysis.locator(".analysis-count")).to_have_text(f"{expected_count} of {len(snapshot['issues'])} issues")
+                expect(analysis.locator(".analysis-issues > li")).to_have_count(expected_count)
+            category.select_option("all")
+            search_issues = analysis.get_by_role("searchbox", name="Search analysis issues")
+            search_issues.fill("definitely-no-matching-issue")
+            expect(analysis).to_contain_text("No matching issues.")
+            search_issues.fill("")
+            for theme in ("dark", "light"):
+                if page.locator("html").get_attribute("data-theme") != theme:
+                    page.locator(".theme-toggle-btn").click()
+                page.screenshot(path=os.path.join(SCREENSHOT_DIR, f"analysis-issues-{theme}.png"))
+                assert analysis.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+            # Choosing an issue opens its actual current file, without changing graph modes.
+            analysis.locator(".analysis-issue-title button").first.click()
+            expect(analysis).to_be_hidden()
+            expect(page.locator(".inspector-header")).to_contain_text("problem.tsx")
+            page.get_by_role("button", name="Analysis", exact=True).click()
+            selected_kind = next(issue["issue_kind"] for issue in snapshot["issues"] if issue["file_path"] == "src/problem.tsx")
+            category.select_option(selected_kind)
+            os.unlink(problem_path)
+            page.wait_for_function("""async () => {
+              const snapshot = await (await fetch('/api/v1/network')).json();
+              return !snapshot.issues.some(issue => issue.file_path === 'src/problem.tsx');
+            }""")
+            expect(analysis).to_contain_text("No analysis issues in this revision.")
+            expect(category).to_have_value("all")
+            analysis.get_by_role("button", name="Back to workspace").click()
+            ok("10. Actual parser/import diagnostics filter dynamically, navigate to source, and reconcile after removal")
+
+            # Settings keep History mounted; appearance and graph shortcuts share their authority.
+            page.get_by_role("button", name="History", exact=True).click()
+            expect(page.locator("canvas.temporal-canvas")).to_be_visible()
+            trigger.click()
+            for theme in ("light", "dark"):
+                dialog.get_by_role("button", name="Appearance", exact=True).click()
+                light_toggle = dialog.get_by_role("checkbox", name="Light theme")
+                light_toggle.set_checked(theme == "light")
+                expect(page.locator("html")).to_have_attribute("data-theme", theme)
+                page.screenshot(path=os.path.join(SCREENSHOT_DIR, f"settings-appearance-{theme}.png"))
+                dialog.get_by_role("button", name="Graph behavior", exact=True).click()
+                label_preference = dialog.get_by_role("checkbox", name="Hide group labels during movement")
+                original_checked = label_preference.is_checked()
+                label_preference.set_checked(not original_checked)
+                label_preference.set_checked(original_checked)
+                page.screenshot(path=os.path.join(SCREENSHOT_DIR, f"settings-graph-{theme}.png"))
+                dialog.get_by_role("button", name="Analysis & help", exact=True).click()
+                expect(dialog.get_by_role("checkbox", name="Show analysis counts in navigation")).not_to_be_checked()
+                expect(dialog.get_by_role("checkbox", name="Show graph navigation tips")).not_to_be_checked()
+                page.screenshot(path=os.path.join(SCREENSHOT_DIR, f"settings-help-{theme}.png"))
+            page.keyboard.press("Escape")
+            expect(dialog).to_be_hidden()
+            expect(page.locator("canvas.temporal-canvas")).to_be_visible()
+            expect(page.locator('.nav-item[aria-label="History"]')).to_have_class(re.compile(r"active"))
+            expect(page.locator(".graph-help")).to_have_count(0)
+            page.reload(wait_until="domcontentloaded")
+            expect(page.locator("canvas.temporal-canvas")).to_be_visible(timeout=15000)
+            trigger.click()
+            dialog.get_by_role("button", name="Analysis & help", exact=True).click()
+            expect(dialog.get_by_role("checkbox", name="Show analysis counts in navigation")).not_to_be_checked()
+            expect(dialog.get_by_role("checkbox", name="Show graph navigation tips")).not_to_be_checked()
+            expect(dialog.get_by_role("checkbox", name="Show routine live update notices")).to_be_checked()
+            page.keyboard.press("Escape")
+            ok("11. Settings theme/graph controls, History return, browser preference persistence and Network-only tips verified")
+
+            assert not browser_errors, f"Unexpected browser exceptions: {browser_errors}"
+            assert not ai_preparations, "Opening settings, changing local preferences and diagnostics must not prepare or send source"
             assert len(external_urls) == 0, f"Unexpected external requests: {external_urls}"
             ok("7. Zero external network requests made during offline verification")
 

@@ -53,7 +53,10 @@ const O_NONBLOCK: i32 = 0x0004;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const O_NONBLOCK: i32 = 0o4000;
 
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
+#[cfg(all(
+    unix,
+    not(any(target_os = "macos", target_os = "linux", target_os = "android"))
+))]
 const O_NONBLOCK: i32 = 0x0004;
 
 #[derive(Error, Debug)]
@@ -342,7 +345,7 @@ pub fn safe_read_file_to_string(
     };
 
     #[cfg(windows)]
-    let physical_path = {
+    {
         use std::os::windows::fs::OpenOptionsExt;
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Foundation::HANDLE;
@@ -421,9 +424,7 @@ pub fn safe_read_file_to_string(
             warn!("Blocked resolved path to sensitive file: {opened_rel_str}");
             return Err(SafeReadError::Forbidden(opened_rel_str));
         }
-
-        file_final
-    };
+    }
 
     #[cfg(not(any(unix, windows)))]
     let physical_path = target

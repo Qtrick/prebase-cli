@@ -10,7 +10,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $RootDir = Split-Path -Parent $PSScriptRoot
-Push-Location $RootDir
+Push-Location (Get-Location).Path
 
 try {
     & (Join-Path $PSScriptRoot 'build.ps1') -Dev

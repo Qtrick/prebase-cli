@@ -60,9 +60,21 @@ export function resolveNetworkEdgeVisual(
   zoom: number,
   entryNodeId?: string | null,
   theme: 'dark' | 'light' = 'dark',
-  direction?: 'outgoing' | 'incoming' | 'both'
+  direction?: 'outgoing' | 'incoming' | 'both',
+  comparisonStatus?: 'added' | 'removed' | 'changed' | 'unchanged',
+  uncertain = false
 ): EdgeVisualDescriptor | null {
   const isLight = theme === 'light';
+  if (comparisonStatus) {
+    const color = comparisonStatus === 'added' ? (isLight ? '#047857' : '#34d399')
+      : comparisonStatus === 'removed' ? (isLight ? '#b91c1c' : '#f87171')
+      : comparisonStatus === 'changed' ? (isLight ? '#b45309' : '#fbbf24')
+      : (isLight ? '#64748b' : '#94a3b8');
+    return { color, width: Math.max(1.4, (isConnectedToHighlight ? 2.8 : 1.8) / zoom),
+      alpha: comparisonStatus === 'unchanged' ? .22 : isConnectedToHighlight ? 1 : .85,
+      dash: comparisonStatus === 'removed' ? [6, 4] : uncertain ? [2, 4] : [],
+      priority: comparisonStatus === 'unchanged' ? 1 : 110, showArrow: true };
+  }
 
   if (isConnectedToHighlight) {
     const isOutgoing = direction === 'outgoing';

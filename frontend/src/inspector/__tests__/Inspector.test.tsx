@@ -478,7 +478,7 @@ describe('Inspector Unit & Behavioral Tests', () => {
         expect(html).toContain('9');
       });
 
-      it('renders Diagnostics Summary with all required metrics', () => {
+      it('keeps detailed diagnostics out of the repository overview', () => {
         const insights: ArchitecturalInsights = {
           cycle_groups: [],
           total_cycle_files: 0,
@@ -506,19 +506,11 @@ describe('Inspector Unit & Behavioral Tests', () => {
           />
         );
 
-        expect(html).toContain('Analysis Diagnostics');
-        expect(html).toContain('Discovered');
-        expect(html).toContain('50');
-        expect(html).toContain('Analyzed');
-        expect(html).toContain('40');
-        expect(html).toContain('Partially Analyzed');
-        expect(html).toContain('3');
-        expect(html).toContain('Unsupported');
-        expect(html).toContain('5');
-        expect(html).toContain('Failed');
-        expect(html).toContain('2');
-        expect(html).toContain('Unresolved Imports');
-        expect(html).toContain('7');
+        expect(html).not.toContain('Analysis Diagnostics');
+        expect(html).not.toContain('Unresolved Imports');
+        expect(html).not.toContain('Quick Navigation');
+        expect(html).toContain('Repository Overview');
+        expect(html).toContain('overview-metric-strip');
       });
     });
 

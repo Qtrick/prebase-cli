@@ -87,6 +87,7 @@ export const SearchBox: React.FC<SearchBoxProps> = ({
   // Keyboard shortcut: '/' or 'Cmd/Ctrl+K' to focus search
   useEffect(() => {
     const handleGlobalKeyDown = (e: KeyboardEvent) => {
+      if (inputRef.current?.closest('[inert]')) return;
       if (e.key === '/') {
         if (!isEditableElement(document.activeElement)) {
           e.preventDefault();

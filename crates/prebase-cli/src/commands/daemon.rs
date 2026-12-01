@@ -63,7 +63,16 @@ pub fn get_lock_file(repo_root: &Path) -> PathBuf {
 
 fn reject_if_symlink(path: &Path) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
+        #[cfg(windows)]
+        let is_reparse = {
+            use std::os::windows::fs::MetadataExt;
+            meta.file_attributes()
+                & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+                != 0
+        };
+        #[cfg(not(windows))]
+        let is_reparse = false;
+        if meta.file_type().is_symlink() || is_reparse {
             return Err(format!("Refusing to follow symlink at '{}'", path.display()).into());
         }
     }
@@ -88,6 +97,9 @@ pub fn ensure_prebase_dir(
         restrict_to_current_user_acl(&prebase_dir)?;
     }
 
+    #[cfg(windows)]
+    let _directory = pin_windows_state_directory(&prebase_dir)?;
+
     // Ensure .prebase directory is ignored by git without following symlinks
     let gitignore_file = prebase_dir.join(".gitignore");
     let mut gitignore_opts = OpenOptions::new();
@@ -108,6 +120,8 @@ pub fn open_secure_log_file(
     repo_root: &Path,
 ) -> Result<(PathBuf, fs::File), Box<dyn std::error::Error + Send + Sync>> {
     let prebase_dir = ensure_prebase_dir(repo_root)?;
+    #[cfg(windows)]
+    let _directory = pin_windows_state_directory(&prebase_dir)?;
     let log_path = prebase_dir.join("server.log");
     reject_if_symlink(&log_path)?;
 
@@ -119,7 +133,20 @@ pub fn open_secure_log_file(
         opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
 
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .truncate(false);
+    }
     let file = opts.open(&log_path)?;
+    #[cfg(windows)]
+    {
+        reject_windows_reparse_handle(&file)?;
+        restrict_to_current_user_acl(&log_path)?;
+        file.set_len(0)?;
+    }
     Ok((log_path, file))
 }
 
@@ -132,6 +159,8 @@ pub fn save_session(
     session_token: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let prebase_dir = ensure_prebase_dir(repo_root)?;
+    #[cfg(windows)]
+    let _directory = pin_windows_state_directory(&prebase_dir)?;
 
     let session = DaemonSession {
         pid,
@@ -167,15 +196,16 @@ pub fn save_session(
 
     let write_res = (|| -> std::io::Result<()> {
         let mut file = opts.open(&tmp_path)?;
-        file.write_all(json.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
         #[cfg(windows)]
         {
+            // Restrict the unique new file before its first secret byte is written.
             restrict_to_current_user_acl(&tmp_path).map_err(|e| {
                 std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
             })?;
         }
+        file.write_all(json.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
         fs::rename(&tmp_path, &session_file)?;
         Ok(())
     })();
@@ -199,6 +229,8 @@ pub fn read_session(repo_root: &Path) -> Option<DaemonSession> {
     if reject_if_symlink(&prebase_dir).is_err() {
         return None;
     }
+    #[cfg(windows)]
+    let _directory = pin_windows_state_directory(&prebase_dir).ok()?;
     let session_file = get_session_file(repo_root);
     if reject_if_symlink(&session_file).is_err() {
         return None;
@@ -212,7 +244,18 @@ pub fn read_session(repo_root: &Path) -> Option<DaemonSession> {
         opts.custom_flags(libc::O_NOFOLLOW);
     }
 
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let mut file = opts.open(&session_file).ok()?;
+    #[cfg(windows)]
+    {
+        reject_windows_reparse_handle(&file).ok()?;
+        restrict_to_current_user_acl(&session_file).ok()?;
+    }
     let mut content = String::new();
     file.read_to_string(&mut content).ok()?;
     serde_json::from_str(&content).ok()
@@ -239,6 +282,8 @@ pub fn remove_session_if_owned(repo_root: &Path, pid: u32, port: u16) {
 pub struct StartupLockGuard {
     #[cfg(any(unix, windows))]
     file: fs::File,
+    #[cfg(windows)]
+    _directory: fs::File,
     #[cfg(not(any(unix, windows)))]
     lock_path: PathBuf,
 }
@@ -320,21 +365,26 @@ pub fn acquire_startup_lock(
 
     #[cfg(windows)]
     {
-        use std::os::windows::io::AsRawHandle;
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
         use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, HANDLE};
         use windows_sys::Win32::Storage::FileSystem::{
-            LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+            LockFileEx, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
         };
         use windows_sys::Win32::System::IO::OVERLAPPED;
 
+        let directory = pin_windows_state_directory(&repo_root.join(".prebase"))?;
         reject_if_symlink(&lock_path)?;
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .open(&lock_path)?;
-        let _ = restrict_to_current_user_acl(&lock_path);
+        reject_windows_reparse_handle(&file)?;
+        restrict_to_current_user_acl(&lock_path)?;
 
         loop {
             let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
@@ -349,7 +399,10 @@ pub fn acquire_startup_lock(
                 )
             };
             if ok != 0 {
-                return Ok(StartupLockGuard { file });
+                return Ok(StartupLockGuard {
+                    file,
+                    _directory: directory,
+                });
             }
             let err = std::io::Error::last_os_error();
             if err.raw_os_error() != Some(ERROR_LOCK_VIOLATION as i32) {
@@ -620,15 +673,57 @@ pub fn is_prebase_process(pid: u32) -> bool {
 }
 
 #[cfg(windows)]
+fn reject_windows_reparse_handle(file: &fs::File) -> std::io::Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Refusing reparse-point state handle",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn open_windows_state_handle(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    const WRITE_DAC_ACCESS: u32 = 0x0004_0000;
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES | WRITE_DAC_ACCESS)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    reject_windows_reparse_handle(&file)?;
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn pin_windows_state_directory(
+    path: &Path,
+) -> Result<fs::File, Box<dyn std::error::Error + Send + Sync>> {
+    // No FILE_SHARE_DELETE: the state directory cannot be replaced while this
+    // handle is retained by a reader/writer or the startup lock guard.
+    let file = open_windows_state_handle(path)?;
+    if !file.metadata()?.is_dir() {
+        return Err("PreBase state path is not a directory".into());
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
 fn restrict_to_current_user_acl(
     path: &Path,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, ERROR_SUCCESS, HANDLE, HLOCAL};
     use windows_sys::Win32::Security::Authorization::{
-        SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W, GRANT_ACCESS,
-        NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
+        SetEntriesInAclW, SetSecurityInfo, EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE,
+        SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
     };
     use windows_sys::Win32::Security::{
         GetTokenInformation, TokenUser, ACL, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
@@ -637,6 +732,7 @@ fn restrict_to_current_user_acl(
     use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
+    let file = open_windows_state_handle(path)?;
     unsafe {
         let mut token: HANDLE = std::ptr::null_mut();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
@@ -683,12 +779,8 @@ fn restrict_to_current_user_acl(
             return Err(format!("SetEntriesInAclW failed with code {acl_res}").into());
         }
 
-        let wide_path: Vec<u16> = OsStr::new(path)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let set_res = SetNamedSecurityInfoW(
-            wide_path.as_ptr() as *mut u16,
+        let set_res = SetSecurityInfo(
+            file.as_raw_handle() as HANDLE,
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
             std::ptr::null_mut(),
@@ -700,7 +792,7 @@ fn restrict_to_current_user_acl(
             LocalFree(new_dacl as HLOCAL);
         }
         if set_res != ERROR_SUCCESS {
-            return Err(format!("SetNamedSecurityInfoW failed with code {set_res}").into());
+            return Err(format!("SetSecurityInfo failed with code {set_res}").into());
         }
     }
     Ok(())
@@ -761,30 +853,14 @@ pub fn is_prebase_process(pid: u32) -> bool {
             return false;
         }
         let full = String::from_utf16_lossy(&buf[..len as usize]);
-        let exe_name = Path::new(&full)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        exe_name.starts_with("prebase")
-    }
-}
-
-#[cfg(windows)]
-pub fn terminate_process(pid: u32) -> bool {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
-    if !is_valid_pid(pid) {
-        return false;
-    }
-    unsafe {
-        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
-        if handle.is_null() {
+        let Ok(expected) = std::env::current_exe() else {
             return false;
-        }
-        let ok = TerminateProcess(handle, 1) != 0;
-        CloseHandle(handle);
-        ok
+        };
+        // The exact running executable is the local process identity boundary;
+        // a basename prefix would accept unrelated prebase-* executables.
+        Path::new(&full)
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&expected.to_string_lossy())
     }
 }
 
@@ -1086,5 +1162,93 @@ mod tests {
         assert!(!is_process_running(u32::MAX));
         assert!(!terminate_process(0));
         assert!(!terminate_process(u32::MAX));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_session_replace_is_atomic_and_state_handles_pin_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        save_session(
+            &root,
+            std::process::id(),
+            12345,
+            "fixture",
+            false,
+            "synthetic-first",
+        )
+        .unwrap();
+        save_session(
+            &root,
+            std::process::id(),
+            12346,
+            "fixture",
+            false,
+            "synthetic-second",
+        )
+        .unwrap();
+        let session = read_session(&root).unwrap();
+        assert_eq!(session.port, 12346);
+        assert_eq!(session.session_token, "synthetic-second");
+        let directory = root.join(".prebase");
+        let pin = pin_windows_state_directory(&directory).unwrap();
+        assert!(fs::rename(&directory, root.join("moved-state")).is_err());
+        drop(pin);
+        fs::rename(&directory, root.join("moved-state")).unwrap();
+        assert!(!root
+            .join("moved-state")
+            .read_dir()
+            .unwrap()
+            .any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".tmp.")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_junction_state_directory_is_rejected_without_touching_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let outside = root.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("marker"), "unchanged").unwrap();
+        let junction = root.join(".prebase");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&outside)
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "Junction fixture creation failed");
+        assert!(ensure_prebase_dir(&root).is_err());
+        assert!(pin_windows_state_directory(&junction).is_err());
+        assert!(read_session(&root).is_none());
+        assert!(save_session(
+            &root,
+            std::process::id(),
+            12345,
+            "fixture",
+            false,
+            "synthetic"
+        )
+        .is_err());
+        assert_eq!(
+            fs::read_to_string(outside.join("marker")).unwrap(),
+            "unchanged"
+        );
+        assert!(!outside.join("server.json").exists());
+        fs::remove_dir(&junction).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_current_executable_identity_and_invalid_pid_guards() {
+        assert!(is_prebase_process(std::process::id()));
+        assert!(!is_prebase_process(0));
+        assert!(!is_prebase_process(u32::MAX));
+        assert!(!is_process_running(0));
+        assert!(!is_process_running(u32::MAX));
     }
 }

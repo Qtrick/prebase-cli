@@ -11,6 +11,8 @@ import {
   groupChangedFilesIntoHotspots,
 } from '../utils/comparisonHotspots';
 import { AiTaskPanel } from '../components/AiTaskPanel';
+import { ArchitectureComparison } from './ArchitectureComparison';
+import { ArchitectureComparison as ArchitectureData, ArchitectureLens, ArchitectureSelection } from '../types/architecture';
 import {
   ArrowLeft,
   ChevronDown,
@@ -26,6 +28,14 @@ import {
 } from 'lucide-react';
 
 interface ComparisonInspectorProps {
+  architectureLens?: ArchitectureLens;
+  architectureSelection?: ArchitectureSelection;
+  architectureShowUnchanged?: boolean;
+  onArchitectureLoaded?: (data: ArchitectureData | null) => void;
+  onArchitectureLensChange?: (lens: ArchitectureLens) => void;
+  onArchitectureSelectionChange?: (selection: ArchitectureSelection) => void;
+  onArchitectureShowUnchangedChange?: (show: boolean) => void;
+  standalone?: boolean;
   comparison: ActiveComparisonState;
   selectedEntry: ComparisonFileEntry | null;
   onSelectEntry: (entry: ComparisonFileEntry | null) => void;
@@ -52,6 +62,14 @@ interface ComparisonInspectorProps {
 const INITIAL_BUCKET_ROWS = 12;
 
 export const ComparisonInspector: React.FC<ComparisonInspectorProps> = ({
+  architectureLens,
+  architectureSelection,
+  architectureShowUnchanged,
+  onArchitectureLoaded,
+  onArchitectureLensChange,
+  onArchitectureSelectionChange,
+  onArchitectureShowUnchangedChange,
+  standalone = false,
   comparison,
   selectedEntry,
   onSelectEntry,
@@ -508,7 +526,7 @@ export const ComparisonInspector: React.FC<ComparisonInspectorProps> = ({
             onClick={onBackToBranchTips}
           >
             <ArrowLeft size={13} />
-            <span>Back to branch comparison</span>
+            <span>{standalone ? 'Back to History' : 'Back to branch comparison'}</span>
           </button>
         )}
 
@@ -647,6 +665,18 @@ export const ComparisonInspector: React.FC<ComparisonInspectorProps> = ({
             </div>
           )}
         </div>
+
+        <ArchitectureComparison
+          comparison={comparison}
+          lens={architectureLens}
+          selection={architectureSelection}
+          showUnchanged={architectureShowUnchanged}
+          onData={onArchitectureLoaded}
+          onLensChange={onArchitectureLensChange}
+          onSelectionChange={onArchitectureSelectionChange}
+          onShowUnchangedChange={onArchitectureShowUnchangedChange}
+          onOpenRevision={onOpenRevision}
+        />
 
         {/* 3. Optional AI Change Summary */}
         <AiTaskPanel

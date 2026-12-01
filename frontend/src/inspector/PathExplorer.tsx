@@ -85,6 +85,9 @@ export const PathExplorer: React.FC<PathExplorerProps> = ({
   const [showSourceDropdown, setShowSourceDropdown] = useState(initialShowSourceDropdown);
   const [showTargetDropdown, setShowTargetDropdown] = useState(initialShowTargetDropdown);
 
+  const [sourceOption, setSourceOption] = useState(0);
+  const [targetOption, setTargetOption] = useState(0);
+
   const abortControllerRef = useRef<AbortController | null>(null);
 
   // Clean unmounting: cancel any pending in-flight path discovery requests
@@ -96,13 +99,13 @@ export const PathExplorer: React.FC<PathExplorerProps> = ({
     };
   }, []);
 
-  // Sync initialSourceNode if it changes
+  // A new external source replaces the field; typing must not restore the initial selection.
   useEffect(() => {
-    if (initialSourceNode && !sourceId) {
+    if (initialSourceNode) {
       setSourceId(initialSourceNode.id);
       setSourceQuery(initialSourceNode.relative_path);
     }
-  }, [initialSourceNode, sourceId]);
+  }, [initialSourceNode?.id]);
 
   const nodes = snapshot?.nodes || [];
 
@@ -147,20 +150,24 @@ export const PathExplorer: React.FC<PathExplorerProps> = ({
 
     try {
       const res = await api.getDependencyPath(src, tgt, dir, types, controller.signal, activeRev);
+      if (controller.signal.aborted || abortControllerRef.current !== controller) return;
       setResult(res);
       onActivePathChange?.(res);
     } catch (err: unknown) {
-      if (err instanceof Error && err.name === 'AbortError') return;
+      if (controller.signal.aborted || abortControllerRef.current !== controller) return;
       const msg = err instanceof Error ? err.message : String(err);
       setError(msg);
       setResult(null);
       onActivePathChange?.(null);
     } finally {
-      setLoading(false);
+      if (abortControllerRef.current === controller) setLoading(false);
     }
   };
 
   useEffect(() => {
+    abortControllerRef.current?.abort();
+    setLoading(false);
+    setError(null);
     if (sourceId && targetId && sourceId !== targetId) {
       void executeSearch(sourceId, targetId, direction, includeTypes);
     } else if (sourceId && targetId && sourceId === targetId) {
@@ -171,8 +178,12 @@ export const PathExplorer: React.FC<PathExplorerProps> = ({
       };
       setResult(res);
       onActivePathChange?.(res);
+    } else {
+      setResult(null);
+      onActivePathChange?.(null);
     }
-  }, [sourceId, targetId, direction, includeTypes]);
+    return () => abortControllerRef.current?.abort();
+  }, [sourceId, targetId, direction, includeTypes, activeRev, snapshot?.revision]);
 
   const handleClear = () => {
     setTargetId('');
@@ -220,24 +231,44 @@ export const PathExplorer: React.FC<PathExplorerProps> = ({
             <input
               id="source-file-input"
               type="text"
+              role="combobox"
+              aria-autocomplete="list"
               className="path-search-input"
               placeholder="Search source file..."
+              aria-expanded={showSourceDropdown && filteredSourceNodes.length > 0}
+              aria-controls="path-source-options"
+              aria-activedescendant={showSourceDropdown && filteredSourceNodes[sourceOption] ? `path-source-option-${sourceOption}` : undefined}
+              onBlur={() => setShowSourceDropdown(false)}
+              onKeyDown={event => {
+                if (event.key === 'Escape') { setShowSourceDropdown(false); event.stopPropagation(); }
+                if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+                  event.preventDefault(); setShowSourceDropdown(true);
+                  setSourceOption(previous => Math.max(0, Math.min(filteredSourceNodes.length - 1, previous + (event.key === 'ArrowDown' ? 1 : -1))));
+                }
+                if (event.key === 'Enter' && showSourceDropdown && filteredSourceNodes[sourceOption]) {
+                  event.preventDefault(); const node = filteredSourceNodes[sourceOption]; setSourceId(node.id); setSourceQuery(node.relative_path); setShowSourceDropdown(false);
+                }
+              }}
               value={sourceQuery}
               onChange={(e) => {
                 setSourceQuery(e.target.value);
+                setSourceId('');
+                setSourceOption(0);
                 setShowSourceDropdown(true);
               }}
               onFocus={() => setShowSourceDropdown(true)}
             />
             {showSourceDropdown && filteredSourceNodes.length > 0 && (
-              <ul className="path-autocomplete-dropdown" role="listbox" aria-label="Matching source files">
-                {filteredSourceNodes.map((n) => (
+              <ul id="path-source-options" className="path-autocomplete-dropdown" role="listbox" aria-label="Matching source files">
+                {filteredSourceNodes.map((n, index) => (
                   <li
                     key={n.id}
+                    id={`path-source-option-${index}`}
                     className="path-autocomplete-item"
                     role="option"
-                    aria-selected={n.id === sourceId}
-                    onMouseDown={() => {
+                    aria-selected={index === sourceOption}
+                    onMouseDown={(event) => {
+                      event.preventDefault();
                       setSourceId(n.id);
                       setSourceQuery(n.relative_path);
                       setShowSourceDropdown(false);
@@ -261,24 +292,44 @@ export const PathExplorer: React.FC<PathExplorerProps> = ({
             <input
               id="target-file-input"
               type="text"
+              role="combobox"
+              aria-autocomplete="list"
               className="path-search-input"
               placeholder="Search destination file..."
+              aria-expanded={showTargetDropdown && filteredTargetNodes.length > 0}
+              aria-controls="path-target-options"
+              aria-activedescendant={showTargetDropdown && filteredTargetNodes[targetOption] ? `path-target-option-${targetOption}` : undefined}
+              onBlur={() => setShowTargetDropdown(false)}
+              onKeyDown={event => {
+                if (event.key === 'Escape') { setShowTargetDropdown(false); event.stopPropagation(); }
+                if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+                  event.preventDefault(); setShowTargetDropdown(true);
+                  setTargetOption(previous => Math.max(0, Math.min(filteredTargetNodes.length - 1, previous + (event.key === 'ArrowDown' ? 1 : -1))));
+                }
+                if (event.key === 'Enter' && showTargetDropdown && filteredTargetNodes[targetOption]) {
+                  event.preventDefault(); const node = filteredTargetNodes[targetOption]; setTargetId(node.id); setTargetQuery(node.relative_path); setShowTargetDropdown(false);
+                }
+              }}
               value={targetQuery}
               onChange={(e) => {
                 setTargetQuery(e.target.value);
+                setTargetId('');
+                setTargetOption(0);
                 setShowTargetDropdown(true);
               }}
               onFocus={() => setShowTargetDropdown(true)}
             />
             {showTargetDropdown && filteredTargetNodes.length > 0 && (
-              <ul className="path-autocomplete-dropdown" role="listbox" aria-label="Matching destination files">
-                {filteredTargetNodes.map((n) => (
+              <ul id="path-target-options" className="path-autocomplete-dropdown" role="listbox" aria-label="Matching destination files">
+                {filteredTargetNodes.map((n, index) => (
                   <li
                     key={n.id}
+                    id={`path-target-option-${index}`}
                     className="path-autocomplete-item"
                     role="option"
-                    aria-selected={n.id === targetId}
-                    onMouseDown={() => {
+                    aria-selected={index === targetOption}
+                    onMouseDown={(event) => {
+                      event.preventDefault();
                       setTargetId(n.id);
                       setTargetQuery(n.relative_path);
                       setShowTargetDropdown(false);
@@ -330,14 +381,14 @@ export const PathExplorer: React.FC<PathExplorerProps> = ({
       {/* Results Area */}
       <div className="path-results-container">
         {loading && (
-          <div className="path-loading-state">
+          <div className="path-loading-state" role="status">
             <div className="spinner" />
             <span>Tracing dependency path...</span>
           </div>
         )}
 
         {error && (
-          <div className="path-error-alert">
+          <div className="path-error-alert" role="alert">
             <AlertCircle size={14} color="#ef4444" />
             <span>{error}</span>
           </div>

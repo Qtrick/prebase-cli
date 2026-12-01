@@ -1,4 +1,5 @@
 pub mod ai;
+pub mod architecture;
 pub mod auth;
 pub mod revision;
 pub mod routes;

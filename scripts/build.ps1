@@ -14,11 +14,15 @@ $RootDir = Split-Path -Parent $PSScriptRoot
 Push-Location $RootDir
 
 try {
-    $DistDir = Join-Path $RootDir 'frontend\dist'
+    $DistDir = Join-Path $RootDir 'crates\prebase-server\dist'
     $BuildFrontend = $true
-    if ($Dev -and (Test-Path (Join-Path $DistDir 'index.html'))) {
-        $BuildFrontend = $false
-        Write-Host '[prebase] Reusing existing frontend/dist for dev build.'
+    $IndexPath = Join-Path $DistDir 'index.html'
+    if ($Dev -and (Test-Path -LiteralPath $IndexPath)) {
+        $BundleTime = (Get-Item -LiteralPath $IndexPath).LastWriteTimeUtc
+        $Inputs = @(Get-ChildItem -LiteralPath (Join-Path $RootDir 'frontend\src') -File -Recurse)
+        $Inputs += @(Get-ChildItem -LiteralPath (Join-Path $RootDir 'frontend') -File)
+        $BuildFrontend = @($Inputs | Where-Object { $_.LastWriteTimeUtc -gt $BundleTime }).Count -gt 0
+        if (-not $BuildFrontend) { Write-Host '[prebase] Reusing unchanged embedded frontend assets.' }
     }
 
     if ($BuildFrontend) {

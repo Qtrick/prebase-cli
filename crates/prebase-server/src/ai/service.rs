@@ -1131,6 +1131,22 @@ impl AiService {
         consent_confirmed: bool,
         force_regenerate: bool,
     ) -> Result<AiRequestResult, AiError> {
+        let request_id = random_token_id("req");
+        let prep_cancel_id = preparation_id.to_string();
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        struct ActiveReqGuard<'a> {
+            service: &'a AiService,
+            request_id: String,
+            prep_cancel_id: String,
+        }
+        impl Drop for ActiveReqGuard<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut inner) = self.service.inner.lock() {
+                    inner.active_requests.remove(&self.request_id);
+                    inner.active_requests.remove(&self.prep_cancel_id);
+                }
+            }
+        }
         // Validate owner, repo, policy, generation, and digest BEFORE removing preparation_id
         // so an invalid caller cannot consume another client's valid preparation.
         let (prep, cache_enabled, cache_epoch_at_start, maybe_cached) = {
@@ -1212,6 +1228,21 @@ impl AiService {
             }
 
             let prep = inner.preparations.remove(preparation_id).unwrap();
+            // Register cancellation atomically with consuming the preparation, before key/vault awaits.
+            inner.active_requests.insert(
+                request_id.clone(),
+                ActiveRequestEntry {
+                    client_id: client_id.to_string(),
+                    cancel_tx: cancel_tx.clone(),
+                },
+            );
+            inner.active_requests.insert(
+                prep_cancel_id.clone(),
+                ActiveRequestEntry {
+                    client_id: client_id.to_string(),
+                    cancel_tx,
+                },
+            );
 
             let alias_catalog_epoch = if prep.is_alias || prep.model_version.is_none() {
                 Some(prep.catalog_epoch)
@@ -1248,6 +1279,12 @@ impl AiService {
             )
         };
 
+        let _req_guard = ActiveReqGuard {
+            service: self,
+            request_id: request_id.clone(),
+            prep_cancel_id,
+        };
+
         // Re-verify working-tree freshness before either cache hit or outbound call
         if let AiContextSelector::WorkingTree { published_revision } = prep.bundle.context {
             let current_rev = app_state.get_published().map(|p| p.revision);
@@ -1266,7 +1303,13 @@ impl AiService {
             }
         }
 
-        let (api_key, key_gen) = self.resolve_active_key().await?;
+        let (api_key, key_gen) = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => return Err(AiError::new(
+                AiErrorCode::Canceled, "Request canceled before dispatch.", false, "Prepare again when ready.",
+            )),
+            result = self.resolve_active_key() => result?,
+        };
         if key_gen != prep.config_generation {
             return Err(AiError::new(
                 AiErrorCode::ConfigurationChanged,
@@ -1301,8 +1344,6 @@ impl AiService {
             }
         }
 
-        let request_id = random_token_id("req");
-        let prep_cancel_id = preparation_id.to_string();
         let _permit: OwnedSemaphorePermit = self
             .execution_semaphore
             .clone()
@@ -1316,7 +1357,6 @@ impl AiService {
                 )
             })?;
 
-        let (cancel_tx, mut cancel_rx) = watch::channel(false);
         {
             let mut inner = self.inner.lock().unwrap();
             if inner.config_generation != prep.config_generation {
@@ -1336,40 +1376,7 @@ impl AiService {
                 ));
             }
             inner.outbound_attempts += 1;
-            inner.active_requests.insert(
-                request_id.clone(),
-                ActiveRequestEntry {
-                    client_id: client_id.to_string(),
-                    cancel_tx: cancel_tx.clone(),
-                },
-            );
-            inner.active_requests.insert(
-                prep_cancel_id.clone(),
-                ActiveRequestEntry {
-                    client_id: client_id.to_string(),
-                    cancel_tx,
-                },
-            );
         }
-
-        struct ActiveReqGuard<'a> {
-            service: &'a AiService,
-            request_id: String,
-            prep_cancel_id: String,
-        }
-        impl Drop for ActiveReqGuard<'_> {
-            fn drop(&mut self) {
-                if let Ok(mut inner) = self.service.inner.lock() {
-                    inner.active_requests.remove(&self.request_id);
-                    inner.active_requests.remove(&self.prep_cancel_id);
-                }
-            }
-        }
-        let _req_guard = ActiveReqGuard {
-            service: self,
-            request_id: request_id.clone(),
-            prep_cancel_id,
-        };
 
         let mut gen_input = GeminiGenerateInput {
             task_kind: prep.task_kind,
@@ -1561,7 +1568,19 @@ impl AiService {
     }
 
     pub fn cancel_request(&self, request_id: &str, client_id: &str) -> Result<bool, AiError> {
-        let inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(preparation) = inner.preparations.get(request_id) {
+            if preparation.client_id != client_id {
+                return Err(AiError::new(
+                    AiErrorCode::InvalidPreparation,
+                    "Cannot cancel a preparation owned by another client.",
+                    false,
+                    "Cancel only requests initiated by this tab.",
+                ));
+            }
+            inner.preparations.remove(request_id);
+            return Ok(true);
+        }
         if let Some(entry) = inner.active_requests.get(request_id) {
             if entry.client_id != client_id {
                 return Err(AiError::new(
