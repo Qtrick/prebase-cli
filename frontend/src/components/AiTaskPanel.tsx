@@ -28,6 +28,8 @@ export interface AiTaskPrepareArgs {
   task_kind: Exclude<AiTaskKind, 'diagnostic'>;
   context?: AiContextSelector;
   target_file?: string | null;
+  source_file?: string | null;
+  include_type_only?: boolean;
   area?: AreaScopeInput;
   base_commit?: string;
   target_commit?: string;
@@ -41,7 +43,12 @@ interface AiTaskPanelProps {
   taskKey: string;
   buttonLabel: string;
   prepareArgs: AiTaskPrepareArgs;
-  aiReady: { enabled: boolean; configured: boolean } | null;
+  aiReady: {
+    enabled: boolean;
+    configured: boolean;
+    sendOnRequestedAction?: boolean;
+    repoId?: string;
+  } | null;
   onOpenAiSettings: () => void;
   onInspectPath?: (path: string, side?: string | null) => void;
   initialResult?: AiRequestResult | null;
@@ -110,7 +117,7 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
     }
   }
 
-  async function handlePrepare() {
+  async function handlePrepare(forceRegenerate = false) {
     const gen = ++genRef.current;
     abortRef.current?.abort();
     const ctrl = new AbortController();
@@ -123,12 +130,34 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
       const prep = await api.prepareAiTask(prepareArgs, ctrl.signal);
       if (genRef.current !== gen || ctrl.signal.aborted) return;
       setPreview(prep);
+
+      if (aiReady?.sendOnRequestedAction) {
+        setPreparing(false);
+        setExecuting(true);
+        const res = await api.executeAiDiagnostic(
+          {
+            preparation_id: prep.preparation_id,
+            payload_digest: prep.payload_digest,
+            consent_confirmed: false,
+            force_regenerate: forceRegenerate,
+          },
+          ctrl.signal
+        );
+        if (genRef.current !== gen || ctrl.signal.aborted) return;
+        setResult(res);
+        setPreview(null);
+        setShowDetails(true);
+      }
     } catch (err) {
       if (ctrl.signal.aborted || genRef.current !== gen) return;
       handleErr(err);
+      setPreview(null);
     } finally {
       if (abortRef.current === ctrl) abortRef.current = null;
-      if (genRef.current === gen) setPreparing(false);
+      if (genRef.current === gen) {
+        setPreparing(false);
+        setExecuting(false);
+      }
     }
   }
 
@@ -277,11 +306,20 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
             <Sparkles size={12} />
             <span>{!aiReady.configured ? 'Configure Gemini key' : 'Enable AI in Settings'}</span>
           </button>
+        ) : (preparing || executing) && aiReady?.sendOnRequestedAction ? (
+          <button
+            type="button"
+            className="ai-danger-btn"
+            onClick={handleCancel}
+          >
+            <Loader2 size={12} className="spin" />
+            <span>{preparing ? 'Preparing...' : 'Cancel Request'}</span>
+          </button>
         ) : (
           <button
             type="button"
             className="ai-task-trigger-btn"
-            onClick={() => void handlePrepare()}
+            onClick={() => void handlePrepare(false)}
             disabled={preparing || executing}
           >
             {preparing ? <Loader2 size={12} className="spin" /> : <Sparkles size={12} />}
@@ -300,7 +338,7 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
         </div>
       )}
 
-      {preview && (
+      {preview && !aiReady?.sendOnRequestedAction && (
         <div className="ai-preview-box" role="region" aria-label="Prepared AI request preview">
           <div className="ai-preview-header">
             <ShieldCheck size={13} className="ai-accent-icon" />
@@ -315,6 +353,13 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
             <span>Model: {preview.model_id}</span> ·{' '}
             <span className="mono">{preview.destination}</span>
           </div>
+          {preview.execution_plan && (
+            <div className="ai-micro-note">
+              <span>{preview.execution_plan.selection_reason}</span> ·{' '}
+              <span>Max out: {preview.execution_plan.planned_output_tokens} tok</span>
+              {preview.execution_plan.thinking_config ? ` · ${preview.execution_plan.thinking_config}` : ''}
+            </div>
+          )}
           <div className="ai-micro-note">{preview.privacy_notice}</div>
           {preview.manifest.context_stale_warning && (
             <div className="ai-warn-note">{preview.manifest.context_stale_warning}</div>
@@ -416,7 +461,7 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
               <button
                 type="button"
                 className="ai-icon-btn"
-                onClick={() => void handlePrepare()}
+                onClick={() => void handlePrepare(true)}
                 title="Prepare fresh regeneration"
                 aria-label="Regenerate AI summary"
               >
@@ -491,6 +536,7 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
                 </div>
               )}
 
+
               {result.output.task_kind === 'architectural_area_overview' && (
                 <div className="ai-structured-body">
                   <p className="ai-result-obs">{result.output.summary}</p>
@@ -530,6 +576,7 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
                 </div>
               )}
 
+
               {(result.output.task_kind === 'branch_comparison_summary' ||
                 result.output.task_kind === 'commit_comparison_summary') && (
                 <div className="ai-structured-body">
@@ -556,6 +603,7 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
                   )}
                 </div>
               )}
+
 
               {result.output.task_kind === 'file_overview' && (
                 <div className="ai-structured-body ai-file-intel-body">
@@ -649,6 +697,55 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
                 </div>
               )}
 
+
+              {result.output.task_kind === 'relationship_overview' && (
+                <div className="ai-structured-body">
+                  <div className="ai-subblock">
+                    <div className="ai-subblock-title">Relationship Summary</div>
+                    {renderClaims([result.output.summary])}
+                  </div>
+                  {result.output.symbol_and_import_usage.length > 0 && (
+                    <div className="ai-subblock">
+                      <div className="ai-subblock-title">Observed Symbol &amp; Import Usage</div>
+                      {renderClaims(result.output.symbol_and_import_usage)}
+                    </div>
+                  )}
+                  {result.output.data_and_control_influence.length > 0 && (
+                    <div className="ai-subblock">
+                      <div className="ai-subblock-title">Data &amp; Control Influence</div>
+                      {renderClaims(result.output.data_and_control_influence)}
+                    </div>
+                  )}
+                  <div className="ai-subblock">
+                    <div className="ai-subblock-title">Product Significance</div>
+                    {renderClaims([result.output.product_significance])}
+                  </div>
+                  {result.output.conceptual_or_uncertain_link && (
+                    <div className="ai-subblock">
+                      <div className="ai-subblock-title">Conceptual / Uncertain Link</div>
+                      {renderClaims([result.output.conceptual_or_uncertain_link])}
+                    </div>
+                  )}
+                  {result.output.verify_next.length > 0 && (
+                    <div className="ai-subblock">
+                      <div className="ai-subblock-title">Verify Next</div>
+                      <ul className="ai-verify-list">
+                        {result.output.verify_next.map((v, i) => (
+                          <li key={i}>{v}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  {result.output.limitations.length > 0 && (
+                    <ul className="ai-result-limits">
+                      {result.output.limitations.map((l, i) => (
+                        <li key={i}>{l}</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+
               {activeEvidence && (
                 <div className="ai-evidence-drawer">
                   <div className="ai-evidence-drawer-head">
@@ -684,6 +781,9 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
                 <span>
                   Usage: in={result.usage.prompt_token_count ?? 'unknown'} · out=
                   {result.usage.candidates_token_count ?? 'unknown'}
+                  {result.usage.attempts_used && result.usage.attempts_used > 1
+                    ? ` · attempts=${result.usage.attempts_used}`
+                    : ''}
                 </span>
               </div>
             </>

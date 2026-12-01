@@ -392,6 +392,13 @@ async fn run_detached_server(
     cmd.stdout(log_file.try_clone()?);
     cmd.stderr(log_file);
 
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // DETACHED_PROCESS (0x00000008) | CREATE_NO_WINDOW (0x08000000)
+        cmd.creation_flags(0x0000_0008 | 0x0800_0000);
+    }
+
     let mut child = cmd.spawn()?;
     let pid = child.id();
 

@@ -15,17 +15,20 @@ use crate::ai::credentials::{
 use crate::ai::evidence::{
     prepare_area_overview_bundle, prepare_branch_comparison_bundle,
     prepare_commit_comparison_bundle, prepare_file_overview_bundle,
-    prepare_repository_overview_bundle,
+    prepare_relationship_overview_bundle, prepare_repository_overview_bundle,
 };
 use crate::ai::gemini::{
-    build_generate_request_body, is_eligible_model, mark_recommended_model, validate_model_id,
-    GeminiGenerateInput, GeminiTransport, ReqwestGeminiTransport,
+    build_generate_request_body, compute_max_tokens_retry_plan, is_eligible_model,
+    mark_recommended_model, plan_execution_for_model, select_model_for_task, validate_model_id,
+    GeminiGenerateInput, GeminiTransport, PlannedExecution, ReqwestGeminiTransport,
 };
 use crate::ai::types::{
-    AiCacheStats, AiContextSelector, AiError, AiErrorCode, AiPreferences, AiProvenance,
-    AiProviderId, AiRequestResult, AiSessionUsageSummary, AiSettingsResponse, AiTaskKind,
-    AiTaskOutput, AreaScopeInput, ConnectionStatus, CredentialPersistenceMode,
-    CredentialSourceKind, CredentialState, DiagnosticMode, ModelMetadata, PreparedRequestPreview,
+    AiCacheStats, AiContextSelector, AiError, AiErrorCode, AiExecutionPlanSummary, AiPreferences,
+    AiProvenance, AiProviderId, AiRequestResult, AiSessionUsageSummary, AiSettingsResponse,
+    AiTaskKind, AiTaskOutput, AreaScopeInput, BudgetSelection, ConnectionStatus,
+    CredentialPersistenceMode, CredentialSourceKind, CredentialState, DiagnosticMode,
+    ModelMetadata, ModelSelection, PreparedRequestPreview, TransmissionPolicy,
+    HARD_MAX_INPUT_TOKENS,
 };
 use crate::state::AppState;
 
@@ -81,6 +84,12 @@ pub enum AiPrepareTaskRequest {
         context: AiContextSelector,
         target_file: String,
     },
+    RelationshipOverview {
+        context: AiContextSelector,
+        source_file: String,
+        target_file: String,
+        include_type_only: bool,
+    },
 }
 
 impl AiPrepareTaskRequest {
@@ -92,6 +101,7 @@ impl AiPrepareTaskRequest {
             Self::BranchComparisonSummary { .. } => AiTaskKind::BranchComparisonSummary,
             Self::CommitComparisonSummary { .. } => AiTaskKind::CommitComparisonSummary,
             Self::FileOverview { .. } => AiTaskKind::FileOverview,
+            Self::RelationshipOverview { .. } => AiTaskKind::RelationshipOverview,
         }
     }
 
@@ -119,6 +129,9 @@ struct StoredPreparation {
     model_version: Option<String>,
     is_alias: bool,
     catalog_epoch: u64,
+    planned: PlannedExecution,
+    plan_summary: AiExecutionPlanSummary,
+    transmission_policy_at_prep: TransmissionPolicy,
     bundle: BuiltEvidenceBundle,
     created_at: Instant,
 }
@@ -131,6 +144,9 @@ struct AiCacheKey {
     model_id: String,
     model_version: Option<String>,
     alias_catalog_epoch: Option<u64>,
+    budget_mode: String,
+    output_allowance: u32,
+    thinking_label: Option<String>,
     task_kind: AiTaskKind,
     schema_version: &'static str,
     prompt_version: &'static str,
@@ -168,6 +184,8 @@ struct AiServiceInner {
     active_requests: HashMap<String, ActiveRequestEntry>,
     outbound_attempts: u32,
     cache_hits: u32,
+    metadata_refresh_count: u32,
+    last_metadata_error_at: Option<Instant>,
 }
 
 pub struct AiService {
@@ -176,6 +194,7 @@ pub struct AiService {
     prefs_store: AiPreferencesStore,
     process_nonce: [u8; 16],
     vault_op_lock: Arc<tokio::sync::Mutex<()>>,
+    refresh_lock: tokio::sync::Mutex<()>,
     execution_semaphore: Arc<Semaphore>,
     inner: Mutex<AiServiceInner>,
 }
@@ -217,6 +236,7 @@ impl AiService {
             prefs_store,
             process_nonce,
             vault_op_lock: Arc::new(tokio::sync::Mutex::new(())),
+            refresh_lock: tokio::sync::Mutex::new(()),
             execution_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_AI_EXECUTIONS)),
             inner: Mutex::new(AiServiceInner {
                 prefs,
@@ -236,6 +256,8 @@ impl AiService {
                 active_requests: HashMap::new(),
                 outbound_attempts: 0,
                 cache_hits: 0,
+                metadata_refresh_count: 0,
+                last_metadata_error_at: None,
             }),
         }
     }
@@ -255,6 +277,32 @@ impl AiService {
         max_requests_per_session: Option<u32>,
         cache_enabled: Option<bool>,
     ) -> Result<AiSettingsResponse, AiError> {
+        self.update_settings_full(
+            enabled,
+            selected_model,
+            None,
+            input_token_budget,
+            output_token_budget,
+            None,
+            None,
+            max_requests_per_session,
+            cache_enabled,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_settings_full(
+        &self,
+        enabled: Option<bool>,
+        selected_model: Option<Option<String>>,
+        model_selection: Option<ModelSelection>,
+        input_token_budget: Option<u32>,
+        output_token_budget: Option<u32>,
+        budget_selection: Option<BudgetSelection>,
+        transmission_policy: Option<TransmissionPolicy>,
+        max_requests_per_session: Option<u32>,
+        cache_enabled: Option<bool>,
+    ) -> Result<AiSettingsResponse, AiError> {
         let mut inner = self.inner.lock().unwrap();
         prune_expired(&mut inner);
         let mut next_prefs = inner.prefs.clone();
@@ -268,7 +316,42 @@ impl AiService {
             }
             next_prefs.enabled = en;
         }
-        if let Some(model_opt) = selected_model {
+        if let Some(ms) = model_selection {
+            match &ms {
+                ModelSelection::Automatic => {
+                    if next_prefs.model_selection != ModelSelection::Automatic {
+                        invalidate_preps = true;
+                    }
+                    next_prefs.model_selection = ModelSelection::Automatic;
+                }
+                ModelSelection::Preferred { model_id } => {
+                    let valid = validate_model_id(model_id)?;
+                    if !inner.models.is_empty()
+                        && !inner
+                            .models
+                            .iter()
+                            .any(|cand| cand.id == valid && is_eligible_model(cand))
+                    {
+                        return Err(AiError::new(
+                            AiErrorCode::ModelIncompatible,
+                            format!(
+                                "Model `{valid}` is not verified as compatible in the current catalog."
+                            ),
+                            false,
+                            "Select Automatic or a listed compatible model.",
+                        ));
+                    }
+                    let next_ms = ModelSelection::Preferred {
+                        model_id: valid.clone(),
+                    };
+                    if next_prefs.model_selection != next_ms {
+                        invalidate_preps = true;
+                    }
+                    next_prefs.model_selection = next_ms;
+                    next_prefs.selected_model = Some(valid);
+                }
+            }
+        } else if let Some(model_opt) = selected_model {
             match model_opt {
                 Some(m) => {
                     let valid = validate_model_id(&m)?;
@@ -283,47 +366,108 @@ impl AiService {
                                 "Model `{valid}` is not verified as compatible in the current catalog."
                             ),
                             false,
-                            "Run Test Connection & Refresh Models and select a listed compatible model.",
+                            "Select Automatic or a listed compatible model.",
                         ));
                     }
                     if next_prefs.selected_model.as_deref() != Some(&valid) {
                         invalidate_preps = true;
                     }
-                    next_prefs.selected_model = Some(valid);
+                    next_prefs.selected_model = Some(valid.clone());
+                    next_prefs.model_selection = ModelSelection::Preferred { model_id: valid };
                 }
                 None => {
                     next_prefs.selected_model = None;
+                    next_prefs.model_selection = ModelSelection::Automatic;
                     invalidate_preps = true;
                 }
             }
         }
-        if let Some(inp) = input_token_budget {
-            if inp == 0 {
-                return Err(AiError::new(
-                    AiErrorCode::RequestTooLarge,
-                    "Input token budget must be positive.",
-                    false,
-                    "Choose a budget between 512 and 8000 tokens.",
-                ));
+        if let Some(bs) = budget_selection {
+            match bs {
+                BudgetSelection::Automatic => {
+                    if next_prefs.budget_selection != BudgetSelection::Automatic {
+                        invalidate_preps = true;
+                    }
+                    next_prefs.budget_selection = BudgetSelection::Automatic;
+                }
+                BudgetSelection::Manual {
+                    input_token_budget: inp,
+                    output_token_budget: out,
+                } => {
+                    if inp < 512 || out < 128 {
+                        return Err(AiError::new(
+                            AiErrorCode::RequestTooLarge,
+                            "Manual budgets must be at least 512 input and 128 output tokens.",
+                            false,
+                            "Use Automatic budget or choose valid manual limits.",
+                        ));
+                    }
+                    let next_bs = BudgetSelection::Manual {
+                        input_token_budget: inp,
+                        output_token_budget: out,
+                    };
+                    if next_prefs.budget_selection != next_bs {
+                        invalidate_preps = true;
+                    }
+                    next_prefs.budget_selection = next_bs;
+                    next_prefs.input_token_budget = inp;
+                    next_prefs.output_token_budget = out;
+                }
             }
-            if next_prefs.input_token_budget != inp {
-                invalidate_preps = true;
+        } else {
+            if let Some(inp) = input_token_budget {
+                if inp == 0 {
+                    return Err(AiError::new(
+                        AiErrorCode::RequestTooLarge,
+                        "Input token budget must be positive.",
+                        false,
+                        "Choose a budget between 512 and 32000 tokens.",
+                    ));
+                }
+                if next_prefs.input_token_budget != inp {
+                    invalidate_preps = true;
+                }
+                next_prefs.input_token_budget = inp;
+                next_prefs.budget_selection = BudgetSelection::Manual {
+                    input_token_budget: inp,
+                    output_token_budget: next_prefs.output_token_budget,
+                };
             }
-            next_prefs.input_token_budget = inp;
+            if let Some(out) = output_token_budget {
+                if out == 0 {
+                    return Err(AiError::new(
+                        AiErrorCode::RequestTooLarge,
+                        "Output token budget must be positive.",
+                        false,
+                        "Choose a budget between 128 and 16384 tokens.",
+                    ));
+                }
+                if next_prefs.output_token_budget != out {
+                    invalidate_preps = true;
+                }
+                next_prefs.output_token_budget = out;
+                next_prefs.budget_selection = BudgetSelection::Manual {
+                    input_token_budget: next_prefs.input_token_budget,
+                    output_token_budget: out,
+                };
+            }
         }
-        if let Some(out) = output_token_budget {
-            if out == 0 {
-                return Err(AiError::new(
-                    AiErrorCode::RequestTooLarge,
-                    "Output token budget must be positive.",
-                    false,
-                    "Choose a budget between 128 and 1024 tokens.",
-                ));
+        if let Some(tp) = transmission_policy {
+            if let TransmissionPolicy::SendOnRequestedAction { ref repo_id } = tp {
+                if repo_id.trim().is_empty() {
+                    return Err(AiError::new(
+                        AiErrorCode::InvalidPreparation,
+                        "Automatic transmission policy requires a valid repository ID.",
+                        false,
+                        "Keep review before sending enabled.",
+                    ));
+                }
             }
-            if next_prefs.output_token_budget != out {
+            if next_prefs.transmission_policy != tp {
                 invalidate_preps = true;
+                cancel_active = true;
             }
-            next_prefs.output_token_budget = out;
+            next_prefs.transmission_policy = tp;
         }
         if let Some(max_req) = max_requests_per_session {
             if max_req == 0 {
@@ -468,20 +612,86 @@ impl AiService {
         Ok(self.build_settings_response(&inner))
     }
 
+    /// Coalesced metadata-only catalog readiness check.
+    /// Does not consume generation `outbound_attempts` and sends zero repository data.
+    pub async fn ensure_eligible_catalog(&self) -> Result<(), AiError> {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            prune_expired(&mut inner);
+            if !inner.prefs.enabled {
+                return Err(AiError::new(
+                    AiErrorCode::Disabled,
+                    "AI is currently disabled.",
+                    false,
+                    "Enable AI in AI Settings first.",
+                ));
+            }
+            if inner.credential_state == CredentialState::Unconfigured {
+                return Err(AiError::new(
+                    AiErrorCode::Unconfigured,
+                    "No Gemini API key is configured.",
+                    false,
+                    "Add your Gemini Developer API key in AI Settings.",
+                ));
+            }
+            if !inner.models.is_empty() && inner.models_cached_at_unix.is_some() {
+                return Ok(());
+            }
+        }
+
+        let _refresh_guard = self.refresh_lock.lock().await;
+        {
+            let mut inner = self.inner.lock().unwrap();
+            prune_expired(&mut inner);
+            if !inner.models.is_empty() && inner.models_cached_at_unix.is_some() {
+                return Ok(());
+            }
+            if inner.metadata_refresh_count >= 60 {
+                return Err(AiError::new(
+                    AiErrorCode::BudgetExceeded,
+                    "Session metadata refresh limit reached.",
+                    false,
+                    "Restart PreBase to refresh the model catalog again.",
+                ));
+            }
+            if let Some(last_err) = inner.last_metadata_error_at {
+                if last_err.elapsed() < Duration::from_secs(3) {
+                    return Err(AiError::new(
+                        AiErrorCode::UpstreamUnavailable,
+                        "Recent model catalog refresh failed; waiting briefly before retrying.",
+                        true,
+                        "Retry in a few seconds or use Refresh Models in AI Settings.",
+                    ));
+                }
+            }
+        }
+
+        self.refresh_catalog_internal(false).await.map(|_| ())
+    }
+
     pub async fn test_connection_and_refresh_models(&self) -> Result<AiSettingsResponse, AiError> {
+        let _refresh_guard = self.refresh_lock.lock().await;
+        self.refresh_catalog_internal(true).await
+    }
+
+    async fn refresh_catalog_internal(
+        &self,
+        is_manual_refresh: bool,
+    ) -> Result<AiSettingsResponse, AiError> {
         let (key, gen_at_start) = self.resolve_active_key().await?;
+        let fp_at_start = key_ephemeral_fingerprint(&self.process_nonce, &key);
 
         {
             let mut inner = self.inner.lock().unwrap();
-            if inner.outbound_attempts >= inner.prefs.max_requests_per_session {
+            if inner.metadata_refresh_count >= 60 {
                 return Err(AiError::new(
                     AiErrorCode::BudgetExceeded,
-                    "Session AI request budget reached.",
+                    "Session metadata refresh limit reached.",
                     false,
-                    "Increase the session cap in AI Settings or restart PreBase.",
+                    "Restart PreBase to refresh the model catalog.",
                 ));
             }
-            inner.outbound_attempts += 1;
+            inner.metadata_refresh_count += 1;
         }
 
         let res = self.transport.list_models(&key).await;
@@ -494,6 +704,21 @@ impl AiService {
                 false,
                 "Retry testing connection.",
             ));
+        }
+        // Verify credential fingerprint wasn't mutated externally during await
+        if matches!(inner.credential_source, CredentialSourceKind::SessionOnly) {
+            let current_fp = inner
+                .session_key
+                .as_ref()
+                .map(|k| key_ephemeral_fingerprint(&self.process_nonce, k));
+            if current_fp != Some(fp_at_start) {
+                return Err(AiError::new(
+                    AiErrorCode::ConfigurationChanged,
+                    "Session key changed during model refresh.",
+                    false,
+                    "Retry testing connection.",
+                ));
+            }
         }
 
         match res {
@@ -511,6 +736,7 @@ impl AiService {
                 inner.models = eligible_models;
                 inner.models_cached_at_unix = Some(now_unix());
                 inner.models_partial = catalog.partial;
+                inner.last_metadata_error_at = None;
                 inner.connection_status = ConnectionStatus::MetadataVerified;
 
                 let mut reconciled_note: Option<String> = None;
@@ -525,28 +751,31 @@ impl AiService {
                             ));
                         } else {
                             reconciled_note = Some(format!(
-                                " Saved model `{saved_id}` was not seen in this partial catalog; refresh again or select another compatible model."
+                                " Saved model `{saved_id}` was not seen in this partial catalog."
                             ));
                         }
                     }
-                } else if let Some(rec) = inner.models.iter().find(|m| m.is_recommended) {
-                    inner.prefs.selected_model = Some(rec.id.clone());
-                    let _ = self.prefs_store.save(&inner.prefs);
+                } else if is_manual_refresh {
+                    if let Some(rec) = inner.models.iter().find(|m| m.is_recommended) {
+                        inner.prefs.selected_model = Some(rec.id.clone());
+                        let _ = self.prefs_store.save(&inner.prefs);
+                    }
                 }
 
                 inner.last_connection_message = Some(if inner.models.is_empty() {
-                    "Metadata verified, but no supported text analysis models were found for this key.".to_string()
+                    "No supported text analysis models were found for this key.".to_string()
                 } else {
                     format!(
-                        "Metadata verified ({} compatible text-analysis models{}; generation quota is verified only when running an explicit request).{}",
+                        "Ready · {} compatible models available{}; generation quota is checked on explicit request.{}",
                         inner.models.len(),
-                        if catalog.partial { "; partial catalog" } else { "" },
+                        if catalog.partial { " (partial catalog)" } else { "" },
                         reconciled_note.unwrap_or_default()
                     )
                 });
                 Ok(self.build_settings_response(&inner))
             }
             Err(err) => {
+                inner.last_metadata_error_at = Some(Instant::now());
                 inner.connection_status = ConnectionStatus::Failed;
                 inner.last_connection_message = Some(err.message.clone());
                 Err(err)
@@ -581,11 +810,38 @@ impl AiService {
         req: AiPrepareTaskRequest,
     ) -> Result<PreparedRequestPreview, AiError> {
         let task_kind = req.task_kind();
+        if !req.is_synthetic() {
+            {
+                let inner = self.inner.lock().unwrap();
+                if !inner.prefs.enabled {
+                    return Err(AiError::new(
+                        AiErrorCode::Disabled,
+                        "AI is currently disabled.",
+                        false,
+                        "Enable AI in AI Settings first.",
+                    ));
+                }
+                if inner.credential_state == CredentialState::Unconfigured {
+                    return Err(AiError::new(
+                        AiErrorCode::Unconfigured,
+                        "No Gemini API key is configured.",
+                        false,
+                        "Add your Gemini Developer API key in AI Settings.",
+                    ));
+                }
+            }
+            self.ensure_eligible_catalog().await?;
+        }
         let (
+            selected_model_meta,
+            selection_mode,
+            selection_reason,
             model_id,
             model_version,
             is_alias,
             catalog_epoch,
+            budget_selection,
+            transmission_policy_at_prep,
             input_budget,
             output_budget,
             config_gen,
@@ -608,37 +864,32 @@ impl AiService {
                     "Add your Gemini Developer API key in AI Settings.",
                 ));
             }
-            let model_id = inner.prefs.selected_model.clone().ok_or_else(|| {
-                AiError::new(
-                    AiErrorCode::ModelIncompatible,
-                    "No compatible Gemini model is selected.",
-                    false,
-                    "Run Test Connection & Refresh Models and select a compatible model.",
-                )
-            })?;
-            let model_meta = inner
-                .models
-                .iter()
-                .find(|m| m.id == model_id && is_eligible_model(m))
-                .ok_or_else(|| {
-                    AiError::new(
-                        AiErrorCode::ModelIncompatible,
-                        format!(
-                            "Selected model `{model_id}` is not verified as compatible in the current catalog."
-                        ),
-                        false,
-                        "Open AI Settings, run Test Connection & Refresh Models, and select a compatible model.",
-                    )
-                })?;
-            let model_version = model_meta.version.clone();
-            let is_alias = model_meta.is_alias;
+            let (selected_model_meta, selection_mode, selection_reason) =
+                select_model_for_task(task_kind, &inner.prefs.model_selection, &inner.models)?;
+            let model_id = selected_model_meta.id.clone();
+            let model_version = selected_model_meta.version.clone();
+            let is_alias = selected_model_meta.is_alias;
+            let (input_budget, output_budget) = match &inner.prefs.budget_selection {
+                BudgetSelection::Automatic => {
+                    (HARD_MAX_INPUT_TOKENS, inner.prefs.output_token_budget)
+                }
+                BudgetSelection::Manual {
+                    input_token_budget,
+                    output_token_budget,
+                } => (*input_token_budget, *output_token_budget),
+            };
             (
+                selected_model_meta,
+                selection_mode,
+                selection_reason,
                 model_id,
                 model_version,
                 is_alias,
                 inner.catalog_epoch,
-                inner.prefs.input_token_budget,
-                inner.prefs.output_token_budget,
+                inner.prefs.budget_selection.clone(),
+                inner.prefs.transmission_policy.clone(),
+                input_budget,
+                output_budget,
                 inner.config_generation,
             )
         };
@@ -663,7 +914,7 @@ impl AiService {
             };
         let canary = resolved_key.as_ref().map(|k| k.expose());
 
-        let bundle = match req {
+        let mut bundle = match req {
             AiPrepareTaskRequest::Diagnostic {
                 context,
                 target_file,
@@ -747,6 +998,43 @@ impl AiService {
                 )
                 .await?
             }
+            AiPrepareTaskRequest::RelationshipOverview {
+                context,
+                source_file,
+                target_file,
+                include_type_only,
+            } => {
+                prepare_relationship_overview_bundle(
+                    app_state,
+                    &context,
+                    &source_file,
+                    &target_file,
+                    include_type_only,
+                    input_budget,
+                    output_budget,
+                    canary,
+                )
+                .await?
+            }
+        };
+
+        let planned = plan_execution_for_model(
+            task_kind,
+            &selected_model_meta,
+            selection_mode,
+            selection_reason,
+            &budget_selection,
+            bundle.manifest.estimated_input_tokens,
+        )?;
+        bundle.manifest.max_output_tokens = planned.output_allowance;
+
+        let plan_summary = AiExecutionPlanSummary {
+            selection_mode: planned.selection_mode.clone(),
+            selection_reason: planned.selection_reason.clone(),
+            budget_mode: planned.budget_mode.clone(),
+            planned_output_tokens: planned.output_allowance,
+            thinking_config: planned.thinking_label.clone(),
+            attempts_used: 1,
         };
 
         // Defense-in-depth check on final serialized outbound body before offering preview
@@ -757,9 +1045,11 @@ impl AiService {
                 mode: bundle.manifest.mode,
                 context_note: Some(bundle.manifest.context_label.clone()),
                 items: bundle.items.clone(),
-                max_output_tokens: bundle.manifest.max_output_tokens,
+                max_output_tokens: planned.output_allowance,
                 estimated_input_tokens: bundle.manifest.estimated_input_tokens,
                 allowed_evidence_ids: bundle.allowed_evidence_ids.clone(),
+                thinking_level: planned.thinking_level.clone(),
+                thinking_budget: planned.thinking_budget,
             };
             if let Ok(bytes) = build_generate_request_body(&gen_check) {
                 if String::from_utf8_lossy(&bytes).contains(canary_str) {
@@ -787,6 +1077,7 @@ impl AiService {
             manifest: bundle.manifest.clone(),
             items: bundle.items.clone(),
             privacy_notice: "Only the items shown below will be transmitted to Google Gemini Developer API under your own API key and Google project terms. Unpaid tiers may be used by Google for product improvement.".to_string(),
+            execution_plan: Some(plan_summary.clone()),
         };
 
         let mut inner = self.inner.lock().unwrap();
@@ -820,6 +1111,9 @@ impl AiService {
                 model_version,
                 is_alias,
                 catalog_epoch,
+                planned,
+                plan_summary,
+                transmission_policy_at_prep,
                 bundle,
                 created_at: Instant::now(),
             },
@@ -837,16 +1131,7 @@ impl AiService {
         consent_confirmed: bool,
         force_regenerate: bool,
     ) -> Result<AiRequestResult, AiError> {
-        if !consent_confirmed {
-            return Err(AiError::new(
-                AiErrorCode::ConsentRequired,
-                "Explicit transmission consent is required before sending to Gemini.",
-                false,
-                "Review the prepared manifest and confirm transmission.",
-            ));
-        }
-
-        // Validate owner, repo, generation, and digest BEFORE removing preparation_id
+        // Validate owner, repo, policy, generation, and digest BEFORE removing preparation_id
         // so an invalid caller cannot consume another client's valid preparation.
         let (prep, cache_enabled, cache_epoch_at_start, maybe_cached) = {
             let mut inner = self.inner.lock().unwrap();
@@ -885,6 +1170,20 @@ impl AiService {
                         "AI credentials, model, or settings changed after preparation.",
                         false,
                         "Prepare a fresh preview under the current settings.",
+                    ));
+                }
+                let policy_allows_auto = matches!(
+                    &inner.prefs.transmission_policy,
+                    TransmissionPolicy::SendOnRequestedAction { repo_id }
+                        if repo_id == &app_state.repo_id
+                            && peek.transmission_policy_at_prep == inner.prefs.transmission_policy
+                );
+                if !consent_confirmed && !policy_allows_auto {
+                    return Err(AiError::new(
+                        AiErrorCode::ConsentRequired,
+                        "Explicit transmission consent is required before sending to Gemini.",
+                        false,
+                        "Review the prepared manifest and confirm transmission.",
                     ));
                 }
                 if peek.bundle.payload_digest != payload_digest {
@@ -926,6 +1225,9 @@ impl AiService {
                 model_id: prep.model_id.clone(),
                 model_version: prep.model_version.clone(),
                 alias_catalog_epoch,
+                budget_mode: prep.plan_summary.budget_mode.clone(),
+                output_allowance: prep.planned.output_allowance,
+                thinking_label: prep.planned.thinking_label.clone(),
                 task_kind: prep.task_kind,
                 schema_version: prep.task_kind.schema_version(),
                 prompt_version: prep.task_kind.prompt_version(),
@@ -1069,18 +1371,23 @@ impl AiService {
             prep_cancel_id,
         };
 
-        let gen_input = GeminiGenerateInput {
+        let mut gen_input = GeminiGenerateInput {
             task_kind: prep.task_kind,
             model_id: prep.model_id.clone(),
             mode: prep.bundle.manifest.mode,
             context_note: Some(prep.bundle.manifest.context_label.clone()),
             items: prep.bundle.items.clone(),
-            max_output_tokens: prep.bundle.manifest.max_output_tokens,
+            max_output_tokens: prep.planned.output_allowance,
             estimated_input_tokens: prep.bundle.manifest.estimated_input_tokens,
             allowed_evidence_ids: prep.bundle.allowed_evidence_ids.clone(),
+            thinking_level: prep.planned.thinking_level.clone(),
+            thinking_budget: prep.planned.thinking_budget,
         };
 
-        let output = tokio::select! {
+        let mut plan_summary = prep.plan_summary.clone();
+        let mut attempts_used: u32 = 1;
+
+        let first_res = tokio::select! {
             biased;
             _ = cancel_rx.changed() => {
                 return Err(AiError::new(
@@ -1090,8 +1397,70 @@ impl AiService {
                     "Prepare a new request when ready.",
                 ));
             }
-            res = self.transport.generate_diagnostic(&api_key, &gen_input) => res?,
+            res = self.transport.generate_diagnostic(&api_key, &gen_input) => res,
         };
+
+        let mut output = match first_res {
+            Ok(out) => out,
+            Err(err)
+                if err.code == AiErrorCode::Truncated
+                    && plan_summary.budget_mode == "automatic" =>
+            {
+                if *cancel_rx.borrow() {
+                    return Err(AiError::new(
+                        AiErrorCode::Canceled,
+                        "Request canceled locally. Note: if already sent, Google may still have processed or billed it.",
+                        false,
+                        "Prepare a new request when ready.",
+                    ));
+                }
+                let Some(retry_plan) = compute_max_tokens_retry_plan(
+                    &prep.planned.model,
+                    gen_input.max_output_tokens,
+                    gen_input.thinking_level.as_deref(),
+                    gen_input.thinking_budget,
+                ) else {
+                    return Err(err);
+                };
+                {
+                    let mut inner = self.inner.lock().unwrap();
+                    if inner.config_generation != prep.config_generation {
+                        return Err(AiError::new(
+                            AiErrorCode::ConfigurationChanged,
+                            "AI configuration changed before automatic recovery retry.",
+                            false,
+                            "Prepare again.",
+                        ));
+                    }
+                    if inner.outbound_attempts >= inner.prefs.max_requests_per_session {
+                        return Err(err);
+                    }
+                    inner.outbound_attempts += 1;
+                }
+                attempts_used = 2;
+                gen_input.max_output_tokens = retry_plan.output_allowance;
+                gen_input.thinking_level = retry_plan.thinking_level;
+                gen_input.thinking_budget = retry_plan.thinking_budget;
+                plan_summary.planned_output_tokens = retry_plan.output_allowance;
+                plan_summary.thinking_config = retry_plan.thinking_label;
+                plan_summary.attempts_used = 2;
+
+                tokio::select! {
+                    biased;
+                    _ = cancel_rx.changed() => {
+                        return Err(AiError::new(
+                            AiErrorCode::Canceled,
+                            "Request canceled locally. Note: if already sent, Google may still have processed or billed it.",
+                            false,
+                            "Prepare a new request when ready.",
+                        ));
+                    }
+                    res = self.transport.generate_diagnostic(&api_key, &gen_input) => res?,
+                }
+            }
+            Err(err) => return Err(err),
+        };
+        output.usage.attempts_used = attempts_used;
         if *cancel_rx.borrow() {
             return Err(AiError::new(
                 AiErrorCode::Canceled,
@@ -1145,6 +1514,7 @@ impl AiService {
                 schema_version: prep.task_kind.schema_version().to_string(),
                 payload_digest: prep.bundle.payload_digest.clone(),
                 captured_at_unix: now_unix(),
+                execution_plan: Some(plan_summary.clone()),
             },
             usage: output.usage,
             cited_items,
@@ -1176,6 +1546,9 @@ impl AiService {
                 model_id: prep.model_id,
                 model_version: prep.model_version,
                 alias_catalog_epoch,
+                budget_mode: plan_summary.budget_mode,
+                output_allowance: prep.planned.output_allowance,
+                thinking_label: prep.planned.thinking_label,
                 task_kind: prep.task_kind,
                 schema_version: prep.task_kind.schema_version(),
                 prompt_version: prep.task_kind.prompt_version(),
@@ -1308,10 +1681,28 @@ impl AiService {
 
     fn build_settings_response(&self, inner: &AiServiceInner) -> AiSettingsResponse {
         let approx_bytes: usize = inner.cache.iter().map(|c| c.approx_bytes).sum();
+        let (effective_model_id, effective_model_reason) = if !inner.models.is_empty() {
+            match select_model_for_task(
+                AiTaskKind::FileOverview,
+                &inner.prefs.model_selection,
+                &inner.models,
+            ) {
+                Ok((m, _, reason)) => (Some(m.id), Some(reason)),
+                Err(e) => (None, Some(e.message)),
+            }
+        } else {
+            (None, None)
+        };
         AiSettingsResponse {
+            repo_id: String::new(),
             enabled: inner.prefs.enabled,
             provider: inner.prefs.provider,
             selected_model: inner.prefs.selected_model.clone(),
+            model_selection: inner.prefs.model_selection.clone(),
+            budget_selection: inner.prefs.budget_selection.clone(),
+            transmission_policy: inner.prefs.transmission_policy.clone(),
+            effective_model_id,
+            effective_model_reason,
             credential_state: inner.credential_state,
             credential_source: inner.credential_source,
             native_vault_backend: self.credential_store.backend_name().to_string(),
@@ -1335,6 +1726,7 @@ impl AiService {
                 outbound_attempts: inner.outbound_attempts,
                 max_requests_per_session: inner.prefs.max_requests_per_session,
                 cache_hits: inner.cache_hits,
+                metadata_refreshes: inner.metadata_refresh_count,
             },
             models: inner.models.clone(),
             models_cached_at_unix: inner.models_cached_at_unix,
@@ -1457,6 +1849,19 @@ fn collect_cited_ids(output: &AiTaskOutput) -> HashSet<String> {
             }
             for p in &f.potential_impact {
                 ids.extend(p.evidence_ids.iter().cloned());
+            }
+        }
+        AiTaskOutput::RelationshipOverview(r) => {
+            ids.extend(r.summary.evidence_ids.iter().cloned());
+            ids.extend(r.product_significance.evidence_ids.iter().cloned());
+            for c in &r.symbol_and_import_usage {
+                ids.extend(c.evidence_ids.iter().cloned());
+            }
+            for c in &r.data_and_control_influence {
+                ids.extend(c.evidence_ids.iter().cloned());
+            }
+            if let Some(ref link) = r.conceptual_or_uncertain_link {
+                ids.extend(link.evidence_ids.iter().cloned());
             }
         }
     }

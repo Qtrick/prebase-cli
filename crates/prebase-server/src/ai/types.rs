@@ -1,10 +1,10 @@
 use serde::{Deserialize, Serialize};
 
-pub const HARD_MAX_INPUT_TOKENS: u32 = 8_000;
-pub const HARD_MAX_OUTPUT_TOKENS: u32 = 1_024;
+pub const HARD_MAX_INPUT_TOKENS: u32 = 32_000;
+pub const HARD_MAX_OUTPUT_TOKENS: u32 = 16_384;
 pub const HARD_MAX_REQUESTS_PER_SESSION: u32 = 50;
 pub const DEFAULT_INPUT_TOKENS: u32 = 8_000;
-pub const DEFAULT_OUTPUT_TOKENS: u32 = 512;
+pub const DEFAULT_OUTPUT_TOKENS: u32 = 4_096;
 pub const DEFAULT_MAX_REQUESTS_PER_SESSION: u32 = 20;
 
 pub const AI_TASK_SCHEMA_VERSION: &str = "prebase.diagnostic.v1";
@@ -17,6 +17,8 @@ pub const AI_CHANGE_SUMMARY_SCHEMA_VERSION: &str = "prebase.change_summary.v1";
 pub const AI_CHANGE_SUMMARY_PROMPT_VERSION: &str = "change_summary.v1";
 pub const AI_FILE_OVERVIEW_SCHEMA_VERSION: &str = "prebase.file_overview.v1";
 pub const AI_FILE_OVERVIEW_PROMPT_VERSION: &str = "file_overview.v1";
+pub const AI_RELATIONSHIP_OVERVIEW_SCHEMA_VERSION: &str = "prebase.relationship_overview.v1";
+pub const AI_RELATIONSHIP_OVERVIEW_PROMPT_VERSION: &str = "relationship_overview.v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -93,30 +95,91 @@ pub struct ModelMetadata {
     pub capability_evidence: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum ModelSelection {
+    #[default]
+    Automatic,
+    Preferred {
+        model_id: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum BudgetSelection {
+    #[default]
+    Automatic,
+    Manual {
+        input_token_budget: u32,
+        output_token_budget: u32,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum TransmissionPolicy {
+    #[default]
+    ReviewEachRequest,
+    SendOnRequestedAction {
+        repo_id: String,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AiPreferences {
     pub schema_version: u32,
     pub enabled: bool,
+    #[serde(default)]
     pub provider: AiProviderId,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_model: Option<String>,
+    #[serde(default)]
+    pub model_selection: ModelSelection,
+    #[serde(default = "default_input_tokens")]
     pub input_token_budget: u32,
+    #[serde(default = "default_output_tokens")]
     pub output_token_budget: u32,
+    #[serde(default)]
+    pub budget_selection: BudgetSelection,
+    #[serde(default)]
+    pub transmission_policy: TransmissionPolicy,
+    #[serde(default = "default_max_requests")]
     pub max_requests_per_session: u32,
+    #[serde(default = "default_true")]
     pub cache_enabled: bool,
     #[serde(default)]
     pub has_stored_credential_hint: bool,
 }
 
+fn default_input_tokens() -> u32 {
+    DEFAULT_INPUT_TOKENS
+}
+
+fn default_output_tokens() -> u32 {
+    DEFAULT_OUTPUT_TOKENS
+}
+
+fn default_max_requests() -> u32 {
+    DEFAULT_MAX_REQUESTS_PER_SESSION
+}
+
+fn default_true() -> bool {
+    true
+}
+
 impl Default for AiPreferences {
     fn default() -> Self {
         Self {
-            schema_version: 1,
+            schema_version: 2,
             enabled: false,
             provider: AiProviderId::Gemini,
             selected_model: None,
+            model_selection: ModelSelection::Automatic,
             input_token_budget: DEFAULT_INPUT_TOKENS,
             output_token_budget: DEFAULT_OUTPUT_TOKENS,
+            budget_selection: BudgetSelection::Automatic,
+            transmission_policy: TransmissionPolicy::ReviewEachRequest,
             max_requests_per_session: DEFAULT_MAX_REQUESTS_PER_SESSION,
             cache_enabled: true,
             has_stored_credential_hint: false,
@@ -161,6 +224,7 @@ pub enum AiTaskKind {
     BranchComparisonSummary,
     CommitComparisonSummary,
     FileOverview,
+    RelationshipOverview,
 }
 
 impl AiTaskKind {
@@ -173,6 +237,7 @@ impl AiTaskKind {
                 AI_CHANGE_SUMMARY_SCHEMA_VERSION
             }
             AiTaskKind::FileOverview => AI_FILE_OVERVIEW_SCHEMA_VERSION,
+            AiTaskKind::RelationshipOverview => AI_RELATIONSHIP_OVERVIEW_SCHEMA_VERSION,
         }
     }
 
@@ -185,6 +250,7 @@ impl AiTaskKind {
                 AI_CHANGE_SUMMARY_PROMPT_VERSION
             }
             AiTaskKind::FileOverview => AI_FILE_OVERVIEW_PROMPT_VERSION,
+            AiTaskKind::RelationshipOverview => AI_RELATIONSHIP_OVERVIEW_PROMPT_VERSION,
         }
     }
 }
@@ -268,6 +334,17 @@ pub struct EvidenceManifest {
     pub context_stale_warning: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AiExecutionPlanSummary {
+    pub selection_mode: String,
+    pub selection_reason: String,
+    pub budget_mode: String,
+    pub planned_output_tokens: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_config: Option<String>,
+    pub attempts_used: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreparedRequestPreview {
     pub preparation_id: String,
@@ -282,6 +359,8 @@ pub struct PreparedRequestPreview {
     pub manifest: EvidenceManifest,
     pub items: Vec<EvidenceItem>,
     pub privacy_notice: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_plan: Option<AiExecutionPlanSummary>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -422,6 +501,19 @@ pub struct FileOverviewResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RelationshipOverviewResponse {
+    pub schema_version: String,
+    pub summary: GroundedClaim,
+    pub symbol_and_import_usage: Vec<GroundedClaim>,
+    pub data_and_control_influence: Vec<GroundedClaim>,
+    pub product_significance: GroundedClaim,
+    pub conceptual_or_uncertain_link: Option<GroundedClaim>,
+    pub verify_next: Vec<String>,
+    pub limitations: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "task_kind", rename_all = "snake_case")]
 pub enum AiTaskOutput {
     Diagnostic(DiagnosticResponse),
@@ -430,6 +522,7 @@ pub enum AiTaskOutput {
     BranchComparisonSummary(ChangeSummaryResponse),
     CommitComparisonSummary(ChangeSummaryResponse),
     FileOverview(FileOverviewResponse),
+    RelationshipOverview(RelationshipOverviewResponse),
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -445,6 +538,12 @@ pub struct AiUsageMetadata {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_token_count: Option<u32>,
     pub estimated_input_tokens: u32,
+    #[serde(default = "default_one")]
+    pub attempts_used: u32,
+}
+
+fn default_one() -> u32 {
+    1
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -463,6 +562,8 @@ pub struct AiProvenance {
     pub schema_version: String,
     pub payload_digest: String,
     pub captured_at_unix: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_plan: Option<AiExecutionPlanSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -492,13 +593,22 @@ pub struct AiSessionUsageSummary {
     pub outbound_attempts: u32,
     pub max_requests_per_session: u32,
     pub cache_hits: u32,
+    pub metadata_refreshes: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AiSettingsResponse {
+    #[serde(default)]
+    pub repo_id: String,
     pub enabled: bool,
+    #[serde(default)]
     pub provider: AiProviderId,
     pub selected_model: Option<String>,
+    pub model_selection: ModelSelection,
+    pub budget_selection: BudgetSelection,
+    pub transmission_policy: TransmissionPolicy,
+    pub effective_model_id: Option<String>,
+    pub effective_model_reason: Option<String>,
     pub credential_state: CredentialState,
     pub credential_source: CredentialSourceKind,
     pub native_vault_backend: String,

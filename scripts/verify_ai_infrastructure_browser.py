@@ -140,7 +140,8 @@ def main() -> None:
             # Verify clean model picker: zero disabled model options and zero [No JSON Schema] rows
             expect(dialog.locator('select[aria-label="Selected Gemini model"] option[disabled]')).to_have_count(0)
             expect(dialog).not_to_contain_text("[No JSON Schema]")
-            expect(dialog).to_contain_text("Only models compatible with PreBase")
+            expect(dialog).to_contain_text("Automatic (Task-aware Flash / Pro routing)")
+            expect(dialog).to_contain_text("Review data before sending (recommended)")
 
             page.screenshot(path=os.path.join(SCREENSHOT_DIR, "01-ai-settings-dark.png"))
 

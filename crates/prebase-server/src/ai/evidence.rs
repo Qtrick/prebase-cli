@@ -762,6 +762,389 @@ pub async fn prepare_file_overview_bundle(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+pub async fn prepare_relationship_overview_bundle(
+    state: &Arc<AppState>,
+    context: &AiContextSelector,
+    source_file: &str,
+    target_file: &str,
+    include_type_only: bool,
+    input_token_budget: u32,
+    output_token_budget: u32,
+    active_key_canary: Option<&str>,
+) -> Result<BuiltEvidenceBundle, AiError> {
+    let src_trimmed = source_file.trim();
+    let dst_trimmed = target_file.trim();
+    if src_trimmed.is_empty()
+        || dst_trimmed.is_empty()
+        || !is_safe_relative_path(src_trimmed)
+        || !is_safe_relative_path(dst_trimmed)
+        || RepositoryScanner::is_excluded_relative_path(src_trimmed)
+        || RepositoryScanner::is_excluded_relative_path(dst_trimmed)
+    {
+        return Err(AiError::new(
+            AiErrorCode::NoEligibleEvidence,
+            "Source or target file path is invalid or excluded from analysis.",
+            false,
+            "Select two analyzed repository files.",
+        ));
+    }
+    if src_trimmed == dst_trimmed {
+        return Err(AiError::new(
+            AiErrorCode::NoEligibleEvidence,
+            "Source and target files must be distinct to inspect a relationship.",
+            false,
+            "Select two different files.",
+        ));
+    }
+
+    let resolved = resolve_single_context(state, context).await?;
+    let is_wt = matches!(resolved.context, AiContextSelector::WorkingTree { .. });
+
+    let src_node = resolved
+        .index
+        .get_file_by_path(src_trimmed)
+        .ok_or_else(|| {
+            AiError::new(
+                AiErrorCode::ContextStale,
+                "Source file was not found in the active snapshot.",
+                false,
+                "Refresh or select a file present in this revision.",
+            )
+        })?;
+    let dst_node = resolved
+        .index
+        .get_file_by_path(dst_trimmed)
+        .ok_or_else(|| {
+            AiError::new(
+                AiErrorCode::ContextStale,
+                "Target file was not found in the active snapshot.",
+                false,
+                "Refresh or select a file present in this revision.",
+            )
+        })?;
+
+    if src_node.analysis_status == NodeAnalysisStatus::Excluded
+        || dst_node.analysis_status == NodeAnalysisStatus::Excluded
+    {
+        return Err(AiError::new(
+            AiErrorCode::NoEligibleEvidence,
+            "Excluded files cannot be sent to AI.",
+            false,
+            "Select non-excluded files.",
+        ));
+    }
+
+    let src_path = src_node.relative_path.clone();
+    let dst_path = dst_node.relative_path.clone();
+    if contains_suspected_secret(&src_path, active_key_canary)
+        || contains_suspected_secret(&dst_path, active_key_canary)
+    {
+        return Err(AiError::new(
+            AiErrorCode::NoEligibleEvidence,
+            "Selected file path failed security or secret screening.",
+            false,
+            "Select non-excluded files.",
+        ));
+    }
+
+    let mut items = Vec::new();
+    let mut omissions = Vec::new();
+    let mut working_tree_file_digests = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut source_bytes = 0usize;
+    let mut source_file_count = 0usize;
+
+    let pair_meta = format!(
+        "source_file: {} (lang={}, area={}, deps={}, dependents={})\ntarget_file: {} (lang={}, area={}, deps={}, dependents={})\ninclude_type_only: {}\ncontext: {}",
+        src_path,
+        src_node.language,
+        file_area_prefix(&src_path),
+        src_node.direct_dependency_count,
+        src_node.direct_dependent_count,
+        dst_path,
+        dst_node.language,
+        file_area_prefix(&dst_path),
+        dst_node.direct_dependency_count,
+        dst_node.direct_dependent_count,
+        include_type_only,
+        resolved.label
+    );
+    push_screened_text_item(
+        &mut items,
+        &mut omissions,
+        &mut total_bytes,
+        active_key_canary,
+        EvidenceItemKind::FileMetadata,
+        Some(src_path.clone()),
+        None,
+        None,
+        None,
+        pair_meta,
+        "Pair metadata and structural roles for source and target files",
+    );
+
+    // 1. Direct edges A -> B and B -> A
+    let src_out = resolved.index.get_outgoing_edges(&src_node.id);
+    let dst_out = resolved.index.get_outgoing_edges(&dst_node.id);
+    let direct_ab: Vec<_> = src_out
+        .iter()
+        .copied()
+        .filter(|e| e.target_file_id == dst_node.id)
+        .collect();
+    let direct_ba: Vec<_> = dst_out
+        .iter()
+        .copied()
+        .filter(|e| e.target_file_id == src_node.id)
+        .collect();
+
+    let mut rel_lines = Vec::new();
+    for edge in &direct_ab {
+        for ev in edge.evidence.iter().take(6) {
+            rel_lines.push(format!(
+                "DIRECT A->B: {} -> {} ({:?}, type_only={}, spec={}, L{}:{})",
+                src_path,
+                dst_path,
+                edge.relationship_kind,
+                ev.is_type_only,
+                ev.import_specifier,
+                ev.line,
+                ev.column,
+            ));
+        }
+    }
+    for edge in &direct_ba {
+        for ev in edge.evidence.iter().take(6) {
+            rel_lines.push(format!(
+                "DIRECT B->A: {} -> {} ({:?}, type_only={}, spec={}, L{}:{})",
+                dst_path,
+                src_path,
+                edge.relationship_kind,
+                ev.is_type_only,
+                ev.import_specifier,
+                ev.line,
+                ev.column,
+            ));
+        }
+    }
+
+    // 2. Bounded indirect paths (up to 4 hops)
+    let path_ab = resolved.index.find_path(
+        &src_node.id,
+        &dst_node.id,
+        prebase_core::model::PathDirection::Outgoing,
+        include_type_only,
+    );
+    let path_ba = resolved.index.find_path(
+        &dst_node.id,
+        &src_node.id,
+        prebase_core::model::PathDirection::Outgoing,
+        include_type_only,
+    );
+
+    let format_path =
+        |res: &prebase_core::model::DependencyPathResult, label: &str| -> Option<(usize, String)> {
+            if let prebase_core::model::DependencyPathResult::Found(dp) = res {
+                if dp.hops > 4 {
+                    return None;
+                }
+                let names: Vec<String> = dp
+                    .nodes
+                    .iter()
+                    .filter_map(|id| {
+                        resolved.index.get_file(id).and_then(|n| {
+                            if is_safe_relative_path(&n.relative_path)
+                                && !RepositoryScanner::is_excluded_relative_path(&n.relative_path)
+                            {
+                                Some(n.relative_path.clone())
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                    .collect();
+                if names.is_empty() {
+                    None
+                } else {
+                    Some((
+                        dp.hops,
+                        format!("{label} ({} hops): {}", dp.hops, names.join(" -> ")),
+                    ))
+                }
+            } else {
+                None
+            }
+        };
+
+    let mut indirect_ab_found = false;
+    if let Some((_, p)) = format_path(&path_ab, "INDIRECT A~>B") {
+        indirect_ab_found = true;
+        rel_lines.push(p);
+    }
+    let mut indirect_ba_found = false;
+    if let Some((_, p)) = format_path(&path_ba, "INDIRECT B~>A") {
+        indirect_ba_found = true;
+        rel_lines.push(p);
+    }
+
+    // 3. Shared direct dependencies and shared direct dependents
+    let src_targets: std::collections::HashSet<&str> =
+        src_out.iter().map(|e| e.target_file_id.as_str()).collect();
+    let shared_deps: Vec<String> = dst_out
+        .iter()
+        .filter(|e| src_targets.contains(e.target_file_id.as_str()))
+        .filter_map(|e| {
+            resolved.index.get_file(&e.target_file_id).and_then(|n| {
+                if is_safe_relative_path(&n.relative_path)
+                    && !RepositoryScanner::is_excluded_relative_path(&n.relative_path)
+                {
+                    Some(n.relative_path.clone())
+                } else {
+                    None
+                }
+            })
+        })
+        .take(8)
+        .collect();
+    if !shared_deps.is_empty() {
+        rel_lines.push(format!(
+            "SHARED DIRECT DEPENDENCIES: {}",
+            shared_deps.join(", ")
+        ));
+    }
+
+    let src_in: std::collections::HashSet<&str> = resolved
+        .index
+        .get_incoming_edges(&src_node.id)
+        .into_iter()
+        .map(|e| e.source_file_id.as_str())
+        .collect();
+    let shared_consumers: Vec<String> = resolved
+        .index
+        .get_incoming_edges(&dst_node.id)
+        .into_iter()
+        .filter(|e| src_in.contains(e.source_file_id.as_str()))
+        .filter_map(|e| {
+            resolved.index.get_file(&e.source_file_id).and_then(|n| {
+                if is_safe_relative_path(&n.relative_path)
+                    && !RepositoryScanner::is_excluded_relative_path(&n.relative_path)
+                {
+                    Some(n.relative_path.clone())
+                } else {
+                    None
+                }
+            })
+        })
+        .take(8)
+        .collect();
+    if !shared_consumers.is_empty() {
+        rel_lines.push(format!(
+            "SHARED DIRECT CONSUMERS: {}",
+            shared_consumers.join(", ")
+        ));
+    }
+
+    // 4. Cycle membership
+    let same_cycle = resolved.snapshot.insights.as_ref().and_then(|ins| {
+        ins.cycle_groups
+            .iter()
+            .find(|c| c.files.contains(&src_node.id) && c.files.contains(&dst_node.id))
+    });
+    if let Some(cycle) = same_cycle {
+        rel_lines.push(format!(
+            "MUTUAL CYCLE GROUP: Both files belong to cycle `{}` ({} files).",
+            cycle.id,
+            cycle.files.len()
+        ));
+    }
+
+    let has_static_connection =
+        !direct_ab.is_empty() || !direct_ba.is_empty() || indirect_ab_found || indirect_ba_found;
+    if !has_static_connection {
+        rel_lines.push(
+            "NO STATIC PATH: No direct edge or indirect static path found within 4 hops in either direction."
+                .to_string(),
+        );
+    }
+
+    push_screened_text_item(
+        &mut items,
+        &mut omissions,
+        &mut total_bytes,
+        active_key_canary,
+        EvidenceItemKind::DependencyRecord,
+        Some(src_path.clone()),
+        None,
+        None,
+        None,
+        rel_lines.join("\n"),
+        "Deterministic static dependency edges, paths, shared neighbors, and cycle status",
+    );
+
+    // 5. Bounded source excerpts for both files
+    for (label, path) in [("Source file", &src_path), ("Target file", &dst_path)] {
+        if let Ok((text, digest)) = read_context_file(state, &resolved, path).await {
+            push_screened_excerpt(
+                &mut items,
+                &mut omissions,
+                &mut working_tree_file_digests,
+                &mut total_bytes,
+                &mut source_bytes,
+                &mut source_file_count,
+                is_wt,
+                active_key_canary,
+                EvidenceItemKind::SourceExcerpt,
+                path,
+                &text,
+                digest,
+                &format!("{label} bounded source excerpt"),
+            );
+        }
+    }
+
+    let coverage_summary = format!(
+        "Relationship `{src_path}` <-> `{dst_path}`: direct_ab={}, direct_ba={}, indirect_ab={}, indirect_ba={}, shared_deps={}, shared_consumers={}, same_cycle={}. Static graph only; runtime calls and dynamic dispatch not verified.",
+        direct_ab.len(),
+        direct_ba.len(),
+        indirect_ab_found,
+        indirect_ba_found,
+        shared_deps.len(),
+        shared_consumers.len(),
+        same_cycle.is_some()
+    );
+    push_screened_text_item(
+        &mut items,
+        &mut omissions,
+        &mut total_bytes,
+        active_key_canary,
+        EvidenceItemKind::AnalysisCoverage,
+        Some(src_path.clone()),
+        None,
+        None,
+        None,
+        coverage_summary.clone(),
+        "Relationship analysis coverage and static limitations",
+    );
+
+    finalize_bundle(
+        AiTaskKind::RelationshipOverview,
+        DiagnosticMode::Evidence,
+        resolved.context,
+        resolved.label,
+        Some(format!("{src_path} -> {dst_path}")),
+        resolved.tree_id,
+        items,
+        omissions,
+        source_bytes,
+        source_file_count,
+        total_bytes,
+        coverage_summary,
+        input_token_budget,
+        output_token_budget,
+        working_tree_file_digests,
+    )
+}
+
 pub async fn prepare_repository_overview_bundle(
     state: &Arc<AppState>,
     context: &AiContextSelector,

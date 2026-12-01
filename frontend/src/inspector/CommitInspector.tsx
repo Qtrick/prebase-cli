@@ -40,7 +40,12 @@ interface CommitInspectorProps {
   isLoadingMore?: boolean;
   onLoadMore?: () => void;
   viewContext?: RepositoryViewContext;
-  aiReady?: { enabled: boolean; configured: boolean } | null;
+  aiReady?: {
+    enabled: boolean;
+    configured: boolean;
+    sendOnRequestedAction?: boolean;
+    repoId?: string;
+  } | null;
   onOpenAiSettings?: () => void;
 }
 

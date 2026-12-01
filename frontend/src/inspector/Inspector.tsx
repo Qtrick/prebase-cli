@@ -82,7 +82,12 @@ interface InspectorProps {
   theme?: 'dark' | 'light';
   activeRev?: string | null;
   workingTreeRevision?: number;
-  aiReady?: { enabled: boolean; configured: boolean } | null;
+  aiReady?: {
+    enabled: boolean;
+    configured: boolean;
+    sendOnRequestedAction?: boolean;
+    repoId?: string;
+  } | null;
   onOpenAiSettings?: () => void;
 }
 
@@ -292,6 +297,13 @@ export const Inspector: React.FC<InspectorProps> = ({
           onSwitchTo3D={onSwitchTo3D}
           onExplore2D={onExplore2D}
           activeRev={activeRev}
+          aiContext={
+            activeRev
+              ? { kind: 'committed', commit_id: activeRev }
+              : { kind: 'working_tree', published_revision: snapshot?.revision ?? 0 }
+          }
+          aiReady={aiReady}
+          onOpenAiSettings={onOpenAiSettings}
         />
       </aside>
     );
@@ -1392,6 +1404,82 @@ export const Inspector: React.FC<InspectorProps> = ({
               </div>
             ))}
           </div>
+
+          {(() => {
+            const reverseEdge = snapshot?.edges.find(
+              (e) =>
+                e.source_file_id === selectedEdge.target_file_id &&
+                e.target_file_id === selectedEdge.source_file_id
+            );
+            const srcTargets = new Set(
+              (snapshot?.edges ?? [])
+                .filter((e) => e.source_file_id === selectedEdge.source_file_id)
+                .map((e) => e.target_file_id)
+            );
+            const sharedDeps = (snapshot?.edges ?? [])
+              .filter(
+                (e) =>
+                  e.source_file_id === selectedEdge.target_file_id &&
+                  srcTargets.has(e.target_file_id)
+              )
+              .map((e) => e.target_file_id);
+            const sharedCycle = snapshot?.insights?.cycle_groups.find(
+              (c) =>
+                c.files.includes(selectedEdge.source_file_id) &&
+                c.files.includes(selectedEdge.target_file_id)
+            );
+            const relContext = activeRev
+              ? ({ kind: 'committed', commit_id: activeRev } as const)
+              : ({ kind: 'working_tree', published_revision: snapshot?.revision ?? 0 } as const);
+            const relTaskKey = `rel:${activeRev ?? `wt:${snapshot?.revision ?? 0}`}:${selectedEdge.source_file_id}->${selectedEdge.target_file_id}`;
+
+            return (
+              <>
+                {(reverseEdge || sharedDeps.length > 0 || sharedCycle) && (
+                  <div className="evidence-section">
+                    <h4>Structural Pair Context</h4>
+                    <div className="evidence-card">
+                      {reverseEdge && (
+                        <div className="ai-micro-note">
+                          Mutual dependency: target also imports source ({reverseEdge.evidence.length} ref).
+                        </div>
+                      )}
+                      {sharedCycle && (
+                        <div className="ai-micro-note">
+                          Shared cycle group: {sharedCycle.files.length} files.
+                        </div>
+                      )}
+                      {sharedDeps.length > 0 && (
+                        <div className="ai-micro-note">
+                          Shared direct dependencies: {sharedDeps.length}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {onOpenAiSettings && (
+                  <AiTaskPanel
+                    taskKey={relTaskKey}
+                    buttonLabel="Explain relationship"
+                    prepareArgs={{
+                      task_kind: 'relationship_overview',
+                      context: relContext,
+                      source_file: selectedEdge.source_file_id,
+                      target_file: selectedEdge.target_file_id,
+                      include_type_only: true,
+                    }}
+                    aiReady={aiReady}
+                    onOpenAiSettings={onOpenAiSettings}
+                    onInspectPath={(path) => {
+                      const target = snapshot?.nodes.find((n) => n.relative_path === path || n.id === path);
+                      if (target) onSelectNode(target);
+                    }}
+                  />
+                )}
+              </>
+            );
+          })()}
         </div>
       </aside>
     );

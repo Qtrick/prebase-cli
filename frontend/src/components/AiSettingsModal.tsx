@@ -34,9 +34,11 @@ interface AiSettingsModalProps {
   activeSnapshot: GraphSnapshot | null;
   selectedNodeId: string | null;
   isCompareMode: boolean;
+  repoId?: string;
   onExitCompare?: () => void;
   onSettingsUpdated?: (settings: AiSettingsResponse) => void;
   initialSettings?: AiSettingsResponse | null;
+  initialShowAdvanced?: boolean;
 }
 
 export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
@@ -47,9 +49,11 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
   activeSnapshot,
   selectedNodeId,
   isCompareMode,
+  repoId,
   onExitCompare,
   onSettingsUpdated,
   initialSettings = null,
+  initialShowAdvanced = false,
 }) => {
   const [settings, setSettings] = useState<AiSettingsResponse | null>(initialSettings);
   const [loadingSettings, setLoadingSettings] = useState(false);
@@ -57,7 +61,7 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
   const [persistence, setPersistence] = useState<CredentialPersistenceMode>('native');
   const [savingKey, setSavingKey] = useState(false);
   const [testingModels, setTestingModels] = useState(false);
-  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [showAdvanced, setShowAdvanced] = useState(initialShowAdvanced);
 
   const [diagMode, setDiagMode] = useState<DiagnosticMode>('synthetic');
   const [targetFile, setTargetFile] = useState<string>('');
@@ -254,7 +258,30 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
     setErrorInfo(null);
     try {
       const next = await api.updateAiSettings({
-        selected_model: modelId || null,
+        model_selection: modelId
+          ? { mode: 'preferred', model_id: modelId }
+          : { mode: 'automatic' },
+      });
+      applySettings(next);
+    } catch (err) {
+      handleError(err);
+    }
+  }
+
+  async function handleTransmissionPolicyToggle(reviewBeforeSending: boolean) {
+    setErrorInfo(null);
+    const effectiveRepoId = repoId?.trim() || settings?.repo_id || '';
+    if (!reviewBeforeSending && !effectiveRepoId) {
+      setErrorInfo({
+        message: 'Repository identity is not ready yet; keeping review-before-sending enabled.',
+      });
+      return;
+    }
+    try {
+      const next = await api.updateAiSettings({
+        transmission_policy: reviewBeforeSending
+          ? { mode: 'review_each_request' }
+          : { mode: 'send_on_requested_action', repo_id: effectiveRepoId },
       });
       applySettings(next);
     } catch (err) {
@@ -263,6 +290,7 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
   }
 
   async function handleBudgetUpdate(patch: {
+    budget_selection?: import('../types/ai').BudgetSelection;
     input_token_budget?: number;
     output_token_budget?: number;
     max_requests_per_session?: number;
@@ -561,10 +589,10 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
                 </form>
               </section>
 
-              {/* 3. Model Discovery & Selection */}
+              {/* 3. Model Routing & Transmission Policy */}
               <section className="ai-section">
                 <div className="ai-section-head">
-                  <h3>Model & Connection</h3>
+                  <h3>Model &amp; Privacy</h3>
                   <button
                     type="button"
                     className="ai-secondary-btn"
@@ -576,7 +604,7 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
                     ) : (
                       <RefreshCw size={12} />
                     )}
-                    <span>Test Connection & Refresh Models</span>
+                    <span>Refresh Models</span>
                   </button>
                 </div>
 
@@ -584,24 +612,27 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
                   const eligibleModels = settings.models.filter(
                     (m) => m.structured_output_supported
                   );
+                  const isPreferred = settings.model_selection?.mode === 'preferred';
+                  const preferredId =
+                    settings.model_selection?.mode === 'preferred'
+                      ? settings.model_selection.model_id
+                      : settings.selected_model;
                   const hasValidSelected = Boolean(
-                    settings.selected_model &&
-                      eligibleModels.some((m) => m.id === settings.selected_model)
+                    preferredId && eligibleModels.some((m) => m.id === preferredId)
                   );
+                  const reviewEach =
+                    settings.transmission_policy?.mode !== 'send_on_requested_action';
                   return (
                     <>
                       <div className="ai-model-row">
                         <select
                           className="ai-select ai-model-select"
-                          value={hasValidSelected ? settings.selected_model! : ''}
+                          value={isPreferred && hasValidSelected ? preferredId! : ''}
                           onChange={(e) => void handleModelChange(e.target.value)}
-                          disabled={eligibleModels.length === 0}
                           aria-label="Selected Gemini model"
                         >
                           <option value="">
-                            {eligibleModels.length === 0
-                              ? 'Run connection test to discover compatible models...'
-                              : 'Select a supported model...'}
+                            Automatic (Task-aware Flash / Pro routing)
                           </option>
                           {eligibleModels.map((m) => (
                             <option key={m.id} value={m.id}>
@@ -613,16 +644,33 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
                         </select>
                       </div>
                       <div className="ai-field-hint">
-                        Only models compatible with PreBase&apos;s text analysis are shown. Refresh to check new availability.
+                        {settings.effective_model_reason ??
+                          'Automatic mode picks Flash for quick tasks and Pro for deeper repository or relationship analysis, verifying models on demand.'}
                       </div>
-                      {settings.selected_model && !hasValidSelected && (
+                      {preferredId && !hasValidSelected && (
                         <div className="ai-connection-status" role="status">
                           <AlertTriangle size={13} className="ai-warn-icon" />
                           <span>
-                            Saved model <code>{settings.selected_model}</code> requires catalog verification or is not in the eligible list. Run Test Connection &amp; Refresh Models.
+                            Saved model <code>{preferredId}</code> requires catalog verification or is not in the eligible list. Refresh models or use Automatic routing.
                           </span>
                         </div>
                       )}
+
+                      <div className="ai-policy-row">
+                        <label className="ai-toggle-label">
+                          <input
+                            type="checkbox"
+                            checked={reviewEach}
+                            onChange={(e) => void handleTransmissionPolicyToggle(e.target.checked)}
+                          />
+                          <span>Review data before sending (recommended)</span>
+                        </label>
+                        <p className="ai-micro-note">
+                          {reviewEach
+                            ? 'Every AI action shows a local payload preview before anything leaves your machine.'
+                            : 'Scoped to this repository: clicking an AI action sends the bounded payload directly to Google Gemini without a second confirmation step.'}
+                        </p>
+                      </div>
                     </>
                   );
                 })()}
@@ -869,6 +917,26 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
 
                 {showAdvanced && (
                   <div className="ai-advanced-grid">
+                    <div className="ai-budget-mode-row">
+                      <label className="ai-toggle-label">
+                        <input
+                          type="checkbox"
+                          checked={settings.budget_selection?.mode !== 'manual'}
+                          onChange={(e) =>
+                            void handleBudgetUpdate({
+                              budget_selection: e.target.checked
+                                ? { mode: 'automatic' }
+                                : {
+                                    mode: 'manual',
+                                    input_token_budget: settings.input_token_budget,
+                                    output_token_budget: settings.output_token_budget,
+                                  },
+                            })
+                          }
+                        />
+                        <span>Automatic adaptive token &amp; thinking budget (recommended)</span>
+                      </label>
+                    </div>
                     <div className="ai-budget-row">
                       <label>
                         Input Token Cap (max {settings.hard_max_input_tokens})
@@ -877,11 +945,18 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
                           className="ai-input-sm"
                           min={512}
                           max={settings.hard_max_input_tokens}
+                          disabled={settings.budget_selection?.mode !== 'manual'}
                           value={settings.input_token_budget}
                           onChange={(e) => {
                             const val = Number(e.target.value);
                             if (Number.isFinite(val) && val > 0) {
-                              void handleBudgetUpdate({ input_token_budget: val });
+                              void handleBudgetUpdate({
+                                budget_selection: {
+                                  mode: 'manual',
+                                  input_token_budget: val,
+                                  output_token_budget: settings.output_token_budget,
+                                },
+                              });
                             }
                           }}
                         />
@@ -893,11 +968,18 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
                           className="ai-input-sm"
                           min={128}
                           max={settings.hard_max_output_tokens}
+                          disabled={settings.budget_selection?.mode !== 'manual'}
                           value={settings.output_token_budget}
                           onChange={(e) => {
                             const val = Number(e.target.value);
                             if (Number.isFinite(val) && val > 0) {
-                              void handleBudgetUpdate({ output_token_budget: val });
+                              void handleBudgetUpdate({
+                                budget_selection: {
+                                  mode: 'manual',
+                                  input_token_budget: settings.input_token_budget,
+                                  output_token_budget: val,
+                                },
+                              });
                             }
                           }}
                         />

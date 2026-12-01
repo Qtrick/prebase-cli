@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::ai::types::{
-    AiError, AiErrorCode, AiPreferences, HARD_MAX_INPUT_TOKENS, HARD_MAX_OUTPUT_TOKENS,
-    HARD_MAX_REQUESTS_PER_SESSION,
+    AiError, AiErrorCode, AiPreferences, BudgetSelection, ModelSelection, TransmissionPolicy,
+    HARD_MAX_INPUT_TOKENS, HARD_MAX_OUTPUT_TOKENS, HARD_MAX_REQUESTS_PER_SESSION,
 };
 
 const KEYRING_SERVICE: &str = "prebase-cli";
@@ -322,7 +322,7 @@ impl AiPreferencesStore {
 
         match serde_json::from_slice::<AiPreferences>(&buf) {
             Ok(mut prefs) => {
-                if prefs.schema_version != 1 {
+                if prefs.schema_version != 1 && prefs.schema_version != 2 {
                     return (
                         AiPreferences::default(),
                         Some("Unsupported AI preferences version; using defaults.".to_string()),
@@ -424,12 +424,74 @@ impl AiPreferencesStore {
 }
 
 pub fn sanitize_preferences(prefs: &mut AiPreferences) {
-    prefs.schema_version = 1;
+    if prefs.schema_version <= 1 {
+        // Explicit v1 -> v2 migration:
+        // - Preserve explicit selected_model as Preferred, else Automatic.
+        // - Migrate cramped v1 default budgets (512 / 1024) to Automatic; preserve custom limits.
+        // - Always default transmission_policy to ReviewEachRequest on migration.
+        prefs.model_selection = match prefs.selected_model.as_deref().map(str::trim) {
+            Some(m) if !m.is_empty() && m.len() <= 128 => ModelSelection::Preferred {
+                model_id: m.to_string(),
+            },
+            _ => ModelSelection::Automatic,
+        };
+        let was_old_default = prefs.input_token_budget == 8_000
+            && (prefs.output_token_budget == 512 || prefs.output_token_budget == 1_024);
+        prefs.budget_selection = if was_old_default {
+            BudgetSelection::Automatic
+        } else {
+            BudgetSelection::Manual {
+                input_token_budget: prefs.input_token_budget.clamp(512, HARD_MAX_INPUT_TOKENS),
+                output_token_budget: prefs.output_token_budget.clamp(128, HARD_MAX_OUTPUT_TOKENS),
+            }
+        };
+        prefs.transmission_policy = TransmissionPolicy::ReviewEachRequest;
+    }
+
+    prefs.schema_version = 2;
     prefs.input_token_budget = prefs.input_token_budget.clamp(512, HARD_MAX_INPUT_TOKENS);
     prefs.output_token_budget = prefs.output_token_budget.clamp(128, HARD_MAX_OUTPUT_TOKENS);
     prefs.max_requests_per_session = prefs
         .max_requests_per_session
         .clamp(1, HARD_MAX_REQUESTS_PER_SESSION);
+
+    match &mut prefs.model_selection {
+        ModelSelection::Automatic => {}
+        ModelSelection::Preferred { model_id } => {
+            let trimmed = model_id.trim().to_string();
+            if trimmed.is_empty() || trimmed.len() > 128 {
+                prefs.model_selection = ModelSelection::Automatic;
+                prefs.selected_model = None;
+            } else {
+                *model_id = trimmed.clone();
+                prefs.selected_model = Some(trimmed);
+            }
+        }
+    }
+
+    match &mut prefs.budget_selection {
+        BudgetSelection::Automatic => {}
+        BudgetSelection::Manual {
+            input_token_budget,
+            output_token_budget,
+        } => {
+            *input_token_budget = (*input_token_budget).clamp(512, HARD_MAX_INPUT_TOKENS);
+            *output_token_budget = (*output_token_budget).clamp(128, HARD_MAX_OUTPUT_TOKENS);
+            prefs.input_token_budget = *input_token_budget;
+            prefs.output_token_budget = *output_token_budget;
+        }
+    }
+
+    if let TransmissionPolicy::SendOnRequestedAction { ref mut repo_id } = prefs.transmission_policy
+    {
+        let trimmed = repo_id.trim().to_string();
+        if trimmed.is_empty() || trimmed.len() > 256 {
+            prefs.transmission_policy = TransmissionPolicy::ReviewEachRequest;
+        } else {
+            *repo_id = trimmed;
+        }
+    }
+
     if let Some(ref model) = prefs.selected_model {
         let trimmed = model.trim();
         if trimmed.is_empty() || trimmed.len() > 128 {
@@ -471,7 +533,9 @@ fn default_preferences_path() -> Option<PathBuf> {
     }
     #[cfg(target_os = "windows")]
     {
-        std::env::var_os("APPDATA")
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("APPDATA").filter(|v| !v.is_empty()))
             .map(|a| PathBuf::from(a).join("prebase").join("ai_settings.json"))
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]

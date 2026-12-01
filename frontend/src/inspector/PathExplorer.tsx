@@ -6,6 +6,8 @@ import {
   PathDirection,
 } from '../types/graph';
 import { api } from '../transport/api';
+import { AiTaskPanel } from '../components/AiTaskPanel';
+import { AiContextSelector } from '../types/ai';
 import {
   Route,
   ArrowRight,
@@ -37,6 +39,14 @@ interface PathExplorerProps {
   onSwitchTo3D?: () => void;
   onExplore2D?: (node: FileNode) => void;
   activeRev?: string | null;
+  aiContext?: AiContextSelector;
+  aiReady?: {
+    enabled: boolean;
+    configured: boolean;
+    sendOnRequestedAction?: boolean;
+    repoId?: string;
+  } | null;
+  onOpenAiSettings?: () => void;
 }
 
 export const PathExplorer: React.FC<PathExplorerProps> = ({
@@ -57,6 +67,9 @@ export const PathExplorer: React.FC<PathExplorerProps> = ({
   onSwitchTo3D,
   onExplore2D,
   activeRev = null,
+  aiContext,
+  aiReady = null,
+  onOpenAiSettings,
 }) => {
   const [sourceId, setSourceId] = useState<string>(initialSourceNode?.id || '');
   const [targetId, setTargetId] = useState<string>(initialTargetNode?.id || '');
@@ -499,6 +512,32 @@ export const PathExplorer: React.FC<PathExplorerProps> = ({
               </div>
             )}
           </>
+        )}
+
+        {sourceId && targetId && sourceId !== targetId && aiContext && onOpenAiSettings && (
+          <div style={{ marginTop: '12px' }}>
+            <AiTaskPanel
+              taskKey={`path-rel:${activeRev ?? `wt:${snapshot?.revision ?? 0}`}:${sourceId}->${targetId}:${includeTypes}`}
+              buttonLabel={
+                result?.status === 'not_found'
+                  ? 'Explore possible relationship'
+                  : 'Explain relationship'
+              }
+              prepareArgs={{
+                task_kind: 'relationship_overview',
+                context: aiContext,
+                source_file: sourceId,
+                target_file: targetId,
+                include_type_only: includeTypes,
+              }}
+              aiReady={aiReady}
+              onOpenAiSettings={onOpenAiSettings}
+              onInspectPath={(path) => {
+                const target = snapshot?.nodes.find((n) => n.relative_path === path || n.id === path);
+                if (target) onSelectNode(target);
+              }}
+            />
+          </div>
         )}
       </div>
     </div>

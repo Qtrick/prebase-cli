@@ -37,7 +37,12 @@ interface ComparisonInspectorProps {
   graphVisibleCount?: number;
   activeHotspotId?: string | null;
   onSelectHotspotFilter?: (hotspotId: string | null, paths: string[] | null) => void;
-  aiReady?: { enabled: boolean; configured: boolean } | null;
+  aiReady?: {
+    enabled: boolean;
+    configured: boolean;
+    sendOnRequestedAction?: boolean;
+    repoId?: string;
+  } | null;
   onOpenAiSettings?: () => void;
   isCollapsed?: boolean;
   onToggleCollapse?: () => void;

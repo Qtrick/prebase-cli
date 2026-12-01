@@ -736,6 +736,124 @@ describe('Inspector Unit & Behavioral Tests', () => {
         expect(html).toContain('type-badge');
         expect(html).toContain('type-only');
       });
+
+      it('renders deterministic Structural Pair Context and Explain relationship AiTaskPanel trigger', () => {
+        const edge = makeEdge({
+          id: 'src/a.ts->src/b.ts',
+          source_file_id: 'src/a.ts',
+          target_file_id: 'src/b.ts',
+          relationship_kind: 'Import',
+        });
+        const reverseEdge = makeEdge({
+          id: 'src/b.ts->src/a.ts',
+          source_file_id: 'src/b.ts',
+          target_file_id: 'src/a.ts',
+          relationship_kind: 'Import',
+          evidence: [
+            {
+              source_file_id: 'src/b.ts',
+              import_specifier: './a',
+              line: 2,
+              column: 1,
+              relationship_kind: 'Import',
+              is_type_only: false,
+            },
+          ],
+        });
+        const sharedFromA = makeEdge({
+          id: 'src/a.ts->src/shared.ts',
+          source_file_id: 'src/a.ts',
+          target_file_id: 'src/shared.ts',
+          relationship_kind: 'Import',
+        });
+        const sharedFromB = makeEdge({
+          id: 'src/b.ts->src/shared.ts',
+          source_file_id: 'src/b.ts',
+          target_file_id: 'src/shared.ts',
+          relationship_kind: 'Import',
+        });
+
+        const snapshot = makeSnapshot({
+          nodes: [
+            makeNode({ id: 'src/a.ts', relative_path: 'src/a.ts' }),
+            makeNode({ id: 'src/b.ts', relative_path: 'src/b.ts' }),
+            makeNode({ id: 'src/shared.ts', relative_path: 'src/shared.ts' }),
+          ],
+          edges: [edge, reverseEdge, sharedFromA, sharedFromB],
+          insights: {
+            cycle_groups: [
+              {
+                id: 'cycle-1',
+                files: ['src/a.ts', 'src/b.ts'],
+                example_cycle: ['src/a.ts', 'src/b.ts', 'src/a.ts'],
+                is_type_only: false,
+                edge_count: 2,
+              },
+            ],
+            total_cycle_files: 2,
+            highly_depended_files: [],
+            area_couplings: [],
+            diagnostics_summary: {
+              total_discovered: 3,
+              total_analyzed: 3,
+              total_partially_analyzed: 0,
+              total_unsupported: 0,
+              total_failed: 0,
+              total_unresolved_imports: 0,
+              total_issues: 0,
+            },
+          },
+        });
+
+        const html = renderToStaticMarkup(
+          <Inspector
+            selectedNode={null}
+            selectedEdge={edge}
+            snapshot={snapshot}
+            onSelectNode={vi.fn()}
+            onClose={vi.fn()}
+            aiReady={{ enabled: true, configured: true }}
+            onOpenAiSettings={vi.fn()}
+          />
+        );
+
+        expect(html).toContain('Structural Pair Context');
+        expect(html).toContain('Mutual dependency: target also imports source (1 ref).');
+        expect(html).toContain('Shared cycle group: 2 files.');
+        expect(html).toContain('Shared direct dependencies: 1');
+        expect(html).toContain('Explain relationship');
+      });
+
+      it('omits Structural Pair Context when no mutual, cycle, or shared dependencies exist', () => {
+        const edge = makeEdge({
+          id: 'src/a.ts->src/b.ts',
+          source_file_id: 'src/a.ts',
+          target_file_id: 'src/b.ts',
+          relationship_kind: 'Import',
+        });
+        const snapshot = makeSnapshot({
+          nodes: [
+            makeNode({ id: 'src/a.ts', relative_path: 'src/a.ts' }),
+            makeNode({ id: 'src/b.ts', relative_path: 'src/b.ts' }),
+          ],
+          edges: [edge],
+        });
+
+        const html = renderToStaticMarkup(
+          <Inspector
+            selectedNode={null}
+            selectedEdge={edge}
+            snapshot={snapshot}
+            onSelectNode={vi.fn()}
+            onClose={vi.fn()}
+            aiReady={{ enabled: true, configured: false }}
+            onOpenAiSettings={vi.fn()}
+          />
+        );
+
+        expect(html).not.toContain('Structural Pair Context');
+        expect(html).toContain('Configure Gemini key');
+      });
     });
 
     describe('Area Exploration and Multi-Area Selection', () => {

@@ -273,8 +273,19 @@ def run_smoke_test(binary_path):
         success(f"Verified Temporal API: commit {commits[0]['short_hash']} ('{commits[0]['summary']}')")
 
         # 13. Clean shutdown and immediate port release
-        log("Testing graceful shutdown on SIGTERM...")
-        proc.send_signal(signal.SIGTERM)
+        if sys.platform == "win32":
+            log("Testing graceful shutdown via authenticated /api/v1/server/shutdown...")
+            req = urllib.request.Request(
+                f"{base_url}/api/v1/server/shutdown",
+                data=b"{}",
+                headers={**auth_headers, "Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                assert resp.status == 200, f"Unexpected shutdown status: {resp.status}"
+        else:
+            log("Testing graceful shutdown on SIGTERM...")
+            proc.send_signal(signal.SIGTERM)
         proc.wait(timeout=5)
         assert proc.returncode == 0, f"Expected exit code 0, got {proc.returncode}"
         assert not is_port_in_use(port), f"Port {port} still in use after shutdown"
@@ -295,7 +306,8 @@ def run_smoke_test(binary_path):
 
 
 def main():
-    binary_path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT_DIR, "target", "release", "prebase")
+    default_name = "prebase.exe" if sys.platform == "win32" else "prebase"
+    binary_path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT_DIR, "target", "release", default_name)
     print("=" * 70)
     print("PreBase CLI — Release Binary Smoke Test Suite")
     print("=" * 70)

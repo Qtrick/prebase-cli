@@ -163,7 +163,7 @@ describe('AiSettingsModal', () => {
     expect(html).toContain('Saved model <code>lyria-realtime-exp</code> requires catalog verification or is not in the eligible list.');
   });
 
-  it('disables model select and shows discovery prompt when all catalog models lack structured output support', () => {
+  it('keeps Automatic routing selectable and filters out incompatible models when catalog has no structured output models', () => {
     const html = renderToStaticMarkup(
       <AiSettingsModal
         isOpen={true}
@@ -187,9 +187,118 @@ describe('AiSettingsModal', () => {
     );
 
     const selectHtml = extractModelSelectMarkup(html);
-    expect(selectHtml).toContain('disabled=""');
-    expect(selectHtml).toContain('Run connection test to discover compatible models...');
+    expect(selectHtml).not.toContain('disabled=""');
+    expect(selectHtml).toContain('Automatic (Task-aware Flash / Pro routing)');
     expect(selectHtml).not.toContain('gemma-3-27b-it');
     expect(selectHtml).not.toContain('gemini-4-hydrogen-pro');
+    expect(html).toContain('Review data before sending (recommended)');
+  });
+
+  it('renders Automatic model routing selection, effective reason, and Review data before sending toggle states', () => {
+    const reviewHtml = renderToStaticMarkup(
+      <AiSettingsModal
+        isOpen={true}
+        onClose={() => {}}
+        viewContext={{ kind: 'working-tree' }}
+        workingTreeRevision={1}
+        activeSnapshot={null}
+        selectedNodeId={null}
+        isCompareMode={false}
+        initialSettings={makeSettings({
+          model_selection: { mode: 'automatic' },
+          selected_model: null,
+          effective_model_reason: 'Automatic mode selects Gemini 4 Carbon for quick tasks.',
+          transmission_policy: { mode: 'review_each_request' },
+          models: [
+            makeModel({
+              id: 'gemini-4-carbon-flash',
+              display_name: 'Gemini 4 Carbon',
+              structured_output_supported: true,
+            }),
+          ],
+        })}
+      />
+    );
+
+    const selectHtml = extractModelSelectMarkup(reviewHtml);
+    expect(selectHtml).toContain('<option value="" selected="">Automatic (Task-aware Flash / Pro routing)</option>');
+    expect(reviewHtml).toContain('Automatic mode selects Gemini 4 Carbon for quick tasks.');
+    expect(reviewHtml).toContain('Review data before sending (recommended)');
+    expect(reviewHtml).toContain('Every AI action shows a local payload preview before anything leaves your machine.');
+
+    const directSendHtml = renderToStaticMarkup(
+      <AiSettingsModal
+        isOpen={true}
+        onClose={() => {}}
+        viewContext={{ kind: 'working-tree' }}
+        workingTreeRevision={1}
+        activeSnapshot={null}
+        selectedNodeId={null}
+        isCompareMode={false}
+        initialSettings={makeSettings({
+          model_selection: { mode: 'automatic' },
+          transmission_policy: { mode: 'send_on_requested_action', repo_id: 'repo-test' },
+        })}
+      />
+    );
+
+    expect(directSendHtml).toContain('Review data before sending (recommended)');
+    expect(directSendHtml).toContain(
+      'Scoped to this repository: clicking an AI action sends the bounded payload directly to Google Gemini without a second confirmation step.'
+    );
+  });
+
+  it('renders Automatic adaptive token & thinking budget toggle in Advanced disclosure', () => {
+    const autoBudgetHtml = renderToStaticMarkup(
+      <AiSettingsModal
+        isOpen={true}
+        onClose={() => {}}
+        viewContext={{ kind: 'working-tree' }}
+        workingTreeRevision={1}
+        activeSnapshot={null}
+        selectedNodeId={null}
+        isCompareMode={false}
+        initialShowAdvanced={true}
+        initialSettings={makeSettings({
+          budget_selection: { mode: 'automatic' },
+        })}
+      />
+    );
+
+    expect(autoBudgetHtml).toContain('Automatic adaptive token &amp; thinking budget (recommended)');
+    expect(autoBudgetHtml).toMatch(
+      /<div class="ai-budget-mode-row">[\s\S]*checked=""[\s\S]*Automatic adaptive token &amp; thinking budget \(recommended\)/
+    );
+    expect(autoBudgetHtml).toMatch(/Input Token Cap \(max 200000\)<input[^>]*disabled=""/);
+    expect(autoBudgetHtml).toMatch(/Output Token Cap \(max 8192\)<input[^>]*disabled=""/);
+
+    const manualBudgetHtml = renderToStaticMarkup(
+      <AiSettingsModal
+        isOpen={true}
+        onClose={() => {}}
+        viewContext={{ kind: 'working-tree' }}
+        workingTreeRevision={1}
+        activeSnapshot={null}
+        selectedNodeId={null}
+        isCompareMode={false}
+        initialShowAdvanced={true}
+        initialSettings={makeSettings({
+          input_token_budget: 64000,
+          output_token_budget: 2048,
+          budget_selection: {
+            mode: 'manual',
+            input_token_budget: 64000,
+            output_token_budget: 2048,
+          },
+        })}
+      />
+    );
+
+    expect(manualBudgetHtml).toContain('Automatic adaptive token &amp; thinking budget (recommended)');
+    expect(manualBudgetHtml).not.toMatch(
+      /<div class="ai-budget-mode-row">[\s\S]*checked=""[\s\S]*Automatic adaptive token &amp; thinking budget \(recommended\)/
+    );
+    expect(manualBudgetHtml).toMatch(/Input Token Cap \(max 200000\)<input[^>]*value="64000"/);
+    expect(manualBudgetHtml).not.toMatch(/Input Token Cap \(max 200000\)<input[^>]*disabled=""/);
   });
 });

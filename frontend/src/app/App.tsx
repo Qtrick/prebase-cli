@@ -275,7 +275,12 @@ export const App: React.FC = () => {
   const [isCompareOpen, setIsCompareOpen] = useState(false);
   const [isAiSettingsOpen, setIsAiSettingsOpen] = useState(false);
   const [aiEnabledBadge, setAiEnabledBadge] = useState(false);
-  const [aiReady, setAiReady] = useState<{ enabled: boolean; configured: boolean } | null>(null);
+  const [aiReady, setAiReady] = useState<{
+    enabled: boolean;
+    configured: boolean;
+    sendOnRequestedAction?: boolean;
+    repoId?: string;
+  } | null>(null);
   const aiSettingsTriggerRef = useRef<HTMLButtonElement | null>(null);
   const isCompareOpenRef = useRef(isCompareOpen);
   isCompareOpenRef.current = isCompareOpen;
@@ -1039,7 +1044,15 @@ export const App: React.FC = () => {
       .then((s) => {
         if (!active) return;
         const configured = s.credential_state !== 'unconfigured';
-        setAiReady({ enabled: s.enabled, configured });
+        setAiReady({
+          enabled: s.enabled,
+          configured,
+          sendOnRequestedAction: s.transmission_policy?.mode === 'send_on_requested_action',
+          repoId:
+            s.transmission_policy?.mode === 'send_on_requested_action'
+              ? s.transmission_policy.repo_id
+              : undefined,
+        });
         setAiEnabledBadge(s.enabled && configured);
       })
       .catch(() => {
@@ -1411,12 +1424,12 @@ export const App: React.FC = () => {
         setComparison((prev) =>
           prev
             ? {
-                ...prev,
-                selectedCommit: commitComp,
-                selectedCommitSummary: commit,
-                commitBaseSnapshot: baseSnap,
-                commitTargetSnapshot: targetSnap,
-              }
+              ...prev,
+              selectedCommit: commitComp,
+              selectedCommitSummary: commit,
+              commitBaseSnapshot: baseSnap,
+              commitTargetSnapshot: targetSnap,
+            }
             : null
         );
         setCompareLoading(false);
@@ -1438,12 +1451,12 @@ export const App: React.FC = () => {
     setComparison((prev) =>
       prev
         ? {
-            ...prev,
-            selectedCommit: null,
-            selectedCommitSummary: null,
-            commitBaseSnapshot: null,
-            commitTargetSnapshot: null,
-          }
+          ...prev,
+          selectedCommit: null,
+          selectedCommitSummary: null,
+          commitBaseSnapshot: null,
+          commitTargetSnapshot: null,
+        }
         : null
     );
   }, []);
@@ -2666,7 +2679,15 @@ export const App: React.FC = () => {
         }}
         onSettingsUpdated={(s) => {
           const configured = s.credential_state !== 'unconfigured';
-          setAiReady({ enabled: s.enabled, configured });
+          setAiReady({
+            enabled: s.enabled,
+            configured,
+            sendOnRequestedAction: s.transmission_policy?.mode === 'send_on_requested_action',
+            repoId:
+              s.transmission_policy?.mode === 'send_on_requested_action'
+                ? s.transmission_policy.repo_id
+                : undefined,
+          });
           setAiEnabledBadge(s.enabled && configured);
         }}
       />

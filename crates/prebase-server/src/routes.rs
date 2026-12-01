@@ -28,7 +28,7 @@ use prebase_git::{
 
 use crate::ai::{
     AiContextSelector, AiError, AiErrorCode, AiPrepareTaskRequest, AiTaskKind, AreaScopeInput,
-    CredentialPersistenceMode, DiagnosticMode,
+    BudgetSelection, CredentialPersistenceMode, DiagnosticMode, ModelSelection, TransmissionPolicy,
 };
 use crate::revision::CachedRevisionAnalysis;
 use crate::state::AppState;
@@ -1263,12 +1263,27 @@ fn extract_ai_client_id(
     ))
 }
 
+fn ai_settings_result_response(
+    state: &AppState,
+    res: Result<crate::ai::AiSettingsResponse, AiError>,
+) -> Response {
+    match res {
+        Ok(mut settings) => {
+            settings.repo_id = state.repo_id.clone();
+            ai_no_store_json(StatusCode::OK, &settings)
+        }
+        Err(err) => ai_no_store_json(err.http_status(), &err),
+    }
+}
+
 pub async fn handle_ai_get_settings(State(state): State<Arc<AppState>>) -> Response {
-    let settings = state.ai.get_settings();
+    let mut settings = state.ai.get_settings();
+    settings.repo_id = state.repo_id.clone();
     ai_no_store_json(StatusCode::OK, &settings)
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateAiSettingsRequest {
     pub enabled: Option<bool>,
     pub selected_model: Option<Option<String>>,
@@ -1276,21 +1291,41 @@ pub struct UpdateAiSettingsRequest {
     pub output_token_budget: Option<u32>,
     pub max_requests_per_session: Option<u32>,
     pub cache_enabled: Option<bool>,
+    pub model_selection: Option<ModelSelection>,
+    pub budget_selection: Option<BudgetSelection>,
+    pub transmission_policy: Option<TransmissionPolicy>,
 }
 
 pub async fn handle_ai_update_settings(
     State(state): State<Arc<AppState>>,
     Json(req): Json<UpdateAiSettingsRequest>,
 ) -> Response {
-    let res = state.ai.update_settings(
+    if let Some(TransmissionPolicy::SendOnRequestedAction { ref repo_id }) = req.transmission_policy
+    {
+        if repo_id != &state.repo_id {
+            return ai_no_store_json(
+                StatusCode::BAD_REQUEST,
+                &AiError::new(
+                    AiErrorCode::InvalidPreparation,
+                    "Automatic transmission policy must match the active repository ID.",
+                    false,
+                    "Enable automatic transmission only for the active repository.",
+                ),
+            );
+        }
+    }
+    let res = state.ai.update_settings_full(
         req.enabled,
         req.selected_model,
+        req.model_selection,
         req.input_token_budget,
         req.output_token_budget,
+        req.budget_selection,
+        req.transmission_policy,
         req.max_requests_per_session,
         req.cache_enabled,
     );
-    ai_result_response(res)
+    ai_settings_result_response(&state, res)
 }
 
 #[derive(Deserialize)]
@@ -1305,17 +1340,17 @@ pub async fn handle_ai_set_credentials(
     Json(req): Json<SetAiCredentialsRequest>,
 ) -> Response {
     let res = state.ai.set_credential(req.api_key, req.persistence).await;
-    ai_result_response(res)
+    ai_settings_result_response(&state, res)
 }
 
 pub async fn handle_ai_delete_credentials(State(state): State<Arc<AppState>>) -> Response {
     let res = state.ai.delete_credential().await;
-    ai_result_response(res)
+    ai_settings_result_response(&state, res)
 }
 
 pub async fn handle_ai_list_models(State(state): State<Arc<AppState>>) -> Response {
     let res = state.ai.test_connection_and_refresh_models().await;
-    ai_result_response(res)
+    ai_settings_result_response(&state, res)
 }
 
 #[derive(Deserialize)]
@@ -1326,6 +1361,8 @@ pub struct PrepareAiRequest {
     pub task_kind: AiTaskKind,
     pub context: Option<AiContextSelector>,
     pub target_file: Option<String>,
+    pub source_file: Option<String>,
+    pub include_type_only: Option<bool>,
     #[serde(default)]
     pub mode: DiagnosticMode,
     pub area: Option<AreaScopeInput>,
@@ -1458,16 +1495,39 @@ pub async fn handle_ai_prepare(
                 target_file,
             }
         }
+        AiTaskKind::RelationshipOverview => {
+            let (Some(ctx), Some(source_file), Some(target_file)) =
+                (req.context, req.source_file, req.target_file)
+            else {
+                return ai_no_store_json(
+                    StatusCode::BAD_REQUEST,
+                    &AiError::new(
+                        AiErrorCode::ContextUnavailable,
+                        "Relationship overview requires single-revision context, source_file, and target_file.",
+                        false,
+                        "Select two files in working-tree or committed context.",
+                    ),
+                );
+            };
+            AiPrepareTaskRequest::RelationshipOverview {
+                context: ctx,
+                source_file,
+                target_file,
+                include_type_only: req.include_type_only.unwrap_or(true),
+            }
+        }
     };
     let res = state.ai.prepare_task(&state, &client_id, task_req).await;
     ai_result_response(res)
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExecuteAiRequest {
     pub client_id: Option<String>,
     pub preparation_id: String,
     pub payload_digest: String,
+    #[serde(default)]
     pub consent_confirmed: bool,
     #[serde(default)]
     pub force_regenerate: bool,

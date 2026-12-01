@@ -140,7 +140,7 @@ fn get_fd_path(fd: std::os::unix::io::RawFd) -> Option<PathBuf> {
     std::fs::read_link(format!("/proc/self/fd/{fd}")).ok()
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
 fn get_fd_path(_fd: std::os::unix::io::RawFd) -> Option<PathBuf> {
     None
 }
@@ -214,6 +214,40 @@ pub fn safe_read_file_to_string(
     };
 
     let target = canonical_root.join(rel_path);
+
+    // Reject Windows Alternate Data Streams and reparse points before opening the handle.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+        if rel_path.contains(':') {
+            return Err(SafeReadError::Forbidden(format!(
+                "NTFS alternate data stream path is forbidden: {rel_path}"
+            )));
+        }
+        let normalized_rel = rel_path.replace('\\', "/");
+        let mut cur = canonical_root.clone();
+        for comp in std::path::Path::new(&normalized_rel).components() {
+            if let std::path::Component::Normal(seg) = comp {
+                cur.push(seg);
+                let meta = std::fs::symlink_metadata(&cur).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        SafeReadError::NotFound(rel_path.to_string())
+                    } else {
+                        SafeReadError::Io(e)
+                    }
+                })?;
+                if meta.file_type().is_symlink()
+                    || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                {
+                    return Err(SafeReadError::ContainmentFailed(format!(
+                        "Refusing reparse point or symlink component in {rel_path}"
+                    )));
+                }
+            }
+        }
+    }
 
     // 2. Open handle with O_NONBLOCK on Unix to prevent indefinite hangs on FIFOs or named pipes
     #[cfg(unix)]
@@ -307,11 +341,96 @@ pub fn safe_read_file_to_string(
         fd_path
     };
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let physical_path = {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileType, GetFinalPathNameByHandleW, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_NAME_NORMALIZED, FILE_TYPE_DISK, VOLUME_NAME_DOS,
+        };
+
+        fn final_path_from_handle(handle: HANDLE) -> Result<PathBuf, SafeReadError> {
+            let needed = unsafe {
+                GetFinalPathNameByHandleW(
+                    handle,
+                    std::ptr::null_mut(),
+                    0,
+                    FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+                )
+            };
+            if needed == 0 {
+                return Err(SafeReadError::ContainmentFailed(
+                    "GetFinalPathNameByHandleW failed".into(),
+                ));
+            }
+            let mut buf = vec![0u16; needed as usize];
+            let written = unsafe {
+                GetFinalPathNameByHandleW(
+                    handle,
+                    buf.as_mut_ptr(),
+                    needed,
+                    FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+                )
+            };
+            if written == 0 || written >= needed {
+                return Err(SafeReadError::ContainmentFailed(
+                    "GetFinalPathNameByHandleW returned truncated path".into(),
+                ));
+            }
+            let s = String::from_utf16_lossy(&buf[..written as usize]);
+            Ok(PathBuf::from(s))
+        }
+
+        let root_dir = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&canonical_root)
+            .map_err(|e| SafeReadError::NotFound(format!("Repository root is invalid: {e}")))?;
+        let root_final = final_path_from_handle(root_dir.as_raw_handle() as HANDLE)?;
+
+        let handle_raw = file.as_raw_handle() as HANDLE;
+        let file_type = unsafe { GetFileType(handle_raw) };
+        if file_type != FILE_TYPE_DISK {
+            return Err(SafeReadError::Forbidden(format!(
+                "Non-disk file handle rejected for {rel_path}"
+            )));
+        }
+
+        let file_final = final_path_from_handle(handle_raw)?;
+        let root_str = root_final.to_string_lossy().to_ascii_lowercase();
+        let file_str = file_final.to_string_lossy().to_ascii_lowercase();
+        let prefix = if root_str.ends_with('\\') || root_str.ends_with('/') {
+            root_str.clone()
+        } else {
+            format!("{root_str}\\")
+        };
+        if !file_str.starts_with(&prefix) {
+            warn!(
+                "Blocked escape: {rel_path} resolves outside repo root to {}",
+                file_final.display()
+            );
+            return Err(SafeReadError::EscapesRoot(rel_path.to_string()));
+        }
+
+        // Verify exclusion using the actual resolved relative path (case-insensitive).
+        let file_str_orig = file_final.to_string_lossy();
+        let opened_rel_str = file_str_orig[prefix.len()..].replace('\\', "/");
+        if RepositoryScanner::is_excluded_relative_path(&opened_rel_str) {
+            warn!("Blocked resolved path to sensitive file: {opened_rel_str}");
+            return Err(SafeReadError::Forbidden(opened_rel_str));
+        }
+
+        file_final
+    };
+
+    #[cfg(not(any(unix, windows)))]
     let physical_path = target
         .canonicalize()
         .map_err(|e| SafeReadError::NotFound(format!("Failed to resolve path: {e}")))?;
 
+    #[cfg(not(windows))]
     if !physical_path.starts_with(&canonical_root) {
         warn!(
             "Blocked escape: {rel_path} resolves outside repo root to {}",
@@ -320,6 +439,7 @@ pub fn safe_read_file_to_string(
         return Err(SafeReadError::EscapesRoot(rel_path.to_string()));
     }
 
+    #[cfg(not(windows))]
     if let Ok(opened_rel) = physical_path.strip_prefix(&canonical_root) {
         let opened_rel_str = opened_rel.to_string_lossy().replace('\\', "/");
         if RepositoryScanner::is_excluded_relative_path(&opened_rel_str) {

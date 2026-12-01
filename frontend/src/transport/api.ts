@@ -432,6 +432,9 @@ export const api = {
     payload: {
       enabled?: boolean;
       selected_model?: string | null;
+      model_selection?: import('../types/ai').ModelSelection;
+      budget_selection?: import('../types/ai').BudgetSelection;
+      transmission_policy?: import('../types/ai').TransmissionPolicy;
       input_token_budget?: number;
       output_token_budget?: number;
       max_requests_per_session?: number;
@@ -497,6 +500,8 @@ export const api = {
       task_kind: AiTaskKind;
       context?: AiContextSelector;
       target_file?: string | null;
+      source_file?: string | null;
+      include_type_only?: boolean;
       mode?: DiagnosticMode;
       area?: AreaScopeInput;
       base_commit?: string;

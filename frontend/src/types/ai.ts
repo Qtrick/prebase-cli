@@ -58,7 +58,8 @@ export type AiTaskKind =
   | 'architectural_area_overview'
   | 'branch_comparison_summary'
   | 'commit_comparison_summary'
-  | 'file_overview';
+  | 'file_overview'
+  | 'relationship_overview';
 
 export interface AreaScopeInput {
   area_id: string;
@@ -115,6 +116,31 @@ export interface EvidenceManifest {
   context_stale_warning?: string | null;
 }
 
+export type ModelSelection =
+  | { mode: 'automatic' }
+  | { mode: 'preferred'; model_id: string };
+
+export type BudgetSelection =
+  | { mode: 'automatic' }
+  | {
+      mode: 'manual';
+      input_token_budget: number;
+      output_token_budget: number;
+    };
+
+export type TransmissionPolicy =
+  | { mode: 'review_each_request' }
+  | { mode: 'send_on_requested_action'; repo_id: string };
+
+export interface AiExecutionPlanSummary {
+  selection_mode: string;
+  selection_reason: string;
+  budget_mode: string;
+  planned_output_tokens: number;
+  thinking_config?: string | null;
+  attempts_used: number;
+}
+
 export interface PreparedRequestPreview {
   preparation_id: string;
   payload_digest: string;
@@ -128,6 +154,7 @@ export interface PreparedRequestPreview {
   manifest: EvidenceManifest;
   items: EvidenceItem[];
   privacy_notice: string;
+  execution_plan?: AiExecutionPlanSummary | null;
 }
 
 export type DiagnosticStatus =
@@ -236,13 +263,25 @@ export interface FileOverviewResponse {
   limitations: string[];
 }
 
+export interface RelationshipOverviewResponse {
+  schema_version: string;
+  summary: GroundedClaim;
+  symbol_and_import_usage: GroundedClaim[];
+  data_and_control_influence: GroundedClaim[];
+  product_significance: GroundedClaim;
+  conceptual_or_uncertain_link?: GroundedClaim | null;
+  verify_next: string[];
+  limitations: string[];
+}
+
 export type AiTaskOutput =
   | ({ task_kind: 'diagnostic' } & DiagnosticResponse)
   | ({ task_kind: 'repository_overview' } & RepositoryOverviewResponse)
   | ({ task_kind: 'architectural_area_overview' } & AreaOverviewResponse)
   | ({ task_kind: 'branch_comparison_summary' } & ChangeSummaryResponse)
   | ({ task_kind: 'commit_comparison_summary' } & ChangeSummaryResponse)
-  | ({ task_kind: 'file_overview' } & FileOverviewResponse);
+  | ({ task_kind: 'file_overview' } & FileOverviewResponse)
+  | ({ task_kind: 'relationship_overview' } & RelationshipOverviewResponse);
 
 export interface AiUsageMetadata {
   prompt_token_count?: number | null;
@@ -251,6 +290,7 @@ export interface AiUsageMetadata {
   thoughts_token_count?: number | null;
   total_token_count?: number | null;
   estimated_input_tokens: number;
+  attempts_used?: number;
 }
 
 export interface AiProvenance {
@@ -291,12 +331,19 @@ export interface AiSessionUsageSummary {
   outbound_attempts: number;
   max_requests_per_session: number;
   cache_hits: number;
+  metadata_refreshes?: number;
 }
 
 export interface AiSettingsResponse {
+  repo_id?: string;
   enabled: boolean;
   provider: AiProviderId;
   selected_model: string | null;
+  model_selection?: ModelSelection;
+  budget_selection?: BudgetSelection;
+  transmission_policy?: TransmissionPolicy;
+  effective_model_id?: string | null;
+  effective_model_reason?: string | null;
   credential_state: CredentialState;
   credential_source: CredentialSourceKind;
   native_vault_backend: string;

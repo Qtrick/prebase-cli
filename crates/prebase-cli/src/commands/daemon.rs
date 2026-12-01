@@ -83,6 +83,10 @@ pub fn ensure_prebase_dir(
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&prebase_dir, fs::Permissions::from_mode(0o700))?;
     }
+    #[cfg(windows)]
+    {
+        restrict_to_current_user_acl(&prebase_dir)?;
+    }
 
     // Ensure .prebase directory is ignored by git without following symlinks
     let gitignore_file = prebase_dir.join(".gitignore");
@@ -166,6 +170,12 @@ pub fn save_session(
         file.write_all(json.as_bytes())?;
         file.sync_all()?;
         drop(file);
+        #[cfg(windows)]
+        {
+            restrict_to_current_user_acl(&tmp_path).map_err(|e| {
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
+            })?;
+        }
         fs::rename(&tmp_path, &session_file)?;
         Ok(())
     })();
@@ -227,9 +237,9 @@ pub fn remove_session_if_owned(repo_root: &Path, pid: u32, port: u16) {
 }
 
 pub struct StartupLockGuard {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     file: fs::File,
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     lock_path: PathBuf,
 }
 
@@ -242,7 +252,24 @@ impl Drop for StartupLockGuard {
                 libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Foundation::HANDLE;
+            use windows_sys::Win32::Storage::FileSystem::UnlockFileEx;
+            use windows_sys::Win32::System::IO::OVERLAPPED;
+            let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+            unsafe {
+                UnlockFileEx(
+                    self.file.as_raw_handle() as HANDLE,
+                    0,
+                    1,
+                    0,
+                    &mut overlapped,
+                );
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = fs::remove_file(&self.lock_path);
         }
@@ -291,7 +318,51 @@ pub fn acquire_startup_lock(
         }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, HANDLE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+        };
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+
+        reject_if_symlink(&lock_path)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        let _ = restrict_to_current_user_acl(&lock_path);
+
+        loop {
+            let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+            let ok = unsafe {
+                LockFileEx(
+                    file.as_raw_handle() as HANDLE,
+                    LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                    0,
+                    1,
+                    0,
+                    &mut overlapped,
+                )
+            };
+            if ok != 0 {
+                return Ok(StartupLockGuard { file });
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(ERROR_LOCK_VIOLATION as i32) {
+                return Err(err.into());
+            }
+            if Instant::now() >= deadline {
+                return Err("Timed out waiting for PreBase startup lock".into());
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
     {
         loop {
             match OpenOptions::new()
@@ -548,12 +619,181 @@ pub fn is_prebase_process(pid: u32) -> bool {
     false
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn restrict_to_current_user_acl(
+    path: &Path,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, ERROR_SUCCESS, HANDLE, HLOCAL};
+    use windows_sys::Win32::Security::Authorization::{
+        SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W, GRANT_ACCESS,
+        NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
+    };
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenUser, ACL, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
+        OBJECT_INHERIT_ACE, PROTECTED_DACL_SECURITY_INFORMATION, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err("Failed to open current process token for ACL hardening".into());
+        }
+        let mut needed: u32 = 0;
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+        if needed == 0 {
+            CloseHandle(token);
+            return Err("Failed to query current user token size".into());
+        }
+        let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
+        if GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr() as *mut _,
+            needed,
+            &mut needed,
+        ) == 0
+        {
+            CloseHandle(token);
+            return Err("Failed to read current user SID".into());
+        }
+        let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let user_sid = token_user.User.Sid;
+
+        let mut ea = EXPLICIT_ACCESS_W {
+            grfAccessPermissions: FILE_ALL_ACCESS,
+            grfAccessMode: GRANT_ACCESS,
+            grfInheritance: CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE,
+            Trustee: TRUSTEE_W {
+                pMultipleTrustee: std::ptr::null_mut(),
+                MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: TRUSTEE_IS_USER,
+                ptstrName: user_sid as *mut u16,
+            },
+        };
+
+        let mut new_dacl: *mut ACL = std::ptr::null_mut();
+        let acl_res = SetEntriesInAclW(1, &mut ea, std::ptr::null_mut(), &mut new_dacl);
+        CloseHandle(token);
+        if acl_res != ERROR_SUCCESS {
+            return Err(format!("SetEntriesInAclW failed with code {acl_res}").into());
+        }
+
+        let wide_path: Vec<u16> = OsStr::new(path)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let set_res = SetNamedSecurityInfoW(
+            wide_path.as_ptr() as *mut u16,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            new_dacl,
+            std::ptr::null_mut(),
+        );
+        if !new_dacl.is_null() {
+            LocalFree(new_dacl as HLOCAL);
+        }
+        if set_res != ERROR_SUCCESS {
+            return Err(format!("SetNamedSecurityInfoW failed with code {set_res}").into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn is_process_running(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    };
+    if !is_valid_pid(pid) {
+        return false;
+    }
+    unsafe {
+        let handle = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        );
+        if handle.is_null() {
+            return false;
+        }
+        let alive = WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
+        CloseHandle(handle);
+        alive
+    }
+}
+
+#[cfg(windows)]
+pub fn is_prebase_process(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    };
+    if !is_valid_pid(pid) {
+        return false;
+    }
+    unsafe {
+        let handle = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        );
+        if handle.is_null() {
+            return false;
+        }
+        if WaitForSingleObject(handle, 0) != WAIT_TIMEOUT {
+            CloseHandle(handle);
+            return false;
+        }
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(handle);
+        if ok == 0 || len == 0 {
+            return false;
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        let exe_name = Path::new(&full)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        exe_name.starts_with("prebase")
+    }
+}
+
+#[cfg(windows)]
+pub fn terminate_process(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    if !is_valid_pid(pid) {
+        return false;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let ok = TerminateProcess(handle, 1) != 0;
+        CloseHandle(handle);
+        ok
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn is_process_running(pid: u32) -> bool {
     is_valid_pid(pid)
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn is_prebase_process(pid: u32) -> bool {
     is_valid_pid(pid)
 }
@@ -567,7 +807,7 @@ pub fn terminate_process(pid: u32) -> bool {
     res == 0
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn terminate_process(_pid: u32) -> bool {
     false
 }

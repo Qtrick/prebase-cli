@@ -71,6 +71,9 @@ jobs:
           - os: macos-latest
             target: x86_64-apple-darwin
             artifact_name: prebase-macos-x86_64.tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact_name: prebase-windows-x86_64.zip
 
     steps:
       - name: Checkout repository
@@ -98,7 +101,12 @@ jobs:
         if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-apple-darwin'
         run: python3 scripts/smoke_test_release_binary.py "target/${{ matrix.target }}/release/prebase"
 
-      - name: Package Binary, Verify Archive & Compute Checksum
+      - name: Run Target Release Binary Smoke Test (Windows)
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        run: python scripts/smoke_test_release_binary.py "target/${{ matrix.target }}/release/prebase.exe"
+
+      - name: Package Binary, Verify Archive & Compute Checksum (Unix)
+        if: runner.os != 'Windows'
         run: |
           mkdir -p dist
           ARCHIVE_NAME="${{ matrix.artifact_name }}"
@@ -114,6 +122,17 @@ jobs:
             shasum -a 256 "$ARCHIVE_NAME" > "$ARCHIVE_NAME.sha256"
             shasum -a 256 -c "$ARCHIVE_NAME.sha256"
           fi)
+
+      - name: Package Binary, Verify Archive & Compute Checksum (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $ArchiveName = "${{ matrix.artifact_name }}"
+          $BinPath = "target/${{ matrix.target }}/release/prebase.exe"
+          Compress-Archive -Path $BinPath -DestinationPath "dist/$ArchiveName" -Force
+          $Hash = (Get-FileHash -Path "dist/$ArchiveName" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$Hash  $ArchiveName" | Set-Content -NoNewline -Encoding ascii "dist/$ArchiveName.sha256"
 
       - name: Upload Artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -140,9 +159,10 @@ jobs:
         run: |
           set -euo pipefail
           ls -R release-assets
-          # Three archives plus three checksum files.
+          # Three tar.gz archives + one Windows zip archive, plus four checksum files.
           test "$(find release-assets -name '*.tar.gz' | wc -l)" -eq 3
-          test "$(find release-assets -name '*.sha256' | wc -l)" -eq 3
+          test "$(find release-assets -name '*.zip' | wc -l)" -eq 1
+          test "$(find release-assets -name '*.sha256' | wc -l)" -eq 4
           for f in release-assets/*/*.sha256; do
             (cd "$(dirname "$f")" && if command -v sha256sum >/dev/null 2>&1; then sha256sum -c "$(basename "$f")"; else shasum -a 256 -c "$(basename "$f")"; fi)
           done

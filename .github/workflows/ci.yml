@@ -179,3 +179,62 @@ jobs:
 
       # Raw logs can contain bootstrap/session tokens, so they are deliberately
       # not uploaded. Use the failing step's GitHub log instead.
+
+  test-windows:
+    name: Test & Lint (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@ff7f6a3374ce205788da40198ec918bd5d67aea7 # 1.99.0
+        with:
+          components: rustfmt, clippy
+
+      - name: Install Frontend Dependencies & Run Frontend Tests
+        shell: pwsh
+        run: |
+          npm --prefix frontend ci
+          npm --prefix frontend run typecheck
+          npm --prefix frontend test
+          npm --prefix frontend run build:bundle
+
+      - name: Cache Cargo Dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Check Formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy Lints
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run Workspace Tests
+        run: cargo test --workspace --locked --verbose
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+
+      - name: Build PreBase Release Binary
+        run: cargo build --release --locked --bin prebase
+
+      - name: Run Release Binary Smoke Verification
+        run: python scripts/smoke_test_release_binary.py target/release/prebase.exe

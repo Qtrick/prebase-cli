@@ -172,3 +172,170 @@ describe('AiTaskPanel FileOverview rendering', () => {
     expect(html).not.toContain('ai-result-limits');
   });
 });
+
+const makeRelationshipOverviewResult = (
+  overrides?: Partial<Extract<AiRequestResult['output'], { task_kind: 'relationship_overview' }>>
+): AiRequestResult => ({
+  request_id: 'req-rel-1',
+  cached: false,
+  ai_generated: true,
+  output: {
+    task_kind: 'relationship_overview',
+    schema_version: '1.0.0',
+    summary: {
+      claim: 'authMiddleware delegates token parsing and expiry checks to session.ts.',
+      claim_type: 'observed_implementation',
+      evidence_ids: ['e1'],
+    },
+    symbol_and_import_usage: [
+      {
+        claim: 'Imports verifySessionToken from ../auth/session and calls it per request.',
+        claim_type: 'observed_implementation',
+        evidence_ids: ['e1'],
+      },
+    ],
+    data_and_control_influence: [
+      {
+        claim: 'Throws UnauthorizedError to abort downstream route handlers when verification fails.',
+        claim_type: 'observed_implementation',
+        evidence_ids: ['e2'],
+      },
+    ],
+    product_significance: {
+      claim: 'Prevents unauthenticated requests from reaching workspace mutation endpoints.',
+      claim_type: 'documented_intent',
+      evidence_ids: ['e1'],
+    },
+    conceptual_or_uncertain_link: {
+      claim: 'May share implicit cookie naming conventions with the client login flow.',
+      claim_type: 'inferred',
+      evidence_ids: ['e2'],
+    },
+    verify_next: ['Confirm middleware error handler maps UnauthorizedError to HTTP 401.'],
+    limitations: ['Dynamic re-exports in barrel modules were not expanded.'],
+    ...overrides,
+  },
+  provenance: {
+    repo_id: 'repo-test',
+    provider: 'gemini',
+    model_id: 'gemini-4-hydrogen-pro',
+    model_version: '001',
+    context: { kind: 'working_tree', published_revision: 1 },
+    context_label: 'Working tree (rev 1)',
+    mode: 'evidence',
+    task_kind: 'relationship_overview',
+    schema_version: '1.0.0',
+    payload_digest: 'sha256:rel123',
+    captured_at_unix: 1700000000,
+  },
+  usage: {
+    prompt_token_count: 950,
+    candidates_token_count: 280,
+    total_token_count: 1230,
+    estimated_input_tokens: 920,
+  },
+  cited_items: [
+    {
+      id: 'e1',
+      kind: 'source_excerpt',
+      path: 'src/middleware/auth.ts',
+      start_line: 1,
+      end_line: 20,
+      text: "import { verifySessionToken } from '../auth/session';",
+      reason: 'Direct import site',
+    },
+    {
+      id: 'e2',
+      kind: 'source_excerpt',
+      path: 'src/auth/session.ts',
+      start_line: 12,
+      end_line: 28,
+      text: 'export function verifySessionToken(token: string) { throw new UnauthorizedError(); }',
+      reason: 'Target symbol definition',
+    },
+  ],
+  manifest: {
+    context: { kind: 'working_tree', published_revision: 1 },
+    context_label: 'Working tree (rev 1)',
+    mode: 'evidence',
+    target_file: 'src/middleware/auth.ts',
+    item_count: 2,
+    source_file_count: 2,
+    source_bytes: 640,
+    estimated_input_tokens: 920,
+    max_output_tokens: 4096,
+    omitted_count: 0,
+    omissions: [],
+    analysis_coverage_summary: '2/2 files analyzed',
+  },
+});
+
+describe('AiTaskPanel RelationshipOverview rendering', () => {
+  it('renders summary, observed symbol/import usage, data/control influence, product significance, conceptual/uncertain link, verify_next, limitations, and citation chips', () => {
+    const html = renderToStaticMarkup(
+      <AiTaskPanel
+        taskKey="rel:wt:1:src/middleware/auth.ts->src/auth/session.ts"
+        buttonLabel="Explain relationship"
+        prepareArgs={{
+          task_kind: 'relationship_overview',
+          source_file: 'src/middleware/auth.ts',
+          target_file: 'src/auth/session.ts',
+        }}
+        aiReady={{ enabled: true, configured: true }}
+        onOpenAiSettings={() => {}}
+        onInspectPath={() => {}}
+        initialResult={makeRelationshipOverviewResult()}
+      />
+    );
+
+    expect(html).toContain('Relationship Summary');
+    expect(html).toContain('authMiddleware delegates token parsing and expiry checks to session.ts.');
+    expect(html).toContain('Observed Symbol &amp; Import Usage');
+    expect(html).toContain('Imports verifySessionToken from ../auth/session and calls it per request.');
+    expect(html).toContain('Data &amp; Control Influence');
+    expect(html).toContain('Throws UnauthorizedError to abort downstream route handlers when verification fails.');
+    expect(html).toContain('Product Significance');
+    expect(html).toContain('Prevents unauthenticated requests from reaching workspace mutation endpoints.');
+    expect(html).toContain('Conceptual / Uncertain Link');
+    expect(html).toContain('May share implicit cookie naming conventions with the client login flow.');
+    expect(html).toContain('Verify Next');
+    expect(html).toContain('Confirm middleware error handler maps UnauthorizedError to HTTP 401.');
+    expect(html).toContain('ai-result-limits');
+    expect(html).toContain('Dynamic re-exports in barrel modules were not expanded.');
+
+    expect(html).toMatch(/class="ai-cite-chip mono\s*"/);
+    expect(html).toContain('>[e1]</button>');
+    expect(html).toContain('>[e2]</button>');
+  });
+
+  it('omits optional relationship_overview sections when empty or null', () => {
+    const html = renderToStaticMarkup(
+      <AiTaskPanel
+        taskKey="rel:wt:1:src/middleware/auth.ts->src/auth/session.ts"
+        buttonLabel="Explain relationship"
+        prepareArgs={{
+          task_kind: 'relationship_overview',
+          source_file: 'src/middleware/auth.ts',
+          target_file: 'src/auth/session.ts',
+        }}
+        aiReady={{ enabled: true, configured: true }}
+        onOpenAiSettings={() => {}}
+        initialResult={makeRelationshipOverviewResult({
+          symbol_and_import_usage: [],
+          data_and_control_influence: [],
+          conceptual_or_uncertain_link: null,
+          verify_next: [],
+          limitations: [],
+        })}
+      />
+    );
+
+    expect(html).toContain('Relationship Summary');
+    expect(html).toContain('Product Significance');
+    expect(html).not.toContain('Observed Symbol &amp; Import Usage');
+    expect(html).not.toContain('Data &amp; Control Influence');
+    expect(html).not.toContain('Conceptual / Uncertain Link');
+    expect(html).not.toContain('Verify Next');
+    expect(html).not.toContain('ai-result-limits');
+  });
+});
