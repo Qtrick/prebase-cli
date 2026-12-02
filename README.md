@@ -16,7 +16,7 @@ Launched from your terminal, PreBase discovers your repository, analyzes source 
 
 - **Standalone Runtime**: Single `prebase` binary with embedded frontend assets (zero Node.js, Electron, or IDE runtime required). Uses your system `git` CLI in `PATH` when inspecting Git repositories.
 - **Local-First by Default**: Static indexing, 3D/2D graph exploration, search, path tracing, and branch/commit comparison run 100% locally with zero outbound network calls unless you explicitly enable optional AI features.
-- **Optional BYOK Gemini Intelligence**: Bring your own Google Gemini Developer API key for evidence-grounded explanations of repositories, architectural areas, files, two-file relationships, branch comparisons, and commits.
+- **Optional BYOK Gemini Intelligence**: Bring your own Google Gemini Developer API key for evidence-grounded explanations of repositories, architectural areas, files, two-file relationships, branch comparisons, commits, and interactive **Ask PreBase** repository chat with read-only local retrieval tools and live streaming progress.
 
 ---
 
@@ -32,7 +32,7 @@ Launched from your terminal, PreBase discovers your repository, analyzes source 
 - **Revision-Aware Architecture**: Inspect committed Git revisions non-destructively without checking out branches or disturbing your working tree.
 - **Commit Ancestry DAG & History**: Topological lane allocation, anchor-based cursor pagination, merge first-parent diffs, and rename-aware file lineage.
 - **Structural comparison**: Inspect directed relationship changes, renamed file continuity, area membership and coupling shifts, and static cycle changes. Compare pinned branch endpoints or a commit against a selected parent; evidence stays tied to its source revision. Incomplete coverage remains explicit.
-- **Two-Branch & Multi-Branch Visual Comparison**: Compare branch tips or divergence from common ancestor with unified file/commit lanes, hotspot filters, inline diff inspection, and deterministic multi-branch comparison (up to 4 candidate branches) highlighting shared paths, areas, and dependency edges.
+- **Two-Branch & Multi-Branch Visual Comparison**: Compare branch tips or divergence from common ancestor with unified file/commit lanes, hotspot filters, inline diff inspection, deterministic multi-branch comparison (up to 4 candidate branches) highlighting shared paths, areas, and dependency edges, and a **Spatial Branch Similarity Map** (`sim-v1`) projecting history, file-content, and static-architecture Jaccard distances via 2D Classical MDS (with Reference-Radial fallback).
 
 ### 3. Workspace settings, analysis and navigation
 - **Settings**: Open the gear or Settings navigation entry for AI/privacy, appearance, graph behavior, and optional indicators/help. Browser preferences never grant AI transmission permission.

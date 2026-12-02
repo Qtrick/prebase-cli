@@ -773,7 +773,7 @@ fn restrict_to_current_user_acl(
         };
 
         let mut new_dacl: *mut ACL = std::ptr::null_mut();
-        let acl_res = SetEntriesInAclW(1, &mut ea, std::ptr::null_mut(), &mut new_dacl);
+        let acl_res = SetEntriesInAclW(1, &ea, std::ptr::null_mut(), &mut new_dacl);
         CloseHandle(token);
         if acl_res != ERROR_SUCCESS {
             return Err(format!("SetEntriesInAclW failed with code {acl_res}").into());
@@ -799,6 +799,7 @@ fn restrict_to_current_user_acl(
 }
 
 #[cfg(windows)]
+#[allow(dead_code)]
 pub fn is_process_running(pid: u32) -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Threading::{

@@ -204,7 +204,7 @@ def main() -> None:
             analysis = page.get_by_role("region", name="Analysis", exact=True)
             expect(analysis).to_be_visible()
             expect(analysis).to_contain_text("No analysis issues in this revision")
-            expect(analysis.get_by_label("Issue category")).to_be_visible()
+            expect(analysis.get_by_label("Issue category")).to_have_count(0)
             assert page.locator('.nav-item[aria-label="Analysis"] .nav-count').count() == 0
             analysis.get_by_role("button", name="Back to workspace").click()
             expect(page.locator(".graph-help")).to_have_count(0)
@@ -312,7 +312,7 @@ def main() -> None:
               return !snapshot.issues.some(issue => issue.file_path === 'src/problem.tsx');
             }""")
             expect(analysis).to_contain_text("No analysis issues in this revision.")
-            expect(category).to_have_value("all")
+            expect(category).to_have_count(0)
             analysis.get_by_role("button", name="Back to workspace").click()
             ok("10. Actual parser/import diagnostics filter dynamically, navigate to source, and reconcile after removal")
 

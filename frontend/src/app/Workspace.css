@@ -93,25 +93,20 @@
 .comparison-side-picker button[aria-pressed="true"] { background: var(--bg-selected); border-color: var(--border-active); }
 .ai-task-bar, .ai-preview-actions, .ai-result-head-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .ai-task-panel { overflow-wrap: anywhere; }
-.ai-task-panel .ai-evidence-toggle { display: grid; grid-template-columns: 12px auto minmax(0, 1fr); gap: 4px 8px; align-items: start; }
-.ai-task-panel .ai-evidence-toggle > span:nth-of-type(n+3) { grid-column: 3; font-size: 10px; }
-.ai-task-panel .ai-evidence-toggle .ai-ev-id { grid-row: 1 / span 2; }
 .ai-evidence-item, .ai-evidence-toggle, .ai-result-box, .ai-preview-box, .ai-structured-body { min-width: 0; max-width: 100%; }
 .ai-evidence-toggle { overflow-wrap: anywhere; }
 .ai-evidence-toggle > svg { flex-shrink: 0; }
-.ai-evidence-pre { overflow-wrap: anywhere; overflow-x: hidden; }
+.ai-evidence-pre { overflow-wrap: anywhere; overflow-x: auto; }
 .ai-error-content, .ai-claim-text { min-width: 0; overflow-wrap: anywhere; }
-.ai-result-head-actions { margin-left: auto; }
-.ai-subblock { margin-top: 12px; }
-.ai-subblock-title { font-size: 11px; font-weight: 600; color: var(--text-secondary); margin-bottom: 7px; }
-.ai-target-link { color: var(--text-primary); font-size: 11px; padding: 0; border: 0; background: transparent; text-align: left; cursor: pointer; overflow-wrap: anywhere; }
-.ai-target-link:hover { text-decoration: underline; }
 .ai-cite-group { display: inline-flex; flex-wrap: wrap; gap: 4px; }
 .ai-evidence-drawer-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
-.ai-workflow-steps { padding-left: 18px; }
+.ai-workflow-steps { margin: 4px 0 0; padding-left: 18px; font-size: 12px; line-height: 1.45; color: var(--text-primary); }
+.ai-workflow-steps li { margin: 3px 0; }
 .ai-workflow-item { margin: 8px 0; }
 .ai-workflow-title, .ai-comp-name { font-size: 12px; font-weight: 600; }
-.ai-operation-status, .ai-captured-context { font-size: 11px; color: var(--text-secondary); line-height: 1.6; }
+.ai-operation-status { display: inline-flex; align-items: center; gap: 6px; min-width: 0; font-size: 11px; color: var(--text-secondary); line-height: 1.4; font-variant-numeric: tabular-nums; }
+.ai-operation-status > svg { flex-shrink: 0; }
+.ai-captured-context { font-size: 11px; color: var(--text-secondary); line-height: 1.5; }
 .ai-task-panel .ai-danger-btn { background: var(--bg-surface); border-color: var(--border-strong); color: var(--text-secondary); }
 .inspector-content .areas-grid { grid-template-columns: minmax(0, 1fr); gap: 5px; }
 .inspector-content .area-pill-card { min-width: 0; padding: 7px 9px; border-radius: 5px; }

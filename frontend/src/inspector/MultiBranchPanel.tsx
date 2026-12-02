@@ -1,7 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, GitBranch, Loader2 } from 'lucide-react';
 import { AiTaskPanel } from '../components/AiTaskPanel';
-import { api, MultiBranchComparisonResponse } from '../transport/api';
+import {
+  api,
+  BranchSimilarityResponse,
+  MultiBranchComparisonResponse,
+} from '../transport/api';
+import { BranchSimilarityMap } from './BranchSimilarityMap';
 import { BranchInfo, ComparisonMode } from '../types/temporal';
 
 interface MultiBranchPanelProps {
@@ -34,6 +39,8 @@ export const MultiBranchPanel: React.FC<MultiBranchPanelProps> = ({
   const [selectedRefs, setSelectedRefs] = useState<string[]>([]);
   const [comparing, setComparing] = useState(false);
   const [result, setResult] = useState<MultiBranchComparisonResponse | null>(null);
+  const [similarityResult, setSimilarityResult] = useState<BranchSimilarityResponse | null>(null);
+  const [viewMode, setViewMode] = useState<'list' | 'map'>('list');
   const [error, setError] = useState<string | null>(null);
   const compareAbortRef = useRef<AbortController | null>(null);
 
@@ -43,6 +50,7 @@ export const MultiBranchPanel: React.FC<MultiBranchPanelProps> = ({
     setBranches([]);
     setSelectedRefs([]);
     setResult(null);
+    setSimilarityResult(null);
     setError(null);
     setComparing(false);
     return () => {
@@ -104,17 +112,25 @@ export const MultiBranchPanel: React.FC<MultiBranchPanelProps> = ({
     setComparing(true);
     setError(null);
     try {
-      const resp = await api.compareMultiBranch(
-        {
-          reference_commit: referenceCommit,
-          reference_label: referenceRef,
-          candidates: selectedCandidates,
-          mode,
-        },
-        controller.signal
-      );
+      const simBranches = [
+        { branch_id: referenceRef, label: referenceRef.replace(/^refs\/heads\//, ''), commit: referenceCommit },
+        ...selectedCandidates,
+      ];
+      const [resp, simResp] = await Promise.all([
+        api.compareMultiBranch(
+          {
+            reference_commit: referenceCommit,
+            reference_label: referenceRef,
+            candidates: selectedCandidates,
+            mode,
+          },
+          controller.signal
+        ),
+        api.compareBranchSimilarity({ branches: simBranches }, controller.signal).catch(() => null),
+      ]);
       if (compareAbortRef.current !== controller) return;
       setResult(resp);
+      setSimilarityResult(simResp);
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
       if (compareAbortRef.current !== controller) return;
@@ -188,7 +204,34 @@ export const MultiBranchPanel: React.FC<MultiBranchPanelProps> = ({
 
           {result && (
             <div className="comp-hotspot-list">
-              {result.candidates.map((cand) => (
+              {similarityResult && (
+                <div className="similarity-view-toggle" role="tablist" aria-label="Multi-branch view">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={viewMode === 'list'}
+                    className={`similarity-lens-btn ${viewMode === 'list' ? 'active' : ''}`}
+                    onClick={() => setViewMode('list')}
+                  >
+                    Branch deltas
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={viewMode === 'map'}
+                    className={`similarity-lens-btn ${viewMode === 'map' ? 'active' : ''}`}
+                    onClick={() => setViewMode('map')}
+                  >
+                    Similarity map
+                  </button>
+                </div>
+              )}
+
+              {viewMode === 'map' && similarityResult ? (
+                <BranchSimilarityMap data={similarityResult} onOpenCandidate={onOpenCandidate} />
+              ) : (
+                <>
+                  {result.candidates.map((cand) => (
                 <button
                   key={cand.branch_id}
                   type="button"
@@ -234,6 +277,8 @@ export const MultiBranchPanel: React.FC<MultiBranchPanelProps> = ({
                     .map((e) => `${e.key} (${e.branch_ids.join(', ')})`)
                     .join('; ')}
                 </div>
+              )}
+                </>
               )}
 
               {onOpenAiSettings && (

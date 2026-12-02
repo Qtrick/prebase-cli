@@ -1381,6 +1381,9 @@ pub struct PrepareAiRequest {
     pub reference_label: Option<String>,
     pub candidates: Option<Vec<crate::architecture::MultiBranchCandidateInput>>,
     pub semantics: Option<String>,
+    pub question: Option<String>,
+    pub attached_paths: Option<Vec<String>>,
+    pub history: Option<Vec<crate::ai::ChatHistoryTurn>>,
 }
 
 pub async fn handle_ai_prepare(
@@ -1545,6 +1548,25 @@ pub async fn handle_ai_prepare(
                 semantics: req.semantics,
             }
         }
+        AiTaskKind::RepositoryChat => {
+            let (Some(ctx), Some(question)) = (req.context, req.question) else {
+                return ai_no_store_json(
+                    StatusCode::BAD_REQUEST,
+                    &AiError::new(
+                        AiErrorCode::ContextUnavailable,
+                        "Repository chat requires context and question.",
+                        false,
+                        "Select a repository context and enter a question.",
+                    ),
+                );
+            };
+            AiPrepareTaskRequest::RepositoryChat {
+                context: ctx,
+                question,
+                attached_paths: req.attached_paths.unwrap_or_default(),
+                history: req.history.unwrap_or_default(),
+            }
+        }
     };
     let res = state.ai.prepare_task(&state, &client_id, task_req).await;
     ai_result_response(res)
@@ -1586,6 +1608,46 @@ pub async fn handle_ai_execute(
         )
         .await;
     ai_result_response(res)
+}
+
+pub async fn handle_ai_execute_stream(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ExecuteAiRequest>,
+) -> Response {
+    let client_id = match extract_ai_client_id(&headers, req.client_id.as_deref()) {
+        Ok(id) => id,
+        Err(err) => return ai_no_store_json(err.http_status(), &err),
+    };
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
+    let state_bg = state.clone();
+    tokio::spawn(async move {
+        state_bg
+            .ai
+            .execute_preparation_streaming(
+                &state_bg,
+                &client_id,
+                &req.preparation_id,
+                &req.payload_digest,
+                req.consent_confirmed,
+                req.force_regenerate,
+                req.remember_for_repo,
+                tx,
+            )
+            .await;
+    });
+    let stream = tokio_stream::wrappers::ReceiverStream::new(rx).map(|ev| {
+        let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
+        Ok::<Event, std::convert::Infallible>(Event::default().data(data))
+    });
+    let mut resp = Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response();
+    resp.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    resp
 }
 
 #[derive(Deserialize)]

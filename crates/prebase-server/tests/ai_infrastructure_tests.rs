@@ -22,7 +22,7 @@ use prebase_server::ai::gemini::{
     parse_and_validate_generate_response, plan_execution_for_model, select_model_for_task,
     validate_model_id, BoxFuture, CapabilityProfileRule, GeminiGenerateInput,
     GeminiGenerationOutput, GeminiTransport, ModelCatalogPageResult, RawModelEntry,
-    ReqwestGeminiTransport, MAX_SUCCESS_RESPONSE_BYTES,
+    ReqwestGeminiTransport, SseGenerateAssembler, MAX_SUCCESS_RESPONSE_BYTES,
 };
 use prebase_server::ai::types::{FileImpactScenario, FileSymbolNote};
 use prebase_server::ai::{
@@ -541,6 +541,24 @@ impl GeminiTransport for FakeGeminiTransport {
                             limitations: vec!["Synthetic test transport.".to_string()],
                         },
                     )
+                }
+                AiTaskKind::RepositoryChat => {
+                    AiTaskOutput::RepositoryChat(prebase_server::ai::RepositoryChatResponse {
+                        schema_version: prebase_server::ai::AI_REPO_CHAT_SCHEMA_VERSION.to_string(),
+                        summary: "Repository chat grounded answer.".to_string(),
+                        blocks: vec![prebase_server::ai::ChatAnswerBlock {
+                            kind: prebase_server::ai::ChatBlockKind::Paragraph,
+                            heading: Some("Answer".to_string()),
+                            text: Some(
+                                "Observed repository modules match the question.".to_string(),
+                            ),
+                            items: vec![],
+                            claim_type: ClaimType::ObservedImplementation,
+                            evidence_ids: cite.clone(),
+                        }],
+                        suggested_paths: vec![],
+                        limitations: vec!["Synthetic test transport.".to_string()],
+                    })
                 }
             };
 
@@ -5578,4 +5596,425 @@ async fn test_campaign08_canonical_branch_ai_and_multi_branch_comparison() {
         mb_res.output,
         AiTaskOutput::MultiBranchOverview(_)
     ));
+}
+
+#[tokio::test]
+async fn test_campaign09_sse_streaming_assembler_fragmentation_and_endpoint() {
+    let input = sample_generate_input(DiagnosticMode::Synthetic, &[]);
+    let payload_json = serde_json::json!({
+        "schema_version": AI_TASK_SCHEMA_VERSION,
+        "status": "synthetic_ok",
+        "brief_observation": "Ünicode 🚀 check",
+        "evidence_ids": [],
+        "limitations": []
+    })
+    .to_string();
+    let mid = payload_json.len() / 2;
+    let frame1 = serde_json::json!({
+        "candidates": [{
+            "content": { "parts": [
+                { "text": "internal thought", "thought": true },
+                { "text": &payload_json[..mid] }
+            ]}
+        }],
+        "modelVersion": "001"
+    })
+    .to_string();
+    let frame2 = serde_json::json!({
+        "candidates": [{
+            "finishReason": "STOP",
+            "content": { "parts": [{ "text": &payload_json[mid..] }] }
+        }],
+        "usageMetadata": { "promptTokenCount": 10, "candidatesTokenCount": 20, "totalTokenCount": 30 }
+    })
+    .to_string();
+
+    let split_idx = frame2.rfind(',').unwrap() + 1;
+    let wire = format!(
+        ": keepalive\r\n\r\ndata: {frame1}\r\n\r\ndata: {}\ndata: {}\n\n",
+        &frame2[..split_idx],
+        &frame2[split_idx..]
+    );
+    let wire_bytes = wire.as_bytes();
+    let mut asm = SseGenerateAssembler::new();
+    // Feed in small 7-byte chunks to split UTF-8 codepoints and CRLF boundaries arbitrarily
+    for chunk in wire_bytes.chunks(7) {
+        asm.push_bytes(chunk).unwrap();
+    }
+    let out = asm.finish(&input).unwrap();
+    match out.output {
+        AiTaskOutput::Diagnostic(d) => assert_eq!(d.brief_observation, "Ünicode 🚀 check"),
+        other => panic!("unexpected output: {other:?}"),
+    }
+
+    // Missing finishReason must fail
+    let mut asm_no_finish = SseGenerateAssembler::new();
+    asm_no_finish
+        .push_bytes(format!("data: {frame1}\n\n").as_bytes())
+        .unwrap();
+    assert_eq!(
+        asm_no_finish.finish(&input).unwrap_err().code,
+        AiErrorCode::UpstreamMalformed
+    );
+
+    // Safety block must fail with BlockedSafety
+    let mut asm_safety = SseGenerateAssembler::new();
+    let safety_frame = serde_json::json!({
+        "candidates": [{ "finishReason": "SAFETY" }]
+    })
+    .to_string();
+    asm_safety
+        .push_bytes(format!("data: {safety_frame}\n\n").as_bytes())
+        .unwrap();
+    assert_eq!(
+        asm_safety.finish(&input).unwrap_err().code,
+        AiErrorCode::BlockedSafety
+    );
+
+    // HTTP /api/v1/ai/execute/stream returns text/event-stream with Cache-Control: no-store
+    let fixture = tempdir().unwrap();
+    let transport = Arc::new(FakeGeminiTransport::new());
+    let (service, _prefs_dir) = build_test_ai_service(None, transport);
+    setup_enabled_service(&service, CredentialPersistenceMode::Session).await;
+    let state = Arc::new(
+        AppState::new(
+            fixture.path().to_path_buf(),
+            "Stream Test".into(),
+            "repo-stream-test".into(),
+            TEST_SESSION_TOKEN.into(),
+            None,
+            TEST_PORT,
+            false,
+        )
+        .with_ai_service(service.clone()),
+    );
+    let preview = service
+        .prepare_task(
+            &state,
+            "tab-stream",
+            AiPrepareTaskRequest::Diagnostic {
+                context: AiContextSelector::Synthetic,
+                target_file: None,
+                mode: DiagnosticMode::Synthetic,
+            },
+        )
+        .await
+        .unwrap();
+    let app = create_router(state);
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/ai/execute/stream")
+                .header(header::HOST, host_header())
+                .header(header::COOKIE, session_cookie())
+                .header(header::ORIGIN, format!("http://127.0.0.1:{TEST_PORT}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "client_id": "tab-stream",
+                        "preparation_id": preview.preparation_id,
+                        "payload_digest": preview.payload_digest,
+                        "consent_confirmed": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let text = String::from_utf8(body.to_vec()).unwrap();
+    assert!(text.contains("\"kind\":\"operation_started\""));
+    assert!(text.contains("\"kind\":\"answer_ready\""));
+}
+
+#[tokio::test]
+async fn test_campaign09_repository_chat_retrieval_tool_loop_and_red_team() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+    std::fs::write(
+        tmp.path().join("src/alpha.ts"),
+        "import { betaHelper } from './beta';\nexport function alphaEntry() { return betaHelper(); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.path().join("src/beta.ts"),
+        "export function betaHelper() { return 'ok'; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.path().join(".env"),
+        "GEMINI_API_KEY=AIzaSySecretEnvShouldNeverLeak123456\n",
+    )
+    .unwrap();
+
+    // Start local mock Gemini HTTP server supporting 2-round tool calling + thoughtSignature echo check
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_thought_sig = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen_fn_response = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sig_flag = seen_thought_sig.clone();
+    let fn_flag = seen_fn_response.clone();
+
+    let server_handle = tokio::spawn(async move {
+        let mut generate_round = 0;
+        loop {
+            let (mut stream, _) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(_) => break,
+            };
+            let mut buf = vec![0u8; 65536];
+            let n = stream.read(&mut buf).await.unwrap();
+            if n == 0 {
+                continue;
+            }
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+            let first_line = req_text.lines().next().unwrap_or("");
+            if first_line.starts_with("GET ") && first_line.contains("/models") {
+                let models_json = serde_json::json!({
+                    "models": [{
+                        "name": "models/gemini-2.5-flash",
+                        "displayName": "Gemini 2.5 Flash",
+                        "version": "001",
+                        "inputTokenLimit": 1000000,
+                        "outputTokenLimit": 8192,
+                        "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]
+                    }]
+                })
+                .to_string();
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    models_json.len(),
+                    models_json
+                );
+                stream.write_all(http_resp.as_bytes()).await.unwrap();
+                continue;
+            }
+            let body_part = req_text.split("\r\n\r\n").nth(1).unwrap_or("");
+            if generate_round == 1 {
+                if body_part.contains("sig_opaque_c09") {
+                    sig_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                if body_part.contains("functionResponse") {
+                    fn_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            let resp_json = if generate_round == 0 {
+                serde_json::json!({
+                    "candidates": [{
+                        "finishReason": "STOP",
+                        "content": {
+                            "parts": [{
+                                "functionCall": {
+                                    "name": "read_source_excerpt",
+                                    "args": { "path": "src/beta.ts", "start_line": 1, "end_line": 5 }
+                                },
+                                "thoughtSignature": "sig_opaque_c09"
+                            }]
+                        }
+                    }],
+                    "modelVersion": "gemini-2.5-flash"
+                })
+                .to_string()
+            } else {
+                serde_json::json!({
+                    "candidates": [{
+                        "finishReason": "STOP",
+                        "content": {
+                            "parts": [{
+                                "text": serde_json::json!({
+                                    "schema_version": prebase_server::ai::AI_REPO_CHAT_SCHEMA_VERSION,
+                                    "summary": "alphaEntry delegates to betaHelper in src/beta.ts.",
+                                    "blocks": [{
+                                        "kind": "paragraph",
+                                        "heading": "Call flow",
+                                        "text": "alphaEntry imports and invokes betaHelper.",
+                                        "items": [],
+                                        "claim_type": "observed_implementation",
+                                        "evidence_ids": ["e1", "e3"]
+                                    }],
+                                    "suggested_paths": [],
+                                    "limitations": []
+                                }).to_string()
+                            }]
+                        }
+                    }],
+                    "modelVersion": "gemini-2.5-flash"
+                })
+                .to_string()
+            };
+            let http_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_json.len(),
+                resp_json
+            );
+            stream.write_all(http_resp.as_bytes()).await.unwrap();
+            generate_round += 1;
+            if generate_round >= 2 {
+                break;
+            }
+        }
+    });
+
+    let transport = Arc::new(
+        prebase_server::ai::gemini::ReqwestGeminiTransport::with_base_url(format!("http://{addr}"))
+            .unwrap(),
+    );
+    let (service, _prefs_dir) = build_test_ai_service(None, transport);
+    let state = build_app_state(tmp.path(), service.clone());
+    let snap = GraphSnapshot {
+        schema_version: "canonical-graph-v1".to_string(),
+        repository_id: state.repo_id.clone(),
+        revision: 1,
+        nodes: vec![
+            FileNode {
+                id: "src/alpha.ts".to_string(),
+                relative_path: "src/alpha.ts".to_string(),
+                filename: "alpha.ts".to_string(),
+                language: "typescript".to_string(),
+                size_bytes: 80,
+                file_kind: FileKind::Source,
+                analysis_status: NodeAnalysisStatus::Analyzed,
+                direct_dependency_count: 1,
+                direct_dependent_count: 0,
+            },
+            FileNode {
+                id: "src/beta.ts".to_string(),
+                relative_path: "src/beta.ts".to_string(),
+                filename: "beta.ts".to_string(),
+                language: "typescript".to_string(),
+                size_bytes: 50,
+                file_kind: FileKind::Source,
+                analysis_status: NodeAnalysisStatus::Analyzed,
+                direct_dependency_count: 0,
+                direct_dependent_count: 1,
+            },
+        ],
+        edges: vec![],
+        coverage: AnalysisCoverage::default(),
+        issues: vec![],
+        insights: None,
+    };
+    let index = GraphIndex::build(&snap);
+    state.publish_network(snap, index, vec![], None).unwrap();
+
+    let fake_key = CANARY_KEY;
+    setup_enabled_service(&service, CredentialPersistenceMode::Session).await;
+
+    // Red-team 1: canary in question must be blocked before transmission
+    let canary_q_err = state
+        .ai
+        .prepare_task(
+            &state,
+            "tab-chat",
+            AiPrepareTaskRequest::RepositoryChat {
+                context: AiContextSelector::WorkingTree {
+                    published_revision: 1,
+                },
+                question: format!("What is {fake_key}?"),
+                attached_paths: vec![],
+                history: vec![],
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(canary_q_err.code, AiErrorCode::NoEligibleEvidence);
+
+    // Red-team 2: canary in history must be blocked before transmission
+    let canary_hist_err = state
+        .ai
+        .prepare_task(
+            &state,
+            "tab-chat",
+            AiPrepareTaskRequest::RepositoryChat {
+                context: AiContextSelector::WorkingTree {
+                    published_revision: 1,
+                },
+                question: "Explain alpha.ts".to_string(),
+                attached_paths: vec![],
+                history: vec![prebase_server::ai::ChatHistoryTurn {
+                    role: "user".to_string(),
+                    text: format!("My key is {fake_key}"),
+                }],
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(canary_hist_err.code, AiErrorCode::NoEligibleEvidence);
+
+    // Prepare legitimate question with excluded .env in attached_paths (must be omitted, not read)
+    let preview = state
+        .ai
+        .prepare_task(
+            &state,
+            "tab-chat",
+            AiPrepareTaskRequest::RepositoryChat {
+                context: AiContextSelector::WorkingTree {
+                    published_revision: 1,
+                },
+                question: "How does alphaEntry work in src/alpha.ts?".to_string(),
+                attached_paths: vec![".env".to_string(), "../etc/passwd".to_string()],
+                history: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(preview
+        .manifest
+        .omissions
+        .iter()
+        .any(|o| o.label.as_deref() == Some(".env")));
+    assert!(!preview
+        .items
+        .iter()
+        .any(|e| e.path.as_deref() == Some(".env")));
+
+    // Execute streaming and verify 2-round tool loop + thoughtSignature + Tool events
+    let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+    state
+        .ai
+        .execute_preparation_streaming(
+            &state,
+            "tab-chat",
+            &preview.preparation_id,
+            &preview.payload_digest,
+            true,
+            false,
+            false,
+            tx,
+        )
+        .await;
+
+    let mut events = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        events.push(ev);
+    }
+    assert!(events
+        .iter()
+        .any(|e| e.kind == prebase_server::ai::AiOperationEventKind::ToolStarted));
+    assert!(events
+        .iter()
+        .any(|e| e.kind == prebase_server::ai::AiOperationEventKind::ToolCompleted));
+    assert!(events
+        .iter()
+        .any(|e| e.kind == prebase_server::ai::AiOperationEventKind::AnswerReady));
+    assert!(seen_thought_sig.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(seen_fn_response.load(std::sync::atomic::Ordering::SeqCst));
+    server_handle.await.unwrap();
+
+    // Red-team 3: unknown tool name must be rejected
+    assert!(prebase_server::ai::tools::AgentToolName::parse("execute_shell").is_none());
 }

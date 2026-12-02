@@ -17,8 +17,8 @@ use crate::ai::context::{
     MAX_AI_TOTAL_EVIDENCE_BYTES,
 };
 use crate::ai::types::{
-    AiContextSelector, AiError, AiErrorCode, AiTaskKind, AreaScopeInput, DiagnosticMode,
-    EvidenceItem, EvidenceItemKind, EvidenceManifest, EvidenceOmission,
+    AiContextSelector, AiError, AiErrorCode, AiTaskKind, AreaScopeInput, ChatHistoryTurn,
+    DiagnosticMode, EvidenceItem, EvidenceItemKind, EvidenceManifest, EvidenceOmission,
 };
 use crate::state::AppState;
 
@@ -26,16 +26,16 @@ const PROMPT_OVERHEAD_TOKENS: u32 = 450;
 const MAX_AREA_SELECTOR_PATHS: usize = 200;
 const MAX_DIFF_PATCH_BYTES: usize = 3 * 1024;
 
-struct ResolvedSingleContext {
-    context: AiContextSelector,
-    label: String,
-    tree_id: Option<String>,
-    snapshot: Arc<GraphSnapshot>,
-    index: Arc<GraphIndex>,
-    tree_entries: Option<Arc<HashMap<String, GitTreeEntry>>>,
+pub(crate) struct ResolvedSingleContext {
+    pub(crate) context: AiContextSelector,
+    pub(crate) label: String,
+    pub(crate) tree_id: Option<String>,
+    pub(crate) snapshot: Arc<GraphSnapshot>,
+    pub(crate) index: Arc<GraphIndex>,
+    pub(crate) tree_entries: Option<Arc<HashMap<String, GitTreeEntry>>>,
 }
 
-async fn resolve_single_context(
+pub(crate) async fn resolve_single_context(
     state: &Arc<AppState>,
     context: &AiContextSelector,
 ) -> Result<ResolvedSingleContext, AiError> {
@@ -121,7 +121,7 @@ async fn resolve_single_context(
     }
 }
 
-async fn read_context_file(
+pub(crate) async fn read_context_file(
     state: &Arc<AppState>,
     resolved: &ResolvedSingleContext,
     rel_path: &str,
@@ -2513,4 +2513,304 @@ fn finalize_bundle(
         allowed_evidence_ids,
         working_tree_file_digests,
     })
+}
+
+fn tokenize_chat_question(question: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in question.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '.' && c != '-') {
+        let trimmed = raw.trim().to_ascii_lowercase();
+        if trimmed.len() >= 2 && seen.insert(trimmed.clone()) {
+            tokens.push(trimmed);
+            if tokens.len() >= 24 {
+                break;
+            }
+        }
+    }
+    tokens
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn prepare_repository_chat_bundle(
+    state: &Arc<AppState>,
+    context: AiContextSelector,
+    question: String,
+    attached_paths: Vec<String>,
+    history: Vec<ChatHistoryTurn>,
+    input_token_budget: u32,
+    output_token_budget: u32,
+    active_key_canary: Option<&str>,
+) -> Result<BuiltEvidenceBundle, AiError> {
+    let trimmed_q = question.trim().to_string();
+    if trimmed_q.is_empty() || trimmed_q.len() > 2000 {
+        return Err(AiError::new(
+            AiErrorCode::InvalidStructuredResponse,
+            "Chat question must be between 1 and 2000 characters.",
+            false,
+            "Enter a concise question about the repository.",
+        ));
+    }
+
+    if contains_suspected_secret(&trimmed_q, active_key_canary) {
+        return Err(AiError::new(
+            AiErrorCode::NoEligibleEvidence,
+            "Suspected secret or API key detected in chat question; blocked before transmission.",
+            false,
+            "Remove API keys or credentials from your question.",
+        ));
+    }
+
+    let mut clean_history = Vec::new();
+    for turn in history.iter().rev().take(12).rev() {
+        let role = if turn.role == "assistant" {
+            "assistant"
+        } else {
+            "user"
+        };
+        let text = turn.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        if contains_suspected_secret(text, active_key_canary) {
+            return Err(AiError::new(
+                AiErrorCode::NoEligibleEvidence,
+                "Suspected secret or API key detected in chat history; blocked before transmission.",
+                false,
+                "Start a new chat thread without secret values.",
+            ));
+        }
+        let clipped: String = text.chars().take(600).collect();
+        clean_history.push(format!("{role}: {clipped}"));
+    }
+
+    let resolved = resolve_single_context(state, &context).await?;
+    let is_working_tree = matches!(resolved.context, AiContextSelector::WorkingTree { .. });
+    let mut items = Vec::new();
+    let mut omissions = Vec::new();
+    let mut working_tree_file_digests = Vec::new();
+    let mut total_bytes: usize = 0;
+    let mut source_bytes: usize = 0;
+    let mut source_file_count: usize = 0;
+
+    let cov = &resolved.snapshot.coverage;
+    let coverage_summary = format!(
+        "Context: {}. Repository discovery: {} files, {} analyzed, {} excluded, {} issues. Dependency graph: {} edges.",
+        resolved.label,
+        cov.total_discovered,
+        cov.total_analyzed,
+        cov.total_excluded,
+        cov.total_issues,
+        resolved.snapshot.edges.len(),
+    );
+    total_bytes += coverage_summary.len();
+    items.push(EvidenceItem {
+        id: "e1".to_string(),
+        kind: EvidenceItemKind::AnalysisCoverage,
+        path: None,
+        start_line: None,
+        end_line: None,
+        side: None,
+        commit_id: match &resolved.context {
+            AiContextSelector::Committed { commit_id } => Some(commit_id.clone()),
+            _ => None,
+        },
+        content_digest: None,
+        text: coverage_summary.clone(),
+        reason: "Deterministic repository analysis coverage summary".to_string(),
+    });
+
+    let mut clean_attached = Vec::new();
+    for raw_path in attached_paths.into_iter().take(6) {
+        let p = raw_path.trim().to_string();
+        if p.is_empty() {
+            continue;
+        }
+        if !is_safe_relative_path(&p) || RepositoryScanner::is_excluded_relative_path(&p) {
+            omissions.push(EvidenceOmission {
+                label: Some(p),
+                reason: "Excluded or unsafe attached path".to_string(),
+            });
+            continue;
+        }
+        if !clean_attached.contains(&p) {
+            clean_attached.push(p);
+        }
+    }
+
+    let mut prompt_context = format!("User Question:\n{trimmed_q}");
+    if !clean_attached.is_empty() {
+        prompt_context.push_str(&format!(
+            "\n\nAttached Context Paths:\n{}",
+            clean_attached.join("\n")
+        ));
+    }
+    if !clean_history.is_empty() {
+        prompt_context.push_str(&format!(
+            "\n\nPrior Conversation Turns:\n{}",
+            clean_history.join("\n")
+        ));
+    }
+    total_bytes += prompt_context.len();
+    items.push(EvidenceItem {
+        id: "e2".to_string(),
+        kind: EvidenceItemKind::FileMetadata,
+        path: None,
+        start_line: None,
+        end_line: None,
+        side: None,
+        commit_id: None,
+        content_digest: None,
+        text: prompt_context,
+        reason: "User question, attached context paths, and bounded session history".to_string(),
+    });
+
+    let tokens = tokenize_chat_question(&trimmed_q);
+    let q_lower = trimmed_q.to_ascii_lowercase();
+    let attached_set: HashSet<&str> = clean_attached.iter().map(String::as_str).collect();
+
+    let mut scores: HashMap<String, i32> = HashMap::new();
+    for node in &resolved.snapshot.nodes {
+        let rel = &node.relative_path;
+        if !is_safe_relative_path(rel) || RepositoryScanner::is_excluded_relative_path(rel) {
+            continue;
+        }
+        let rel_lower = rel.to_ascii_lowercase();
+        let basename = rel_lower.rsplit('/').next().unwrap_or(&rel_lower);
+
+        let mut score: i32 = 0;
+        if attached_set.contains(rel.as_str()) {
+            score += 1000;
+        }
+        if q_lower.contains(&rel_lower) {
+            score += 500;
+        }
+        for tok in &tokens {
+            if basename == tok.as_str() {
+                score += 350;
+            } else if rel_lower.split('/').any(|seg| seg == tok.as_str()) {
+                score += 120;
+            } else if rel_lower.contains(tok.as_str()) {
+                score += 40;
+            }
+        }
+        if score > 0 {
+            score += ((node.direct_dependent_count + node.direct_dependency_count).min(30)) as i32;
+            scores.insert(rel.clone(), score);
+        }
+    }
+
+    // 1-hop graph expansion from top 3 matches
+    let mut initial_ranked: Vec<(String, i32)> =
+        scores.iter().map(|(k, v)| (k.clone(), *v)).collect();
+    initial_ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    for (seed_path, _) in initial_ranked.iter().take(3) {
+        if let Some(seed_node) = resolved.index.get_file_by_path(seed_path) {
+            for dep in resolved
+                .index
+                .get_dependencies(&seed_node.id)
+                .into_iter()
+                .take(4)
+            {
+                if is_safe_relative_path(&dep.relative_path)
+                    && !RepositoryScanner::is_excluded_relative_path(&dep.relative_path)
+                {
+                    scores
+                        .entry(dep.relative_path)
+                        .and_modify(|s| *s += 80)
+                        .or_insert(80);
+                }
+            }
+            for dep in resolved
+                .index
+                .get_dependents(&seed_node.id)
+                .into_iter()
+                .take(4)
+            {
+                if is_safe_relative_path(&dep.relative_path)
+                    && !RepositoryScanner::is_excluded_relative_path(&dep.relative_path)
+                {
+                    scores
+                        .entry(dep.relative_path)
+                        .and_modify(|s| *s += 80)
+                        .or_insert(80);
+                }
+            }
+        }
+    }
+
+    // Fallback to top central files if nothing matched lexically
+    if scores.is_empty() {
+        for node in &resolved.snapshot.nodes {
+            if is_safe_relative_path(&node.relative_path)
+                && !RepositoryScanner::is_excluded_relative_path(&node.relative_path)
+            {
+                let centrality =
+                    (node.direct_dependent_count + node.direct_dependency_count) as i32;
+                if centrality > 0 {
+                    scores.insert(node.relative_path.clone(), centrality);
+                }
+            }
+        }
+    }
+
+    let mut ranked: Vec<(String, i32)> = scores.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let max_budget_bytes =
+        ((input_token_budget as usize).saturating_mul(3)).min(MAX_AI_TOTAL_EVIDENCE_BYTES);
+    for (rel_path, score) in ranked.into_iter().take(8) {
+        if items.len() >= MAX_AI_EVIDENCE_ITEMS || total_bytes >= max_budget_bytes {
+            break;
+        }
+        match read_context_file(state, &resolved, &rel_path).await {
+            Ok((text, digest)) => {
+                let kind = if rel_path.ends_with(".md")
+                    || rel_path.ends_with("Cargo.toml")
+                    || rel_path.ends_with("package.json")
+                {
+                    EvidenceItemKind::ManifestOrDoc
+                } else {
+                    EvidenceItemKind::SourceExcerpt
+                };
+                push_screened_excerpt(
+                    &mut items,
+                    &mut omissions,
+                    &mut working_tree_file_digests,
+                    &mut total_bytes,
+                    &mut source_bytes,
+                    &mut source_file_count,
+                    is_working_tree,
+                    active_key_canary,
+                    kind,
+                    &rel_path,
+                    &text,
+                    digest,
+                    &format!("Question-conditioned retrieval match (score {score})"),
+                );
+            }
+            Err(reason) => omissions.push(EvidenceOmission {
+                label: Some(rel_path),
+                reason,
+            }),
+        }
+    }
+
+    finalize_bundle(
+        AiTaskKind::RepositoryChat,
+        DiagnosticMode::Evidence,
+        resolved.context,
+        resolved.label,
+        clean_attached.first().cloned(),
+        resolved.tree_id,
+        items,
+        omissions,
+        source_file_count,
+        source_bytes,
+        total_bytes,
+        coverage_summary,
+        input_token_budget,
+        output_token_budget,
+        working_tree_file_digests,
+    )
 }

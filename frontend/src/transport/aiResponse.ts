@@ -55,6 +55,15 @@ export function validateAiResult(value: unknown): AiRequestResult {
       valid = claim(output.summary) &&
         list(output.branch_highlights, (item) => record(item) && nonempty(item.branch_id) && claim(item)) &&
         list(output.cross_branch_overlaps, claim) && list(output.inspect_next, start); break;
+    case 'repository_chat':
+      valid = nonempty(output.summary) &&
+        list(output.blocks, (item) =>
+          record(item) &&
+          nonempty(item.claim_type) &&
+          strings(item.evidence_ids) &&
+          (Array.isArray(item.items) ? strings(item.items) : true)
+        ) &&
+        list(output.suggested_paths, start); break;
   }
   if (!valid) return bad();
   return value as unknown as AiRequestResult;

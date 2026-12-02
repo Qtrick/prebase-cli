@@ -66,7 +66,8 @@ export type AiTaskKind =
   | 'commit_comparison_summary'
   | 'file_overview'
   | 'relationship_overview'
-  | 'multi_branch_overview';
+  | 'multi_branch_overview'
+  | 'repository_chat';
 
 export interface AreaScopeInput {
   area_id: string;
@@ -297,6 +298,30 @@ export interface MultiBranchOverviewResponse {
   limitations: string[];
 }
 
+export interface ChatHistoryTurn {
+  role: 'user' | 'assistant';
+  text: string;
+}
+
+export type ChatBlockKind = 'paragraph' | 'bullets' | 'steps' | 'code_note';
+
+export interface ChatAnswerBlock {
+  kind: ChatBlockKind;
+  heading?: string | null;
+  text?: string | null;
+  items: string[];
+  claim_type: ClaimType;
+  evidence_ids: string[];
+}
+
+export interface RepositoryChatResponse {
+  schema_version: string;
+  summary: string;
+  blocks: ChatAnswerBlock[];
+  suggested_paths: StartingPointSuggestion[];
+  limitations: string[];
+}
+
 export type AiTaskOutput =
   | ({ task_kind: 'diagnostic' } & DiagnosticResponse)
   | ({ task_kind: 'repository_overview' } & RepositoryOverviewResponse)
@@ -305,7 +330,8 @@ export type AiTaskOutput =
   | ({ task_kind: 'commit_comparison_summary' } & ChangeSummaryResponse)
   | ({ task_kind: 'file_overview' } & FileOverviewResponse)
   | ({ task_kind: 'relationship_overview' } & RelationshipOverviewResponse)
-  | ({ task_kind: 'multi_branch_overview' } & MultiBranchOverviewResponse);
+  | ({ task_kind: 'multi_branch_overview' } & MultiBranchOverviewResponse)
+  | ({ task_kind: 'repository_chat' } & RepositoryChatResponse);
 
 export interface AiUsageMetadata {
   prompt_token_count?: number | null;
@@ -330,6 +356,37 @@ export interface AiProvenance {
   schema_version: string;
   payload_digest: string;
   captured_at_unix: number;
+}
+
+export interface AiOperationEvent {
+  operation_id: string;
+  seq: number;
+  kind:
+    | 'operation_started'
+    | 'stage_started'
+    | 'stage_completed'
+    | 'stage_failed'
+    | 'tool_requested'
+    | 'tool_started'
+    | 'tool_completed'
+    | 'tool_failed'
+    | 'review_required'
+    | 'provider_dispatched'
+    | 'provider_first_content'
+    | 'provider_stream_progress'
+    | 'validating'
+    | 'retry_scheduled'
+    | 'answer_ready'
+    | 'canceled'
+    | 'failed'
+    | 'succeeded';
+  stage?: string | null;
+  message: string;
+  attempt?: number | null;
+  elapsed_ms?: number | null;
+  bytes_received?: number | null;
+  result?: AiRequestResult | null;
+  error?: AiErrorEnvelope | null;
 }
 
 export interface AiRequestResult {

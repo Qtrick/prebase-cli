@@ -17,6 +17,7 @@
 - **Never treat a suggested Conventional Commit message as permission or authorization to commit.**
 - **Leave all changes uncommitted in the working tree** for the user's personal manual review.
 - At session close, report the working-tree diff summary (`git status`, `git diff --stat`) and provide a suggested Conventional Commit message as **plain text only**.
+- **Permanent Single-Quote-Only Commit Message Rule**: Suggested Conventional Commit messages (subject and entire body) must **never** contain ASCII double quotes (`"`, U+0022) or typographic double quotes (`“`/`”`, U+201C/U+201D). Use single quotes (`'`) whenever quoting wording, code, flags, literals, or UI labels, and scan the final proposed commit message for U+0022/U+201C/U+201D before outputting. (Applies to commit-message prose only, not source code or config.)
 
 ### Permitted Git Operations (Read-Only)
 Only non-destructive, read-only inspection commands are permitted without prior authorization:

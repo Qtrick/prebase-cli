@@ -67,6 +67,11 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             axum::routing::post(crate::architecture::handle_multi_branch_compare)
                 .layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
         )
+        .route(
+            "/git/compare/similarity",
+            axum::routing::post(crate::architecture::handle_branch_similarity)
+                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
         .route("/git/compare/commits", get(handle_git_compare_commits))
         .route("/git/compare/commit", get(handle_git_compare_commit))
         .route("/git/compare/diff", get(handle_git_compare_diff))
@@ -85,6 +90,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
                 .route("/models", post(handle_ai_list_models))
                 .route("/prepare", post(handle_ai_prepare))
                 .route("/execute", post(handle_ai_execute))
+                .route("/execute/stream", post(handle_ai_execute_stream))
                 .route("/cancel", post(handle_ai_cancel))
                 .route("/cache", delete(handle_ai_clear_cache))
                 .layer(DefaultBodyLimit::max(64 * 1024)),

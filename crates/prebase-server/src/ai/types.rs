@@ -21,6 +21,8 @@ pub const AI_RELATIONSHIP_OVERVIEW_SCHEMA_VERSION: &str = "prebase.relationship_
 pub const AI_RELATIONSHIP_OVERVIEW_PROMPT_VERSION: &str = "relationship_overview.v1";
 pub const AI_MULTI_BRANCH_OVERVIEW_SCHEMA_VERSION: &str = "prebase.multi_branch_overview.v1";
 pub const AI_MULTI_BRANCH_OVERVIEW_PROMPT_VERSION: &str = "multi_branch_overview.v1";
+pub const AI_REPO_CHAT_SCHEMA_VERSION: &str = "prebase.repo_chat.v1";
+pub const AI_REPO_CHAT_PROMPT_VERSION: &str = "repo_chat.v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -95,6 +97,30 @@ pub struct ModelMetadata {
     pub protocol: ModelProtocolProfile,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capability_evidence: Option<String>,
+}
+
+impl ModelMetadata {
+    /// Positive capability check for `:streamGenerateContent?alt=sse`.
+    pub fn supports_streaming(&self) -> bool {
+        self.structured_output_supported
+            && self
+                .supported_generation_methods
+                .iter()
+                .any(|m| m == "streamGenerateContent" || m == "generateContent")
+    }
+
+    /// Positive capability check for Gemini `functionDeclarations` + `thoughtSignature` loop.
+    pub fn supports_function_calling(&self) -> bool {
+        let lower = self.id.to_ascii_lowercase();
+        self.structured_output_supported
+            && self
+                .supported_generation_methods
+                .iter()
+                .any(|m| m == "generateContent")
+            && (lower.starts_with("gemini-2.5")
+                || lower.starts_with("gemini-3")
+                || lower.starts_with("gemini-4"))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -246,6 +272,7 @@ pub enum AiTaskKind {
     FileOverview,
     RelationshipOverview,
     MultiBranchOverview,
+    RepositoryChat,
 }
 
 impl AiTaskKind {
@@ -260,6 +287,7 @@ impl AiTaskKind {
             AiTaskKind::FileOverview => AI_FILE_OVERVIEW_SCHEMA_VERSION,
             AiTaskKind::RelationshipOverview => AI_RELATIONSHIP_OVERVIEW_SCHEMA_VERSION,
             AiTaskKind::MultiBranchOverview => AI_MULTI_BRANCH_OVERVIEW_SCHEMA_VERSION,
+            AiTaskKind::RepositoryChat => AI_REPO_CHAT_SCHEMA_VERSION,
         }
     }
 
@@ -274,6 +302,7 @@ impl AiTaskKind {
             AiTaskKind::FileOverview => AI_FILE_OVERVIEW_PROMPT_VERSION,
             AiTaskKind::RelationshipOverview => AI_RELATIONSHIP_OVERVIEW_PROMPT_VERSION,
             AiTaskKind::MultiBranchOverview => AI_MULTI_BRANCH_OVERVIEW_PROMPT_VERSION,
+            AiTaskKind::RepositoryChat => AI_REPO_CHAT_PROMPT_VERSION,
         }
     }
 }
@@ -557,6 +586,47 @@ pub struct MultiBranchOverviewResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ChatHistoryTurn {
+    pub role: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatBlockKind {
+    Paragraph,
+    Bullets,
+    Steps,
+    CodeNote,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ChatAnswerBlock {
+    pub kind: ChatBlockKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heading: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub items: Vec<String>,
+    pub claim_type: ClaimType,
+    pub evidence_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RepositoryChatResponse {
+    pub schema_version: String,
+    pub summary: String,
+    pub blocks: Vec<ChatAnswerBlock>,
+    #[serde(default)]
+    pub suggested_paths: Vec<StartingPointSuggestion>,
+    pub limitations: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "task_kind", rename_all = "snake_case")]
 pub enum AiTaskOutput {
     Diagnostic(DiagnosticResponse),
@@ -567,6 +637,7 @@ pub enum AiTaskOutput {
     FileOverview(FileOverviewResponse),
     RelationshipOverview(RelationshipOverviewResponse),
     MultiBranchOverview(MultiBranchOverviewResponse),
+    RepositoryChat(RepositoryChatResponse),
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -622,6 +693,49 @@ pub struct AiRequestResult {
     pub usage: AiUsageMetadata,
     pub cited_items: Vec<EvidenceItem>,
     pub manifest: EvidenceManifest,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiOperationEventKind {
+    OperationStarted,
+    StageStarted,
+    StageCompleted,
+    StageFailed,
+    ToolRequested,
+    ToolStarted,
+    ToolCompleted,
+    ToolFailed,
+    ReviewRequired,
+    ProviderDispatched,
+    ProviderFirstContent,
+    ProviderStreamProgress,
+    Validating,
+    RetryScheduled,
+    AnswerReady,
+    Canceled,
+    Failed,
+    Succeeded,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AiOperationEvent {
+    pub operation_id: String,
+    pub seq: u64,
+    pub kind: AiOperationEventKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes_received: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<AiRequestResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<AiError>,
 }
 
 #[derive(Debug, Clone, Serialize)]

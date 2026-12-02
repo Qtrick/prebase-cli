@@ -488,3 +488,325 @@ pub async fn compute_multi_branch_comparison(
         computation_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
     })
 }
+
+pub const SIMILARITY_METRIC_VERSION: &str = "sim-v1";
+const MAX_SIMILARITY_BRANCHES: usize = 16;
+const MAX_ANCESTRY_COMMITS: usize = 1000;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BranchSimilarityInput {
+    pub branch_id: String,
+    pub label: String,
+    pub commit: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BranchSimilarityRequest {
+    pub branches: Vec<BranchSimilarityInput>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BranchSimilarityNode {
+    pub node_id: String,
+    pub commit: String,
+    pub labels: Vec<String>,
+    pub branch_ids: Vec<String>,
+    pub analyzed_files: usize,
+    pub discovered_files: usize,
+    pub edge_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BranchSimilarityPair {
+    pub a_index: usize,
+    pub b_index: usize,
+    pub ancestry_jaccard: f64,
+    pub tree_identity_jaccard: f64,
+    pub architecture_edge_jaccard: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BranchSimilarityResponse {
+    pub metric_version: String,
+    pub repository_id: String,
+    pub nodes: Vec<BranchSimilarityNode>,
+    pub pairs: Vec<BranchSimilarityPair>,
+    pub caveats: Vec<String>,
+    pub computation_ms: u64,
+}
+
+fn jaccard_distance<T: Eq + std::hash::Hash>(a: &HashSet<T>, b: &HashSet<T>) -> f64 {
+    if a.is_empty() && b.is_empty() {
+        return 0.0;
+    }
+    let intersection = a.intersection(b).count();
+    let union = a.len() + b.len() - intersection;
+    if union == 0 {
+        0.0
+    } else {
+        (1.0 - (intersection as f64 / union as f64)).clamp(0.0, 1.0)
+    }
+}
+
+async fn read_commit_ancestry(
+    repo_root: &std::path::Path,
+    commit: &str,
+) -> Result<(HashSet<String>, bool), (StatusCode, String)> {
+    let root = repo_root.to_path_buf();
+    let sha = commit.to_string();
+    tokio::task::spawn_blocking(move || {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .args([
+                "rev-list",
+                "--max-count",
+                &MAX_ANCESTRY_COMMITS.to_string(),
+                &sha,
+            ])
+            .output()
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to execute git rev-list: {e}"),
+                )
+            })?;
+        if !out.status.success() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("Invalid or unknown commit for ancestry: {sha}"),
+            ));
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let set: HashSet<String> = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect();
+        let truncated = set.len() >= MAX_ANCESTRY_COMMITS;
+        Ok((set, truncated))
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Ancestry task panicked: {e}"),
+        )
+    })?
+}
+
+async fn read_commit_tree_blobs(
+    repo_root: &std::path::Path,
+    commit: &str,
+) -> Result<HashSet<(String, String)>, (StatusCode, String)> {
+    let root = repo_root.to_path_buf();
+    let sha = commit.to_string();
+    tokio::task::spawn_blocking(move || {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .args(["ls-tree", "-r", "--full-tree", "-z", &sha])
+            .output()
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to execute git ls-tree: {e}"),
+                )
+            })?;
+        if !out.status.success() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("Invalid or unknown commit for tree: {sha}"),
+            ));
+        }
+        let mut blobs = HashSet::new();
+        for entry in out.stdout.split(|b| *b == 0) {
+            if entry.is_empty() {
+                continue;
+            }
+            let entry_str = String::from_utf8_lossy(entry);
+            let Some((meta, path)) = entry_str.split_once('\t') else {
+                continue;
+            };
+            let mut parts = meta.split_whitespace();
+            let _mode = parts.next();
+            let kind = parts.next();
+            let oid = parts.next();
+            if kind == Some("blob") {
+                if let Some(blob_oid) = oid {
+                    if !RepositoryScanner::is_excluded_relative_path(path) {
+                        blobs.insert((path.to_string(), blob_oid.to_string()));
+                    }
+                }
+            }
+        }
+        Ok(blobs)
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Tree task panicked: {e}"),
+        )
+    })?
+}
+
+pub async fn handle_branch_similarity(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<BranchSimilarityRequest>,
+) -> Result<axum::response::Response, (StatusCode, String)> {
+    use axum::http::header;
+    use axum::response::IntoResponse;
+
+    let res = compute_branch_similarity(&state, req).await?;
+    let mut resp = Json(res).into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    Ok(resp)
+}
+
+pub async fn compute_branch_similarity(
+    state: &Arc<AppState>,
+    req: BranchSimilarityRequest,
+) -> Result<BranchSimilarityResponse, (StatusCode, String)> {
+    let started = std::time::Instant::now();
+    if req.branches.is_empty() || req.branches.len() > MAX_SIMILARITY_BRANCHES * 2 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Branch similarity requires 1 to 32 branch entries (max 16 unique commits).".into(),
+        ));
+    }
+
+    // Group aliases pointing to the exact same commit SHA
+    let mut commit_order: Vec<String> = Vec::new();
+    let mut grouped: BTreeMap<String, (Vec<String>, Vec<String>)> = BTreeMap::new();
+    for item in &req.branches {
+        let bid = item.branch_id.trim();
+        let lbl = item.label.trim();
+        if bid.is_empty()
+            || bid.len() > 256
+            || lbl.is_empty()
+            || lbl.len() > 256
+            || lbl.chars().any(char::is_control)
+            || !is_valid_commit_hash(&item.commit)
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Invalid branch identifier, label, or commit hash.".into(),
+            ));
+        }
+        if !grouped.contains_key(&item.commit) {
+            if commit_order.len() >= MAX_SIMILARITY_BRANCHES {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Branch similarity supports at most 16 unique commits.".into(),
+                ));
+            }
+            commit_order.push(item.commit.clone());
+        }
+        let entry = grouped.entry(item.commit.clone()).or_default();
+        if !entry.0.contains(&lbl.to_string()) {
+            entry.0.push(lbl.to_string());
+        }
+        if !entry.1.contains(&bid.to_string()) {
+            entry.1.push(bid.to_string());
+        }
+    }
+
+    struct NodeFeatureSets {
+        ancestry: HashSet<String>,
+        tree: HashSet<(String, String)>,
+        edges: HashSet<(String, String, String)>,
+    }
+
+    let mut nodes = Vec::with_capacity(commit_order.len());
+    let mut features = Vec::with_capacity(commit_order.len());
+    let mut any_ancestry_truncated = false;
+    let mut any_partial_analysis = false;
+
+    for (idx, commit) in commit_order.iter().enumerate() {
+        let (labels, branch_ids) = grouped.remove(commit).unwrap_or_default();
+        let (ancestry, truncated) = read_commit_ancestry(&state.root_path, commit).await?;
+        any_ancestry_truncated |= truncated;
+        let tree = read_commit_tree_blobs(&state.root_path, commit).await?;
+        let rev_snap = state.get_or_analyze_revision(commit).await?;
+
+        let snap = &rev_snap.snapshot;
+        if snap.coverage.total_analyzed < snap.coverage.total_discovered {
+            any_partial_analysis = true;
+        }
+        let path_by_id: BTreeMap<&str, &str> = snap
+            .nodes
+            .iter()
+            .map(|n| (n.id.as_str(), n.relative_path.as_str()))
+            .collect();
+        let mut edge_set = HashSet::new();
+        for edge in &snap.edges {
+            if let (Some(src), Some(tgt)) = (
+                path_by_id.get(edge.source_file_id.as_str()),
+                path_by_id.get(edge.target_file_id.as_str()),
+            ) {
+                edge_set.insert((
+                    (*src).to_string(),
+                    (*tgt).to_string(),
+                    format!("{:?}", edge.relationship_kind),
+                ));
+            }
+        }
+
+        nodes.push(BranchSimilarityNode {
+            node_id: format!("n{idx}"),
+            commit: commit.clone(),
+            labels,
+            branch_ids,
+            analyzed_files: snap.coverage.total_analyzed,
+            discovered_files: snap.coverage.total_discovered,
+            edge_count: edge_set.len(),
+        });
+        features.push(NodeFeatureSets {
+            ancestry,
+            tree,
+            edges: edge_set,
+        });
+    }
+
+    let mut pairs = Vec::new();
+    for i in 0..features.len() {
+        for j in (i + 1)..features.len() {
+            pairs.push(BranchSimilarityPair {
+                a_index: i,
+                b_index: j,
+                ancestry_jaccard: jaccard_distance(&features[i].ancestry, &features[j].ancestry),
+                tree_identity_jaccard: jaccard_distance(&features[i].tree, &features[j].tree),
+                architecture_edge_jaccard: jaccard_distance(&features[i].edges, &features[j].edges),
+            });
+        }
+    }
+
+    let mut caveats = Vec::new();
+    if any_ancestry_truncated {
+        caveats.push(format!(
+            "Commit ancestry comparison capped at {MAX_ANCESTRY_COMMITS} commits per branch."
+        ));
+    }
+    if any_partial_analysis {
+        caveats.push(
+            "One or more branches contain unsupported or excluded files not represented in static architecture edges."
+                .to_string(),
+        );
+    }
+
+    Ok(BranchSimilarityResponse {
+        metric_version: SIMILARITY_METRIC_VERSION.to_string(),
+        repository_id: state.repo_id.clone(),
+        nodes,
+        pairs,
+        caveats,
+        computation_ms: started.elapsed().as_millis() as u64,
+    })
+}

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { aiLogicalTaskKey, useAiTaskOperation } from './AiTaskSession';
+import { aiLogicalTaskKey, useAiAskAbout, useAiOpenInChat, useAiTaskOperation } from './AiTaskSession';
 import {
   AiContextSelector,
   AiRequestResult,
@@ -16,11 +16,13 @@ import {
   ChevronDown,
   ChevronRight,
   Loader2,
+  MessageSquare,
   RefreshCw,
   ShieldCheck,
   Sparkles,
   X,
 } from 'lucide-react';
+import { formatCitationLabel } from '../utils/aiCitations';
 
 export interface AiTaskPrepareArgs {
   task_kind: Exclude<AiTaskKind, 'diagnostic'>;
@@ -53,8 +55,21 @@ interface AiTaskPanelProps {
   } | null;
   onOpenAiSettings: () => void;
   onInspectPath?: (path: string, side?: string | null) => void;
+  onOpenInChat?: (result: AiRequestResult) => void;
   initialResult?: AiRequestResult | null;
 }
+
+const TASK_TITLES: Record<AiTaskKind, string> = {
+  diagnostic: 'AI diagnostic',
+  repository_overview: 'Repository summary',
+  architectural_area_overview: 'Area summary',
+  branch_comparison_summary: 'Branch comparison summary',
+  commit_comparison_summary: 'Commit summary',
+  file_overview: 'File summary',
+  relationship_overview: 'Relationship summary',
+  multi_branch_overview: 'Multi-branch summary',
+  repository_chat: 'Ask PreBase',
+};
 
 const CLAIM_BADGE: Record<ClaimType, { label: string; cls: string }> = {
   documented_intent: { label: 'Doc', cls: 'doc' },
@@ -70,8 +85,12 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
   aiReady,
   onOpenAiSettings,
   onInspectPath,
+  onOpenInChat,
   initialResult = null,
 }) => {
+  const contextOpenInChat = useAiOpenInChat();
+  const contextAskAbout = useAiAskAbout();
+  const effectiveOpenInChat = onOpenInChat ?? contextOpenInChat;
   const { operation, state } = useAiTaskOperation(
     aiLogicalTaskKey(taskKey, prepareArgs, aiReady?.repoId), initialResult
   );
@@ -122,6 +141,7 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
     <span className="ai-cite-group">
       {ids.map((id) => {
         const item = evidenceById.get(id);
+        const formatted = formatCitationLabel(id, item, result?.cited_items ?? []);
         return (
           <button
             key={id}
@@ -129,9 +149,10 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
             className={`ai-cite-chip mono ${activeEvidenceId === id ? 'active' : ''}`}
             aria-pressed={activeEvidenceId === id}
             onClick={() => setActiveEvidenceId((prev) => (prev === id ? null : id))}
-            title={item ? `${item.path ?? item.kind}: ${item.reason}` : id}
+            title={formatted.title}
+            aria-label={`Source: ${formatted.title}`}
           >
-            [{id}]
+            {formatted.label}
           </button>
         );
       })}
@@ -188,6 +209,7 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
 
   const resultSummary = result ? (result.output.task_kind === 'file_overview' ? result.output.purpose.claim :
     result.output.task_kind === 'relationship_overview' || result.output.task_kind === 'multi_branch_overview' ? result.output.summary.claim :
+    result.output.task_kind === 'repository_chat' ? result.output.summary :
     result.output.task_kind === 'branch_comparison_summary' || result.output.task_kind === 'commit_comparison_summary' ? result.output.headline :
     result.output.task_kind === 'diagnostic' ? result.output.brief_observation : result.output.summary) : '';
 
@@ -212,8 +234,30 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
             onClick={() => void handlePrepare(false)}
             disabled={preparing || executing}
           >
-            {preparing ? <Loader2 size={12} className="spin" /> : <Sparkles size={12} />}
+            <Sparkles size={12} />
             <span>{result ? `Refresh: ${buttonLabel}` : buttonLabel}</span>
+          </button>
+        )}
+        {contextAskAbout && (
+          <button
+            type="button"
+            className="ai-secondary-btn ai-ask-btn"
+            onClick={() => {
+              const attached = [
+                ...(prepareArgs.target_file ? [prepareArgs.target_file] : []),
+                ...(prepareArgs.source_file ? [prepareArgs.source_file] : []),
+              ];
+              const seed = prepareArgs.target_file
+                ? `Explain ${prepareArgs.target_file} and its role in this repository.`
+                : prepareArgs.area
+                  ? `Explain the ${prepareArgs.area.area_label} area and its key dependencies.`
+                  : 'How is this part of the codebase structured?';
+              contextAskAbout(seed, attached);
+            }}
+            title="Ask a follow-up question in Chat"
+          >
+            <MessageSquare size={12} />
+            <span>Ask about this</span>
           </button>
         )}
       </div>
@@ -222,12 +266,31 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
         <div className="ai-pending-row" role="status">
           <span className="ai-operation-status">
             <Loader2 size={12} className="spin" />
-            <span>{preparing ? 'Preparing local evidence' : 'Generating explanation'} · {elapsed}s</span>
+            <span>
+              {preparing
+                ? 'Checking model & preparing local evidence'
+                : state.stageLabel ?? 'Generating explanation'}{' '}
+              · {elapsed}s
+            </span>
           </span>
           <button type="button" className="ai-secondary-btn ai-compact-cancel" onClick={handleCancel}>
             Cancel
           </button>
         </div>
+      )}
+
+      {state.events.length > 0 && (
+        <details className="ai-tech-details">
+          <summary>Activity ({state.events.length})</summary>
+          <ul className="ai-verify-list">
+            {state.events.map((ev) => (
+              <li key={ev.seq}>
+                {ev.message}
+                {ev.bytes_received ? ` (${(ev.bytes_received / 1024).toFixed(1)} KB)` : ''}
+              </li>
+            ))}
+          </ul>
+        </details>
       )}
 
       {errorInfo && (
@@ -352,18 +415,26 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
       )}
 
       {result && (
-        <div className="ai-result-box" role="region" aria-label="AI explanation result">
+        <div className="ai-result-box ai-reveal-block" role="region" aria-label="AI explanation result">
           <div className="ai-result-head">
-            <span className="ai-status-pill active">AI-Generated</span>
-            <span className="ai-status-pill muted">{result.cached ? 'Cached' : 'Fresh'}</span>
-            <span className="mono ai-dim">
-              {result.provenance.model_id}
-              {result.provenance.model_version &&
-              result.provenance.model_version !== result.provenance.model_id
-                ? ` (${result.provenance.model_version})`
-                : ''}
-            </span>
+            <div className="ai-result-title-group">
+              <span className="ai-result-title">
+                {TASK_TITLES[result.output.task_kind] ?? 'AI summary'}
+              </span>
+              <span className="ai-status-pill active">AI-Generated</span>
+            </div>
             <div className="ai-result-head-actions">
+              {effectiveOpenInChat && (
+                <button
+                  type="button"
+                  className="ai-icon-btn"
+                  onClick={() => effectiveOpenInChat(result)}
+                  title="Open in chat"
+                  aria-label="Open in chat"
+                >
+                  <MessageSquare size={12} />
+                </button>
+              )}
               <button
                 type="button"
                 className="ai-icon-btn"
@@ -379,6 +450,7 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
                 className="ai-icon-btn"
                 aria-expanded={showDetails}
                 onClick={() => setShowDetails((p) => !p)}
+                title={showDetails ? 'Collapse details' : 'Expand details'}
                 aria-label="Toggle AI summary details"
               >
                 {showDetails ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
@@ -387,11 +459,22 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
                 type="button"
                 className="ai-icon-btn"
                 onClick={() => operation.dismissResult()}
+                title="Dismiss summary"
                 aria-label="Dismiss AI summary"
               >
                 <X size={13} />
               </button>
             </div>
+          </div>
+          <div className="ai-result-meta">
+            <span className="ai-status-pill muted">{result.cached ? 'Cached' : 'Fresh'}</span>
+            <span className="mono ai-dim">
+              {result.provenance.model_id}
+              {result.provenance.model_version &&
+              result.provenance.model_version !== result.provenance.model_id
+                ? ` (${result.provenance.model_version})`
+                : ''}
+            </span>
           </div>
 
           {capturedRevision !== null && currentRevision !== null && capturedRevision !== currentRevision && (
@@ -431,7 +514,11 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
                           <div className="ai-workflow-title">
                             {wf.title} {renderCitations(wf.evidence_ids)}
                           </div>
-                          <div className="ai-workflow-steps">{wf.steps.join(' -> ')}</div>
+                          <ol className="ai-workflow-steps">
+                            {wf.steps.map((step, sIdx) => (
+                              <li key={sIdx}>{step}</li>
+                            ))}
+                          </ol>
                         </div>
                       ))}
                     </div>

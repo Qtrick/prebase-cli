@@ -32,7 +32,7 @@ describe('AI operation lifecycle', () => {
     expect(aiLogicalTaskKey('repo:repo-1:wt:6', args, 'repo-1')).not.toBe(aiLogicalTaskKey('repo:repo-2:wt:7', r7, 'repo-2'));
     const delayed = deferred<AiRequestResult>();
     vi.spyOn(api, 'prepareAiTask').mockResolvedValue(preview);
-    vi.spyOn(api, 'executeAiDiagnostic').mockReturnValue(delayed.promise);
+    vi.spyOn(api, 'executeAiStream').mockReturnValue(delayed.promise);
     const operation = new AiTaskOperation();
     await operation.prepare(args, false);
     const execution = operation.execute(true);
@@ -45,7 +45,7 @@ describe('AI operation lifecycle', () => {
   it('retains force regeneration through review confirmation and deduplicates rapid prepare/execute', async () => {
     const prep = vi.spyOn(api, 'prepareAiTask').mockResolvedValue(preview);
     const delayed = deferred<AiRequestResult>();
-    const execute = vi.spyOn(api, 'executeAiDiagnostic').mockReturnValue(delayed.promise);
+    const execute = vi.spyOn(api, 'executeAiStream').mockReturnValue(delayed.promise);
     const operation = new AiTaskOperation();
     await Promise.all([operation.prepare(args, true), operation.prepare(args, true)]);
     expect(prep).toHaveBeenCalledTimes(1);
@@ -58,7 +58,7 @@ describe('AI operation lifecycle', () => {
   it('uses the latest policy when a delayed preparation finishes', async () => {
     const delayed = deferred<PreparedRequestPreview>();
     vi.spyOn(api, 'prepareAiTask').mockReturnValue(delayed.promise);
-    const execute = vi.spyOn(api, 'executeAiDiagnostic');
+    const execute = vi.spyOn(api, 'executeAiStream');
     const operation = new AiTaskOperation();
     operation.setAutoSendAllowed(true);
     const preparing = operation.prepare(args, false);
@@ -70,7 +70,7 @@ describe('AI operation lifecycle', () => {
   it('makes a delayed terminal failure persistent and never silently returns to idle', async () => {
     vi.spyOn(api, 'prepareAiTask').mockResolvedValue(preview);
     const delayed = deferred<AiRequestResult>();
-    vi.spyOn(api, 'executeAiDiagnostic').mockReturnValue(delayed.promise);
+    vi.spyOn(api, 'executeAiStream').mockReturnValue(delayed.promise);
     const operation = new AiTaskOperation();
     await operation.prepare(args, false);
     const executing = operation.execute(true);
@@ -83,7 +83,7 @@ describe('AI operation lifecycle', () => {
     vi.spyOn(api, 'prepareAiTask').mockResolvedValue(preview);
     const cancel = vi.spyOn(api, 'cancelAiRequest').mockResolvedValue({ canceled: true });
     const delayed = deferred<AiRequestResult>();
-    vi.spyOn(api, 'executeAiDiagnostic').mockReturnValue(delayed.promise);
+    vi.spyOn(api, 'executeAiStream').mockReturnValue(delayed.promise);
     const operation = new AiTaskOperation();
     await operation.prepare(args, false); operation.cancel();
     expect(cancel).toHaveBeenCalledWith('prep-1');
@@ -107,7 +107,7 @@ describe('AI operation lifecycle', () => {
   });
   it('rejects a response belonging to another prepared context', async () => {
     vi.spyOn(api, 'prepareAiTask').mockResolvedValue(preview);
-    vi.spyOn(api, 'executeAiDiagnostic').mockResolvedValue({ ...result, provenance: { ...result.provenance, payload_digest: 'other' } });
+    vi.spyOn(api, 'executeAiStream').mockResolvedValue({ ...result, provenance: { ...result.provenance, payload_digest: 'other' } });
     const operation = new AiTaskOperation(); await operation.prepare(args, false); await operation.execute(true);
     expect(operation.state.phase).toBe('failed');
     expect(operation.state.result).toBeNull();

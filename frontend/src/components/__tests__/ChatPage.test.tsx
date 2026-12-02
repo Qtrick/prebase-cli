@@ -1,0 +1,147 @@
+import { renderToStaticMarkup } from 'react-dom/server';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import {
+  ChatPage,
+  ChatThread,
+  deriveThreadTitle,
+  formatContextKey,
+  importResultToChatThread,
+} from '../ChatPage';
+import { api } from '../../transport/api';
+import { AiRequestResult } from '../../types/ai';
+
+vi.mock('../../transport/api', () => ({
+  api: {
+    getAiSettings: vi.fn(),
+    prepareAiTask: vi.fn(),
+    executeAiStream: vi.fn(),
+    cancelAiRequest: vi.fn(),
+  },
+}));
+
+const sampleResult: AiRequestResult = {
+  request_id: 'req-1',
+  cached: false,
+  ai_generated: true,
+  output: {
+    task_kind: 'repository_chat',
+    schema_version: 'prebase.repo_chat.v1',
+    summary: 'Requests enter routes.rs and call AppState.',
+    blocks: [
+      {
+        kind: 'paragraph',
+        heading: 'Request flow',
+        text: 'Router dispatches to handle_ai_prepare.',
+        items: [],
+        claim_type: 'observed_implementation',
+        evidence_ids: ['e2'],
+      },
+    ],
+    suggested_paths: [],
+    limitations: ['Static graph only.'],
+  },
+  provenance: {
+    repo_id: 'repo-1',
+    provider: 'gemini',
+    model_id: 'gemini-2.5-flash',
+    context: { kind: 'working_tree', published_revision: 1 },
+    context_label: 'Working tree (r1)',
+    mode: 'evidence',
+    task_kind: 'repository_chat',
+    schema_version: 'prebase.repo_chat.v1',
+    payload_digest: 'dig-1',
+    captured_at_unix: 1700000000,
+  },
+  usage: {
+    estimated_input_tokens: 400,
+    attempts_used: 1,
+  },
+  cited_items: [
+    {
+      id: 'e2',
+      kind: 'source_excerpt',
+      path: 'crates/prebase-server/src/routes.rs',
+      start_line: 10,
+      end_line: 30,
+      text: 'pub async fn handle_ai_prepare() {}',
+      reason: 'Matched routes.rs',
+    },
+  ],
+  manifest: {
+    context: { kind: 'working_tree', published_revision: 1 },
+    context_label: 'Working tree (r1)',
+    mode: 'evidence',
+    item_count: 1,
+    source_file_count: 1,
+    source_bytes: 120,
+    estimated_input_tokens: 400,
+    max_output_tokens: 2048,
+    omitted_count: 0,
+    omissions: [],
+    analysis_coverage_summary: '10 files analyzed',
+  },
+};
+
+describe('ChatPage', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('renders empty state with example prompts and context label', () => {
+    const html = renderToStaticMarkup(
+      <ChatPage
+        currentContext={{ kind: 'working_tree', published_revision: 1 }}
+        currentContextLabel="Working tree (r1)"
+        threads={[]}
+        activeThreadId={null}
+        onSelectThread={vi.fn()}
+        onUpdateThreads={vi.fn()}
+        onSetActiveThreadId={vi.fn()}
+        onInspectFile={vi.fn()}
+        onOpenAiSettings={vi.fn()}
+      />
+    );
+    expect(html).toContain('Ask about Working tree (r1)');
+    expect(html).toContain('How are the main modules in this repository organized?');
+    expect(api.prepareAiTask).not.toHaveBeenCalled();
+  });
+
+  it('imports existing AiRequestResult into a thread without API calls and renders mismatch banner + citations', () => {
+    const committedCtx = { kind: 'committed' as const, commit_id: 'abc1234567890' };
+    const thread: ChatThread = importResultToChatThread(
+      sampleResult,
+      committedCtx,
+      'feature (abc1234)',
+      ['crates/prebase-server/src/routes.rs']
+    );
+
+    expect(api.prepareAiTask).not.toHaveBeenCalled();
+    expect(thread.turns).toHaveLength(1);
+    expect(thread.title).toContain('Requests enter routes.rs');
+
+    const html = renderToStaticMarkup(
+      <ChatPage
+        currentContext={{ kind: 'working_tree', published_revision: 2 }}
+        currentContextLabel="Working tree (r2)"
+        threads={[thread]}
+        activeThreadId={thread.id}
+        onSelectThread={vi.fn()}
+        onUpdateThreads={vi.fn()}
+        onSetActiveThreadId={vi.fn()}
+        onInspectFile={vi.fn()}
+        onOpenAiSettings={vi.fn()}
+      />
+    );
+    expect(html).toContain('Thread pinned to');
+    expect(html).toContain('Use current view');
+    expect(html).toContain('routes.rs');
+    expect(html).toContain('Request flow');
+    expect(html).toContain('Static graph only.');
+  });
+
+  it('derives deterministic titles and context keys', () => {
+    expect(deriveThreadTitle('   How does   routing work?  ')).toBe('How does routing work?');
+    expect(formatContextKey({ kind: 'working_tree', published_revision: 5 })).toBe('working_tree');
+    expect(formatContextKey({ kind: 'committed', commit_id: 'deadbeef' })).toBe('committed:deadbeef');
+  });
+});

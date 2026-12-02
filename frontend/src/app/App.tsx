@@ -83,7 +83,16 @@ import {
   ZoomOut,
   Settings,
   FileWarning,
+  MessageSquare,
 } from 'lucide-react';
+import {
+  ChatThread,
+  importResultToChatThread,
+  MAX_CHAT_THREADS,
+} from '../utils/chatThreads';
+const ChatPage = lazy(() =>
+  import('../components/ChatPage').then((m) => ({ default: m.ChatPage }))
+);
 import { PreBaseMark } from './PreBaseMark';
 import {
   readHideGroupLabelsPreference,
@@ -98,7 +107,7 @@ import './App.css';
 import './Workspace.css';
 
 export interface InitialUrlParams {
-  activeTab: 'network' | 'temporal';
+  activeTab: 'network' | 'temporal' | 'chat';
   networkViewMode: '2d' | '3d';
   initialFocusPath: string | null;
 }
@@ -213,7 +222,14 @@ export const App: React.FC = () => {
     return parseInitialUrlParams(typeof window !== 'undefined' ? window.location.search : '');
   }, []);
 
-  const [activeTab, setActiveTab] = useState<'network' | 'temporal'>(initialParams.activeTab);
+  const [activeTab, setActiveTab] = useState<'network' | 'temporal' | 'chat'>(initialParams.activeTab);
+  const [chatThreads, setChatThreads] = useState<ChatThread[]>([]);
+  const [activeChatThreadId, setActiveChatThreadId] = useState<string | null>(null);
+  const [draftChatSeed, setDraftChatSeed] = useState<{
+    text: string;
+    attachedPaths: string[];
+    nonce: number;
+  } | null>(null);
   const [networkViewMode, setNetworkViewMode] = useState<'3d' | '2d'>(initialParams.networkViewMode);
   const [focusNodeId, setFocusNodeId] = useState<string | null>(null);
   const [focusHistory, setFocusHistory] = useState<string[]>([]);
@@ -1717,8 +1733,58 @@ export const App: React.FC = () => {
     });
   }, []);
 
+  const currentAiContext = useMemo(
+    () =>
+      viewContext.kind === 'committed'
+        ? { kind: 'committed' as const, commit_id: viewContext.commitId }
+        : { kind: 'working_tree' as const, published_revision: snapshot?.revision ?? 1 },
+    [viewContext, snapshot?.revision]
+  );
+
+  const currentAiContextLabel = useMemo(
+    () =>
+      viewContext.kind === 'committed'
+        ? `${viewContext.displayRef} (${viewContext.shortCommitId})`
+        : `Working tree (r${snapshot?.revision ?? 1})`,
+    [viewContext, snapshot?.revision]
+  );
+
+  const handleOpenInChat = useCallback(
+    (result: import('../types/ai').AiRequestResult) => {
+      const targetPath = result.manifest.target_file;
+      const thread = importResultToChatThread(
+        result,
+        result.manifest.context,
+        result.manifest.context_label,
+        targetPath ? [targetPath] : []
+      );
+      setChatThreads((prev) => [thread, ...prev].slice(0, MAX_CHAT_THREADS));
+      setActiveChatThreadId(thread.id);
+      setIsAiSettingsOpen(false);
+      setIsAnalysisOpen(false);
+      setActiveTab('chat');
+    },
+    []
+  );
+
+  const handleAskAbout = useCallback((promptText: string, attachedPaths: string[] = []) => {
+    setDraftChatSeed({ text: promptText, attachedPaths, nonce: Date.now() });
+    setActiveChatThreadId(null);
+    setIsAiSettingsOpen(false);
+    setIsAnalysisOpen(false);
+    setActiveTab('chat');
+  }, []);
+
+  const handleConsumeDraftSeed = useCallback(() => {
+    setDraftChatSeed(null);
+  }, []);
+
   return (
-    <AiTaskSessionProvider configGeneration={aiConfigGeneration}><div className="app-shell">
+    <AiTaskSessionProvider
+      configGeneration={aiConfigGeneration}
+      onOpenInChat={handleOpenInChat}
+      onAskAbout={handleAskAbout}
+    ><div className="app-shell">
       {/* 1. Left Sidebar */}
       <aside className="sidebar">
         <div className="brand-header">
@@ -1787,6 +1853,14 @@ export const App: React.FC = () => {
           >
             <Clock size={16} />
             <span>History</span>
+          </button>
+          <button
+            className={`nav-item ${activeTab === 'chat' && !isAiSettingsOpen && !isAnalysisOpen ? 'active' : ''}`}
+            onClick={() => { setIsAiSettingsOpen(false); setIsAnalysisOpen(false); setActiveTab('chat'); }}
+            aria-label="Chat"
+          >
+            <MessageSquare size={16} />
+            <span>Chat</span>
           </button>
           <button className={`nav-item ${isAnalysisOpen ? 'active' : ''}`} type="button" onClick={() => { setIsAiSettingsOpen(false); setIsAnalysisOpen(true); }} aria-label="Analysis"><FileWarning size={16} /><span>Analysis</span>{workspacePreferences.showAnalysisIndicators && <span className="nav-count">{(comparison ? (comparison.selectedCommit ? comparison.commitTargetSnapshot : comparison.targetSnapshot) : activeSnapshot)?.issues.length ?? '—'}</span>}</button>
           <button className={`nav-item ${isAiSettingsOpen ? 'active' : ''}`} type="button" onClick={() => { setSettingsCategory('ai'); setIsAnalysisOpen(false); setIsAiSettingsOpen(true); }} aria-label="Settings"><Settings size={16} /><span>Settings</span></button>
@@ -2393,6 +2467,32 @@ export const App: React.FC = () => {
               </button>
             </div>
           </div>
+        ) : activeTab === 'chat' ? (
+          <Suspense fallback={null}>
+            <ChatPage
+              currentContext={currentAiContext}
+              currentContextLabel={currentAiContextLabel}
+              threads={chatThreads}
+              activeThreadId={activeChatThreadId}
+              onSelectThread={setActiveChatThreadId}
+              onUpdateThreads={setChatThreads}
+              onSetActiveThreadId={setActiveChatThreadId}
+              onInspectFile={(path) => {
+                const node = activeSnapshot?.nodes.find((n) => n.relative_path === path);
+                if (node) {
+                  handleNavigateToNetwork(node);
+                } else {
+                  setActiveTab('network');
+                }
+              }}
+              onOpenAiSettings={() => {
+                setSettingsCategory('ai');
+                setIsAiSettingsOpen(true);
+              }}
+              draftPromptSeed={draftChatSeed}
+              onConsumeDraftSeed={handleConsumeDraftSeed}
+            />
+          </Suspense>
         ) : activeTab === 'network' ? (
           <div className="graph-container">
             {suspendedComparison && !isCompareOpen && <div className="comparison-return"><button type="button" className="workspace-button" onClick={() => { setComparison(suspendedComparison); setSuspendedComparison(null); setIsCompareOpen(true); setSelectedNode(null); setSelectedEdge(null); }}>Return to comparison</button></div>}
@@ -2640,7 +2740,7 @@ export const App: React.FC = () => {
       </main>
 
       {/* 3. Right Inspector (Network Inspector or Temporal Commit Inspector / Overview) */}
-      {activeTab === 'temporal' ? (
+      {activeTab === 'chat' ? null : activeTab === 'temporal' ? (
         <Suspense fallback={null}>
           <CommitInspector
             selectedCommit={selectedCommit}

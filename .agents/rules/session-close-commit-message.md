@@ -27,3 +27,4 @@ All changes must remain in the working tree for explicit human review and approv
 3. **Subject**: Imperative mood, lowercase, concise (50-72 chars max), no trailing period.
 4. **Body**: Detailed breakdown explaining *what* changed and *why*, referencing specific files, components, models, and evidence/testing outcomes.
 5. **Footer**: Any breaking change notes, issue references, or release milestone tags.
+6. **Single-Quote-Only Prose Rule (Permanent)**: Suggested Conventional Commit messages (subject, body, and examples) MUST NEVER contain the ASCII double quotation character (`"`, U+0022) or typographic double quotes (`“`, U+201C / `”`, U+201D). Use single quotes (`'`) whenever quoting wording, code, flags, literal values, or UI labels. Programmatically scan the final suggested commit message for U+0022/U+201C/U+201D before outputting. (This rule applies to commit-message prose only, never to source code, JSON, CSS, shell commands, or protocol data.)

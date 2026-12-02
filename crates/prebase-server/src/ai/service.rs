@@ -15,20 +15,27 @@ use crate::ai::credentials::{
 use crate::ai::evidence::{
     prepare_area_overview_bundle, prepare_branch_comparison_bundle,
     prepare_commit_comparison_bundle, prepare_file_overview_bundle, prepare_multi_branch_bundle,
-    prepare_relationship_overview_bundle, prepare_repository_overview_bundle,
+    prepare_relationship_overview_bundle, prepare_repository_chat_bundle,
+    prepare_repository_overview_bundle, resolve_single_context,
 };
 use crate::ai::gemini::{
-    build_generate_request_body, compute_max_tokens_retry_plan, is_eligible_model,
-    mark_recommended_model, plan_execution_for_model, select_model_for_task, validate_model_id,
-    GeminiGenerateInput, GeminiTransport, PlannedExecution, ReqwestGeminiTransport,
+    build_generate_request_body, build_repository_chat_step_body, compute_max_tokens_retry_plan,
+    is_eligible_model, mark_recommended_model, plan_execution_for_model, select_model_for_task,
+    validate_model_id, validate_repository_chat, GeminiGenerateInput, GeminiGenerationOutput,
+    GeminiTransport, PlannedExecution, ReqwestGeminiTransport,
+};
+use crate::ai::tools::{
+    execute_read_only_tool, gemini_function_declarations, ToolExecutionContext, MAX_TOOL_CALLS,
+    MAX_TOOL_ROUNDS,
 };
 use crate::ai::types::{
-    AiCacheStats, AiContextSelector, AiError, AiErrorCode, AiExecutionPlanSummary, AiPreferences,
-    AiProvenance, AiProviderId, AiRequestResult, AiSessionUsageSummary, AiSettingsResponse,
-    AiTaskKind, AiTaskOutput, AreaScopeInput, BudgetSelection, ConnectionStatus,
+    AiCacheStats, AiContextSelector, AiError, AiErrorCode, AiExecutionPlanSummary,
+    AiOperationEvent, AiOperationEventKind, AiPreferences, AiProvenance, AiProviderId,
+    AiRequestResult, AiSessionUsageSummary, AiSettingsResponse, AiTaskKind, AiTaskOutput,
+    AiUsageMetadata, AreaScopeInput, BudgetSelection, ChatHistoryTurn, ConnectionStatus,
     CredentialPersistenceMode, CredentialSourceKind, CredentialState, DiagnosticMode,
-    ModelMetadata, ModelSelection, PreparedRequestPreview, TransmissionPolicy,
-    HARD_MAX_INPUT_TOKENS,
+    ModelMetadata, ModelSelection, PreparedRequestPreview, RepositoryChatResponse,
+    TransmissionPolicy, HARD_MAX_INPUT_TOKENS,
 };
 use crate::state::AppState;
 
@@ -96,6 +103,12 @@ pub enum AiPrepareTaskRequest {
         candidates: Vec<crate::architecture::MultiBranchCandidateInput>,
         semantics: Option<String>,
     },
+    RepositoryChat {
+        context: AiContextSelector,
+        question: String,
+        attached_paths: Vec<String>,
+        history: Vec<ChatHistoryTurn>,
+    },
 }
 
 impl AiPrepareTaskRequest {
@@ -109,6 +122,7 @@ impl AiPrepareTaskRequest {
             Self::FileOverview { .. } => AiTaskKind::FileOverview,
             Self::RelationshipOverview { .. } => AiTaskKind::RelationshipOverview,
             Self::MultiBranchOverview { .. } => AiTaskKind::MultiBranchOverview,
+            Self::RepositoryChat { .. } => AiTaskKind::RepositoryChat,
         }
     }
 
@@ -135,6 +149,7 @@ struct StoredPreparation {
     model_id: String,
     model_version: Option<String>,
     is_alias: bool,
+    supports_function_calling: bool,
     catalog_epoch: u64,
     planned: PlannedExecution,
     plan_summary: AiExecutionPlanSummary,
@@ -209,8 +224,100 @@ pub struct AiService {
 #[derive(Debug, Default)]
 struct AiStageTimings {
     key_ms: u128,
+    first_content_ms: Option<u128>,
     provider_ms: u128,
     validate_ms: u128,
+}
+
+struct AiEventEmitter {
+    operation_id: String,
+    started: Instant,
+    seq: u64,
+    tx: Option<tokio::sync::mpsc::Sender<AiOperationEvent>>,
+}
+
+impl AiEventEmitter {
+    fn new(operation_id: String, tx: Option<tokio::sync::mpsc::Sender<AiOperationEvent>>) -> Self {
+        Self {
+            operation_id,
+            started: Instant::now(),
+            seq: 0,
+            tx,
+        }
+    }
+
+    fn emit(
+        &mut self,
+        kind: AiOperationEventKind,
+        stage: Option<&str>,
+        message: impl Into<String>,
+        attempt: Option<u32>,
+        bytes_received: Option<usize>,
+    ) {
+        let Some(ref tx) = self.tx else {
+            return;
+        };
+        self.seq += 1;
+        let _ = tx.try_send(AiOperationEvent {
+            operation_id: self.operation_id.clone(),
+            seq: self.seq,
+            kind,
+            stage: stage.map(str::to_string),
+            message: message.into(),
+            attempt,
+            elapsed_ms: Some(self.started.elapsed().as_millis().min(u64::MAX as u128) as u64),
+            bytes_received,
+            result: None,
+            error: None,
+        });
+    }
+
+    fn emit_terminal_result(&mut self, result: AiRequestResult) {
+        let Some(ref tx) = self.tx else {
+            return;
+        };
+        self.seq += 1;
+        let _ = tx.try_send(AiOperationEvent {
+            operation_id: self.operation_id.clone(),
+            seq: self.seq,
+            kind: AiOperationEventKind::AnswerReady,
+            stage: Some("complete".to_string()),
+            message: if result.cached {
+                "Loaded cached answer.".to_string()
+            } else {
+                "Validated response ready.".to_string()
+            },
+            attempt: Some(result.usage.attempts_used),
+            elapsed_ms: Some(self.started.elapsed().as_millis().min(u64::MAX as u128) as u64),
+            bytes_received: None,
+            result: Some(result),
+            error: None,
+        });
+    }
+
+    fn emit_terminal_error(&mut self, err: AiError) {
+        let Some(ref tx) = self.tx else {
+            return;
+        };
+        self.seq += 1;
+        let kind = if err.code == AiErrorCode::Canceled {
+            AiOperationEventKind::Canceled
+        } else {
+            AiOperationEventKind::Failed
+        };
+        let _ = tx.try_send(AiOperationEvent {
+            operation_id: self.operation_id.clone(),
+            seq: self.seq,
+            kind,
+            stage: Some("terminal".to_string()),
+            message: err.message.clone(),
+            attempt: None,
+            elapsed_ms: Some(self.started.elapsed().as_millis().min(u64::MAX as u128) as u64),
+            bytes_received: None,
+            result: None,
+            error: Some(err),
+        });
+    }
 }
 
 impl AiService {
@@ -1067,6 +1174,24 @@ impl AiService {
                 )
                 .await?
             }
+            AiPrepareTaskRequest::RepositoryChat {
+                context,
+                question,
+                attached_paths,
+                history,
+            } => {
+                prepare_repository_chat_bundle(
+                    app_state,
+                    context,
+                    question,
+                    attached_paths,
+                    history,
+                    input_budget,
+                    output_budget,
+                    canary,
+                )
+                .await?
+            }
         };
 
         let planned = plan_execution_for_model(
@@ -1161,6 +1286,7 @@ impl AiService {
                 model_id,
                 model_version,
                 is_alias,
+                supports_function_calling: selected_model_meta.supports_function_calling(),
                 catalog_epoch,
                 planned,
                 plan_summary,
@@ -1245,7 +1371,99 @@ impl AiService {
         force_regenerate: bool,
         remember_for_repo: bool,
     ) -> Result<AiRequestResult, AiError> {
+        self.execute_preparation_core(
+            app_state,
+            client_id,
+            preparation_id,
+            payload_digest,
+            consent_confirmed,
+            force_regenerate,
+            remember_for_repo,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_preparation_streaming(
+        &self,
+        app_state: &Arc<AppState>,
+        client_id: &str,
+        preparation_id: &str,
+        payload_digest: &str,
+        consent_confirmed: bool,
+        force_regenerate: bool,
+        remember_for_repo: bool,
+        event_tx: tokio::sync::mpsc::Sender<AiOperationEvent>,
+    ) {
+        let _ = self
+            .execute_preparation_core(
+                app_state,
+                client_id,
+                preparation_id,
+                payload_digest,
+                consent_confirmed,
+                force_regenerate,
+                remember_for_repo,
+                Some(event_tx),
+            )
+            .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_preparation_core(
+        &self,
+        app_state: &Arc<AppState>,
+        client_id: &str,
+        preparation_id: &str,
+        payload_digest: &str,
+        consent_confirmed: bool,
+        force_regenerate: bool,
+        remember_for_repo: bool,
+        event_tx: Option<tokio::sync::mpsc::Sender<AiOperationEvent>>,
+    ) -> Result<AiRequestResult, AiError> {
         let request_id = random_token_id("req");
+        let mut emitter = AiEventEmitter::new(request_id.clone(), event_tx);
+        emitter.emit(
+            AiOperationEventKind::OperationStarted,
+            Some("init"),
+            "Starting AI execution",
+            None,
+            None,
+        );
+        let res = self
+            .execute_preparation_inner(
+                app_state,
+                client_id,
+                preparation_id,
+                payload_digest,
+                consent_confirmed,
+                force_regenerate,
+                remember_for_repo,
+                request_id,
+                &mut emitter,
+            )
+            .await;
+        match &res {
+            Ok(out) => emitter.emit_terminal_result(out.clone()),
+            Err(err) => emitter.emit_terminal_error(err.clone()),
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_preparation_inner(
+        &self,
+        app_state: &Arc<AppState>,
+        client_id: &str,
+        preparation_id: &str,
+        payload_digest: &str,
+        consent_confirmed: bool,
+        force_regenerate: bool,
+        remember_for_repo: bool,
+        request_id: String,
+        emitter: &mut AiEventEmitter,
+    ) -> Result<AiRequestResult, AiError> {
         let prep_cancel_id = preparation_id.to_string();
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         struct ActiveReqGuard<'a> {
@@ -1474,6 +1692,13 @@ impl AiService {
                 inner.cache_hits += 1;
                 cached_res.cached = true;
                 cached_res.request_id = random_token_id("req");
+                emitter.emit(
+                    AiOperationEventKind::StageCompleted,
+                    Some("cache"),
+                    "Loaded cached answer",
+                    Some(0),
+                    None,
+                );
                 return Ok(cached_res);
             }
         }
@@ -1529,17 +1754,76 @@ impl AiService {
         let mut attempts_used: u32 = 1;
 
         let provider_start = Instant::now();
-        let first_res = tokio::select! {
-            biased;
-            _ = cancel_rx.changed() => {
-                return Err(AiError::new(
-                    AiErrorCode::Canceled,
-                    "Request canceled locally. Note: if already sent, Google may still have processed or billed it.",
-                    false,
-                    "Prepare a new request when ready.",
-                ));
+        let use_streaming = prep.planned.model.supports_streaming();
+        emitter.emit(
+            AiOperationEventKind::ProviderDispatched,
+            Some("provider"),
+            "Waiting for Gemini",
+            Some(1),
+            None,
+        );
+        let first_res = if prep.task_kind == AiTaskKind::RepositoryChat
+            && prep.supports_function_calling
+            && self.transport.supports_raw_step()
+        {
+            self.execute_repository_chat_tool_loop(
+                app_state,
+                &api_key,
+                Some(api_key.expose()),
+                &prep.bundle.manifest.context,
+                &mut gen_input,
+                &mut cancel_rx,
+                emitter,
+                &mut timings,
+                provider_start,
+            )
+            .await
+        } else if use_streaming {
+            let mut on_prog = |bytes_received: usize, is_first: bool| {
+                if is_first && timings.first_content_ms.is_none() {
+                    timings.first_content_ms = Some(provider_start.elapsed().as_millis());
+                    emitter.emit(
+                        AiOperationEventKind::ProviderFirstContent,
+                        Some("provider"),
+                        "Receiving response from Gemini",
+                        Some(1),
+                        Some(bytes_received),
+                    );
+                } else {
+                    emitter.emit(
+                        AiOperationEventKind::ProviderStreamProgress,
+                        Some("provider"),
+                        "Receiving response from Gemini",
+                        Some(1),
+                        Some(bytes_received),
+                    );
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = cancel_rx.changed() => {
+                    return Err(AiError::new(
+                        AiErrorCode::Canceled,
+                        "Request canceled locally. Note: if already sent, Google may still have processed or billed it.",
+                        false,
+                        "Prepare a new request when ready.",
+                    ));
+                }
+                res = self.transport.generate_diagnostic_streaming(&api_key, &gen_input, &mut on_prog) => res,
             }
-            res = self.transport.generate_diagnostic(&api_key, &gen_input) => res,
+        } else {
+            tokio::select! {
+                biased;
+                _ = cancel_rx.changed() => {
+                    return Err(AiError::new(
+                        AiErrorCode::Canceled,
+                        "Request canceled locally. Note: if already sent, Google may still have processed or billed it.",
+                        false,
+                        "Prepare a new request when ready.",
+                    ));
+                }
+                res = self.transport.generate_diagnostic(&api_key, &gen_input) => res,
+            }
         };
 
         let mut output = match first_res {
@@ -1604,6 +1888,13 @@ impl AiService {
         };
         output.usage.attempts_used = attempts_used;
         timings.provider_ms = provider_start.elapsed().as_millis();
+        emitter.emit(
+            AiOperationEventKind::Validating,
+            Some("validate"),
+            "Validating citations & screening output",
+            Some(attempts_used),
+            None,
+        );
         let validate_start = Instant::now();
         if *cancel_rx.borrow() {
             return Err(AiError::new(
@@ -1627,8 +1918,7 @@ impl AiService {
         }
 
         let cited_ids = collect_cited_ids(&output.output);
-        let cited_items: Vec<_> = prep
-            .bundle
+        let cited_items: Vec<_> = gen_input
             .items
             .iter()
             .filter(|item| cited_ids.contains(&item.id))
@@ -1707,6 +1997,7 @@ impl AiService {
             task_kind = ?prep.task_kind,
             attempts_used,
             key_ms = timings.key_ms,
+            first_content_ms = timings.first_content_ms,
             provider_ms = timings.provider_ms,
             validate_ms = timings.validate_ms,
             "AI execution completed"
@@ -2043,8 +2334,264 @@ fn collect_cited_ids(output: &AiTaskOutput) -> HashSet<String> {
                 ids.extend(sp.evidence_ids.iter().cloned());
             }
         }
+        AiTaskOutput::RepositoryChat(c) => {
+            for b in &c.blocks {
+                ids.extend(b.evidence_ids.iter().cloned());
+            }
+            for sp in &c.suggested_paths {
+                ids.extend(sp.evidence_ids.iter().cloned());
+            }
+        }
     }
     ids
+}
+
+impl AiService {
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_repository_chat_tool_loop(
+        &self,
+        app_state: &Arc<AppState>,
+        api_key: &SecretString,
+        active_key_canary: Option<&str>,
+        context: &AiContextSelector,
+        gen_input: &mut GeminiGenerateInput,
+        cancel_rx: &mut watch::Receiver<bool>,
+        emitter: &mut AiEventEmitter,
+        timings: &mut AiStageTimings,
+        provider_start: Instant,
+    ) -> Result<GeminiGenerationOutput, AiError> {
+        let resolved = resolve_single_context(app_state, context).await?;
+        let tool_ctx = ToolExecutionContext {
+            state: app_state,
+            resolved: &resolved,
+            active_key_canary,
+        };
+
+        let initial_payload = serde_json::json!({
+            "task": gen_input.task_kind,
+            "mode": gen_input.mode,
+            "context_note": gen_input.context_note,
+            "items": gen_input.items,
+        });
+        let initial_text = serde_json::to_string(&initial_payload).map_err(|_| {
+            AiError::new(
+                AiErrorCode::InternalError,
+                "Failed to serialize initial repository chat evidence.",
+                false,
+                "Retry preparation.",
+            )
+        })?;
+        let mut contents = vec![serde_json::json!({
+            "role": "user",
+            "parts": [{ "text": initial_text }]
+        })];
+
+        let mut next_evidence_seq = gen_input.items.len() + 1;
+        let mut total_tool_calls: usize = 0;
+        let mut seen_calls: HashSet<String> = HashSet::new();
+        let mut last_step = None;
+
+        for round in 0..MAX_TOOL_ROUNDS {
+            let body_bytes = build_repository_chat_step_body(
+                gen_input,
+                &contents,
+                Some(gemini_function_declarations()),
+                false,
+            )?;
+            let step = tokio::select! {
+                biased;
+                _ = cancel_rx.changed() => {
+                    return Err(AiError::new(
+                        AiErrorCode::Canceled,
+                        "Request canceled locally. Note: if already sent, Google may still have processed or billed it.",
+                        false,
+                        "Prepare a new request when ready.",
+                    ));
+                }
+                res = self.transport.generate_raw_step(
+                    api_key,
+                    &gen_input.model_id,
+                    body_bytes,
+                    gen_input.estimated_input_tokens,
+                ) => res?,
+            };
+            if timings.first_content_ms.is_none() {
+                timings.first_content_ms = Some(provider_start.elapsed().as_millis());
+                emitter.emit(
+                    AiOperationEventKind::ProviderFirstContent,
+                    Some("provider"),
+                    "Receiving response from Gemini",
+                    Some((round + 1) as u32),
+                    None,
+                );
+            }
+
+            let fn_calls: Vec<(String, serde_json::Value)> = step
+                .raw_parts
+                .iter()
+                .filter_map(|p| {
+                    let fc = p.get("functionCall")?;
+                    let name = fc.get("name")?.as_str()?.to_string();
+                    let args = fc
+                        .get("args")
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    Some((name, args))
+                })
+                .collect();
+
+            if fn_calls.is_empty() {
+                last_step = Some(step);
+                break;
+            }
+
+            // Preserve model parts verbatim (including opaque thoughtSignature)
+            contents.push(serde_json::json!({
+                "role": "model",
+                "parts": step.raw_parts,
+            }));
+
+            let mut fn_response_parts = Vec::new();
+            for (name, args) in fn_calls {
+                if total_tool_calls >= MAX_TOOL_CALLS {
+                    fn_response_parts.push(serde_json::json!({
+                        "functionResponse": {
+                            "name": name,
+                            "response": { "error": "Tool call budget reached; synthesize final answer from gathered evidence." }
+                        }
+                    }));
+                    continue;
+                }
+                let dedup_key = format!(
+                    "{}:{}",
+                    name,
+                    serde_json::to_string(&args).unwrap_or_default()
+                );
+                if !seen_calls.insert(dedup_key) {
+                    fn_response_parts.push(serde_json::json!({
+                        "functionResponse": {
+                            "name": name,
+                            "response": { "note": "Duplicate tool call skipped; reuse prior result." }
+                        }
+                    }));
+                    continue;
+                }
+                total_tool_calls += 1;
+
+                emitter.emit(
+                    AiOperationEventKind::ToolStarted,
+                    Some(&name),
+                    format!("Running {name}"),
+                    Some((round + 1) as u32),
+                    None,
+                );
+
+                match execute_read_only_tool(&tool_ctx, &name, &args, &mut next_evidence_seq).await
+                {
+                    Ok(outcome) => {
+                        for ev in outcome.added_evidence {
+                            gen_input.allowed_evidence_ids.insert(ev.id.clone());
+                            gen_input.items.push(ev);
+                        }
+                        emitter.emit(
+                            AiOperationEventKind::ToolCompleted,
+                            Some(&name),
+                            format!("{name}: {}", outcome.target_summary),
+                            Some((round + 1) as u32),
+                            None,
+                        );
+                        fn_response_parts.push(serde_json::json!({
+                            "functionResponse": {
+                                "name": name,
+                                "response": outcome.response_json,
+                            }
+                        }));
+                    }
+                    Err(err) => {
+                        emitter.emit(
+                            AiOperationEventKind::ToolFailed,
+                            Some(&name),
+                            format!("{name} blocked: {}", err.message),
+                            Some((round + 1) as u32),
+                            None,
+                        );
+                        return Err(err);
+                    }
+                }
+            }
+
+            contents.push(serde_json::json!({
+                "role": "user",
+                "parts": fn_response_parts,
+            }));
+        }
+
+        if let Some(step) = last_step {
+            if let Ok(mut chat_resp) =
+                serde_json::from_str::<RepositoryChatResponse>(&step.combined_text)
+            {
+                if validate_repository_chat(&mut chat_resp, &gen_input.allowed_evidence_ids).is_ok()
+                {
+                    return Ok(GeminiGenerationOutput {
+                        output: AiTaskOutput::RepositoryChat(chat_resp),
+                        model_version: step.model_version,
+                        usage: step.usage.unwrap_or(AiUsageMetadata {
+                            prompt_token_count: None,
+                            candidates_token_count: None,
+                            cached_content_token_count: None,
+                            thoughts_token_count: None,
+                            total_token_count: None,
+                            estimated_input_tokens: gen_input.estimated_input_tokens,
+                            attempts_used: 1,
+                        }),
+                    });
+                }
+            }
+        }
+
+        // Final structured JSON turn without tools to enforce strict schema & citations
+        let final_body = build_repository_chat_step_body(gen_input, &contents, None, true)?;
+        let final_step = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => {
+                return Err(AiError::new(
+                    AiErrorCode::Canceled,
+                    "Request canceled locally. Note: if already sent, Google may still have processed or billed it.",
+                    false,
+                    "Prepare a new request when ready.",
+                ));
+            }
+            res = self.transport.generate_raw_step(
+                api_key,
+                &gen_input.model_id,
+                final_body,
+                gen_input.estimated_input_tokens,
+            ) => res?,
+        };
+        let mut chat_resp: RepositoryChatResponse = serde_json::from_str(&final_step.combined_text)
+            .map_err(|_| {
+                AiError::new(
+                    AiErrorCode::InvalidStructuredResponse,
+                    "Gemini output did not conform to repository chat schema.",
+                    false,
+                    "Verify selected model supports structured JSON output.",
+                )
+            })?;
+        validate_repository_chat(&mut chat_resp, &gen_input.allowed_evidence_ids)?;
+        Ok(GeminiGenerationOutput {
+            output: AiTaskOutput::RepositoryChat(chat_resp),
+            model_version: final_step.model_version,
+            usage: final_step.usage.unwrap_or(AiUsageMetadata {
+                prompt_token_count: None,
+                candidates_token_count: None,
+                cached_content_token_count: None,
+                thoughts_token_count: None,
+                total_token_count: None,
+                estimated_input_tokens: gen_input.estimated_input_tokens,
+                attempts_used: 1,
+            }),
+        })
+    }
 }
 
 struct FailedTransport;

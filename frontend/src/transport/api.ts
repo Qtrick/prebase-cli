@@ -511,6 +511,9 @@ export const api = {
       selected_merge_base?: string | null;
       commit_hash?: string;
       parent_index?: number | null;
+      question?: string;
+      attached_paths?: string[];
+      history?: import('../types/ai').ChatHistoryTurn[];
     },
     signal?: AbortSignal
   ): Promise<PreparedRequestPreview> {
@@ -548,6 +551,124 @@ export const api = {
     });
   },
 
+  async executeAiStream(
+    payload: {
+      preparation_id: string;
+      payload_digest: string;
+      consent_confirmed: boolean;
+      force_regenerate?: boolean;
+      remember_for_repo?: boolean;
+    },
+    onEvent: (event: import('../types/ai').AiOperationEvent) => void,
+    signal?: AbortSignal
+  ): Promise<AiRequestResult> {
+    const response = await fetch('/api/v1/ai/execute/stream', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Prebase-Client-Id': getWorkspaceClientId(),
+      },
+      credentials: 'same-origin',
+      body: JSON.stringify({
+        client_id: getWorkspaceClientId(),
+        ...payload,
+      }),
+      signal,
+    });
+    if (!response.ok) {
+      const errText = await response.text().catch(() => '');
+      try {
+        const parsed = JSON.parse(errText) as Partial<import('../types/ai').AiErrorEnvelope>;
+        if (typeof parsed.code === 'string' && typeof parsed.message === 'string') {
+          throw new AiApiError({
+            code: parsed.code,
+            message: parsed.message,
+            retryable: Boolean(parsed.retryable),
+            action: typeof parsed.action === 'string' ? parsed.action : 'Retry or check AI settings.',
+            retry_after_secs: parsed.retry_after_secs ?? null,
+          });
+        }
+      } catch (e) {
+        if (e instanceof AiApiError) throw e;
+      }
+      throw new AiApiError({
+        code: 'internal_error',
+        message: `AI stream failed with HTTP ${response.status}.`,
+        retryable: false,
+        action: 'Check AI Settings and retry.',
+      });
+    }
+    if (!response.body) {
+      throw new AiApiError({
+        code: 'invalid_response',
+        message: 'Streaming response body unavailable.',
+        retryable: false,
+        action: 'Prepare a fresh request.',
+      });
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    let finalResult: AiRequestResult | null = null;
+    let lastSeq = 0;
+
+    const processFrame = (frame: string) => {
+      const dataLines: string[] = [];
+      for (const rawLine of frame.split(/\r?\n/)) {
+        if (rawLine.startsWith(':')) continue;
+        if (rawLine.startsWith('data:')) {
+          dataLines.push(rawLine.slice(5).replace(/^ /, ''));
+        }
+      }
+      if (dataLines.length === 0) return;
+      const rawJson = dataLines.join('\n').trim();
+      if (!rawJson) return;
+      const ev = JSON.parse(rawJson) as import('../types/ai').AiOperationEvent;
+      if (typeof ev.seq === 'number' && ev.seq <= lastSeq) return;
+      if (typeof ev.seq === 'number') lastSeq = ev.seq;
+      onEvent(ev);
+      if (ev.kind === 'answer_ready' && ev.result) {
+        finalResult = validateAiResult(ev.result);
+      } else if (ev.kind === 'failed' || ev.kind === 'canceled') {
+        throw new AiApiError({
+          code: ev.error?.code ?? (ev.kind === 'canceled' ? 'canceled' : 'internal_error'),
+          message: ev.error?.message ?? ev.message,
+          retryable: Boolean(ev.error?.retryable),
+          action: ev.error?.action ?? 'Prepare a fresh request.',
+          retry_after_secs: ev.error?.retry_after_secs ?? null,
+        });
+      }
+    };
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const frames = buffer.split(/\r?\n\r?\n/);
+        buffer = frames.pop() ?? '';
+        for (const frame of frames) {
+          processFrame(frame);
+        }
+      }
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        processFrame(buffer);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    if (!finalResult) {
+      throw new AiApiError({
+        code: 'invalid_response',
+        message: 'AI stream ended before delivering a validated answer.',
+        retryable: false,
+        action: 'Prepare a fresh request.',
+      });
+    }
+    return finalResult;
+  },
+
   cancelAiRequest(requestId: string): Promise<{ canceled: boolean }> {
     return aiRequest<{ canceled: boolean }>('/api/v1/ai/cancel', {
       method: 'POST',
@@ -580,11 +701,51 @@ export const api = {
       signal,
     });
   },
+
+  compareBranchSimilarity(
+    payload: {
+      branches: Array<{ branch_id: string; label: string; commit: string }>;
+    },
+    signal?: AbortSignal
+  ): Promise<BranchSimilarityResponse> {
+    return aiRequest<BranchSimilarityResponse>('/api/v1/git/compare/similarity', {
+      method: 'POST',
+      body: payload,
+      signal,
+    });
+  },
 };
 
 export interface MultiBranchOverlap {
   key: string;
   branch_ids: string[];
+}
+
+export interface BranchSimilarityNode {
+  node_id: string;
+  commit: string;
+  labels: string[];
+  branch_ids: string[];
+  analyzed_files: number;
+  discovered_files: number;
+  edge_count: number;
+}
+
+export interface BranchSimilarityPair {
+  a_index: number;
+  b_index: number;
+  ancestry_jaccard: number;
+  tree_identity_jaccard: number;
+  architecture_edge_jaccard: number;
+}
+
+export interface BranchSimilarityResponse {
+  metric_version: string;
+  repository_id: string;
+  nodes: BranchSimilarityNode[];
+  pairs: BranchSimilarityPair[];
+  caveats: string[];
+  computation_ms: number;
 }
 
 export interface MultiBranchCandidateResult {

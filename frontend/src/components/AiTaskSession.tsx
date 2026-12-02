@@ -1,6 +1,6 @@
 import React, { createContext, useContext, useEffect, useRef, useSyncExternalStore } from 'react';
 import { api } from '../transport/api';
-import { AiApiError, AiRequestResult, PreparedRequestPreview } from '../types/ai';
+import { AiApiError, AiOperationEvent, AiRequestResult, PreparedRequestPreview } from '../types/ai';
 import type { AiTaskPrepareArgs } from './AiTaskPanel';
 
 export type AiOperationPhase = 'idle' | 'preparing' | 'review' | 'executing' | 'succeeded' | 'failed' | 'canceled';
@@ -11,6 +11,8 @@ export interface AiOperationState {
   error: { message: string; action?: string } | null;
   forceRegenerate: boolean;
   startedAt: number | null;
+  events: AiOperationEvent[];
+  stageLabel: string | null;
 }
 
 /** The publication number is evidence provenance, not a new working-tree task. */
@@ -32,7 +34,7 @@ export class AiTaskOperation {
   constructor(initialResult: AiRequestResult | null = null, blocked = false) {
     this.blocked = blocked;
     this.state = { phase: initialResult ? 'succeeded' : 'idle', preview: null, result: initialResult,
-      error: null, forceRegenerate: false, startedAt: null };
+      error: null, forceRegenerate: false, startedAt: null, events: [], stageLabel: null };
     if (blocked) this.state = { ...this.state, phase: 'failed', error: { message: 'Too many active AI tasks. Cancel an active request before continuing.' } };
   }
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
@@ -77,12 +79,30 @@ export class AiTaskOperation {
     const generation = ++this.generation;
     const controller = new AbortController();
     this.controller = controller;
-    this.update({ phase: 'executing', error: null, startedAt: Date.now() });
+    this.update({ phase: 'executing', error: null, startedAt: Date.now(), events: [], stageLabel: 'Waiting for Gemini' });
     try {
-      const result = await api.executeAiDiagnostic({ preparation_id: preview.preparation_id,
-        payload_digest: preview.payload_digest, consent_confirmed: consentConfirmed,
+      const execPayload = {
+        preparation_id: preview.preparation_id,
+        payload_digest: preview.payload_digest,
+        consent_confirmed: consentConfirmed,
         force_regenerate: this.state.forceRegenerate,
-        remember_for_repo: rememberForRepo }, controller.signal);
+        remember_for_repo: rememberForRepo,
+      };
+      const result = typeof api.executeAiStream === 'function'
+        ? await api.executeAiStream(
+            execPayload,
+            (ev) => {
+              if (generation !== this.generation) return;
+              const nextEvents = [...this.state.events.slice(-99), ev];
+              const nextLabel =
+                ev.kind === 'provider_stream_progress' && ev.bytes_received
+                  ? `${ev.message} (${(ev.bytes_received / 1024).toFixed(1)} KB)`
+                  : ev.message;
+              this.update({ events: nextEvents, stageLabel: nextLabel });
+            },
+            controller.signal
+          )
+        : await api.executeAiDiagnostic(execPayload, controller.signal);
       if (generation !== this.generation) return;
       if (result.output.task_kind !== preview.task_kind || result.provenance.task_kind !== preview.task_kind ||
           result.provenance.payload_digest !== preview.payload_digest ||
@@ -150,6 +170,16 @@ export class AiTaskSession {
   dispose() { this.operations.forEach((operation) => { if (operation.pending || operation.state.preview) operation.cancel('Workspace closed.'); }); this.operations.clear(); }
 }
 const SessionContext = createContext<AiTaskSession | null>(null);
+const OpenInChatContext = createContext<((result: AiRequestResult) => void) | undefined>(undefined);
+const AskAboutContext = createContext<((promptText: string, attachedPaths?: string[]) => void) | undefined>(undefined);
+
+export function useAiOpenInChat() {
+  return useContext(OpenInChatContext);
+}
+
+export function useAiAskAbout() {
+  return useContext(AskAboutContext);
+}
 /** React StrictMode replays effects synchronously. Defer teardown until that replay can reclaim the same session. */
 export function createAiSessionLifetime(dispose: () => void) {
   let lease = 0;
@@ -158,7 +188,17 @@ export function createAiSessionLifetime(dispose: () => void) {
     return () => { queueMicrotask(() => { if (lease === current) dispose(); }); };
   };
 }
-export function AiTaskSessionProvider({ children, configGeneration = null }: { children: React.ReactNode; configGeneration?: number | null }) {
+export function AiTaskSessionProvider({
+  children,
+  configGeneration = null,
+  onOpenInChat,
+  onAskAbout,
+}: {
+  children: React.ReactNode;
+  configGeneration?: number | null;
+  onOpenInChat?: (result: AiRequestResult) => void;
+  onAskAbout?: (promptText: string, attachedPaths?: string[]) => void;
+}) {
   const session = useRef(new AiTaskSession());
   const lifetime = useRef(createAiSessionLifetime(() => session.current.dispose()));
   const generation = useRef(configGeneration);
@@ -167,7 +207,13 @@ export function AiTaskSessionProvider({ children, configGeneration = null }: { c
     if (generation.current !== null && configGeneration !== null && generation.current !== configGeneration) session.current.invalidate();
     generation.current = configGeneration;
   }, [configGeneration]);
-  return <SessionContext.Provider value={session.current}>{children}</SessionContext.Provider>;
+  return (
+    <SessionContext.Provider value={session.current}>
+      <OpenInChatContext.Provider value={onOpenInChat}>
+        <AskAboutContext.Provider value={onAskAbout}>{children}</AskAboutContext.Provider>
+      </OpenInChatContext.Provider>
+    </SessionContext.Provider>
+  );
 }
 export function AiTaskSessionStatus() {
   const session = useContext(SessionContext);

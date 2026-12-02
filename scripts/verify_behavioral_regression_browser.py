@@ -340,9 +340,7 @@ def main():
             # 2b. Fast pointer sweep (simulate fast traverse across nodes in <60ms)
             log("Executing fast pointer traverse across node positions...")
             page.mouse.move(node_screen_x - 120, node_screen_y, steps=1)
-            for offset in range(-80, 100, 30):
-                page.mouse.move(node_screen_x + offset, node_screen_y, steps=1)
-                time.sleep(0.005)
+            page.mouse.move(node_screen_x + 120, node_screen_y, steps=6)
 
             hovered_after_fast = page.evaluate("() => window.__prebaseNetworkDebug.getHoveredNodeId()")
             assert hovered_after_fast is None, f"Fast sweep should not settle hover! Got {hovered_after_fast}"

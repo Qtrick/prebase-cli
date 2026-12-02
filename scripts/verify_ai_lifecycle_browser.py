@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import select
 import signal
 import socket
@@ -53,7 +54,7 @@ def main():
                 expect(panel.get_by_role('region', name='Prepared AI request preview')).to_be_visible()
                 expect(panel.get_by_role('checkbox')).not_to_be_checked()
                 panel.get_by_role('button', name='Send to Gemini').click()
-                expect(panel.locator('.ai-operation-status')).to_contain_text('Generating explanation')
+                expect(panel.locator('.ai-operation-status')).to_contain_text(re.compile(r'Waiting for Gemini|Receiving response from Gemini|Generating explanation'))
 
             prepare_and_confirm()
             # Settings is a benign layout change, while the genuine server publishes a new revision.
@@ -90,7 +91,7 @@ def main():
             page.screenshot(path=str(OUT / '04-delayed-failure.png'))
             policy(True)
             panel.get_by_role('button', name='Understand repository', exact=True).click()
-            expect(panel.locator('.ai-operation-status')).to_contain_text('Generating explanation')
+            expect(panel.locator('.ai-operation-status')).to_contain_text(re.compile(r'Waiting for Gemini|Receiving response from Gemini|Generating explanation'))
             panel.get_by_role('button', name='Cancel', exact=True).click()
             expect(panel.get_by_role('alert')).to_contain_text('Canceled locally')
             expect(panel.get_by_role('region', name='AI explanation result')).to_have_count(0)

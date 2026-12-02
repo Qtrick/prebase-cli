@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { AiTaskPanel } from '../AiTaskPanel';
+import { formatCitationLabel } from '../../utils/aiCitations';
 import { AiRequestResult } from '../../types/ai';
 
 const makeFileOverviewResult = (
@@ -143,7 +144,7 @@ describe('AiTaskPanel FileOverview rendering', () => {
 
     // [e1] citation chips
     expect(html).toMatch(/class="ai-cite-chip mono\s*"/);
-    expect(html).toContain('>[e1]</button>');
+    expect(html).toContain('>session.ts · 10–32</button>');
   });
 
   it('omits clickable affected_paths buttons when onInspectPath is not provided and omits empty optional sections', () => {
@@ -304,8 +305,8 @@ describe('AiTaskPanel RelationshipOverview rendering', () => {
     expect(html).toContain('Dynamic re-exports in barrel modules were not expanded.');
 
     expect(html).toMatch(/class="ai-cite-chip mono\s*"/);
-    expect(html).toContain('>[e1]</button>');
-    expect(html).toContain('>[e2]</button>');
+    expect(html).toContain('session.ts');
+    expect(html).toContain('auth.ts');
   });
 
   it('omits optional relationship_overview sections when empty or null', () => {
@@ -417,5 +418,38 @@ describe('AiTaskPanel RelationshipOverview rendering', () => {
     expect(mbHtml).toContain('feat-a');
     expect(mbHtml).toContain('Cross-Branch Overlaps');
     expect(mbHtml).toContain('Inspect Next');
+  });
+
+  it('formats human-readable citations with basename disambiguation and base-side labels', () => {
+    const items = [
+      {
+        id: 'e1',
+        kind: 'source_excerpt' as const,
+        path: 'src/a/index.ts',
+        start_line: 1,
+        end_line: 12,
+        side: 'base',
+        text: 'export const a = 1;',
+        reason: 'Base index',
+      },
+      {
+        id: 'e2',
+        kind: 'source_excerpt' as const,
+        path: 'src/b/index.ts',
+        start_line: 5,
+        end_line: 9,
+        text: 'export const b = 2;',
+        reason: 'Target index',
+      },
+      {
+        id: 'e3',
+        kind: 'analysis_coverage' as const,
+        text: 'Coverage',
+        reason: 'Working tree coverage',
+      },
+    ];
+    expect(formatCitationLabel('e1', items[0], items).label).toBe('[base] a/index.ts · 1–12');
+    expect(formatCitationLabel('e2', items[1], items).label).toBe('b/index.ts · 5–9');
+    expect(formatCitationLabel('e3', items[2], items).label).toBe('Coverage');
   });
 });
