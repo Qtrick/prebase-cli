@@ -759,7 +759,7 @@ fn restrict_to_current_user_acl(
         let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
         let user_sid = token_user.User.Sid;
 
-        let mut ea = EXPLICIT_ACCESS_W {
+        let ea = EXPLICIT_ACCESS_W {
             grfAccessPermissions: FILE_ALL_ACCESS,
             grfAccessMode: GRANT_ACCESS,
             grfInheritance: CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE,

@@ -554,9 +554,15 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
                       checked={settings.enabled}
                       onChange={(e) => void handleToggleEnabled(e.target.checked)}
                     />
-                    <span>Enable AI</span>
+                    <span>Enable AI features</span>
                   </label>
                 </div>
+                <p className="ai-help-text">
+                  When off, PreBase hides AI actions and does not send requests to your configured AI
+                  provider. Graphs, Git history, comparisons, and static Analysis remain local and
+                  available. Disabling AI keeps your stored key in the vault (use Remove Key to
+                  delete it) and cannot recall requests already sent to Google.
+                </p>
               </section>
 
               {/* 2. Credential Management */}

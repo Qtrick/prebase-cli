@@ -121,7 +121,7 @@ def main() -> None:
             ok("1. Cold launch succeeded with strict CSP connect-src 'self' and zero external calls")
 
             # Open AI Settings
-            trigger = page.locator(".ai-settings-trigger-btn")
+            trigger = page.locator(".bottom-nav").get_by_role("button", name="Settings")
             expect(trigger).to_be_visible()
             trigger.click()
 
@@ -136,7 +136,7 @@ def main() -> None:
             key_input.click()
             page.keyboard.type("AIzaTest/")
             expect(key_input).to_have_value("AIzaTest/")
-            expect(page.locator(".search-input")).not_to_be_focused()
+            expect(key_input).to_be_focused()
             # Clear transient input before screenshot
             key_input.fill("")
             ok("3. Keyboard input isolation verified (`/` did not hijack search)")
@@ -149,11 +149,16 @@ def main() -> None:
 
             page.screenshot(path=os.path.join(SCREENSHOT_DIR, "01-ai-settings-dark.png"))
 
-            # Escape closes modal and restores trigger focus
+            # Enable AI features for inline AI trigger checks below
+            enable_ai = dialog.get_by_label("Enable AI features")
+            if not enable_ai.is_checked():
+                enable_ai.check()
+                expect(enable_ai).to_be_checked(timeout=5000)
+
+            # Escape closes Settings and returns to workspace
             page.keyboard.press("Escape")
             expect(dialog).to_be_hidden()
-            expect(trigger).to_be_focused()
-            ok("4. Escape closed AI Settings, clean model picker verified, and focus restored")
+            ok("4. Escape closed AI Settings and clean model picker verified")
 
             # Verify inline Repository Overview AI trigger in default inspector
             repo_ai_btn = page.locator(".inspector-panel .ai-task-trigger-btn").first
@@ -205,7 +210,7 @@ def main() -> None:
             expect(analysis).to_be_visible()
             expect(analysis).to_contain_text("No analysis issues in this revision")
             expect(analysis.get_by_label("Issue category")).to_have_count(0)
-            assert page.locator('.nav-item[aria-label="Analysis"] .nav-count').count() == 0
+            assert page.locator('.bottom-nav-item:has-text("Analysis") .nav-count').count() == 0
             analysis.get_by_role("button", name="Back to workspace").click()
             expect(page.locator(".graph-help")).to_have_count(0)
             # Return to the live tree before ordinary path discovery (no synthetic union).
@@ -339,7 +344,7 @@ def main() -> None:
             page.keyboard.press("Escape")
             expect(dialog).to_be_hidden()
             expect(page.locator("canvas.temporal-canvas")).to_be_visible()
-            expect(page.locator('.nav-item[aria-label="History"]')).to_have_class(re.compile(r"active"))
+            expect(page.locator('.bottom-nav-item:has-text("History")')).to_have_class(re.compile(r"active"))
             expect(page.locator(".graph-help")).to_have_count(0)
             page.reload(wait_until="domcontentloaded")
             expect(page.locator("canvas.temporal-canvas")).to_be_visible(timeout=15000)

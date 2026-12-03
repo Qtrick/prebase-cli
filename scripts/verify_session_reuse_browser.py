@@ -175,7 +175,7 @@ def main():
                 except Exception:
                     fg_proc.terminate()
                     rem_out, _ = fg_proc.communicate(timeout=3)
-                    diag = tab1.evaluate("() => ({ url: location.href, layer: document.querySelector('.canvas-view-layer')?.className, tab: document.querySelector('.nav-item.active')?.textContent, acks: window.performance.getEntriesByType('resource').filter(r => r.name.includes('workspace')).map(r => r.name) })")
+                    diag = tab1.evaluate("() => ({ url: location.href, layer: document.querySelector('.canvas-view-layer')?.className, tab: document.querySelector('.bottom-nav-item.active')?.textContent, acks: window.performance.getEntriesByType('resource').filter(r => r.name.includes('workspace')).map(r => r.name) })")
                     raise AssertionError(f"Tab 1 did not switch to 3D! stdout={res_3d.stdout!r}, diag={diag}\nFG LOG:\n{rem_out}")
                 print("[PASS] After closing Tab 2, Tab 1 was reused cleanly for 3D view.")
 

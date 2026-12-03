@@ -1098,6 +1098,9 @@ async fn test_credentials_native_vs_session_vs_unavailable_store() {
         .set_credential(CANARY_KEY.to_string(), CredentialPersistenceMode::Native)
         .await
         .unwrap();
+    get_fail_service
+        .update_settings(Some(true), None, None, None, None, None)
+        .unwrap();
     *get_fail_store.fail_get.lock().unwrap() = Some(CredentialStoreError::UnavailableOrLocked(
         "Vault locked".into(),
     ));
@@ -6017,4 +6020,131 @@ async fn test_campaign09_repository_chat_retrieval_tool_loop_and_red_team() {
 
     // Red-team 3: unknown tool name must be rejected
     assert!(prebase_server::ai::tools::AgentToolName::parse("execute_shell").is_none());
+}
+
+#[tokio::test]
+async fn test_campaign10_ai_off_gate_cross_daemon_sync_and_stream_terminal() {
+    // 1. Disabled AI blocks model refresh, synthetic prepare, and all task prepares with 0 transport calls
+    let dir = tempdir().unwrap();
+    let prefs_path = dir.path().join("ai_settings.json");
+    let transport_a = Arc::new(FakeGeminiTransport::new());
+    let (service_a, _) = build_test_ai_service(Some(prefs_path.clone()), transport_a.clone());
+    let state_a = build_app_state(dir.path(), service_a.clone());
+
+    service_a
+        .set_credential(CANARY_KEY.to_string(), CredentialPersistenceMode::Session)
+        .await
+        .unwrap();
+    assert!(!service_a.get_settings().enabled);
+
+    let err_refresh = service_a
+        .test_connection_and_refresh_models()
+        .await
+        .unwrap_err();
+    assert_eq!(err_refresh.code, AiErrorCode::Disabled);
+    assert_eq!(
+        transport_a
+            .list_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+
+    let err_prep = service_a
+        .prepare_task(
+            &state_a,
+            "tab-off",
+            AiPrepareTaskRequest::Diagnostic {
+                context: AiContextSelector::Synthetic,
+                target_file: None,
+                mode: DiagnosticMode::Synthetic,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_prep.code, AiErrorCode::Disabled);
+    assert_eq!(
+        transport_a
+            .generate_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+
+    // 2. Enable in service_a, create a second independent service_b sharing the same prefs_path
+    service_a
+        .update_settings(Some(true), None, None, None, None, None)
+        .unwrap();
+    service_a
+        .test_connection_and_refresh_models()
+        .await
+        .unwrap();
+
+    let transport_b = Arc::new(FakeGeminiTransport::new());
+    let (service_b, _) = build_test_ai_service(Some(prefs_path.clone()), transport_b.clone());
+    service_b
+        .set_credential(CANARY_KEY.to_string(), CredentialPersistenceMode::Session)
+        .await
+        .unwrap();
+    assert!(service_b.get_settings().enabled);
+    service_b
+        .test_connection_and_refresh_models()
+        .await
+        .unwrap();
+
+    // Prepare a valid request on service_b while enabled
+    let prep_b = service_b
+        .prepare_task(
+            &state_a,
+            "tab-b",
+            AiPrepareTaskRequest::Diagnostic {
+                context: AiContextSelector::Synthetic,
+                target_file: None,
+                mode: DiagnosticMode::Synthetic,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Disable AI in service_a (simulating another daemon / settings change)
+    service_a
+        .update_settings(Some(false), None, None, None, None, None)
+        .unwrap();
+
+    // service_b must observe disabled from disk, reject execute & refresh with 0 transport calls!
+    assert!(!service_b.get_settings().enabled);
+    let list_before = transport_b
+        .list_calls
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let gen_before = transport_b
+        .generate_calls
+        .load(std::sync::atomic::Ordering::SeqCst);
+
+    let exec_err = service_b
+        .execute_preparation(
+            &state_a,
+            "tab-b",
+            &prep_b.preparation_id,
+            &prep_b.payload_digest,
+            true,
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(exec_err.code, AiErrorCode::Disabled);
+    let refresh_err_b = service_b
+        .test_connection_and_refresh_models()
+        .await
+        .unwrap_err();
+    assert_eq!(refresh_err_b.code, AiErrorCode::Disabled);
+    assert_eq!(
+        transport_b
+            .list_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        list_before
+    );
+    assert_eq!(
+        transport_b
+            .generate_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        gen_before
+    );
 }

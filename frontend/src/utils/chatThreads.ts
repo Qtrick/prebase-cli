@@ -31,7 +31,7 @@ export interface ChatThread {
 }
 
 export function formatContextKey(ctx: AiContextSelector): string {
-  if (ctx.kind === 'working_tree') return 'working_tree';
+  if (ctx.kind === 'working_tree') return `working_tree:r${ctx.published_revision}`;
   if (ctx.kind === 'committed') return `committed:${ctx.commit_id}`;
   if (ctx.kind === 'branch_comparison') {
     return `branch_comparison:${ctx.base_commit}:${ctx.target_commit}:${ctx.mode}`;

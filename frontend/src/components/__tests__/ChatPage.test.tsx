@@ -37,7 +37,9 @@ const sampleResult: AiRequestResult = {
         evidence_ids: ['e2'],
       },
     ],
-    suggested_paths: [],
+    suggested_paths: [
+      { target: 'crates/prebase-server/src/routes.rs', reason: 'HTTP handlers', evidence_ids: ['e2'] },
+    ],
     limitations: ['Static graph only.'],
   },
   provenance: {
@@ -82,23 +84,35 @@ const sampleResult: AiRequestResult = {
   },
 };
 
+const baseChatProps = {
+  composerText: '',
+  draftAttachedPaths: [],
+  aiSettings: null,
+  onNewThread: vi.fn(),
+  onComposerTextChange: vi.fn(),
+  onRemoveDraftPath: vi.fn(),
+  onRemoveThreadPath: vi.fn(),
+  onSendQuestion: vi.fn(),
+  onExecutePrepared: vi.fn(),
+  onCancelPendingPreview: vi.fn(),
+  onStopThread: vi.fn(),
+};
+
 describe('ChatPage', () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
-  it('renders empty state with example prompts and context label', () => {
+  it('renders docked empty state with example prompts and context label', () => {
     const html = renderToStaticMarkup(
       <ChatPage
+        {...baseChatProps}
         currentContext={{ kind: 'working_tree', published_revision: 1 }}
         currentContextLabel="Working tree (r1)"
         threads={[]}
         activeThreadId={null}
         onSelectThread={vi.fn()}
-        onUpdateThreads={vi.fn()}
-        onSetActiveThreadId={vi.fn()}
         onInspectFile={vi.fn()}
-        onOpenAiSettings={vi.fn()}
       />
     );
     expect(html).toContain('Ask about Working tree (r1)');
@@ -106,7 +120,7 @@ describe('ChatPage', () => {
     expect(api.prepareAiTask).not.toHaveBeenCalled();
   });
 
-  it('imports existing AiRequestResult into a thread without API calls and renders mismatch banner + citations', () => {
+  it('imports existing AiRequestResult into a thread without API calls and renders mismatch banner, citations, and ai-target-link', () => {
     const committedCtx = { kind: 'committed' as const, commit_id: 'abc1234567890' };
     const thread: ChatThread = importResultToChatThread(
       sampleResult,
@@ -121,27 +135,31 @@ describe('ChatPage', () => {
 
     const html = renderToStaticMarkup(
       <ChatPage
+        {...baseChatProps}
         currentContext={{ kind: 'working_tree', published_revision: 2 }}
         currentContextLabel="Working tree (r2)"
         threads={[thread]}
         activeThreadId={thread.id}
         onSelectThread={vi.fn()}
-        onUpdateThreads={vi.fn()}
-        onSetActiveThreadId={vi.fn()}
         onInspectFile={vi.fn()}
-        onOpenAiSettings={vi.fn()}
       />
     );
-    expect(html).toContain('Thread pinned to');
-    expect(html).toContain('Use current view');
+    expect(html).toContain('Pinned to');
+    expect(html).toContain('New chat on current view');
     expect(html).toContain('routes.rs');
+    expect(html).toContain('ai-target-link mono');
     expect(html).toContain('Request flow');
     expect(html).toContain('Static graph only.');
   });
 
-  it('derives deterministic titles and context keys', () => {
+  it('derives deterministic titles and separates working-tree revision context keys', () => {
     expect(deriveThreadTitle('   How does   routing work?  ')).toBe('How does routing work?');
-    expect(formatContextKey({ kind: 'working_tree', published_revision: 5 })).toBe('working_tree');
+    expect(formatContextKey({ kind: 'working_tree', published_revision: 5 })).toBe(
+      'working_tree:r5'
+    );
+    expect(formatContextKey({ kind: 'working_tree', published_revision: 6 })).toBe(
+      'working_tree:r6'
+    );
     expect(formatContextKey({ kind: 'committed', commit_id: 'deadbeef' })).toBe('committed:deadbeef');
   });
 });

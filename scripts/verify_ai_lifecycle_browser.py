@@ -58,7 +58,7 @@ def main():
 
             prepare_and_confirm()
             # Settings is a benign layout change, while the genuine server publishes a new revision.
-            page.locator('.ai-settings-trigger-btn').click()
+            page.locator('.bottom-nav').get_by_role('button', name='Settings').click()
             expect(page.get_by_role('region', name='Settings', exact=True)).to_be_visible()
             page.keyboard.press('Escape')
             expect(panel.get_by_role('region', name='AI explanation result')).to_contain_text('Deterministic repository overview', timeout=15000)

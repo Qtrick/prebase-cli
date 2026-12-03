@@ -272,12 +272,12 @@ impl AiEventEmitter {
         });
     }
 
-    fn emit_terminal_result(&mut self, result: AiRequestResult) {
+    async fn emit_terminal_result(&mut self, result: AiRequestResult) {
         let Some(ref tx) = self.tx else {
             return;
         };
         self.seq += 1;
-        let _ = tx.try_send(AiOperationEvent {
+        let event = AiOperationEvent {
             operation_id: self.operation_id.clone(),
             seq: self.seq,
             kind: AiOperationEventKind::AnswerReady,
@@ -292,10 +292,11 @@ impl AiEventEmitter {
             bytes_received: None,
             result: Some(result),
             error: None,
-        });
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(2), tx.send(event)).await;
     }
 
-    fn emit_terminal_error(&mut self, err: AiError) {
+    async fn emit_terminal_error(&mut self, err: AiError) {
         let Some(ref tx) = self.tx else {
             return;
         };
@@ -305,7 +306,7 @@ impl AiEventEmitter {
         } else {
             AiOperationEventKind::Failed
         };
-        let _ = tx.try_send(AiOperationEvent {
+        let event = AiOperationEvent {
             operation_id: self.operation_id.clone(),
             seq: self.seq,
             kind,
@@ -316,7 +317,8 @@ impl AiEventEmitter {
             bytes_received: None,
             result: None,
             error: Some(err),
-        });
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(2), tx.send(event)).await;
     }
 }
 
@@ -383,8 +385,45 @@ impl AiService {
         }
     }
 
+    fn sync_preferences_from_disk(&self, inner: &mut AiServiceInner) {
+        if !self.prefs_store.is_file_backed() {
+            return;
+        }
+        let (mut disk_prefs, err) = self.prefs_store.load();
+        if err.is_some() {
+            disk_prefs.enabled = false;
+        }
+        sanitize_preferences(&mut disk_prefs);
+        if disk_prefs != inner.prefs {
+            if !disk_prefs.enabled && inner.prefs.enabled {
+                inner.config_generation = inner.config_generation.wrapping_add(1);
+                inner.cache_epoch = inner.cache_epoch.wrapping_add(1);
+                inner.preparations.clear();
+                inner.cache.clear();
+                for active in inner.active_requests.values() {
+                    let _ = active.cancel_tx.send(true);
+                }
+            }
+            inner.prefs = disk_prefs;
+        }
+    }
+
+    fn sync_and_require_enabled(&self, inner: &mut AiServiceInner) -> Result<(), AiError> {
+        self.sync_preferences_from_disk(inner);
+        if !inner.prefs.enabled {
+            return Err(AiError::new(
+                AiErrorCode::Disabled,
+                "AI is currently disabled.",
+                false,
+                "Enable AI in Settings > AI to use AI features.",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn get_settings(&self) -> AiSettingsResponse {
         let mut inner = self.inner.lock().unwrap();
+        self.sync_preferences_from_disk(&mut inner);
         prune_expired(&mut inner);
         self.build_settings_response(&inner)
     }
@@ -425,6 +464,7 @@ impl AiService {
         cache_enabled: Option<bool>,
     ) -> Result<AiSettingsResponse, AiError> {
         let mut inner = self.inner.lock().unwrap();
+        self.sync_preferences_from_disk(&mut inner);
         prune_expired(&mut inner);
         let mut next_prefs = inner.prefs.clone();
         let mut invalidate_preps = false;
@@ -628,6 +668,7 @@ impl AiService {
         }
         if cancel_active {
             inner.cache_epoch = inner.cache_epoch.wrapping_add(1);
+            inner.cache.clear();
             for active in inner.active_requests.values() {
                 let _ = active.cancel_tx.send(true);
             }
@@ -752,14 +793,7 @@ impl AiService {
         {
             let mut inner = self.inner.lock().unwrap();
             prune_expired(&mut inner);
-            if !inner.prefs.enabled {
-                return Err(AiError::new(
-                    AiErrorCode::Disabled,
-                    "AI is currently disabled.",
-                    false,
-                    "Enable AI in AI Settings first.",
-                ));
-            }
+            self.sync_and_require_enabled(&mut inner)?;
             if inner.credential_state == CredentialState::Unconfigured {
                 return Err(AiError::new(
                     AiErrorCode::Unconfigured,
@@ -777,6 +811,7 @@ impl AiService {
         {
             let mut inner = self.inner.lock().unwrap();
             prune_expired(&mut inner);
+            self.sync_and_require_enabled(&mut inner)?;
             if !inner.models.is_empty() && inner.models_cached_at_unix.is_some() {
                 return Ok(());
             }
@@ -804,6 +839,10 @@ impl AiService {
     }
 
     pub async fn test_connection_and_refresh_models(&self) -> Result<AiSettingsResponse, AiError> {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            self.sync_and_require_enabled(&mut inner)?;
+        }
         let _refresh_guard = self.refresh_lock.lock().await;
         self.refresh_catalog_internal(true).await
     }
@@ -812,11 +851,16 @@ impl AiService {
         &self,
         is_manual_refresh: bool,
     ) -> Result<AiSettingsResponse, AiError> {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            self.sync_and_require_enabled(&mut inner)?;
+        }
         let (key, gen_at_start) = self.resolve_active_key().await?;
         let fp_at_start = key_ephemeral_fingerprint(&self.process_nonce, &key);
 
         {
             let mut inner = self.inner.lock().unwrap();
+            self.sync_and_require_enabled(&mut inner)?;
             if inner.metadata_refresh_count >= 60 {
                 return Err(AiError::new(
                     AiErrorCode::BudgetExceeded,
@@ -831,6 +875,7 @@ impl AiService {
         let res = self.transport.list_models(&key).await;
 
         let mut inner = self.inner.lock().unwrap();
+        self.sync_and_require_enabled(&mut inner)?;
         if inner.config_generation != gen_at_start {
             return Err(AiError::new(
                 AiErrorCode::ConfigurationChanged,
@@ -946,17 +991,13 @@ impl AiService {
         let prep_start = Instant::now();
         let mut catalog_ms: u128 = 0;
         let task_kind = req.task_kind();
+        {
+            let mut inner = self.inner.lock().unwrap();
+            self.sync_and_require_enabled(&mut inner)?;
+        }
         if !req.is_synthetic() {
             {
                 let inner = self.inner.lock().unwrap();
-                if !inner.prefs.enabled {
-                    return Err(AiError::new(
-                        AiErrorCode::Disabled,
-                        "AI is currently disabled.",
-                        false,
-                        "Enable AI in AI Settings first.",
-                    ));
-                }
                 if inner.credential_state == CredentialState::Unconfigured {
                     return Err(AiError::new(
                         AiErrorCode::Unconfigured,
@@ -986,14 +1027,7 @@ impl AiService {
         ) = {
             let mut inner = self.inner.lock().unwrap();
             prune_expired(&mut inner);
-            if !inner.prefs.enabled {
-                return Err(AiError::new(
-                    AiErrorCode::Disabled,
-                    "AI is currently disabled.",
-                    false,
-                    "Enable AI in AI Settings first.",
-                ));
-            }
+            self.sync_and_require_enabled(&mut inner)?;
             if inner.credential_state == CredentialState::Unconfigured {
                 return Err(AiError::new(
                     AiErrorCode::Unconfigured,
@@ -1445,8 +1479,8 @@ impl AiService {
             )
             .await;
         match &res {
-            Ok(out) => emitter.emit_terminal_result(out.clone()),
-            Err(err) => emitter.emit_terminal_error(err.clone()),
+            Ok(out) => emitter.emit_terminal_result(out.clone()).await,
+            Err(err) => emitter.emit_terminal_error(err.clone()).await,
         }
         res
     }
@@ -1484,15 +1518,7 @@ impl AiService {
         let (prep, cache_enabled, cache_epoch_at_start, maybe_cached) = {
             let mut inner = self.inner.lock().unwrap();
             prune_expired(&mut inner);
-
-            if !inner.prefs.enabled {
-                return Err(AiError::new(
-                    AiErrorCode::Disabled,
-                    "AI is disabled.",
-                    false,
-                    "Enable AI in settings and prepare again.",
-                ));
-            }
+            self.sync_and_require_enabled(&mut inner)?;
 
             {
                 let peek = inner.preparations.get(preparation_id).ok_or_else(|| {
@@ -1684,8 +1710,8 @@ impl AiService {
 
         if let Some(mut cached_res) = maybe_cached {
             let mut inner = self.inner.lock().unwrap();
-            if inner.prefs.enabled
-                && inner.prefs.cache_enabled
+            self.sync_and_require_enabled(&mut inner)?;
+            if inner.prefs.cache_enabled
                 && inner.config_generation == prep.config_generation
                 && inner.cache_epoch == cache_epoch_at_start
             {
@@ -1718,6 +1744,7 @@ impl AiService {
 
         {
             let mut inner = self.inner.lock().unwrap();
+            self.sync_and_require_enabled(&mut inner)?;
             if inner.config_generation != prep.config_generation {
                 return Err(AiError::new(
                     AiErrorCode::ConfigurationChanged,
@@ -1850,6 +1877,7 @@ impl AiService {
                 };
                 {
                     let mut inner = self.inner.lock().unwrap();
+                    self.sync_and_require_enabled(&mut inner)?;
                     if inner.config_generation != prep.config_generation {
                         return Err(AiError::new(
                             AiErrorCode::ConfigurationChanged,
@@ -2055,7 +2083,8 @@ impl AiService {
 
     async fn resolve_active_key(&self) -> Result<(SecretString, u64), AiError> {
         let (session_key, source, gen) = {
-            let inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap();
+            self.sync_and_require_enabled(&mut inner)?;
             (
                 inner.session_key.clone(),
                 inner.credential_source,
@@ -2392,6 +2421,10 @@ impl AiService {
         let mut last_step = None;
 
         for round in 0..MAX_TOOL_ROUNDS {
+            {
+                let mut inner = self.inner.lock().unwrap();
+                self.sync_and_require_enabled(&mut inner)?;
+            }
             let body_bytes = build_repository_chat_step_body(
                 gen_input,
                 &contents,
@@ -2550,6 +2583,10 @@ impl AiService {
         }
 
         // Final structured JSON turn without tools to enforce strict schema & citations
+        {
+            let mut inner = self.inner.lock().unwrap();
+            self.sync_and_require_enabled(&mut inner)?;
+        }
         let final_body = build_repository_chat_step_body(gen_input, &contents, None, true)?;
         let final_step = tokio::select! {
             biased;

@@ -389,7 +389,7 @@ def main():
             # - Keyboard up/down navigation
             # =========================================================================
             log("=== SECTION 3: History Timeline (Temporal DAG) ===")
-            page.locator(".nav-item:has-text('History'), .nav-item:has-text('Temporal Graph')").click()
+            page.locator(".bottom-nav-item:has-text('History')").click()
             expect(page.locator(".temporal-canvas")).to_be_visible(timeout=8000)
             temporal_canvas = page.locator(".temporal-canvas")
 
@@ -466,7 +466,7 @@ def main():
             # - Ensure language filtering applies consistently to both 3D and 2D views
             # =========================================================================
             log("=== SECTION 4: Language Filter Consistency ===")
-            page.locator(".nav-item:has-text('Network'), .nav-item:has-text('Network Graph')").click()
+            page.locator(".bottom-nav-item:has-text('Network')").click()
             expect(page.locator("canvas.network-canvas")).to_be_visible(timeout=8000)
 
             # 4a. Select language filter in 3D

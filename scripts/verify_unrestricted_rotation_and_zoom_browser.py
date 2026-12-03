@@ -260,7 +260,7 @@ def main():
 
             # 8. History Timeline & Long Commit Message
             log("8. Navigating to History tab to inspect long commit message...")
-            page.locator(".nav-item:has-text('History')").click()
+            page.locator(".bottom-nav-item:has-text('History')").click()
             page.wait_for_selector(".temporal-canvas-container canvas", timeout=10000)
             time.sleep(0.5)
 
@@ -290,7 +290,7 @@ def main():
             # 10. Expanded Viewport
             log("10. Testing Expanded Desktop Viewport (1920x1080)...")
             page.set_viewport_size({"width": 1920, "height": 1080})
-            page.locator(".nav-item:has-text('Network')").click()
+            page.locator(".bottom-nav-item:has-text('Network')").click()
             page.wait_for_selector(".network-canvas", timeout=5000)
             time.sleep(0.5)
             page.screenshot(path=os.path.join(SCREENSHOT_DIR, "16_fully_expanded_desktop_viewport.png"))

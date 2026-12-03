@@ -328,7 +328,7 @@ def main():
                     try:
                         page.goto(f"{base_url}/?view=network", wait_until="domcontentloaded", timeout=15000)
                         page.wait_for_selector("#root", timeout=10000)
-                        page.wait_for_selector(".nav-item:has-text('Network')", timeout=10000)
+                        page.wait_for_selector(".bottom-nav-item:has-text('Network')", timeout=10000)
                     except Exception as e:
                         try:
                             fail_shot = os.path.join(FAILURE_ARTIFACT_DIR, "e2e_full_nav_failure.png")

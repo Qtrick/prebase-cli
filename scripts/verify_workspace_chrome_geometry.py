@@ -387,14 +387,14 @@ def run_suite():
 
                 # State g: History tab
                 log(f"[{vp_name}] Switching to History tab...")
-                history_nav_btn = page.locator('button.nav-item[aria-label="History"]')
+                history_nav_btn = page.locator('button.bottom-nav-item:has-text("History")')
                 history_nav_btn.click()
                 page.wait_for_selector(".temporal-header-info", timeout=5000)
                 time.sleep(0.2)
                 verify_geometry_invariants(page, vp_name, "State G: History Tab", w, h)
 
                 # Switch back to Network tab
-                network_nav_btn = page.locator('button.nav-item[aria-label="Network"]')
+                network_nav_btn = page.locator('button.bottom-nav-item:has-text("Network")')
                 network_nav_btn.click()
                 page.wait_for_selector(".network-canvas", timeout=5000)
                 time.sleep(0.2)

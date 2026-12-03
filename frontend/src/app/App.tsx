@@ -84,12 +84,21 @@ import {
   Settings,
   FileWarning,
   MessageSquare,
+  PanelLeftClose,
+  PanelLeftOpen,
 } from 'lucide-react';
 import {
-  ChatThread,
-  importResultToChatThread,
-  MAX_CHAT_THREADS,
-} from '../utils/chatThreads';
+  MAX_LEFT_PANE_WIDTH,
+  MAX_RIGHT_PANE_WIDTH,
+  MIN_LEFT_PANE_WIDTH,
+  MIN_RIGHT_PANE_WIDTH,
+  WorkspaceLayoutPrefs,
+  clampPaneWidth,
+  readLayoutPrefs,
+  useChatController,
+  writeLayoutPrefs,
+} from '../utils/chatController';
+import { AiSettingsResponse } from '../types/ai';
 const ChatPage = lazy(() =>
   import('../components/ChatPage').then((m) => ({ default: m.ChatPage }))
 );
@@ -222,14 +231,39 @@ export const App: React.FC = () => {
     return parseInitialUrlParams(typeof window !== 'undefined' ? window.location.search : '');
   }, []);
 
-  const [activeTab, setActiveTab] = useState<'network' | 'temporal' | 'chat'>(initialParams.activeTab);
-  const [chatThreads, setChatThreads] = useState<ChatThread[]>([]);
-  const [activeChatThreadId, setActiveChatThreadId] = useState<string | null>(null);
-  const [draftChatSeed, setDraftChatSeed] = useState<{
-    text: string;
-    attachedPaths: string[];
-    nonce: number;
-  } | null>(null);
+  const [mainView, setMainView] = useState<'network' | 'history' | 'analysis' | 'settings'>(
+    initialParams.activeTab === 'temporal' ? 'history' : 'network'
+  );
+  const previousCenterViewRef = useRef<'network' | 'history'>(
+    initialParams.activeTab === 'temporal' ? 'history' : 'network'
+  );
+  const activeTab: 'network' | 'temporal' = mainView === 'history' ? 'temporal' : 'network';
+  const isAiSettingsOpen = mainView === 'settings';
+  const isAnalysisOpen = mainView === 'analysis';
+  const setActiveTab = useCallback((t: 'network' | 'temporal') => {
+    const v = t === 'temporal' ? 'history' : 'network';
+    previousCenterViewRef.current = v;
+    setMainView(v);
+  }, []);
+  const setIsAiSettingsOpen = useCallback((open: boolean) => {
+    setMainView(open ? 'settings' : previousCenterViewRef.current);
+  }, []);
+  const setIsAnalysisOpen = useCallback((open: boolean) => {
+    setMainView(open ? 'analysis' : previousCenterViewRef.current);
+  }, []);
+
+  const [layoutPrefs, setLayoutPrefs] = useState<WorkspaceLayoutPrefs>(() => readLayoutPrefs());
+  const updateLayoutPrefs = useCallback(
+    (updater: (prev: WorkspaceLayoutPrefs) => WorkspaceLayoutPrefs, persist = true) => {
+      setLayoutPrefs((prev) => {
+        const next = updater(prev);
+        if (persist) writeLayoutPrefs(next);
+        return next;
+      });
+    },
+    []
+  );
+  const [aiSettings, setAiSettings] = useState<AiSettingsResponse | null>(null);
   const [networkViewMode, setNetworkViewMode] = useState<'3d' | '2d'>(initialParams.networkViewMode);
   const [focusNodeId, setFocusNodeId] = useState<string | null>(null);
   const [focusHistory, setFocusHistory] = useState<string[]>([]);
@@ -266,12 +300,14 @@ export const App: React.FC = () => {
       const next = prev === 'dark' ? 'light' : 'dark';
       try { localStorage.setItem('prebase_theme', next); } catch { /* Keep the session preference. */ }
       document.documentElement.setAttribute('data-theme', next);
+      document.documentElement.style.colorScheme = next;
       return next;
     });
   }, []);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
+    document.documentElement.style.colorScheme = theme;
   }, [theme]);
 
   // Network state
@@ -310,12 +346,8 @@ export const App: React.FC = () => {
   const [architectureSelection, setArchitectureSelection] = useState<ArchitectureSelection>(null);
   const [architectureShowUnchanged, setArchitectureShowUnchanged] = useState(false);
   const [comparisonSide, setComparisonSide] = useState<'base' | 'target'>('target');
-  const [isAiSettingsOpen, setIsAiSettingsOpen] = useState(false);
-  const [hasOpenedSettings, setHasOpenedSettings] = useState(false);
   const [settingsKeyResetToken, setSettingsKeyResetToken] = useState(0);
-  useEffect(() => { if (isAiSettingsOpen) setHasOpenedSettings(true); }, [isAiSettingsOpen]);
   const [settingsCategory, setSettingsCategory] = useState<SettingsCategory>('ai');
-  const [isAnalysisOpen, setIsAnalysisOpen] = useState(false);
   const [workspacePreferences, setWorkspacePreferences] = useState(readWorkspacePreferences);
   const [preferencePersistenceError, setPreferencePersistenceError] = useState(false);
   const updateWorkspacePreferences = (next: WorkspacePreferences) => {
@@ -324,20 +356,13 @@ export const App: React.FC = () => {
   };
   const workspaceDestinationOpenRef = useRef(false);
   workspaceDestinationOpenRef.current = isAiSettingsOpen || isAnalysisOpen;
-  useEffect(() => {
-    const background = document.querySelectorAll<HTMLElement>('.main-content, .inspector-panel');
-    background.forEach(element => { element.inert = isAiSettingsOpen || isAnalysisOpen; });
-    return () => background.forEach(element => { element.inert = false; });
-  }, [isAiSettingsOpen, isAnalysisOpen]);
   const [aiConfigGeneration, setAiConfigGeneration] = useState<number | null>(null);
-  const [aiEnabledBadge, setAiEnabledBadge] = useState(false);
   const [aiReady, setAiReady] = useState<{
     enabled: boolean;
     configured: boolean;
     sendOnRequestedAction?: boolean;
     repoId?: string;
   } | null>(null);
-  const aiSettingsTriggerRef = useRef<HTMLButtonElement | null>(null);
   const isCompareOpenRef = useRef(isCompareOpen);
   isCompareOpenRef.current = isCompareOpen;
   const [compareBranches, setCompareBranches] = useState<BranchInfo[]>([]);
@@ -1109,6 +1134,7 @@ export const App: React.FC = () => {
       .getAiSettings()
       .then((s) => {
         if (!active) return;
+        setAiSettings(s);
         setAiConfigGeneration(s.config_generation);
         const configured = s.credential_state === 'stored' || s.credential_state === 'session_only';
         const autoSendForRepo = Boolean(
@@ -1123,7 +1149,6 @@ export const App: React.FC = () => {
           sendOnRequestedAction: autoSendForRepo,
           repoId: s.repo_id,
         });
-        setAiEnabledBadge(s.enabled && configured);
       })
       .catch(() => {
         // Non-blocking: AiTaskPanel treats null as unconfigured until opened
@@ -1749,35 +1774,186 @@ export const App: React.FC = () => {
     [viewContext, snapshot?.revision]
   );
 
-  const handleOpenInChat = useCallback(
-    (result: import('../types/ai').AiRequestResult) => {
-      const targetPath = result.manifest.target_file;
-      const thread = importResultToChatThread(
-        result,
-        result.manifest.context,
-        result.manifest.context_label,
-        targetPath ? [targetPath] : []
+  const chatController = useChatController(currentAiContext, currentAiContextLabel, aiSettings);
+
+  const applyAiSettingsResponse = useCallback(
+    (s: AiSettingsResponse) => {
+      setAiSettings(s);
+      setAiConfigGeneration(s.config_generation);
+      const configured = s.credential_state === 'stored' || s.credential_state === 'session_only';
+      const autoSendForRepo = Boolean(
+        s.repo_id &&
+          (s.approved_auto_send_repos?.includes(s.repo_id) ||
+            (s.transmission_policy?.mode === 'send_on_requested_action' &&
+              s.transmission_policy.repo_id === s.repo_id))
       );
-      setChatThreads((prev) => [thread, ...prev].slice(0, MAX_CHAT_THREADS));
-      setActiveChatThreadId(thread.id);
-      setIsAiSettingsOpen(false);
-      setIsAnalysisOpen(false);
-      setActiveTab('chat');
+      setAiReady({
+        enabled: s.enabled,
+        configured,
+        sendOnRequestedAction: autoSendForRepo,
+        repoId: s.repo_id,
+      });
+      if (!s.enabled) {
+        chatController.cancelAll();
+        updateLayoutPrefs((prev) => ({ ...prev, agentPaneMode: 'closed' }));
+      }
     },
-    []
+    [chatController, updateLayoutPrefs]
   );
 
-  const handleAskAbout = useCallback((promptText: string, attachedPaths: string[] = []) => {
-    setDraftChatSeed({ text: promptText, attachedPaths, nonce: Date.now() });
-    setActiveChatThreadId(null);
-    setIsAiSettingsOpen(false);
-    setIsAnalysisOpen(false);
-    setActiveTab('chat');
-  }, []);
+  useEffect(() => {
+    if (aiSettings && !aiSettings.enabled && layoutPrefs.agentPaneMode !== 'closed') {
+      chatController.cancelAll();
+      updateLayoutPrefs((prev) => ({ ...prev, agentPaneMode: 'closed' }));
+    }
+  }, [aiSettings, chatController, layoutPrefs.agentPaneMode, updateLayoutPrefs]);
 
-  const handleConsumeDraftSeed = useCallback(() => {
-    setDraftChatSeed(null);
-  }, []);
+  const handleOpenInChat = useCallback(
+    (result: import('../types/ai').AiRequestResult) => {
+      if (!aiReady?.enabled) return;
+      const targetPath = result.manifest.target_file;
+      chatController.importResult(result, targetPath ? [targetPath] : []);
+      updateLayoutPrefs((prev) => ({
+        ...prev,
+        agentPaneMode: prev.agentPaneMode === 'closed' ? 'docked' : prev.agentPaneMode,
+      }));
+    },
+    [aiReady?.enabled, chatController, updateLayoutPrefs]
+  );
+
+  const handleAskAbout = useCallback(
+    (promptText: string, attachedPaths: string[] = []) => {
+      if (!aiReady?.enabled) return;
+      chatController.seedDraft(promptText, attachedPaths);
+      updateLayoutPrefs((prev) => ({
+        ...prev,
+        agentPaneMode: prev.agentPaneMode === 'closed' ? 'docked' : prev.agentPaneMode,
+      }));
+    },
+    [aiReady?.enabled, chatController, updateLayoutPrefs]
+  );
+
+  const handleInspectChatCitation = useCallback(
+    (path: string, citationContext?: import('../types/ai').AiContextSelector) => {
+      if (
+        citationContext?.kind === 'committed' &&
+        (viewContext.kind !== 'committed' || viewContext.commitId !== citationContext.commit_id)
+      ) {
+        void openCommittedRevision(citationContext.commit_id, citationContext.commit_id.slice(0, 7)).then(
+          () => {
+            setMainView('network');
+            previousCenterViewRef.current = 'network';
+          }
+        );
+        return;
+      }
+      const node = activeSnapshot?.nodes.find((n) => n.relative_path === path);
+      if (node) {
+        handleSelectNode(node);
+        updateLayoutPrefs((prev) => ({ ...prev, leftPaneOpen: true }));
+        if (mainView === 'analysis' || mainView === 'settings') {
+          setMainView('network');
+          previousCenterViewRef.current = 'network';
+        }
+      }
+    },
+    [activeSnapshot?.nodes, handleSelectNode, mainView, openCommittedRevision, updateLayoutPrefs, viewContext]
+  );
+
+  const startSplitterResize = useCallback(
+    (side: 'left' | 'right', e: React.PointerEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      const targetEl = e.currentTarget;
+      try {
+        targetEl.setPointerCapture(e.pointerId);
+      } catch {
+        // Ignore if synthetic pointer event has no active pointer capture target
+      }
+      const startX = e.clientX;
+      const startWidth =
+        side === 'left' ? layoutPrefs.leftPaneWidth : layoutPrefs.rightPaneWidth;
+      document.body.classList.add('resizing-panes');
+      let latestWidth = startWidth;
+
+      const onMove = (ev: PointerEvent) => {
+        const dx = ev.clientX - startX;
+        const raw = side === 'left' ? startWidth + dx : startWidth - dx;
+        const maxAllowed =
+          side === 'left'
+            ? Math.min(MAX_LEFT_PANE_WIDTH, Math.max(MIN_LEFT_PANE_WIDTH, window.innerWidth - 420))
+            : Math.min(MAX_RIGHT_PANE_WIDTH, Math.max(MIN_RIGHT_PANE_WIDTH, window.innerWidth - 420));
+        latestWidth = clampPaneWidth(
+          raw,
+          side === 'left' ? MIN_LEFT_PANE_WIDTH : MIN_RIGHT_PANE_WIDTH,
+          maxAllowed,
+          startWidth
+        );
+        updateLayoutPrefs(
+          (prev) =>
+            side === 'left'
+              ? { ...prev, leftPaneWidth: latestWidth }
+              : { ...prev, rightPaneWidth: latestWidth },
+          false
+        );
+      };
+
+      const onEnd = () => {
+        document.body.classList.remove('resizing-panes');
+        targetEl.removeEventListener('pointermove', onMove);
+        targetEl.removeEventListener('pointerup', onEnd);
+        targetEl.removeEventListener('pointercancel', onEnd);
+        targetEl.removeEventListener('lostpointercapture', onEnd);
+        updateLayoutPrefs(
+          (prev) =>
+            side === 'left'
+              ? { ...prev, leftPaneWidth: latestWidth }
+              : { ...prev, rightPaneWidth: latestWidth },
+          true
+        );
+      };
+
+      targetEl.addEventListener('pointermove', onMove);
+      targetEl.addEventListener('pointerup', onEnd);
+      targetEl.addEventListener('pointercancel', onEnd);
+      targetEl.addEventListener('lostpointercapture', onEnd);
+    },
+    [layoutPrefs.leftPaneWidth, layoutPrefs.rightPaneWidth, updateLayoutPrefs]
+  );
+
+  const handleSplitterKeyDown = useCallback(
+    (side: 'left' | 'right', e: React.KeyboardEvent<HTMLDivElement>) => {
+      const min = side === 'left' ? MIN_LEFT_PANE_WIDTH : MIN_RIGHT_PANE_WIDTH;
+      const max = side === 'left' ? MAX_LEFT_PANE_WIDTH : MAX_RIGHT_PANE_WIDTH;
+      const cur = side === 'left' ? layoutPrefs.leftPaneWidth : layoutPrefs.rightPaneWidth;
+      let next: number | null = null;
+      if (e.key === 'ArrowLeft') next = side === 'left' ? cur - 16 : cur + 16;
+      else if (e.key === 'ArrowRight') next = side === 'left' ? cur + 16 : cur - 16;
+      else if (e.key === 'Home') next = min;
+      else if (e.key === 'End') next = max;
+      if (next !== null) {
+        e.preventDefault();
+        const clamped = clampPaneWidth(next, min, max, cur);
+        updateLayoutPrefs((prev) =>
+          side === 'left' ? { ...prev, leftPaneWidth: clamped } : { ...prev, rightPaneWidth: clamped }
+        );
+      }
+    },
+    [layoutPrefs.leftPaneWidth, layoutPrefs.rightPaneWidth, updateLayoutPrefs]
+  );
+
+  const openAiSettings = useCallback(() => {
+    setSettingsCategory('ai');
+    setIsAiSettingsOpen(true);
+  }, [setIsAiSettingsOpen]);
+
+  const aiEnabled = Boolean(aiReady?.enabled);
+  const analysisIssueCount =
+    (comparison
+      ? comparison.selectedCommit
+        ? comparison.commitTargetSnapshot
+        : comparison.targetSnapshot
+      : activeSnapshot
+    )?.issues.length ?? 0;
 
   return (
     <AiTaskSessionProvider
@@ -1785,8 +1961,10 @@ export const App: React.FC = () => {
       onOpenInChat={handleOpenInChat}
       onAskAbout={handleAskAbout}
     ><div className="app-shell">
-      {/* 1. Left Sidebar */}
-      <aside className="sidebar">
+      <div className="workspace-row">
+      {/* 1. Left Contextual Pane */}
+      {layoutPrefs.leftPaneOpen && (
+      <aside className="sidebar left-inspector-pane" style={{ width: layoutPrefs.leftPaneWidth }}>
         <div className="brand-header">
           <div className="brand-logo">
             <PreBaseMark size={18} />
@@ -1794,24 +1972,22 @@ export const App: React.FC = () => {
           </div>
           <div className="header-actions">
             <button
-              ref={aiSettingsTriggerRef}
-              type="button"
-              className={`ai-settings-trigger-btn ${aiEnabledBadge ? 'ai-active' : ''}`}
-              onClick={() => { setSettingsCategory('ai'); setIsAnalysisOpen(false); setIsAiSettingsOpen(true); }}
-              aria-label="Open settings"
-              title="Settings"
-            >
-              <Settings size={14} />
-              <span className={`ai-trigger-dot ${aiEnabledBadge ? 'on' : ''}`} aria-hidden="true" />
-            </button>
-            <button
               className="theme-toggle-btn"
               onClick={toggleTheme}
               title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}
+              aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}
             >
               {theme === 'dark' ? <Sun size={14} /> : <Moon size={14} />}
             </button>
-            <span className="brand-version">v0.1</span>
+            <button
+              type="button"
+              className="left-pane-collapse-btn"
+              onClick={() => updateLayoutPrefs((prev) => ({ ...prev, leftPaneOpen: false }))}
+              title="Collapse repository inspector"
+              aria-label="Collapse repository inspector"
+            >
+              <PanelLeftClose size={14} />
+            </button>
           </div>
         </div>
 
@@ -1837,34 +2013,152 @@ export const App: React.FC = () => {
           />
         </div>
 
-        <nav className="nav-menu" aria-label="Main Navigation">
-          <button
-            className={`nav-item ${activeTab === 'network' && !isAiSettingsOpen && !isAnalysisOpen ? 'active' : ''}`}
-            onClick={() => { setIsAiSettingsOpen(false); setIsAnalysisOpen(false); setActiveTab('network'); }}
-            aria-label="Network"
-          >
-            <Share2 size={16} />
-            <span>Network</span>
-          </button>
-          <button
-            className={`nav-item ${activeTab === 'temporal' && !isAiSettingsOpen && !isAnalysisOpen ? 'active' : ''}`}
-            onClick={() => { setIsAiSettingsOpen(false); setIsAnalysisOpen(false); setActiveTab('temporal'); }}
-            aria-label="History"
-          >
-            <Clock size={16} />
-            <span>History</span>
-          </button>
-          <button
-            className={`nav-item ${activeTab === 'chat' && !isAiSettingsOpen && !isAnalysisOpen ? 'active' : ''}`}
-            onClick={() => { setIsAiSettingsOpen(false); setIsAnalysisOpen(false); setActiveTab('chat'); }}
-            aria-label="Chat"
-          >
-            <MessageSquare size={16} />
-            <span>Chat</span>
-          </button>
-          <button className={`nav-item ${isAnalysisOpen ? 'active' : ''}`} type="button" onClick={() => { setIsAiSettingsOpen(false); setIsAnalysisOpen(true); }} aria-label="Analysis"><FileWarning size={16} /><span>Analysis</span>{workspacePreferences.showAnalysisIndicators && <span className="nav-count">{(comparison ? (comparison.selectedCommit ? comparison.commitTargetSnapshot : comparison.targetSnapshot) : activeSnapshot)?.issues.length ?? '—'}</span>}</button>
-          <button className={`nav-item ${isAiSettingsOpen ? 'active' : ''}`} type="button" onClick={() => { setSettingsCategory('ai'); setIsAnalysisOpen(false); setIsAiSettingsOpen(true); }} aria-label="Settings"><Settings size={16} /><span>Settings</span></button>
-        </nav>
+        <div className="left-inspector-body" data-testid="left-contextual-inspector">
+                {activeTab === 'temporal' ? (
+        <Suspense fallback={null}>
+          <CommitInspector
+            selectedCommit={selectedCommit}
+            snapshot={activeSnapshot}
+            onClose={() => setSelectedCommit(null)}
+            onNavigateToNetwork={handleNavigateToNetwork}
+            onCompareCommit={commit => void handleCompareHistoryCommit(commit)}
+            isCollapsed={inspectorCollapsed}
+            onToggleCollapse={() => setInspectorCollapsed((c) => !c)}
+            gitStatus={gitStatus}
+            totalCommits={totalCommits}
+            loadedCommitsCount={commits.length}
+            temporalFilterPath={temporalFilterPath}
+            onClearFilter={() => setTemporalFilterPath(null)}
+            hasMoreCommits={hasMoreCommits}
+            isLoadingMore={isLoadingMore}
+            onLoadMore={handleLoadMoreCommits}
+            viewContext={viewContext}
+            aiReady={aiReady}
+            onOpenAiSettings={openAiSettings}
+          />
+        </Suspense>
+      ) : isCompareOpen && comparison ? (
+        <Suspense fallback={null}>
+          <ComparisonInspector
+            standalone={standaloneCommitComparison}
+            comparison={comparison}
+            architectureLens={architectureLens}
+            architectureSelection={architectureSelection}
+            architectureShowUnchanged={architectureShowUnchanged}
+            onArchitectureLoaded={setArchitectureData}
+            onArchitectureLensChange={lens => { setArchitectureLens(lens); setArchitectureSelection(null); setSelectedComparisonEntry(null); setSelectedNode(null); setSelectedEdge(null); }}
+            onArchitectureSelectionChange={selection => { setArchitectureSelection(selection); if (selection) setArchitectureLens(selection.kind === 'relationship' ? 'relationships' : selection.kind === 'cycle' ? 'cycles' : 'areas'); setSelectedComparisonEntry(null); }}
+            onArchitectureShowUnchangedChange={setArchitectureShowUnchanged}
+            selectedEntry={selectedComparisonEntry}
+            onSelectEntry={(entry) => {
+              setSelectedComparisonEntry(entry);
+              if (entry && activeSnapshot) {
+                const matched = activeSnapshot.nodes.find((n) => n.relative_path === entry.path) ?? null;
+                setSelectedNode(matched);
+              } else {
+                setSelectedNode(null);
+              }
+            }}
+            onSelectCommit={(c) => void handleSelectComparisonCommit(c, 0)}
+            onBackToBranchTips={handleBackToBranchTips}
+            onOpenRevision={(commitId, label) => { setSuspendedComparison(comparison); void openCommittedRevision(commitId, label); }}
+            statusFilter={compareFilter}
+            onChangeStatusFilter={setCompareFilter}
+            graphVisibleCount={graphVisibleCount}
+            activeHotspotId={activeHotspotId}
+            onSelectHotspotFilter={(id, paths) => {
+              setActiveHotspotId(id);
+              setHotspotPaths(paths);
+            }}
+            aiReady={aiReady}
+            onOpenAiSettings={openAiSettings}
+            isCollapsed={inspectorCollapsed}
+            onToggleCollapse={() => setInspectorCollapsed((c) => !c)}
+            onExit={handleExitCompare}
+          />
+        </Suspense>
+      ) : !selectedNode &&
+        !selectedEdge &&
+        !selectedAreaEdge &&
+        selectedAreaIds.length === 0 &&
+        selectedFolderPath &&
+        folderIndex &&
+        repoStructure ? (
+        <FolderInspector
+          folderPath={selectedFolderPath}
+          folderIndex={folderIndex}
+          edges={activeSnapshot?.edges || []}
+          fileToAreaId={repoStructure.fileToAreaId}
+          areaMap={repoStructure.areaMap}
+          isCollapsed={inspectorCollapsed}
+          onToggleCollapse={() => setInspectorCollapsed((c) => !c)}
+          onClose={() => setSelectedFolderPath(null)}
+          onSelectFolder={(path) => handleSelectFolder(path)}
+          onSelectNode={(node) => {
+            handleSelectNode(node, { preserveFolder: true });
+            if (networkViewMode === '2d') {
+              setFocusNodeId(node.id);
+              setMissingFocusPath(null);
+            }
+          }}
+          onSelectArea={(areaId) => handleSelectArea(areaId)}
+          networkViewMode={networkViewMode}
+          onSwitchTo3D={() => handleSwitchNetworkMode('3d')}
+        />
+      ) : (
+        <Inspector
+          selectedNode={selectedNode}
+          selectedEdge={selectedEdge}
+          selectedAreaId={selectedAreaId}
+          selectedAreaIds={selectedAreaIds}
+          selectedAreaEdge={selectedAreaEdge}
+          onSelectAreaEdge={handleSelectAreaEdge}
+          onSelectArea={handleSelectArea}
+          onToggleArea={handleToggleArea}
+          onClearAreas={handleClearAreas}
+          snapshot={activeSnapshot}
+          activeRev={activeRev}
+          workingTreeRevision={snapshot?.revision ?? 0}
+          aiReady={aiReady}
+          onOpenAiSettings={() => setIsAiSettingsOpen(true)}
+          onSelectNode={handleSelectNode}
+          onClose={() => {
+            setSelectedNode(null);
+            setSelectedEdge(null);
+            setSelectedAreaIds([]);
+            setSelectedAreaEdge(null);
+            setSelectedCycleGroup(null);
+            setActiveDependencyPath(null);
+          }}
+          onViewFileHistory={handleViewFileHistory}
+          onRevealNode={handleExplicitRevealNode}
+          networkViewMode={networkViewMode}
+          focusNodeId={focusNodeId}
+          onExplore2D={(node) => {
+            handleSwitchNetworkMode('2d');
+            setFocusNodeId(node.id);
+            setSelectedNode(node);
+          }}
+          onRefocus2D={handleRefocusNode2D}
+          onSwitchTo3D={() => handleSwitchNetworkMode('3d')}
+          isCollapsed={inspectorCollapsed}
+          onToggleCollapse={() => setInspectorCollapsed((c) => !c)}
+          selectedCycleGroup={selectedCycleGroup}
+          onSelectCycleGroup={setSelectedCycleGroup}
+          isPathExplorerOpen={isPathExplorerOpen}
+          onTogglePathExplorer={setIsPathExplorerOpen}
+          pathExplorerSourceNode={pathExplorerSourceNode}
+          activeDependencyPath={activeDependencyPath}
+          onActivePathChange={setActiveDependencyPath}
+          onOpenPathExplorer={(node) => {
+            setPathExplorerSourceNode(node);
+            setIsPathExplorerOpen(true);
+          }}
+          theme={theme}
+        />
+      )}
+
+        </div>
 
         <div className="sidebar-footer">
           <AiTaskSessionStatus />
@@ -1953,9 +2247,67 @@ export const App: React.FC = () => {
           )}
         </div>
       </aside>
+      )}
+      {layoutPrefs.leftPaneOpen && (
+        <div
+          className="pane-splitter"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize repository inspector"
+          aria-valuemin={MIN_LEFT_PANE_WIDTH}
+          aria-valuemax={MAX_LEFT_PANE_WIDTH}
+          aria-valuenow={layoutPrefs.leftPaneWidth}
+          tabIndex={0}
+          onPointerDown={(e) => startSplitterResize('left', e)}
+          onKeyDown={(e) => handleSplitterKeyDown('left', e)}
+        />
+      )}
 
       {/* 2. Main Workspace */}
       <main className="main-content">
+        {mainView === 'analysis' ? (
+          <AnalysisPage
+            snapshot={viewContext.kind === 'committed' ? committedSnapshot : snapshot}
+            contextLabel={viewContext.kind === 'committed' ? `Committed ${viewContext.commitId}` : `Working tree r${snapshot?.revision ?? 0}`}
+            onClose={() => setIsAnalysisOpen(false)}
+            onInspect={node => { setIsAnalysisOpen(false); setActiveTab('network'); handleSelectNode(node); }}
+            sides={comparison ? { base: (comparison.selectedCommit ? comparison.commitBaseSnapshot : comparison.baseSnapshot) ?? null, target: (comparison.selectedCommit ? comparison.commitTargetSnapshot : comparison.targetSnapshot) ?? comparison.targetSnapshot, baseLabel: `Base ${comparison.selectedCommit ? comparison.selectedCommit.selected_parent_hash ?? 'empty root tree' : comparison.result.effective_base_commit}`, targetLabel: `Target ${comparison.selectedCommit ? comparison.selectedCommit.commit_hash : comparison.result.effective_target_commit}` } : undefined}
+            onInspectSide={(node, side) => { const commit = comparison?.selectedCommit ? (side === 'base' ? comparison.selectedCommit.selected_parent_hash : comparison.selectedCommit.commit_hash) : (side === 'base' ? comparison?.result.effective_base_commit : comparison?.result.effective_target_commit); if (commit) { void openCommittedRevision(commit, commit.slice(0, 8)).then(() => { setIsAnalysisOpen(false); setActiveTab('network'); handleSelectNode(node); }); } }}
+          />
+        ) : mainView === 'settings' ? (
+          <Suspense fallback={null}>
+            <SettingsPage
+              visible={true}
+              onCategoryChange={() => setSettingsKeyResetToken(value => value + 1)}
+              initialCategory={settingsCategory}
+              onClose={() => setIsAiSettingsOpen(false)}
+              theme={theme}
+              toggleTheme={toggleTheme}
+              hideLabels={hideGroupLabelsOnMovement}
+              toggleHideLabels={toggleHideGroupLabelsOnMovement}
+              preferences={workspacePreferences}
+              persistenceError={preferencePersistenceError}
+              onPreferences={updateWorkspacePreferences}
+              onOpenAnalysis={() => { setIsAnalysisOpen(true); }}
+            >
+              <AiSettingsModal
+                embedded
+                visible={true}
+                keyResetToken={settingsKeyResetToken}
+                isOpen={true}
+                onClose={() => setIsAiSettingsOpen(false)}
+                viewContext={viewContext}
+                workingTreeRevision={snapshot?.revision ?? 0}
+                activeSnapshot={activeSnapshot}
+                selectedNodeId={selectedNode?.id ?? null}
+                isCompareMode={Boolean(comparison)}
+                onExitCompare={() => { void handleExitCompare(); }}
+                onSettingsUpdated={applyAiSettingsResponse}
+              />
+            </SettingsPage>
+          </Suspense>
+        ) : (
+        <>
         {/* Unified Workspace Chrome (Normal in-flow layout) */}
         <div className="workspace-chrome">
           <header className="workspace-header primary-toolbar" role="toolbar" aria-label="Workspace controls">
@@ -2467,32 +2819,6 @@ export const App: React.FC = () => {
               </button>
             </div>
           </div>
-        ) : activeTab === 'chat' ? (
-          <Suspense fallback={null}>
-            <ChatPage
-              currentContext={currentAiContext}
-              currentContextLabel={currentAiContextLabel}
-              threads={chatThreads}
-              activeThreadId={activeChatThreadId}
-              onSelectThread={setActiveChatThreadId}
-              onUpdateThreads={setChatThreads}
-              onSetActiveThreadId={setActiveChatThreadId}
-              onInspectFile={(path) => {
-                const node = activeSnapshot?.nodes.find((n) => n.relative_path === path);
-                if (node) {
-                  handleNavigateToNetwork(node);
-                } else {
-                  setActiveTab('network');
-                }
-              }}
-              onOpenAiSettings={() => {
-                setSettingsCategory('ai');
-                setIsAiSettingsOpen(true);
-              }}
-              draftPromptSeed={draftChatSeed}
-              onConsumeDraftSeed={handleConsumeDraftSeed}
-            />
-          </Suspense>
         ) : activeTab === 'network' ? (
           <div className="graph-container">
             {suspendedComparison && !isCompareOpen && <div className="comparison-return"><button type="button" className="workspace-button" onClick={() => { setComparison(suspendedComparison); setSuspendedComparison(null); setIsCompareOpen(true); setSelectedNode(null); setSelectedEdge(null); }}>Return to comparison</button></div>}
@@ -2737,201 +3063,182 @@ export const App: React.FC = () => {
             )}
           </div>
         )}
+        </>
+        )}
       </main>
-
-      {/* 3. Right Inspector (Network Inspector or Temporal Commit Inspector / Overview) */}
-      {activeTab === 'chat' ? null : activeTab === 'temporal' ? (
-        <Suspense fallback={null}>
-          <CommitInspector
-            selectedCommit={selectedCommit}
-            snapshot={activeSnapshot}
-            onClose={() => setSelectedCommit(null)}
-            onNavigateToNetwork={handleNavigateToNetwork}
-            onCompareCommit={commit => void handleCompareHistoryCommit(commit)}
-            isCollapsed={inspectorCollapsed}
-            onToggleCollapse={() => setInspectorCollapsed((c) => !c)}
-            gitStatus={gitStatus}
-            totalCommits={totalCommits}
-            loadedCommitsCount={commits.length}
-            temporalFilterPath={temporalFilterPath}
-            onClearFilter={() => setTemporalFilterPath(null)}
-            hasMoreCommits={hasMoreCommits}
-            isLoadingMore={isLoadingMore}
-            onLoadMore={handleLoadMoreCommits}
-            viewContext={viewContext}
-            aiReady={aiReady}
-            onOpenAiSettings={() => setIsAiSettingsOpen(true)}
-          />
-        </Suspense>
-      ) : isCompareOpen && comparison ? (
-        <Suspense fallback={null}>
-          <ComparisonInspector
-            standalone={standaloneCommitComparison}
-            comparison={comparison}
-            architectureLens={architectureLens}
-            architectureSelection={architectureSelection}
-            architectureShowUnchanged={architectureShowUnchanged}
-            onArchitectureLoaded={setArchitectureData}
-            onArchitectureLensChange={lens => { setArchitectureLens(lens); setArchitectureSelection(null); setSelectedComparisonEntry(null); setSelectedNode(null); setSelectedEdge(null); }}
-            onArchitectureSelectionChange={selection => { setArchitectureSelection(selection); if (selection) setArchitectureLens(selection.kind === 'relationship' ? 'relationships' : selection.kind === 'cycle' ? 'cycles' : 'areas'); setSelectedComparisonEntry(null); }}
-            onArchitectureShowUnchangedChange={setArchitectureShowUnchanged}
-            selectedEntry={selectedComparisonEntry}
-            onSelectEntry={(entry) => {
-              setSelectedComparisonEntry(entry);
-              if (entry && activeSnapshot) {
-                const matched = activeSnapshot.nodes.find((n) => n.relative_path === entry.path) ?? null;
-                setSelectedNode(matched);
-              } else {
-                setSelectedNode(null);
-              }
-            }}
-            onSelectCommit={(c) => void handleSelectComparisonCommit(c, 0)}
-            onBackToBranchTips={handleBackToBranchTips}
-            onOpenRevision={(commitId, label) => { setSuspendedComparison(comparison); void openCommittedRevision(commitId, label); }}
-            statusFilter={compareFilter}
-            onChangeStatusFilter={setCompareFilter}
-            graphVisibleCount={graphVisibleCount}
-            activeHotspotId={activeHotspotId}
-            onSelectHotspotFilter={(id, paths) => {
-              setActiveHotspotId(id);
-              setHotspotPaths(paths);
-            }}
-            aiReady={aiReady}
-            onOpenAiSettings={() => setIsAiSettingsOpen(true)}
-            isCollapsed={inspectorCollapsed}
-            onToggleCollapse={() => setInspectorCollapsed((c) => !c)}
-            onExit={handleExitCompare}
-          />
-        </Suspense>
-      ) : !selectedNode &&
-        !selectedEdge &&
-        !selectedAreaEdge &&
-        selectedAreaIds.length === 0 &&
-        selectedFolderPath &&
-        folderIndex &&
-        repoStructure ? (
-        <FolderInspector
-          folderPath={selectedFolderPath}
-          folderIndex={folderIndex}
-          edges={activeSnapshot?.edges || []}
-          fileToAreaId={repoStructure.fileToAreaId}
-          areaMap={repoStructure.areaMap}
-          isCollapsed={inspectorCollapsed}
-          onToggleCollapse={() => setInspectorCollapsed((c) => !c)}
-          onClose={() => setSelectedFolderPath(null)}
-          onSelectFolder={(path) => handleSelectFolder(path)}
-          onSelectNode={(node) => {
-            handleSelectNode(node, { preserveFolder: true });
-            if (networkViewMode === '2d') {
-              setFocusNodeId(node.id);
-              setMissingFocusPath(null);
-            }
-          }}
-          onSelectArea={(areaId) => handleSelectArea(areaId)}
-          networkViewMode={networkViewMode}
-          onSwitchTo3D={() => handleSwitchNetworkMode('3d')}
-        />
-      ) : (
-        <Inspector
-          selectedNode={selectedNode}
-          selectedEdge={selectedEdge}
-          selectedAreaId={selectedAreaId}
-          selectedAreaIds={selectedAreaIds}
-          selectedAreaEdge={selectedAreaEdge}
-          onSelectAreaEdge={handleSelectAreaEdge}
-          onSelectArea={handleSelectArea}
-          onToggleArea={handleToggleArea}
-          onClearAreas={handleClearAreas}
-          snapshot={activeSnapshot}
-          activeRev={activeRev}
-          workingTreeRevision={snapshot?.revision ?? 0}
-          aiReady={aiReady}
-          onOpenAiSettings={() => setIsAiSettingsOpen(true)}
-          onSelectNode={handleSelectNode}
-          onClose={() => {
-            setSelectedNode(null);
-            setSelectedEdge(null);
-            setSelectedAreaIds([]);
-            setSelectedAreaEdge(null);
-            setSelectedCycleGroup(null);
-            setActiveDependencyPath(null);
-          }}
-          onViewFileHistory={handleViewFileHistory}
-          onRevealNode={handleExplicitRevealNode}
-          networkViewMode={networkViewMode}
-          focusNodeId={focusNodeId}
-          onExplore2D={(node) => {
-            handleSwitchNetworkMode('2d');
-            setFocusNodeId(node.id);
-            setSelectedNode(node);
-          }}
-          onRefocus2D={handleRefocusNode2D}
-          onSwitchTo3D={() => handleSwitchNetworkMode('3d')}
-          isCollapsed={inspectorCollapsed}
-          onToggleCollapse={() => setInspectorCollapsed((c) => !c)}
-          selectedCycleGroup={selectedCycleGroup}
-          onSelectCycleGroup={setSelectedCycleGroup}
-          isPathExplorerOpen={isPathExplorerOpen}
-          onTogglePathExplorer={setIsPathExplorerOpen}
-          pathExplorerSourceNode={pathExplorerSourceNode}
-          activeDependencyPath={activeDependencyPath}
-          onActivePathChange={setActiveDependencyPath}
-          onOpenPathExplorer={(node) => {
-            setPathExplorerSourceNode(node);
-            setIsPathExplorerOpen(true);
-          }}
-          theme={theme}
-        />
-      )}
 
       {/* Screen Reader Live Region for Accessibility Announcements */}
       <div className="sr-only" aria-live="polite" aria-atomic="true">
         {announcement}
       </div>
 
-      {hasOpenedSettings && (
-        <Suspense fallback={null}><div hidden={!isAiSettingsOpen}>
-          <SettingsPage visible={isAiSettingsOpen} onCategoryChange={() => setSettingsKeyResetToken(value => value + 1)} initialCategory={settingsCategory} onClose={() => { setIsAiSettingsOpen(false); window.setTimeout(() => aiSettingsTriggerRef.current?.focus(), 0); }} theme={theme} toggleTheme={toggleTheme} hideLabels={hideGroupLabelsOnMovement} toggleHideLabels={toggleHideGroupLabelsOnMovement} preferences={workspacePreferences} persistenceError={preferencePersistenceError} onPreferences={updateWorkspacePreferences} onOpenAnalysis={() => { setIsAiSettingsOpen(false); setIsAnalysisOpen(true); }}>
-          <AiSettingsModal
-            embedded
-            visible={isAiSettingsOpen}
-            keyResetToken={settingsKeyResetToken}
-            isOpen={true}
-            onClose={() => {
-              setIsAiSettingsOpen(false);
-              window.setTimeout(() => aiSettingsTriggerRef.current?.focus(), 0);
-            }}
-            viewContext={viewContext}
-            workingTreeRevision={snapshot?.revision ?? 0}
-            activeSnapshot={activeSnapshot}
-            selectedNodeId={selectedNode?.id ?? null}
-            isCompareMode={Boolean(comparison)}
-            onExitCompare={() => {
-              void handleExitCompare();
-            }}
-            onSettingsUpdated={(s) => {
-              setAiConfigGeneration(s.config_generation);
-              const configured = s.credential_state === 'stored' || s.credential_state === 'session_only';
-              const autoSendForRepo = Boolean(
-                s.repo_id &&
-                  (s.approved_auto_send_repos?.includes(s.repo_id) ||
-                    (s.transmission_policy?.mode === 'send_on_requested_action' &&
-                      s.transmission_policy.repo_id === s.repo_id))
-              );
-              setAiReady({
-                enabled: s.enabled,
-                configured,
-                sendOnRequestedAction: autoSendForRepo,
-                repoId: s.repo_id,
-              });
-              setAiEnabledBadge(s.enabled && configured);
-            }}
-          />
-          </SettingsPage>
-        </div></Suspense>
+      {aiEnabled && layoutPrefs.agentPaneMode === 'docked' && (
+        <div
+          className="pane-splitter"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize Ask PreBase pane"
+          aria-valuemin={MIN_RIGHT_PANE_WIDTH}
+          aria-valuemax={MAX_RIGHT_PANE_WIDTH}
+          aria-valuenow={layoutPrefs.rightPaneWidth}
+          tabIndex={0}
+          onPointerDown={(e) => startSplitterResize('right', e)}
+          onKeyDown={(e) => handleSplitterKeyDown('right', e)}
+        />
       )}
-      {isAnalysisOpen && <AnalysisPage snapshot={viewContext.kind === 'committed' ? committedSnapshot : snapshot} contextLabel={viewContext.kind === 'committed' ? `Committed ${viewContext.commitId}` : `Working tree r${snapshot?.revision ?? 0}`} onClose={() => setIsAnalysisOpen(false)} onInspect={node => { setIsAnalysisOpen(false); setActiveTab('network'); handleSelectNode(node); }} sides={comparison ? { base: (comparison.selectedCommit ? comparison.commitBaseSnapshot : comparison.baseSnapshot) ?? null, target: (comparison.selectedCommit ? comparison.commitTargetSnapshot : comparison.targetSnapshot) ?? comparison.targetSnapshot, baseLabel: `Base ${comparison.selectedCommit ? comparison.selectedCommit.selected_parent_hash ?? 'empty root tree' : comparison.result.effective_base_commit}`, targetLabel: `Target ${comparison.selectedCommit ? comparison.selectedCommit.commit_hash : comparison.result.effective_target_commit}` } : undefined} onInspectSide={(node, side) => { const commit = comparison?.selectedCommit ? (side === 'base' ? comparison.selectedCommit.selected_parent_hash : comparison.selectedCommit.commit_hash) : (side === 'base' ? comparison?.result.effective_base_commit : comparison?.result.effective_target_commit); if (commit) { void openCommittedRevision(commit, commit.slice(0, 8)).then(() => { setIsAnalysisOpen(false); setActiveTab('network'); handleSelectNode(node); }); } }} />}
 
+      {aiEnabled && layoutPrefs.agentPaneMode !== 'closed' && (
+        <aside
+          className={`agent-pane ${layoutPrefs.agentPaneMode === 'expanded' ? 'expanded' : 'docked'}`}
+          style={
+            layoutPrefs.agentPaneMode === 'docked'
+              ? { width: layoutPrefs.rightPaneWidth }
+              : undefined
+          }
+          aria-label="Ask PreBase"
+        >
+          <Suspense fallback={null}>
+            <ChatPage
+              currentContext={currentAiContext}
+              currentContextLabel={currentAiContextLabel}
+              threads={chatController.threads}
+              activeThreadId={chatController.activeThreadId}
+              composerText={chatController.composerText}
+              draftAttachedPaths={chatController.draftAttachedPaths}
+              aiSettings={aiSettings}
+              isExpanded={layoutPrefs.agentPaneMode === 'expanded'}
+              onToggleExpand={() =>
+                updateLayoutPrefs((prev) => ({
+                  ...prev,
+                  agentPaneMode: prev.agentPaneMode === 'expanded' ? 'docked' : 'expanded',
+                }))
+              }
+              onClosePane={() =>
+                updateLayoutPrefs((prev) => ({ ...prev, agentPaneMode: 'closed' }))
+              }
+              onSelectThread={chatController.setActiveThreadId}
+              onNewThread={chatController.createNewThread}
+              onComposerTextChange={chatController.setComposerText}
+              onRemoveDraftPath={(path) =>
+                chatController.setDraftAttachedPaths((prev) => prev.filter((x) => x !== path))
+              }
+              onRemoveThreadPath={(threadId, path) =>
+                chatController.setThreads((prev) =>
+                  prev.map((th) =>
+                    th.id === threadId
+                      ? { ...th, attachedPaths: th.attachedPaths.filter((x) => x !== path) }
+                      : th
+                  )
+                )
+              }
+              onSendQuestion={() => void chatController.sendQuestion()}
+              onExecutePrepared={(tid, turnId, preview, consent, remember) =>
+                void chatController.executePreparedTurn(tid, turnId, preview, consent, remember)
+              }
+              onCancelPendingPreview={(tid, turnId) =>
+                chatController.updateTurn(tid, turnId, (t) => ({
+                  ...t,
+                  pendingPreview: null,
+                  error: { message: 'Transmission canceled before sending.' },
+                }))
+              }
+              onStopThread={chatController.stopThread}
+              onInspectFile={handleInspectChatCitation}
+            />
+          </Suspense>
+        </aside>
+      )}
+      </div>
+
+      {/* 4. Compact Bottom Navigation Bar */}
+      <nav className="bottom-nav" aria-label="Main Navigation">
+        <div className="bottom-nav-destinations">
+          <button
+            type="button"
+            className={`bottom-nav-item ${mainView === 'network' ? 'active' : ''}`}
+            aria-current={mainView === 'network' ? 'page' : undefined}
+            onClick={() => { previousCenterViewRef.current = 'network'; setMainView('network'); }}
+            aria-label="Network"
+          >
+            <Share2 size={15} />
+            <span>Network</span>
+          </button>
+          <button
+            type="button"
+            className={`bottom-nav-item ${mainView === 'history' ? 'active' : ''}`}
+            aria-current={mainView === 'history' ? 'page' : undefined}
+            onClick={() => { previousCenterViewRef.current = 'history'; setMainView('history'); }}
+            aria-label="History"
+          >
+            <Clock size={15} />
+            <span>History</span>
+          </button>
+          <button
+            type="button"
+            className={`bottom-nav-item ${mainView === 'analysis' ? 'active' : ''}`}
+            aria-current={mainView === 'analysis' ? 'page' : undefined}
+            onClick={() => setMainView(mainView === 'analysis' ? previousCenterViewRef.current : 'analysis')}
+            aria-label="Analysis"
+          >
+            <FileWarning size={15} />
+            <span>Analysis</span>
+            {workspacePreferences.showAnalysisIndicators && (
+              <span className="nav-count">{activeSnapshot ? analysisIssueCount : '—'}</span>
+            )}
+          </button>
+          <button
+            type="button"
+            className={`bottom-nav-item ${mainView === 'settings' ? 'active' : ''}`}
+            aria-current={mainView === 'settings' ? 'page' : undefined}
+            onClick={() => {
+              setSettingsCategory('ai');
+              setMainView(mainView === 'settings' ? previousCenterViewRef.current : 'settings');
+            }}
+            aria-label="Settings"
+          >
+            <Settings size={15} />
+            <span>Settings</span>
+          </button>
+        </div>
+
+        <div className="bottom-nav-utilities">
+          {!layoutPrefs.leftPaneOpen && (
+            <button
+              type="button"
+              className="bottom-utility-btn"
+              onClick={() => updateLayoutPrefs((prev) => ({ ...prev, leftPaneOpen: true }))}
+              aria-label="Show repository inspector"
+              title="Show repository inspector"
+            >
+              <PanelLeftOpen size={14} />
+              <span>Inspector</span>
+            </button>
+          )}
+          <span className="bottom-status-pill">
+            {viewContext.kind === 'committed'
+              ? `Committed ${viewContext.shortCommitId}`
+              : `Live r${liveRevision}`}
+          </span>
+          {aiEnabled && (
+            <button
+              type="button"
+              className={`bottom-agent-toggle ${layoutPrefs.agentPaneMode !== 'closed' ? 'active' : ''}`}
+              aria-expanded={layoutPrefs.agentPaneMode !== 'closed'}
+              onClick={() =>
+                updateLayoutPrefs((prev) => ({
+                  ...prev,
+                  agentPaneMode: prev.agentPaneMode === 'closed' ? 'docked' : 'closed',
+                }))
+              }
+              aria-label="Toggle Ask PreBase"
+            >
+              <MessageSquare size={14} />
+              <span>Ask PreBase</span>
+              {chatController.hasActiveRequest && <span className="ai-spinner" aria-hidden="true" />}
+            </button>
+          )}
+        </div>
+      </nav>
     </div></AiTaskSessionProvider>
   );
 };

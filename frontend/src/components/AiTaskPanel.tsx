@@ -215,6 +215,10 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
 
   const activeEvidence = activeEvidenceId ? evidenceById.get(activeEvidenceId) ?? null : null;
 
+  if (!aiReady || !aiReady.enabled) {
+    return null;
+  }
+
   return (
     <div className="ai-task-panel">
       <div className="ai-task-bar">

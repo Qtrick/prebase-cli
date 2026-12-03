@@ -260,6 +260,10 @@ impl AiPreferencesStore {
         Self { path }
     }
 
+    pub fn is_file_backed(&self) -> bool {
+        self.path.is_some()
+    }
+
     pub fn load(&self) -> (AiPreferences, Option<String>) {
         let Some(ref path) = self.path else {
             return (AiPreferences::default(), None);

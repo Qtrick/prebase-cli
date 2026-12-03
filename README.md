@@ -15,8 +15,9 @@ PreBase is a developer tool for understanding codebase architecture, dependency 
 Launched from your terminal, PreBase discovers your repository, analyzes source relationships with a Rust-native Tree-sitter engine, extracts Git commit and branch lineage, and serves an interactive web interface on `127.0.0.1` in your default browser.
 
 - **Standalone Runtime**: Single `prebase` binary with embedded frontend assets (zero Node.js, Electron, or IDE runtime required). Uses your system `git` CLI in `PATH` when inspecting Git repositories.
-- **Local-First by Default**: Static indexing, 3D/2D graph exploration, search, path tracing, and branch/commit comparison run 100% locally with zero outbound network calls unless you explicitly enable optional AI features.
-- **Optional BYOK Gemini Intelligence**: Bring your own Google Gemini Developer API key for evidence-grounded explanations of repositories, architectural areas, files, two-file relationships, branch comparisons, commits, and interactive **Ask PreBase** repository chat with read-only local retrieval tools and live streaming progress.
+- **Local-First by Default**: Static indexing, 3D/2D graph exploration, search, path tracing, branch/commit comparison, and static Analysis run 100% locally with zero outbound network calls unless you explicitly enable optional AI features.
+- **Workspace Layout**: A contextual left repository/selection inspector, central Network/History/Analysis/Settings workspace, compact bottom navigation bar, and (when AI is enabled) an independently collapsible, resizable **Ask PreBase** right pane with expanded reading mode.
+- **Optional BYOK Gemini Intelligence**: Disabled by default (`Enable AI features` in **Settings > AI**). When enabled with your own Google Gemini Developer API key, provides evidence-grounded explanations and interactive **Ask PreBase** repository chat with read-only local retrieval tools and live streaming progress. Turning AI off hides all AI surfaces and blocks all outbound provider and model-catalog requests across running instances while keeping your stored key until you explicitly click **Remove Key** (requests already dispatched to Google cannot be recalled).
 
 ---
 

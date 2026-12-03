@@ -191,7 +191,7 @@ def main() -> None:
             ok("2. Committed branch view uses feature/alt tsconfig, search, and source blobs")
 
             # 3. Verify Revision-Aware History on feature/alt
-            page.locator(".nav-item", has_text="History").click()
+            page.locator(".bottom-nav-item", has_text="History").click()
             expect(page.locator(".temporal-header-info")).to_contain_text("feature/alt")
             expect(page.locator(".inspector-panel")).to_contain_text("Viewed Committed Branch")
             expect(page.locator(".inspector-panel")).to_contain_text("feature/alt")
@@ -199,7 +199,7 @@ def main() -> None:
             page.locator("canvas.temporal-canvas").focus()
             page.keyboard.press("ArrowDown")
             expect(page.locator(".inspector-panel")).to_contain_text("feat(alt): switch alias")
-            page.locator(".nav-item", has_text="Network").click()
+            page.locator(".bottom-nav-item", has_text="Network").click()
             ok("3. History tab is anchored to feature/alt")
 
             # 4. Return to Working tree
