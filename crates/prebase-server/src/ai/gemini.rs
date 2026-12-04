@@ -6,14 +6,15 @@ use std::time::Duration;
 use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 
-use crate::ai::credentials::SecretString;
+use crate::ai::credentials::{deprecation_successor_for_model, is_model_disabled, SecretString};
 use crate::ai::types::{
     AiError, AiErrorCode, AiProviderId, AiTaskKind, AiTaskOutput, AiUsageMetadata,
     AreaOverviewResponse, BudgetSelection, ChangeSummaryResponse, ChatBlockKind, DiagnosticMode,
     DiagnosticResponse, DiagnosticStatus, EvidenceItem, FileOverviewResponse, GroundedClaim,
-    ModelMetadata, ModelProtocolProfile, ModelSelection, MultiBranchOverviewResponse,
-    RelationshipOverviewResponse, RepositoryChatResponse, RepositoryOverviewResponse,
-    StartingPointSuggestion, AI_AREA_OVERVIEW_SCHEMA_VERSION, AI_CHANGE_SUMMARY_SCHEMA_VERSION,
+    ModelEffortProfile, ModelMetadata, ModelProtocolProfile, ModelSelection,
+    MultiBranchOverviewResponse, ReasoningEffort, RelationshipOverviewResponse,
+    RepositoryChatResponse, RepositoryOverviewResponse, StartingPointSuggestion, ThinkingWireMode,
+    AI_AREA_OVERVIEW_SCHEMA_VERSION, AI_CHANGE_SUMMARY_SCHEMA_VERSION,
     AI_FILE_OVERVIEW_SCHEMA_VERSION, AI_MULTI_BRANCH_OVERVIEW_SCHEMA_VERSION,
     AI_RELATIONSHIP_OVERVIEW_SCHEMA_VERSION, AI_REPO_CHAT_SCHEMA_VERSION,
     AI_REPO_OVERVIEW_SCHEMA_VERSION, AI_TASK_SCHEMA_VERSION, HARD_MAX_INPUT_TOKENS,
@@ -850,6 +851,71 @@ pub fn evaluate_model_capability_with_rules(
     Err("unverified_model_capability")
 }
 
+pub fn compute_effort_profile(model_id: &str) -> ModelEffortProfile {
+    let lower = model_id.to_ascii_lowercase();
+    if deprecation_successor_for_model(&lower).is_some() {
+        // Deprecated 2.5-flash / 2.5-pro route upstream to newer families; do not guess legacy budgets.
+        return ModelEffortProfile::default();
+    }
+    if lower.starts_with("gemini-4-hydrogen") || lower.starts_with("gemini-4-neon") {
+        return ModelEffortProfile {
+            wire_mode: ThinkingWireMode::Level,
+            supported_efforts: vec![
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::High,
+                ReasoningEffort::Xhigh,
+            ],
+            default_effort: Some(ReasoningEffort::Medium),
+        };
+    }
+    if lower.starts_with("gemini-4-carbon")
+        || lower.starts_with("gemini-4-argon")
+        || lower.starts_with("gemini-3.8-flash")
+    {
+        return ModelEffortProfile {
+            wire_mode: ThinkingWireMode::Level,
+            supported_efforts: vec![
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::High,
+            ],
+            default_effort: Some(ReasoningEffort::Medium),
+        };
+    }
+    if lower.starts_with("gemini-3") && lower.contains("pro") {
+        return ModelEffortProfile {
+            wire_mode: ThinkingWireMode::Level,
+            supported_efforts: vec![ReasoningEffort::Low, ReasoningEffort::High],
+            default_effort: Some(ReasoningEffort::Low),
+        };
+    }
+    if lower.starts_with("gemini-3") && lower.contains("flash") {
+        return ModelEffortProfile {
+            wire_mode: ThinkingWireMode::Level,
+            supported_efforts: vec![
+                ReasoningEffort::Minimal,
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::High,
+            ],
+            default_effort: Some(ReasoningEffort::Low),
+        };
+    }
+    if lower.starts_with("gemini-2.5-flash-lite") {
+        return ModelEffortProfile {
+            wire_mode: ThinkingWireMode::Budget,
+            supported_efforts: vec![
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::High,
+            ],
+            default_effort: Some(ReasoningEffort::Low),
+        };
+    }
+    ModelEffortProfile::default()
+}
+
 pub fn normalize_model_metadata_with_rules(
     raw: RawModelEntry,
     extra_rules: &[CapabilityProfileRule],
@@ -872,6 +938,10 @@ pub fn normalize_model_metadata_with_rules(
         .map(|d| sanitize_presentation_text(&d, 240))
         .filter(|s| !s.is_empty());
 
+    let effort_profile = compute_effort_profile(&id);
+    let deprecated_successor = deprecation_successor_for_model(&id).map(str::to_string);
+    let is_deprecated = deprecated_successor.is_some();
+
     Some(ModelMetadata {
         id,
         display_name,
@@ -886,6 +956,10 @@ pub fn normalize_model_metadata_with_rules(
         is_alias: decision.is_alias,
         protocol: decision.protocol,
         capability_evidence: Some(decision.evidence.to_string()),
+        effort_profile,
+        is_deprecated,
+        deprecated_successor,
+        disabled: false,
     })
 }
 
@@ -895,6 +969,8 @@ pub fn normalize_model_metadata(raw: RawModelEntry) -> Option<ModelMetadata> {
 
 pub fn is_eligible_model(m: &ModelMetadata) -> bool {
     m.structured_output_supported
+        && !m.disabled
+        && !m.is_deprecated
         && validate_model_id(&m.id).is_ok()
         && m.supported_generation_methods
             .iter()
@@ -908,7 +984,7 @@ pub fn mark_recommended_model(models: &mut [ModelMetadata]) {
     const PREFERRED_STABLE: &[&str] = &[
         "gemini-4-hydrogen",
         "gemini-3.8-flash",
-        "gemini-2.5-flash",
+        "gemini-3.5-flash-lite",
         "gemini-2.5-flash-lite",
         "gemini-2.0-flash",
     ];
@@ -944,6 +1020,8 @@ pub struct PlannedExecution {
     pub thinking_level: Option<String>,
     pub thinking_budget: Option<i32>,
     pub thinking_label: Option<String>,
+    pub requested_effort: ReasoningEffort,
+    pub resolved_effort: Option<ReasoningEffort>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -967,21 +1045,109 @@ fn task_complexity(kind: AiTaskKind) -> TaskComplexity {
     }
 }
 
-fn model_supports_thinking_level(model_id: &str) -> bool {
-    let lower = model_id.to_ascii_lowercase();
-    let tokens: Vec<&str> = lower.split('-').collect();
-    tokens.len() >= 2
-        && tokens[0] == "gemini"
-        && matches!(
-            tokens[1],
-            "4" | "3" | "3.0" | "3.1" | "3.5" | "3.6" | "3.7" | "3.8"
-        )
+fn effective_effort_profile(model: &ModelMetadata) -> ModelEffortProfile {
+    if model.effort_profile.wire_mode != ThinkingWireMode::None
+        || !model.effort_profile.supported_efforts.is_empty()
+    {
+        model.effort_profile.clone()
+    } else {
+        compute_effort_profile(&model.id)
+    }
 }
 
-fn model_supports_thinking_budget(model_id: &str) -> bool {
-    let lower = model_id.to_ascii_lowercase();
-    let tokens: Vec<&str> = lower.split('-').collect();
-    tokens.len() >= 2 && tokens[0] == "gemini" && tokens[1] == "2.5"
+type ResolvedThinking = (
+    Option<String>,
+    Option<i32>,
+    Option<String>,
+    Option<ReasoningEffort>,
+);
+
+fn resolve_thinking_for_effort(
+    model: &ModelMetadata,
+    complexity: TaskComplexity,
+    requested: ReasoningEffort,
+) -> Result<ResolvedThinking, AiError> {
+    let profile = effective_effort_profile(model);
+    if profile.wire_mode == ThinkingWireMode::None || profile.supported_efforts.is_empty() {
+        if requested != ReasoningEffort::Automatic {
+            return Err(AiError::new(
+                AiErrorCode::ModelIncompatible,
+                format!(
+                    "Model `{}` does not support explicit reasoning effort `{}`.",
+                    model.id,
+                    requested.display_label()
+                ),
+                false,
+                "Choose Automatic reasoning effort or select a model that supports effort levels.",
+            ));
+        }
+        return Ok((None, None, None, None));
+    }
+
+    let resolved = if requested == ReasoningEffort::Automatic {
+        let desired = match complexity {
+            TaskComplexity::Simple => ReasoningEffort::Low,
+            TaskComplexity::Moderate | TaskComplexity::Complex => ReasoningEffort::Medium,
+        };
+        if profile.supported_efforts.contains(&desired) {
+            desired
+        } else if let Some(def) = profile
+            .default_effort
+            .filter(|e| profile.supported_efforts.contains(e))
+        {
+            def
+        } else {
+            profile.supported_efforts[0]
+        }
+    } else if profile.supported_efforts.contains(&requested) {
+        requested
+    } else {
+        return Err(AiError::new(
+            AiErrorCode::ModelIncompatible,
+            format!(
+                "Model `{}` does not support `{}` reasoning effort.",
+                model.id,
+                requested.display_label()
+            ),
+            false,
+            "Select one of the supported reasoning effort levels for this model.",
+        ));
+    };
+
+    match profile.wire_mode {
+        ThinkingWireMode::Level => {
+            let wire = resolved.gemini_level_wire().ok_or_else(|| {
+                AiError::new(
+                    AiErrorCode::ModelIncompatible,
+                    "Unsupported thinking level configuration.",
+                    false,
+                    "Choose a valid reasoning effort.",
+                )
+            })?;
+            Ok((
+                Some(wire.to_string()),
+                None,
+                Some(format!("thinkingLevel:{wire}")),
+                Some(resolved),
+            ))
+        }
+        ThinkingWireMode::Budget => {
+            let tb = match resolved {
+                ReasoningEffort::Minimal => 256,
+                ReasoningEffort::Low => 512,
+                ReasoningEffort::Medium => 1_024,
+                ReasoningEffort::High => 2_048,
+                ReasoningEffort::Xhigh | ReasoningEffort::Automatic => 2_048,
+            };
+            Ok((
+                None,
+                Some(tb),
+                Some(format!("thinkingBudget:{tb}")),
+                Some(resolved),
+            ))
+        }
+        ThinkingWireMode::None => Ok((None, None, None, None)),
+    }
 }
 
 fn model_rank_for_task(m: &ModelMetadata, complexity: TaskComplexity) -> (u8, u8, String) {
@@ -989,13 +1155,13 @@ fn model_rank_for_task(m: &ModelMetadata, complexity: TaskComplexity) -> (u8, u8
     let preview_penalty = u8::from(m.is_preview);
     let family_rank = match complexity {
         TaskComplexity::Simple => {
-            if id == "gemini-2.5-flash-lite" {
+            if id == "gemini-3.5-flash-lite" {
                 0
-            } else if id == "gemini-4-hydrogen" {
+            } else if id == "gemini-2.5-flash-lite" {
                 1
-            } else if id == "gemini-3.8-flash" {
+            } else if id == "gemini-4-hydrogen" {
                 2
-            } else if id == "gemini-2.5-flash" {
+            } else if id == "gemini-3.8-flash" {
                 3
             } else if id.contains("flash-lite") {
                 4
@@ -1012,7 +1178,7 @@ fn model_rank_for_task(m: &ModelMetadata, complexity: TaskComplexity) -> (u8, u8
                 0
             } else if id == "gemini-3.8-flash" {
                 1
-            } else if id == "gemini-2.5-flash" {
+            } else if id == "gemini-3.5-flash-lite" {
                 2
             } else if id == "gemini-4-argon" {
                 3
@@ -1031,9 +1197,9 @@ fn model_rank_for_task(m: &ModelMetadata, complexity: TaskComplexity) -> (u8, u8
                 1
             } else if id == "gemini-4-argon" {
                 2
-            } else if id == "gemini-2.5-flash" {
+            } else if id == "gemini-3.5-flash-lite" {
                 3
-            } else if id == "gemini-2.5-pro" || id.contains("pro") {
+            } else if id.contains("pro") {
                 4
             } else if id.contains("carbon") || id.contains("neon") {
                 5
@@ -1052,13 +1218,28 @@ pub fn select_model_for_task(
     selection: &ModelSelection,
     models: &[ModelMetadata],
 ) -> Result<(ModelMetadata, String, String), AiError> {
-    let eligible: Vec<&ModelMetadata> = models.iter().filter(|m| is_eligible_model(m)).collect();
+    select_model_for_task_with_policy(task_kind, selection, models, &[], false)
+}
+
+pub fn select_model_for_task_with_policy(
+    task_kind: AiTaskKind,
+    selection: &ModelSelection,
+    models: &[ModelMetadata],
+    disabled_models: &[String],
+    strict_explicit: bool,
+) -> Result<(ModelMetadata, String, String), AiError> {
+    let eligible: Vec<&ModelMetadata> = models
+        .iter()
+        .filter(|m| {
+            is_eligible_model(m) && !is_model_disabled(AiProviderId::Gemini, &m.id, disabled_models)
+        })
+        .collect();
     if eligible.is_empty() {
         return Err(AiError::new(
             AiErrorCode::ModelIncompatible,
-            "No compatible text-analysis Gemini models are available in the verified catalog.",
+            "No enabled compatible Gemini models are available.",
             false,
-            "Check your API key or refresh models in AI Settings.",
+            "Enable at least one compatible model in Settings > Models or refresh models.",
         ));
     }
 
@@ -1067,7 +1248,15 @@ pub fn select_model_for_task(
             return Ok((
                 (*exact).clone(),
                 "preferred".to_string(),
-                format!("User preferred compatible model `{}`", exact.id),
+                format!("Selected compatible model `{}`", exact.id),
+            ));
+        }
+        if strict_explicit {
+            return Err(AiError::new(
+                AiErrorCode::ModelIncompatible,
+                format!("Selected model `{model_id}` is unavailable or disabled."),
+                false,
+                "Switch to Automatic or choose an enabled model in the chat model picker.",
             ));
         }
     }
@@ -1105,6 +1294,26 @@ pub fn plan_execution_for_model(
     budget_selection: &BudgetSelection,
     estimated_input_tokens: u32,
 ) -> Result<PlannedExecution, AiError> {
+    plan_execution_for_model_with_effort(
+        task_kind,
+        model,
+        selection_mode,
+        selection_reason,
+        budget_selection,
+        estimated_input_tokens,
+        ReasoningEffort::Automatic,
+    )
+}
+
+pub fn plan_execution_for_model_with_effort(
+    task_kind: AiTaskKind,
+    model: &ModelMetadata,
+    selection_mode: String,
+    selection_reason: String,
+    budget_selection: &BudgetSelection,
+    estimated_input_tokens: u32,
+    requested_effort: ReasoningEffort,
+) -> Result<PlannedExecution, AiError> {
     let complexity = task_complexity(task_kind);
     let model_in_cap = model.input_token_limit.unwrap_or(HARD_MAX_INPUT_TOKENS);
     let model_out_cap = model.output_token_limit.unwrap_or(HARD_MAX_OUTPUT_TOKENS);
@@ -1127,9 +1336,15 @@ pub fn plan_execution_for_model(
                         "Estimated input ({estimated_input_tokens} tokens) exceeds manual budget ({input_allowance} tokens)."
                     ),
                     false,
-                    "Switch Token budget to Automatic or increase the manual input limit in AI Settings.",
+                    "Switch Token budget to Automatic or increase the manual input limit in Settings.",
                 ));
             }
+            let (thinking_level, thinking_budget, thinking_label, resolved_effort) =
+                if requested_effort == ReasoningEffort::Automatic {
+                    (None, None, None, None)
+                } else {
+                    resolve_thinking_for_effort(model, complexity, requested_effort)?
+                };
             Ok(PlannedExecution {
                 model: model.clone(),
                 selection_mode,
@@ -1137,9 +1352,11 @@ pub fn plan_execution_for_model(
                 budget_mode: "manual".to_string(),
                 input_allowance,
                 output_allowance,
-                thinking_level: None,
-                thinking_budget: None,
-                thinking_label: None,
+                thinking_level,
+                thinking_budget,
+                thinking_label,
+                requested_effort,
+                resolved_effort,
             })
         }
         BudgetSelection::Automatic => {
@@ -1163,27 +1380,8 @@ pub fn plan_execution_for_model(
                 .clamp(128, HARD_MAX_OUTPUT_TOKENS)
                 .min(model_out_cap.max(128));
 
-            let (thinking_level, thinking_budget, thinking_label) =
-                if model_supports_thinking_level(&model.id) {
-                    let lvl = match complexity {
-                        TaskComplexity::Simple => "LOW",
-                        TaskComplexity::Moderate | TaskComplexity::Complex => "MEDIUM",
-                    };
-                    (
-                        Some(lvl.to_string()),
-                        None,
-                        Some(format!("thinkingLevel:{lvl}")),
-                    )
-                } else if model_supports_thinking_budget(&model.id) {
-                    let tb = match complexity {
-                        TaskComplexity::Simple => 512,
-                        TaskComplexity::Moderate => 1_024,
-                        TaskComplexity::Complex => 2_048,
-                    };
-                    (None, Some(tb), Some(format!("thinkingBudget:{tb}")))
-                } else {
-                    (None, None, None)
-                };
+            let (thinking_level, thinking_budget, thinking_label, resolved_effort) =
+                resolve_thinking_for_effort(model, complexity, requested_effort)?;
 
             Ok(PlannedExecution {
                 model: model.clone(),
@@ -1195,6 +1393,8 @@ pub fn plan_execution_for_model(
                 thinking_level,
                 thinking_budget,
                 thinking_label,
+                requested_effort,
+                resolved_effort,
             })
         }
     }
@@ -1214,22 +1414,54 @@ pub fn compute_max_tokens_retry_plan(
     prev_thinking_level: Option<&str>,
     prev_thinking_budget: Option<i32>,
 ) -> Option<MaxTokensRetryPlan> {
+    compute_max_tokens_retry_plan_with_effort(
+        model,
+        prev_output,
+        prev_thinking_level,
+        prev_thinking_budget,
+        ReasoningEffort::Automatic,
+    )
+}
+
+pub fn compute_max_tokens_retry_plan_with_effort(
+    model: &ModelMetadata,
+    prev_output: u32,
+    prev_thinking_level: Option<&str>,
+    prev_thinking_budget: Option<i32>,
+    requested_effort: ReasoningEffort,
+) -> Option<MaxTokensRetryPlan> {
     let model_out_cap = model.output_token_limit.unwrap_or(HARD_MAX_OUTPUT_TOKENS);
     let ceiling = HARD_MAX_OUTPUT_TOKENS.min(model_out_cap.max(128));
     let next_output = (prev_output.saturating_mul(2))
         .min(ceiling)
         .max(prev_output);
 
-    let (next_level, next_budget, next_label) = if model_supports_thinking_level(&model.id) {
-        let lvl = "LOW".to_string();
+    let profile = effective_effort_profile(model);
+    let (next_level, next_budget, next_label) = if requested_effort != ReasoningEffort::Automatic {
+        // Preserve explicit user-selected reasoning effort across MAX_TOKENS retry.
+        let label = match (prev_thinking_level, prev_thinking_budget) {
+            (Some(lvl), _) => Some(format!("thinkingLevel:{lvl}")),
+            (None, Some(tb)) => Some(format!("thinkingBudget:{tb}")),
+            _ => None,
+        };
         (
-            Some(lvl.clone()),
+            prev_thinking_level.map(str::to_string),
+            prev_thinking_budget,
+            label,
+        )
+    } else if profile.wire_mode == ThinkingWireMode::Level {
+        let lvl = if profile.supported_efforts.contains(&ReasoningEffort::Low) {
+            "LOW"
+        } else {
+            prev_thinking_level.unwrap_or("LOW")
+        };
+        (
+            Some(lvl.to_string()),
             None,
             Some(format!("thinkingLevel:{lvl}")),
         )
-    } else if model_supports_thinking_budget(&model.id) {
-        let is_flash = model.id.to_ascii_lowercase().contains("flash");
-        let tb = if is_flash { 0 } else { 512 };
+    } else if profile.wire_mode == ThinkingWireMode::Budget {
+        let tb = 512;
         (None, Some(tb), Some(format!("thinkingBudget:{tb}")))
     } else {
         (
@@ -1316,13 +1548,16 @@ pub fn build_generate_request_body(input: &GeminiGenerateInput) -> Result<Vec<u8
         )
     })?;
 
-    let thinking_config = if input.thinking_level.is_some() || input.thinking_budget.is_some() {
+    let thinking_config = if let Some(ref lvl) = input.thinking_level {
         Some(ThinkingConfig {
-            thinking_level: input.thinking_level.clone(),
-            thinking_budget: input.thinking_budget,
+            thinking_level: Some(lvl.clone()),
+            thinking_budget: None,
         })
     } else {
-        None
+        input.thinking_budget.map(|tb| ThinkingConfig {
+            thinking_level: None,
+            thinking_budget: Some(tb),
+        })
     };
 
     let req = GenerateContentRequest {
@@ -2793,13 +3028,16 @@ pub fn build_repository_chat_step_body(
     enforce_json_schema: bool,
 ) -> Result<Vec<u8>, AiError> {
     let (system_prompt, response_schema) = build_task_prompt_and_schema(input);
-    let thinking_config = if input.thinking_level.is_some() || input.thinking_budget.is_some() {
+    let thinking_config = if let Some(ref lvl) = input.thinking_level {
         Some(ThinkingConfig {
-            thinking_level: input.thinking_level.clone(),
-            thinking_budget: input.thinking_budget,
+            thinking_level: Some(lvl.clone()),
+            thinking_budget: None,
         })
     } else {
-        None
+        input.thinking_budget.map(|tb| ThinkingConfig {
+            thinking_level: None,
+            thinking_budget: Some(tb),
+        })
     };
 
     let mut gen_cfg = serde_json::json!({

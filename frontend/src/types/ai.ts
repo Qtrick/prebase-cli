@@ -16,6 +16,32 @@ export type ConnectionStatus =
   | 'inference_succeeded'
   | 'failed';
 
+export type ReasoningEffort =
+  | 'automatic'
+  | 'minimal'
+  | 'low'
+  | 'medium'
+  | 'high'
+  | 'xhigh';
+
+export type ThinkingWireMode = 'none' | 'level' | 'budget';
+
+export interface ModelEffortProfile {
+  wire_mode: ThinkingWireMode;
+  supported_efforts: ReasoningEffort[];
+  default_effort?: ReasoningEffort | null;
+}
+
+export interface ExecutionOptions {
+  model_selection?: ModelSelection;
+  reasoning_effort?: ReasoningEffort;
+}
+
+export interface ToggleModelAvailability {
+  model_id: string;
+  enabled: boolean;
+}
+
 export interface ModelMetadata {
   id: string;
   display_name: string;
@@ -30,6 +56,10 @@ export interface ModelMetadata {
   is_alias?: boolean;
   protocol?: 'gemini_generate_content_json';
   capability_evidence?: string;
+  effort_profile?: ModelEffortProfile;
+  is_deprecated?: boolean;
+  deprecated_successor?: string | null;
+  disabled?: boolean;
 }
 
 export type AiContextSelector =
@@ -147,6 +177,8 @@ export interface AiExecutionPlanSummary {
   planned_output_tokens: number;
   thinking_config?: string | null;
   attempts_used: number;
+  requested_effort?: ReasoningEffort | null;
+  resolved_effort?: ReasoningEffort | null;
 }
 
 export interface PreparedRequestPreview {
@@ -424,6 +456,8 @@ export interface AiSettingsResponse {
   budget_selection?: BudgetSelection;
   transmission_policy?: TransmissionPolicy;
   approved_auto_send_repos?: string[];
+  disabled_models?: string[];
+  policy_generation?: number;
   effective_model_id?: string | null;
   effective_model_reason?: string | null;
   credential_state: CredentialState;

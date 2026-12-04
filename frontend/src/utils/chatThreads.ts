@@ -2,7 +2,9 @@ import {
   AiContextSelector,
   AiOperationEvent,
   AiRequestResult,
+  ModelSelection,
   PreparedRequestPreview,
+  ReasoningEffort,
 } from '../types/ai';
 
 export const MAX_CHAT_THREADS = 12;
@@ -28,6 +30,8 @@ export interface ChatThread {
   attachedPaths: string[];
   turns: ChatTurn[];
   createdAt: number;
+  modelSelection?: ModelSelection;
+  reasoningEffort?: ReasoningEffort;
 }
 
 export function formatContextKey(ctx: AiContextSelector): string {

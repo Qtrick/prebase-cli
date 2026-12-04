@@ -692,9 +692,10 @@ fn open_windows_state_handle(path: &Path) -> std::io::Result<fs::File> {
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
+    const READ_CONTROL_ACCESS: u32 = 0x0002_0000;
     const WRITE_DAC_ACCESS: u32 = 0x0004_0000;
     let file = OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES | WRITE_DAC_ACCESS)
+        .access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL_ACCESS | WRITE_DAC_ACCESS)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;

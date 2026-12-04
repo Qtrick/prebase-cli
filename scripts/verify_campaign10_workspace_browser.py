@@ -124,9 +124,11 @@ def main():
                 assert not overflow, 'Horizontal overflow detected at 1440x900'
                 right_splitter = page.get_by_role('separator', name='Resize Ask PreBase pane')
                 expect(right_splitter).to_be_visible()
+                page.wait_for_timeout(260)
                 before_w = page.locator('.agent-pane').bounding_box()['width']
                 right_splitter.focus()
                 page.keyboard.press('ArrowLeft')
+                page.wait_for_timeout(260)
                 after_w = page.locator('.agent-pane').bounding_box()['width']
                 assert after_w > before_w, f'Expected width to grow on ArrowLeft: {before_w} -> {after_w}'
 

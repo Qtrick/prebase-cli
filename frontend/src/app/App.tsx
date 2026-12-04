@@ -27,6 +27,7 @@ import {
   popFocusHistory,
   resolveBackTargetName,
 } from '../graphs/relationship/relationshipHistory';
+import { usePresence } from '../utils/usePresence';
 const TemporalCanvas = lazy(() =>
   import('../graphs/temporal/TemporalCanvas').then((m) => ({ default: m.TemporalCanvas }))
 );
@@ -1947,6 +1948,15 @@ export const App: React.FC = () => {
   }, [setIsAiSettingsOpen]);
 
   const aiEnabled = Boolean(aiReady?.enabled);
+  const leftPresence = usePresence(layoutPrefs.leftPaneOpen, 220);
+  const agentPresence = usePresence(aiEnabled && layoutPrefs.agentPaneMode !== 'closed', 220);
+  const attachablePaths = useMemo(() => {
+    if (!activeSnapshot) return [];
+    return activeSnapshot.nodes
+      .filter((n) => n.analysis_status !== 'Excluded')
+      .map((n) => n.relative_path)
+      .sort((a, b) => a.localeCompare(b));
+  }, [activeSnapshot]);
   const analysisIssueCount =
     (comparison
       ? comparison.selectedCommit
@@ -1963,8 +1973,17 @@ export const App: React.FC = () => {
     ><div className="app-shell">
       <div className="workspace-row">
       {/* 1. Left Contextual Pane */}
-      {layoutPrefs.leftPaneOpen && (
-      <aside className="sidebar left-inspector-pane" style={{ width: layoutPrefs.leftPaneWidth }}>
+      {leftPresence.mounted && (
+      <aside
+        className={`sidebar left-inspector-pane presence-${leftPresence.phase}`}
+        style={{ width: leftPresence.phase === 'closing' || leftPresence.phase === 'entering' ? 0 : layoutPrefs.leftPaneWidth }}
+        aria-hidden={leftPresence.phase === 'closing' ? true : undefined}
+        onTransitionEnd={(e) => {
+          if (e.target === e.currentTarget && e.propertyName === 'width' && leftPresence.phase === 'closing') {
+            leftPresence.finishExit();
+          }
+        }}
+      >
         <div className="brand-header">
           <div className="brand-logo">
             <PreBaseMark size={18} />
@@ -3087,14 +3106,29 @@ export const App: React.FC = () => {
         />
       )}
 
-      {aiEnabled && layoutPrefs.agentPaneMode !== 'closed' && (
+      {aiEnabled && agentPresence.mounted && (
         <aside
-          className={`agent-pane ${layoutPrefs.agentPaneMode === 'expanded' ? 'expanded' : 'docked'}`}
+          className={`agent-pane ${layoutPrefs.agentPaneMode === 'expanded' ? 'expanded' : 'docked'} presence-${agentPresence.phase}`}
           style={
-            layoutPrefs.agentPaneMode === 'docked'
-              ? { width: layoutPrefs.rightPaneWidth }
+            layoutPrefs.agentPaneMode !== 'expanded'
+              ? {
+                  width:
+                    agentPresence.phase === 'closing' || agentPresence.phase === 'entering'
+                      ? 0
+                      : layoutPrefs.rightPaneWidth,
+                }
               : undefined
           }
+          aria-hidden={agentPresence.phase === 'closing' ? true : undefined}
+          onTransitionEnd={(e) => {
+            if (
+              e.target === e.currentTarget &&
+              (e.propertyName === 'width' || e.propertyName === 'opacity') &&
+              agentPresence.phase === 'closing'
+            ) {
+              agentPresence.finishExit();
+            }
+          }}
           aria-label="Ask PreBase"
         >
           <Suspense fallback={null}>
@@ -3105,7 +3139,16 @@ export const App: React.FC = () => {
               activeThreadId={chatController.activeThreadId}
               composerText={chatController.composerText}
               draftAttachedPaths={chatController.draftAttachedPaths}
+              attachablePaths={attachablePaths}
               aiSettings={aiSettings}
+              activeModelSelection={chatController.activeModelSelection}
+              activeReasoningEffort={chatController.activeReasoningEffort}
+              onSelectModelAndEffort={chatController.setActiveModelAndEffort}
+              onOpenModelSettings={() => {
+                setSettingsCategory('ai');
+                setMainView('settings');
+              }}
+              modelNotice={chatController.modelNotice}
               isExpanded={layoutPrefs.agentPaneMode === 'expanded'}
               onToggleExpand={() =>
                 updateLayoutPrefs((prev) => ({
@@ -3119,6 +3162,24 @@ export const App: React.FC = () => {
               onSelectThread={chatController.setActiveThreadId}
               onNewThread={chatController.createNewThread}
               onComposerTextChange={chatController.setComposerText}
+              onAttachPath={(path) => {
+                if (chatController.activeThreadId) {
+                  chatController.setThreads((prev) =>
+                    prev.map((th) =>
+                      th.id === chatController.activeThreadId
+                        ? {
+                            ...th,
+                            attachedPaths: Array.from(new Set([...th.attachedPaths, path])).slice(0, 6),
+                          }
+                        : th
+                    )
+                  );
+                } else {
+                  chatController.setDraftAttachedPaths((prev) =>
+                    Array.from(new Set([...prev, path])).slice(0, 6)
+                  );
+                }
+              }}
               onRemoveDraftPath={(path) =>
                 chatController.setDraftAttachedPaths((prev) => prev.filter((x) => x !== path))
               }
@@ -3152,6 +3213,20 @@ export const App: React.FC = () => {
 
       {/* 4. Compact Bottom Navigation Bar */}
       <nav className="bottom-nav" aria-label="Main Navigation">
+        <div className="bottom-nav-left">
+          {!layoutPrefs.leftPaneOpen && (
+            <button
+              type="button"
+              className="bottom-utility-btn"
+              onClick={() => updateLayoutPrefs((prev) => ({ ...prev, leftPaneOpen: true }))}
+              aria-label="Show repository inspector"
+              title="Show repository inspector"
+            >
+              <PanelLeftOpen size={14} />
+              <span>Inspector</span>
+            </button>
+          )}
+        </div>
         <div className="bottom-nav-destinations">
           <button
             type="button"
@@ -3202,19 +3277,7 @@ export const App: React.FC = () => {
         </div>
 
         <div className="bottom-nav-utilities">
-          {!layoutPrefs.leftPaneOpen && (
-            <button
-              type="button"
-              className="bottom-utility-btn"
-              onClick={() => updateLayoutPrefs((prev) => ({ ...prev, leftPaneOpen: true }))}
-              aria-label="Show repository inspector"
-              title="Show repository inspector"
-            >
-              <PanelLeftOpen size={14} />
-              <span>Inspector</span>
-            </button>
-          )}
-          <span className="bottom-status-pill">
+          <span className="bottom-status-pill" title={viewContext.kind === 'committed' ? `Committed ${viewContext.commitId}` : `Live revision ${liveRevision}`}>
             {viewContext.kind === 'committed'
               ? `Committed ${viewContext.shortCommitId}`
               : `Live r${liveRevision}`}

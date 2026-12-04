@@ -1,12 +1,15 @@
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../transport/api';
 import {
   AiApiError,
   AiContextSelector,
   AiSettingsResponse,
   ChatHistoryTurn,
+  ModelSelection,
   PreparedRequestPreview,
+  ReasoningEffort,
 } from '../types/ai';
+import { reconcileDraftModelSelection } from './modelSelection';
 import {
   ChatThread,
   ChatTurn,
@@ -95,8 +98,85 @@ export function useChatController(
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
   const [composerText, setComposerText] = useState('');
   const [draftAttachedPaths, setDraftAttachedPaths] = useState<string[]>([]);
+  const [draftModelSelection, setDraftModelSelection] = useState<ModelSelection>({ mode: 'automatic' });
+  const [draftReasoningEffort, setDraftReasoningEffort] = useState<ReasoningEffort>('automatic');
+  const [modelNotice, setModelNotice] = useState<string | null>(null);
   const activeOpsRef = useRef<Map<string, ActiveChatOp>>(new Map());
   const generationRef = useRef(0);
+
+  const activeThread = useMemo(
+    () => threads.find((t) => t.id === activeThreadId) ?? null,
+    [threads, activeThreadId]
+  );
+
+  const activeModelSelection: ModelSelection = activeThread?.modelSelection ?? draftModelSelection;
+  const activeReasoningEffort: ReasoningEffort = activeThread?.reasoningEffort ?? draftReasoningEffort;
+
+  const setActiveModelAndEffort = useCallback(
+    (modelSelection: ModelSelection, reasoningEffort: ReasoningEffort = 'automatic') => {
+      setModelNotice(null);
+      const nextEffort: ReasoningEffort =
+        modelSelection.mode === 'automatic' ? 'automatic' : reasoningEffort;
+      if (activeThreadId) {
+        setThreads((prev) =>
+          prev.map((t) =>
+            t.id === activeThreadId
+              ? { ...t, modelSelection, reasoningEffort: nextEffort }
+              : t
+          )
+        );
+      } else {
+        setDraftModelSelection(modelSelection);
+        setDraftReasoningEffort(nextEffort);
+      }
+    },
+    [activeThreadId]
+  );
+
+  useEffect(() => {
+    if (!aiSettings) return;
+    let nextNotice: string | null = null;
+    if (draftModelSelection.mode === 'preferred') {
+      const rec = reconcileDraftModelSelection(draftModelSelection, draftReasoningEffort, aiSettings);
+      if (rec.notice) {
+        setDraftModelSelection(rec.modelSelection);
+        setDraftReasoningEffort(rec.reasoningEffort);
+        nextNotice = rec.notice;
+      }
+    }
+    let changed = false;
+    const nextThreads = threads.map((t) => {
+      if (!t.modelSelection || t.modelSelection.mode === 'automatic') return t;
+      const rec = reconcileDraftModelSelection(
+        t.modelSelection,
+        t.reasoningEffort ?? 'automatic',
+        aiSettings
+      );
+      const modelChanged =
+        rec.modelSelection.mode !== t.modelSelection.mode ||
+        (rec.modelSelection.mode === 'preferred' &&
+          t.modelSelection.mode === 'preferred' &&
+          rec.modelSelection.model_id !== t.modelSelection.model_id);
+      if (modelChanged || rec.reasoningEffort !== (t.reasoningEffort ?? 'automatic')) {
+        changed = true;
+        if (t.id === activeThreadId && rec.notice) {
+          nextNotice = rec.notice;
+        }
+        return {
+          ...t,
+          modelSelection: rec.modelSelection,
+          reasoningEffort: rec.reasoningEffort,
+        };
+      }
+      return t;
+    });
+    if (changed) {
+      setThreads(nextThreads);
+    }
+    if (nextNotice) {
+      setModelNotice(nextNotice);
+    }
+  }, [aiSettings, activeThreadId, draftModelSelection, draftReasoningEffort, threads]);
 
   const updateTurn = useCallback(
     (threadId: string, turnId: string, updater: (t: ChatTurn) => ChatTurn) => {
@@ -121,10 +201,15 @@ export function useChatController(
       attachedPaths: draftAttachedPaths,
       turns: [],
       createdAt: Date.now(),
+      modelSelection: { mode: 'automatic' },
+      reasoningEffort: 'automatic',
     };
     setThreads((prev) => [next, ...prev].slice(0, MAX_CHAT_THREADS));
     setActiveThreadId(id);
     setDraftAttachedPaths([]);
+    setDraftModelSelection({ mode: 'automatic' });
+    setDraftReasoningEffort('automatic');
+    setModelNotice(null);
     return id;
   }, [currentContext, currentContextLabel, draftAttachedPaths]);
 
@@ -269,11 +354,19 @@ export function useChatController(
           attachedPaths: draftAttachedPaths,
           turns: [],
           createdAt: Date.now(),
+          modelSelection: draftModelSelection,
+          reasoningEffort: draftReasoningEffort,
         };
         setThreads((prev) => [targetThread!, ...prev].slice(0, MAX_CHAT_THREADS));
         setActiveThreadId(id);
         setDraftAttachedPaths([]);
       }
+
+      const frozenModelSelection: ModelSelection = targetThread.modelSelection ?? { mode: 'automatic' };
+      const frozenReasoningEffort: ReasoningEffort =
+        frozenModelSelection.mode === 'automatic'
+          ? 'automatic'
+          : (targetThread.reasoningEffort ?? 'automatic');
 
       const threadId = targetThread.id;
       const history: ChatHistoryTurn[] = targetThread.turns
@@ -326,6 +419,10 @@ export function useChatController(
             question,
             attached_paths: targetThread.attachedPaths,
             history,
+            execution_options: {
+              model_selection: frozenModelSelection,
+              reasoning_effort: frozenReasoningEffort,
+            },
           },
           controller.signal
         );
@@ -457,6 +554,11 @@ export function useChatController(
       setComposerText,
       draftAttachedPaths,
       setDraftAttachedPaths,
+      activeModelSelection,
+      activeReasoningEffort,
+      setActiveModelAndEffort,
+      modelNotice,
+      setModelNotice,
       createNewThread,
       importResult,
       seedDraft,
@@ -472,6 +574,10 @@ export function useChatController(
       activeThreadId,
       composerText,
       draftAttachedPaths,
+      activeModelSelection,
+      activeReasoningEffort,
+      setActiveModelAndEffort,
+      modelNotice,
       createNewThread,
       importResult,
       seedDraft,

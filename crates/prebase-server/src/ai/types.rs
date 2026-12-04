@@ -75,6 +75,88 @@ pub enum ModelProtocolProfile {
     GeminiGenerateContentJson,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffort {
+    #[default]
+    Automatic,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+}
+
+impl ReasoningEffort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Automatic => "automatic",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::Automatic => "Automatic",
+            Self::Minimal => "Minimal",
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::Xhigh => "Extra High",
+        }
+    }
+
+    pub fn gemini_level_wire(self) -> Option<&'static str> {
+        match self {
+            Self::Automatic => None,
+            Self::Minimal => Some("MINIMAL"),
+            Self::Low => Some("LOW"),
+            Self::Medium => Some("MEDIUM"),
+            Self::High => Some("HIGH"),
+            Self::Xhigh => Some("XHIGH"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThinkingWireMode {
+    #[default]
+    None,
+    Level,
+    Budget,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ModelEffortProfile {
+    #[serde(default)]
+    pub wire_mode: ThinkingWireMode,
+    #[serde(default)]
+    pub supported_efforts: Vec<ReasoningEffort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<ReasoningEffort>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_selection: Option<ModelSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ToggleModelAvailability {
+    pub model_id: String,
+    pub enabled: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModelMetadata {
     pub id: String,
@@ -97,6 +179,14 @@ pub struct ModelMetadata {
     pub protocol: ModelProtocolProfile,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capability_evidence: Option<String>,
+    #[serde(default)]
+    pub effort_profile: ModelEffortProfile,
+    #[serde(default)]
+    pub is_deprecated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deprecated_successor: Option<String>,
+    #[serde(default)]
+    pub disabled: bool,
 }
 
 impl ModelMetadata {
@@ -180,6 +270,8 @@ pub struct AiPreferences {
     pub cache_enabled: bool,
     #[serde(default)]
     pub has_stored_credential_hint: bool,
+    #[serde(default)]
+    pub disabled_models: Vec<String>,
 }
 
 fn default_input_tokens() -> u32 {
@@ -201,7 +293,7 @@ fn default_true() -> bool {
 impl Default for AiPreferences {
     fn default() -> Self {
         Self {
-            schema_version: 3,
+            schema_version: 4,
             enabled: false,
             provider: AiProviderId::Gemini,
             selected_model: None,
@@ -214,6 +306,7 @@ impl Default for AiPreferences {
             max_requests_per_session: DEFAULT_MAX_REQUESTS_PER_SESSION,
             cache_enabled: true,
             has_stored_credential_hint: false,
+            disabled_models: Vec::new(),
         }
     }
 }
@@ -395,6 +488,10 @@ pub struct AiExecutionPlanSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking_config: Option<String>,
     pub attempts_used: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_effort: Option<ReasoningEffort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_effort: Option<ReasoningEffort>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -767,6 +864,10 @@ pub struct AiSettingsResponse {
     pub transmission_policy: TransmissionPolicy,
     #[serde(default)]
     pub approved_auto_send_repos: Vec<String>,
+    #[serde(default)]
+    pub disabled_models: Vec<String>,
+    #[serde(default)]
+    pub policy_generation: u64,
     pub effective_model_id: Option<String>,
     pub effective_model_reason: Option<String>,
     pub credential_state: CredentialState,

@@ -8,8 +8,9 @@ use std::sync::{Arc, Mutex};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::ai::types::{
-    AiError, AiErrorCode, AiPreferences, BudgetSelection, ModelSelection, TransmissionPolicy,
-    HARD_MAX_INPUT_TOKENS, HARD_MAX_OUTPUT_TOKENS, HARD_MAX_REQUESTS_PER_SESSION,
+    AiError, AiErrorCode, AiPreferences, AiProviderId, BudgetSelection, ModelSelection,
+    TransmissionPolicy, HARD_MAX_INPUT_TOKENS, HARD_MAX_OUTPUT_TOKENS,
+    HARD_MAX_REQUESTS_PER_SESSION,
 };
 
 const KEYRING_SERVICE: &str = "prebase-cli";
@@ -326,7 +327,7 @@ impl AiPreferencesStore {
 
         match serde_json::from_slice::<AiPreferences>(&buf) {
             Ok(mut prefs) => {
-                if !matches!(prefs.schema_version, 1..=3) {
+                if !matches!(prefs.schema_version, 1..=4) {
                     return (
                         AiPreferences::default(),
                         Some("Unsupported AI preferences version; using defaults.".to_string()),
@@ -343,6 +344,91 @@ impl AiPreferencesStore {
     }
 
     pub fn save(&self, prefs: &AiPreferences) -> Result<(), AiError> {
+        self.save_unlocked(prefs)
+    }
+
+    /// Cross-process locked read-modify-write for non-secret AI preferences.
+    pub fn update<F>(
+        &self,
+        fallback_in_memory: &mut AiPreferences,
+        f: F,
+    ) -> Result<AiPreferences, AiError>
+    where
+        F: FnOnce(&mut AiPreferences) -> Result<(), AiError>,
+    {
+        let Some(ref path) = self.path else {
+            f(fallback_in_memory)?;
+            sanitize_preferences(fallback_in_memory);
+            return Ok(fallback_in_memory.clone());
+        };
+        let parent = path.parent().ok_or_else(|| {
+            AiError::new(
+                AiErrorCode::InternalError,
+                "Invalid AI preferences path.",
+                false,
+                "Check configuration directory permissions.",
+            )
+        })?;
+        if is_symlink(parent) {
+            return Err(AiError::new(
+                AiErrorCode::InternalError,
+                "Refusing to lock AI preferences in a symlinked directory.",
+                false,
+                "Inspect your user configuration directory.",
+            ));
+        }
+        fs::create_dir_all(parent).map_err(|_| {
+            AiError::new(
+                AiErrorCode::InternalError,
+                "Failed to create AI preferences directory.",
+                false,
+                "Check filesystem permissions.",
+            )
+        })?;
+        let lock_path = parent.join(".ai_settings.lock");
+        if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+            if is_link_or_reparse(&meta) || !meta.is_file() {
+                return Err(AiError::new(
+                    AiErrorCode::InternalError,
+                    "Refusing to use unsafe AI preferences lockfile.",
+                    false,
+                    "Remove the unexpected lockfile and retry.",
+                ));
+            }
+        }
+        let mut lock_opts = fs::OpenOptions::new();
+        lock_opts.create(true).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            lock_opts.mode(0o600);
+        }
+        let lock_file = lock_opts.open(&lock_path).map_err(|_| {
+            AiError::new(
+                AiErrorCode::InternalError,
+                "Failed to open AI preferences lockfile.",
+                false,
+                "Check configuration directory permissions.",
+            )
+        })?;
+        lock_file.lock().map_err(|_| {
+            AiError::new(
+                AiErrorCode::InternalError,
+                "Failed to lock AI preferences.",
+                true,
+                "Retry updating settings.",
+            )
+        })?;
+
+        let (mut current, _) = self.load();
+        f(&mut current)?;
+        sanitize_preferences(&mut current);
+        self.save_unlocked(&current)?;
+        *fallback_in_memory = current.clone();
+        Ok(current)
+    }
+
+    fn save_unlocked(&self, prefs: &AiPreferences) -> Result<(), AiError> {
         let Some(ref path) = self.path else {
             return Ok(());
         };
@@ -427,6 +513,68 @@ impl AiPreferencesStore {
     }
 }
 
+pub fn deprecation_successor_for_model(model_id: &str) -> Option<&'static str> {
+    let lower = model_id
+        .trim()
+        .strip_prefix("models/")
+        .unwrap_or(model_id.trim())
+        .to_ascii_lowercase();
+    match lower.as_str() {
+        "gemini-2.5-flash" => Some("gemini-3.5-flash-lite"),
+        "gemini-2.5-pro" => Some("gemini-3.8-flash"),
+        _ => None,
+    }
+}
+
+pub fn normalize_bare_model_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("models/")
+        .or_else(|| trimmed.strip_prefix("MODELS/"))
+        .unwrap_or(trimmed)
+        .trim();
+    if stripped.is_empty()
+        || stripped.len() > 128
+        || stripped.contains("..")
+        || stripped.contains('/')
+        || stripped.contains('\\')
+        || stripped.contains(':')
+        || !stripped
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return None;
+    }
+    Some(stripped.to_ascii_lowercase())
+}
+
+pub fn canonical_model_policy_key(provider: AiProviderId, raw: &str) -> Option<String> {
+    let provider_prefix = match provider {
+        AiProviderId::Gemini => "gemini",
+    };
+    let trimmed = raw.trim();
+    let rest = if let Some((pfx, model_part)) = trimmed.split_once(':') {
+        if !pfx.eq_ignore_ascii_case(provider_prefix) {
+            return None;
+        }
+        model_part
+    } else {
+        trimmed
+    };
+    normalize_bare_model_id(rest).map(|id| format!("{provider_prefix}:{id}"))
+}
+
+pub fn is_model_disabled(
+    provider: AiProviderId,
+    model_id: &str,
+    disabled_models: &[String],
+) -> bool {
+    let Some(key) = canonical_model_policy_key(provider, model_id) else {
+        return false;
+    };
+    disabled_models.iter().any(|entry| entry == &key)
+}
+
 pub fn sanitize_preferences(prefs: &mut AiPreferences) {
     if prefs.schema_version <= 1 {
         // Explicit v1 -> v2 migration:
@@ -453,23 +601,53 @@ pub fn sanitize_preferences(prefs: &mut AiPreferences) {
         prefs.approved_auto_send_repos.clear();
     }
 
-    prefs.schema_version = 3;
+    prefs.schema_version = 4;
     prefs.input_token_budget = prefs.input_token_budget.clamp(512, HARD_MAX_INPUT_TOKENS);
     prefs.output_token_budget = prefs.output_token_budget.clamp(128, HARD_MAX_OUTPUT_TOKENS);
     prefs.max_requests_per_session = prefs
         .max_requests_per_session
         .clamp(1, HARD_MAX_REQUESTS_PER_SESSION);
 
+    let mut clean_disabled = Vec::new();
+    for entry in prefs.disabled_models.drain(..) {
+        if let Some(canonical) = canonical_model_policy_key(prefs.provider, &entry) {
+            if !clean_disabled.contains(&canonical) {
+                clean_disabled.push(canonical);
+                if clean_disabled.len() >= 200 {
+                    break;
+                }
+            }
+        }
+    }
+    prefs.disabled_models = clean_disabled;
+
     match &mut prefs.model_selection {
         ModelSelection::Automatic => {}
         ModelSelection::Preferred { model_id } => {
-            let trimmed = model_id.trim().to_string();
-            if trimmed.is_empty() || trimmed.len() > 128 {
+            if let Some(normalized) = normalize_bare_model_id(model_id) {
+                let effective = if let Some(successor) =
+                    deprecation_successor_for_model(&normalized)
+                {
+                    if is_model_disabled(prefs.provider, successor, &prefs.disabled_models) {
+                        None
+                    } else {
+                        Some(successor.to_string())
+                    }
+                } else if is_model_disabled(prefs.provider, &normalized, &prefs.disabled_models) {
+                    None
+                } else {
+                    Some(normalized)
+                };
+                if let Some(id) = effective {
+                    *model_id = id.clone();
+                    prefs.selected_model = Some(id);
+                } else {
+                    prefs.model_selection = ModelSelection::Automatic;
+                    prefs.selected_model = None;
+                }
+            } else {
                 prefs.model_selection = ModelSelection::Automatic;
                 prefs.selected_model = None;
-            } else {
-                *model_id = trimmed.clone();
-                prefs.selected_model = Some(trimmed);
             }
         }
     }

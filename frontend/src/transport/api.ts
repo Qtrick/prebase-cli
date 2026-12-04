@@ -440,6 +440,8 @@ export const api = {
       output_token_budget?: number;
       max_requests_per_session?: number;
       cache_enabled?: boolean;
+      disabled_models?: string[];
+      toggle_model_availability?: import('../types/ai').ToggleModelAvailability;
     },
     signal?: AbortSignal
   ): Promise<AiSettingsResponse> {
@@ -514,6 +516,7 @@ export const api = {
       question?: string;
       attached_paths?: string[];
       history?: import('../types/ai').ChatHistoryTurn[];
+      execution_options?: import('../types/ai').ExecutionOptions;
     },
     signal?: AbortSignal
   ): Promise<PreparedRequestPreview> {

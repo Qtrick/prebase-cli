@@ -173,6 +173,9 @@ jobs:
       - name: Run Campaign 10 Integrated Workspace & AI-Off Browser Verification
         run: python3 scripts/verify_campaign10_workspace_browser.py
 
+      - name: Run Campaign 11 Composer, ModelPicker, Centering & Motion Browser Verification
+        run: python3 scripts/verify_campaign11_workspace_browser.py
+
       - name: Run Performance Benchmarks
         run: ./scripts/benchmark.sh
 
@@ -267,4 +270,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/verify_architecture_comparison_browser.py
           python scripts/verify_campaign10_workspace_browser.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/verify_campaign11_workspace_browser.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

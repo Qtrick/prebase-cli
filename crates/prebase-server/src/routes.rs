@@ -1294,6 +1294,8 @@ pub struct UpdateAiSettingsRequest {
     pub model_selection: Option<ModelSelection>,
     pub budget_selection: Option<BudgetSelection>,
     pub transmission_policy: Option<TransmissionPolicy>,
+    pub disabled_models: Option<Vec<String>>,
+    pub toggle_model_availability: Option<crate::ai::ToggleModelAvailability>,
 }
 
 pub async fn handle_ai_update_settings(
@@ -1314,7 +1316,7 @@ pub async fn handle_ai_update_settings(
             );
         }
     }
-    let res = state.ai.update_settings_full(
+    let res = state.ai.update_settings_with_policy(
         req.enabled,
         req.selected_model,
         req.model_selection,
@@ -1324,6 +1326,8 @@ pub async fn handle_ai_update_settings(
         req.transmission_policy.clone(),
         req.max_requests_per_session,
         req.cache_enabled,
+        req.disabled_models,
+        req.toggle_model_availability,
     );
     if res.is_ok() {
         if let Some(TransmissionPolicy::ReviewEachRequest) = req.transmission_policy {
@@ -1384,6 +1388,7 @@ pub struct PrepareAiRequest {
     pub question: Option<String>,
     pub attached_paths: Option<Vec<String>>,
     pub history: Option<Vec<crate::ai::ChatHistoryTurn>>,
+    pub execution_options: Option<crate::ai::ExecutionOptions>,
 }
 
 pub async fn handle_ai_prepare(
@@ -1568,7 +1573,10 @@ pub async fn handle_ai_prepare(
             }
         }
     };
-    let res = state.ai.prepare_task(&state, &client_id, task_req).await;
+    let res = state
+        .ai
+        .prepare_task_with_options(&state, &client_id, task_req, req.execution_options)
+        .await;
     ai_result_response(res)
 }
 

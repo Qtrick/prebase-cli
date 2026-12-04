@@ -1,5 +1,14 @@
 /* Workspace destinations and scoped interaction controls share the existing theme. */
-.workspace-page { position: relative; width: 100%; height: 100%; flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--bg-primary); color: var(--text-primary); min-width: 0; }
+.workspace-page { position: relative; width: 100%; height: 100%; flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--bg-primary); color: var(--text-primary); min-width: 0; container-type: inline-size; animation: workspacePageEnter 150ms cubic-bezier(0.16, 1, 0.3, 1); }
+@keyframes workspacePageEnter { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+@container (max-width: 720px) {
+  .settings-layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .settings-nav { flex-direction: row; flex-wrap: nowrap; overflow-x: auto; border-right: 0; border-bottom: 1px solid var(--border-subtle); padding: 10px 16px; gap: 6px; }
+  .settings-nav > span { display: none; }
+  .settings-nav button { white-space: nowrap; padding: 7px 10px; }
+  .settings-scroll, .analysis-scroll { padding: 16px 18px 40px; }
+  .workspace-page-header { padding: 16px 18px; }
+}
 .workspace-page-header { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 24px 32px; border-bottom: 1px solid var(--border-subtle); flex-shrink: 0; }
 .workspace-page-header h1 { display: flex; align-items: center; gap: 10px; font-size: 20px; font-weight: 600; letter-spacing: -.025em; }
 .workspace-page-header p { color: var(--text-secondary); font-size: 12px; margin-top: 6px; overflow-wrap: anywhere; }

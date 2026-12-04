@@ -1,13 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
+  ArrowUp,
   Bot,
   ChevronDown,
   FileCode2,
   Maximize2,
   MessageSquarePlus,
   Minimize2,
-  Send,
+  Plus,
   ShieldCheck,
   Sparkles,
   Square,
@@ -17,9 +18,13 @@ import {
   AiContextSelector,
   AiSettingsResponse,
   EvidenceItem,
+  ModelSelection,
   PreparedRequestPreview,
+  ReasoningEffort,
 } from '../types/ai';
 import { formatCitationLabel } from '../utils/aiCitations';
+import { getEnabledChatModels } from '../utils/modelSelection';
+import { ModelPicker } from './ModelPicker';
 import {
   ChatThread,
   ChatTurn,
@@ -53,8 +58,15 @@ export interface ChatPageProps {
   onSelectThread: (threadId: string) => void;
   onNewThread: () => void;
   onComposerTextChange: (text: string) => void;
+  onAttachPath?: (path: string) => void;
   onRemoveDraftPath: (path: string) => void;
   onRemoveThreadPath: (threadId: string, path: string) => void;
+  attachablePaths?: string[];
+  activeModelSelection?: ModelSelection;
+  activeReasoningEffort?: ReasoningEffort;
+  onSelectModelAndEffort?: (selection: ModelSelection, effort: ReasoningEffort) => void;
+  onOpenModelSettings?: () => void;
+  modelNotice?: string | null;
   onSendQuestion: () => void;
   onExecutePrepared: (
     threadId: string,
@@ -89,8 +101,15 @@ export const ChatPage: React.FC<ChatPageProps> = ({
   onSelectThread,
   onNewThread,
   onComposerTextChange,
+  onAttachPath,
   onRemoveDraftPath,
   onRemoveThreadPath,
+  attachablePaths = [],
+  activeModelSelection = { mode: 'automatic' },
+  activeReasoningEffort = 'automatic',
+  onSelectModelAndEffort,
+  onOpenModelSettings,
+  modelNotice = null,
   onSendQuestion,
   onExecutePrepared,
   onCancelPendingPreview,
@@ -98,6 +117,8 @@ export const ChatPage: React.FC<ChatPageProps> = ({
   onInspectFile,
 }) => {
   const [threadMenuOpen, setThreadMenuOpen] = useState(false);
+  const [attachMenuOpen, setAttachMenuOpen] = useState(false);
+  const [attachFilter, setAttachFilter] = useState('');
   const [rememberAutoSend, setRememberAutoSend] = useState(false);
   const [expandedActivityTurnId, setExpandedActivityTurnId] = useState<string | null>(null);
   const [selectedEvidence, setSelectedEvidence] = useState<{
@@ -112,6 +133,8 @@ export const ChatPage: React.FC<ChatPageProps> = ({
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const threadMenuRef = useRef<HTMLDivElement | null>(null);
+  const attachMenuRef = useRef<HTMLDivElement | null>(null);
+  const attachBtnRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     setSelectedEvidence(null);
@@ -183,15 +206,73 @@ export const ChatPage: React.FC<ChatPageProps> = ({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.nativeEvent.isComposing) return;
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
-      if (!isRunning && !hasPendingPreview && composerText.trim()) {
+      if (
+        !isRunning &&
+        !hasPendingPreview &&
+        !aiUnconfigured &&
+        !noModelsEnabled &&
+        composerText.trim()
+      ) {
         setIsNearBottom(true);
         onSendQuestion();
       }
     }
   };
+
+  useEffect(() => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+    ta.style.height = 'auto';
+    ta.style.height = `${Math.min(ta.scrollHeight, 136)}px`;
+  }, [composerText]);
+
+  useEffect(() => {
+    if (!attachMenuOpen) return;
+    const onOutside = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (!attachMenuRef.current?.contains(target) && !attachBtnRef.current?.contains(target)) {
+        setAttachMenuOpen(false);
+      }
+    };
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setAttachMenuOpen(false);
+        attachBtnRef.current?.focus();
+      }
+    };
+    document.addEventListener('mousedown', onOutside);
+    window.addEventListener('keydown', onEsc, true);
+    return () => {
+      document.removeEventListener('mousedown', onOutside);
+      window.removeEventListener('keydown', onEsc, true);
+    };
+  }, [attachMenuOpen]);
+
+  const noModelsEnabled = Boolean(
+    aiSettings && aiSettings.models.length > 0 && getEnabledChatModels(aiSettings).length === 0
+  );
+
+  const filteredAttachablePaths = useMemo(() => {
+    const q = attachFilter.trim().toLowerCase();
+    return attachablePaths
+      .filter((p) => !effectiveAttachedPaths.includes(p))
+      .filter((p) => !q || p.toLowerCase().includes(q))
+      .slice(0, 24);
+  }, [attachablePaths, effectiveAttachedPaths, attachFilter]);
+
+  const basenameCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const p of effectiveAttachedPaths) {
+      const base = p.split('/').pop() ?? p;
+      counts.set(base, (counts.get(base) ?? 0) + 1);
+    }
+    return counts;
+  }, [effectiveAttachedPaths]);
 
   const renderEvidenceBadges = (
     evidenceIds: string[],
@@ -592,65 +673,156 @@ export const ChatPage: React.FC<ChatPageProps> = ({
         </aside>
       )}
 
-      <div className="chat-composer-shell">
-        {effectiveAttachedPaths.length > 0 && (
-          <div className="chat-attached-chips">
-            {effectiveAttachedPaths.map((p) => (
-              <span key={p} className="chat-attached-chip" title={p}>
-                <FileCode2 size={12} />
-                <span className="chat-attached-basename">{p.split('/').pop() ?? p}</span>
-                <button
-                  type="button"
-                  aria-label={`Remove ${p}`}
-                  onClick={() =>
-                    activeThread
-                      ? onRemoveThreadPath(activeThread.id, p)
-                      : onRemoveDraftPath(p)
-                  }
-                >
-                  <X size={12} />
-                </button>
-              </span>
-            ))}
+      <div className="chat-composer-dock">
+        {modelNotice && (
+          <div className="chat-model-notice" role="status">
+            {modelNotice}
           </div>
         )}
-        <div className="chat-composer-row">
+        {noModelsEnabled && (
+          <div className="chat-model-notice" role="status">
+            No models enabled. Enable at least one model in Settings &gt; Models.
+          </div>
+        )}
+        <div className="chat-composer-shell">
+          {effectiveAttachedPaths.length > 0 && (
+            <div className="chat-attached-chips">
+              {effectiveAttachedPaths.map((p) => {
+                const base = p.split('/').pop() ?? p;
+                const display =
+                  (basenameCounts.get(base) ?? 0) > 1
+                    ? p.split('/').slice(-2).join('/')
+                    : base;
+                return (
+                  <span key={p} className="chat-attached-chip" title={p}>
+                    <FileCode2 size={12} />
+                    <span className="chat-attached-basename">{display}</span>
+                    <button
+                      type="button"
+                      aria-label={`Remove ${p}`}
+                      onClick={() =>
+                        activeThread
+                          ? onRemoveThreadPath(activeThread.id, p)
+                          : onRemoveDraftPath(p)
+                      }
+                    >
+                      <X size={12} />
+                    </button>
+                  </span>
+                );
+              })}
+            </div>
+          )}
+
           <textarea
             ref={textareaRef}
             className="chat-composer-input"
             aria-label="Ask PreBase about this repository"
-            rows={2}
-            placeholder={`Ask about ${activeThread?.contextLabel ?? currentContextLabel}... (Enter to send)`}
+            rows={1}
+            placeholder={`Ask about ${activeThread?.contextLabel ?? currentContextLabel}...`}
             value={composerText}
             onChange={(e) => onComposerTextChange(e.target.value)}
             onKeyDown={handleKeyDown}
             disabled={isRunning || hasPendingPreview}
           />
-          {isRunning && activeThread ? (
-            <button
-              type="button"
-              className="chat-stop-btn"
-              onClick={() => onStopThread(activeThread.id)}
-              title="Stop request"
-            >
-              <Square size={14} />
-              Stop
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="chat-send-btn"
-              onClick={() => {
-                setIsNearBottom(true);
-                onSendQuestion();
-              }}
-              disabled={!composerText.trim() || hasPendingPreview || Boolean(aiUnconfigured)}
-              title="Send question"
-            >
-              <Send size={14} />
-              Send
-            </button>
-          )}
+
+          <div className="chat-composer-actions">
+            <div className="chat-attach-anchor">
+              <button
+                ref={attachBtnRef}
+                type="button"
+                className="chat-attach-btn"
+                aria-label="Attach repository file"
+                aria-expanded={attachMenuOpen}
+                title="Attach repository file"
+                disabled={isRunning || hasPendingPreview || !onAttachPath || attachablePaths.length === 0}
+                onClick={() => setAttachMenuOpen((prev) => !prev)}
+              >
+                <Plus size={14} />
+              </button>
+              {attachMenuOpen && (
+                <div
+                  ref={attachMenuRef}
+                  className="chat-attach-popover"
+                  role="dialog"
+                  aria-label="Attach repository file"
+                >
+                  <input
+                    type="search"
+                    className="chat-attach-filter"
+                    placeholder="Filter indexed files..."
+                    aria-label="Filter repository files"
+                    value={attachFilter}
+                    onChange={(e) => setAttachFilter(e.target.value)}
+                    autoFocus
+                  />
+                  <div className="chat-attach-list">
+                    {filteredAttachablePaths.length === 0 ? (
+                      <div className="chat-attach-empty">No matching indexed files</div>
+                    ) : (
+                      filteredAttachablePaths.map((p) => (
+                        <button
+                          key={p}
+                          type="button"
+                          className="chat-attach-item"
+                          title={p}
+                          onClick={() => {
+                            onAttachPath?.(p);
+                            setAttachMenuOpen(false);
+                            setAttachFilter('');
+                            textareaRef.current?.focus();
+                          }}
+                        >
+                          <FileCode2 size={12} />
+                          <span className="chat-attach-item-path">{p}</span>
+                        </button>
+                      ))
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <ModelPicker
+              aiSettings={aiSettings}
+              modelSelection={activeModelSelection}
+              reasoningEffort={activeReasoningEffort}
+              disabled={isRunning || hasPendingPreview}
+              onSelect={(sel, eff) => onSelectModelAndEffort?.(sel, eff)}
+              onOpenModelSettings={() => onOpenModelSettings?.()}
+            />
+
+            {isRunning && activeThread ? (
+              <button
+                type="button"
+                className="chat-stop-btn chat-icon-action-btn"
+                onClick={() => onStopThread(activeThread.id)}
+                title="Stop generation"
+                aria-label="Stop generation"
+              >
+                <Square size={12} fill="currentColor" />
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="chat-send-btn chat-icon-action-btn"
+                onClick={() => {
+                  setIsNearBottom(true);
+                  onSendQuestion();
+                }}
+                disabled={
+                  !composerText.trim() ||
+                  hasPendingPreview ||
+                  Boolean(aiUnconfigured) ||
+                  noModelsEnabled
+                }
+                title="Send question"
+                aria-label="Send question"
+              >
+                <ArrowUp size={15} />
+              </button>
+            )}
+          </div>
         </div>
       </div>
     </div>

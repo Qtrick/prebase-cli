@@ -13,6 +13,10 @@ import {
 import { GraphSnapshot } from '../types/graph';
 import { RepositoryViewContext } from './BranchSelector';
 import {
+  getManageableModels,
+  isModelDisabledInSettings,
+} from '../utils/modelSelection';
+import {
   AlertTriangle,
   CheckCircle2,
   ChevronDown,
@@ -68,6 +72,8 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
   const [persistence, setPersistence] = useState<CredentialPersistenceMode>('native');
   const [savingKey, setSavingKey] = useState(false);
   const [testingModels, setTestingModels] = useState(false);
+  const [togglingModelId, setTogglingModelId] = useState<string | null>(null);
+  const [modelFilter, setModelFilter] = useState('');
   const [showAdvanced, setShowAdvanced] = useState(initialShowAdvanced);
 
   const [diagMode, setDiagMode] = useState<DiagnosticMode>('synthetic');
@@ -285,17 +291,18 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
     }
   }
 
-  async function handleModelChange(modelId: string) {
+  async function handleToggleModelAvailability(modelId: string, enabled: boolean) {
+    setTogglingModelId(modelId);
     setErrorInfo(null);
     try {
       const next = await api.updateAiSettings({
-        model_selection: modelId
-          ? { mode: 'preferred', model_id: modelId }
-          : { mode: 'automatic' },
+        toggle_model_availability: { model_id: modelId, enabled },
       });
       applySettings(next);
     } catch (err) {
       handleError(err);
+    } finally {
+      setTogglingModelId(null);
     }
   }
 
@@ -635,15 +642,24 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
                 </form>
               </section>
 
-              {/* 3. Model Routing & Transmission Policy */}
-              <section className="ai-section">
+              {/* 3. Available Models */}
+              <section className="ai-section" aria-label="Available Models">
                 <div className="ai-section-head">
-                  <h3>Model &amp; Privacy</h3>
+                  <div>
+                    <h3>Models</h3>
+                    <span className="setting-description">
+                      Choose which verified compatible models appear in the chat selector and Automatic routing.
+                    </span>
+                  </div>
                   <button
                     type="button"
                     className="ai-secondary-btn"
                     onClick={() => void handleTestModels()}
-                    disabled={testingModels || settings.credential_state === 'unconfigured'}
+                    disabled={
+                      testingModels ||
+                      !settings.enabled ||
+                      settings.credential_state === 'unconfigured'
+                    }
                   >
                     {testingModels ? (
                       <Loader2 size={12} className="spin" />
@@ -655,79 +671,83 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
                 </div>
 
                 {(() => {
-                  const eligibleModels = settings.models.filter(
-                    (m) => m.structured_output_supported
-                  );
-                  const isPreferred = settings.model_selection?.mode === 'preferred';
-                  const preferredId =
-                    settings.model_selection?.mode === 'preferred'
-                      ? settings.model_selection.model_id
-                      : settings.selected_model;
-                  const hasValidSelected = Boolean(
-                    preferredId && eligibleModels.some((m) => m.id === preferredId)
-                  );
-                  const effectiveRepoId =
-                    repoId?.trim() ||
-                    settings.repo_id ||
-                    (settings.transmission_policy?.mode === 'send_on_requested_action'
-                      ? settings.transmission_policy.repo_id
-                      : '');
-                  const autoApprovedForRepo = Boolean(
-                    effectiveRepoId &&
-                      (settings.approved_auto_send_repos?.includes(effectiveRepoId) ||
-                        (settings.transmission_policy?.mode === 'send_on_requested_action' &&
-                          settings.transmission_policy.repo_id === effectiveRepoId))
-                  );
-                  const reviewEach = !autoApprovedForRepo;
+                  const manageableModels = getManageableModels(settings);
+                  const query = modelFilter.trim().toLowerCase();
+                  const visibleModels = query
+                    ? manageableModels.filter(
+                        (m) =>
+                          m.display_name.toLowerCase().includes(query) ||
+                          m.id.toLowerCase().includes(query)
+                      )
+                    : manageableModels;
+                  const enabledCount = manageableModels.filter(
+                    (m) => !isModelDisabledInSettings(m, settings)
+                  ).length;
+
                   return (
                     <>
-                      <div className="ai-model-row">
-                        <select
-                          className="ai-select ai-model-select"
-                          value={isPreferred && hasValidSelected ? preferredId! : ''}
-                          onChange={(e) => void handleModelChange(e.target.value)}
-                          aria-label="Selected Gemini model"
-                        >
-                          <option value="">
-                            Automatic (Task-aware Flash / Pro routing)
-                          </option>
-                          {eligibleModels.map((m) => (
-                            <option key={m.id} value={m.id}>
-                              {m.display_name} ({m.id})
-                              {m.is_recommended ? ' ★ Recommended' : ''}
-                              {m.is_preview ? ' [Preview]' : ''}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                      <div className="ai-field-hint">
-                        {settings.effective_model_reason ??
-                          'Automatic mode picks Flash for quick tasks and Pro for deeper repository or relationship analysis, verifying models on demand.'}
-                      </div>
-                      {preferredId && !hasValidSelected && (
-                        <div className="ai-connection-status" role="status">
-                          <AlertTriangle size={13} className="ai-warn-icon" />
-                          <span>
-                            Saved model <code>{preferredId}</code> requires catalog verification or is not in the eligible list. Refresh models or use Automatic routing.
-                          </span>
+                      {manageableModels.length > 6 && (
+                        <div className="ai-model-filter-row">
+                          <input
+                            type="search"
+                            className="ai-input"
+                            value={modelFilter}
+                            onChange={(e) => setModelFilter(e.target.value)}
+                            placeholder="Filter models..."
+                            aria-label="Filter available models"
+                          />
                         </div>
                       )}
 
-                      <div className="ai-policy-row">
-                        <label className="ai-toggle-label">
-                          <input
-                            type="checkbox"
-                            checked={reviewEach}
-                            onChange={(e) => void handleTransmissionPolicyToggle(e.target.checked)}
-                          />
-                          <span>Review data before sending (recommended)</span>
-                        </label>
-                        <p className="ai-micro-note">
-                          {reviewEach
-                            ? 'Every AI action shows a local payload preview before anything leaves your machine.'
-                            : 'Scoped to this repository: clicking an AI action sends the bounded payload directly to Google Gemini without a second confirmation step.'}
-                        </p>
-                      </div>
+                      {manageableModels.length === 0 ? (
+                        <div className="ai-field-hint">
+                          {settings.credential_state === 'unconfigured'
+                            ? 'Add a Gemini API key above to discover compatible models.'
+                            : !settings.enabled
+                            ? 'Enable AI features above, then refresh models to populate this list.'
+                            : 'No verified compatible models loaded yet. Click Refresh Models.'}
+                        </div>
+                      ) : (
+                        <>
+                          {enabledCount === 0 && (
+                            <div className="ai-connection-status" role="status">
+                              <AlertTriangle size={13} className="ai-warn-icon" />
+                              <span>
+                                No models enabled. Enable at least one model to use Ask PreBase or inspector explanations.
+                              </span>
+                            </div>
+                          )}
+                          <div className="ai-model-toggle-list" role="group" aria-label="Model availability">
+                            {visibleModels.map((m) => {
+                              const isEnabled = !isModelDisabledInSettings(m, settings);
+                              const efforts = m.effort_profile?.supported_efforts ?? [];
+                              return (
+                                <label key={m.id} className="ai-model-toggle-row">
+                                  <input
+                                    type="checkbox"
+                                    checked={isEnabled}
+                                    disabled={togglingModelId === m.id}
+                                    onChange={(e) =>
+                                      void handleToggleModelAvailability(m.id, e.target.checked)
+                                    }
+                                    aria-label={`Enable ${m.display_name}`}
+                                  />
+                                  <span className="ai-model-toggle-main">
+                                    <span className="ai-model-toggle-title">
+                                      <span>{m.display_name}</span>
+                                      {m.is_preview && <span className="ai-model-badge">Preview</span>}
+                                    </span>
+                                    <span className="ai-model-toggle-meta">
+                                      <code className="mono">{m.id}</code>
+                                      {efforts.length > 0 && ` · ${efforts.length} effort levels`}
+                                    </span>
+                                  </span>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        </>
+                      )}
                     </>
                   );
                 })()}
@@ -743,6 +763,45 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
                     <span>{settings.last_connection_message}</span>
                   </div>
                 )}
+              </section>
+
+              {/* 4. Privacy & Data */}
+              <section className="ai-section" aria-label="Privacy and Data">
+                <div className="ai-section-head">
+                  <h3>Privacy &amp; Data</h3>
+                </div>
+                {(() => {
+                  const effectiveRepoId =
+                    repoId?.trim() ||
+                    settings.repo_id ||
+                    (settings.transmission_policy?.mode === 'send_on_requested_action'
+                      ? settings.transmission_policy.repo_id
+                      : '');
+                  const autoApprovedForRepo = Boolean(
+                    effectiveRepoId &&
+                      (settings.approved_auto_send_repos?.includes(effectiveRepoId) ||
+                        (settings.transmission_policy?.mode === 'send_on_requested_action' &&
+                          settings.transmission_policy.repo_id === effectiveRepoId))
+                  );
+                  const reviewEach = !autoApprovedForRepo;
+                  return (
+                    <div className="ai-policy-row">
+                      <label className="ai-toggle-label">
+                        <input
+                          type="checkbox"
+                          checked={reviewEach}
+                          onChange={(e) => void handleTransmissionPolicyToggle(e.target.checked)}
+                        />
+                        <span>Review data before sending (recommended)</span>
+                      </label>
+                      <p className="ai-micro-note">
+                        {reviewEach
+                          ? 'Every AI action shows a local payload preview before anything leaves your machine.'
+                          : 'Scoped to this repository: clicking an AI action sends the bounded payload directly to Google Gemini without a second confirmation step.'}
+                      </p>
+                    </div>
+                  );
+                })()}
               </section>
 
               {/* 4. Diagnostic Infrastructure Slice */}

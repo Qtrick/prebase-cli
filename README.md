@@ -16,8 +16,8 @@ Launched from your terminal, PreBase discovers your repository, analyzes source 
 
 - **Standalone Runtime**: Single `prebase` binary with embedded frontend assets (zero Node.js, Electron, or IDE runtime required). Uses your system `git` CLI in `PATH` when inspecting Git repositories.
 - **Local-First by Default**: Static indexing, 3D/2D graph exploration, search, path tracing, branch/commit comparison, and static Analysis run 100% locally with zero outbound network calls unless you explicitly enable optional AI features.
-- **Workspace Layout**: A contextual left repository/selection inspector, central Network/History/Analysis/Settings workspace, compact bottom navigation bar, and (when AI is enabled) an independently collapsible, resizable **Ask PreBase** right pane with expanded reading mode.
-- **Optional BYOK Gemini Intelligence**: Disabled by default (`Enable AI features` in **Settings > AI**). When enabled with your own Google Gemini Developer API key, provides evidence-grounded explanations and interactive **Ask PreBase** repository chat with read-only local retrieval tools and live streaming progress. Turning AI off hides all AI surfaces and blocks all outbound provider and model-catalog requests across running instances while keeping your stored key until you explicitly click **Remove Key** (requests already dispatched to Google cannot be recalled).
+- **Workspace Layout**: A contextual left repository/selection inspector, central Network/History/Analysis/Settings workspace, viewport-centered bottom navigation bar, and (when AI is enabled) an independently collapsible, resizable **Ask PreBase** right pane with expanded reading mode and smooth reduced-motion-aware transitions.
+- **Optional BYOK Gemini Intelligence**: Disabled by default (`Enable AI features` in **Settings > AI & privacy**). When enabled with your own Google Gemini Developer API key, provides evidence-grounded explanations and interactive **Ask PreBase** repository chat with an integrated composer, per-thread model and reasoning-effort selector, repository file attachment, read-only local retrieval tools, and live streaming progress. Turning AI off hides all AI surfaces and blocks all outbound provider and model-catalog requests across running instances while keeping your stored key until you explicitly click **Remove Key** (requests already dispatched to Google cannot be recalled).
 
 ---
 
@@ -53,8 +53,8 @@ AI features are **disabled by default** and **off unless you configure your own 
 - **Transmission Policy**:
   - **Review data before sending (default)**: Every AI action prepares a bounded local evidence preview (file paths, structural metadata, screened excerpts, and token estimate) that you review and confirm before transmission.
   - **Send on requested action (opt-in per repository)**: You may check *"Don't ask again for this repository"* in the preview or enable it in AI Settings so clicking an AI action sends the bounded payload directly for that repository without a second confirmation dialog. Other repositories still prompt unless explicitly opted in.
-- **Adaptive Routing & Secret Screening**:
-  - **Automatic model & budget routing**: Selects Gemini Flash or Pro based on task complexity and plans model-specific output/thinking budgets, with bounded single-retry recovery on `MAX_TOKENS` truncation.
+- **Model Availability, Chat Selection & Local Screening**:
+  - **Settings vs Chat selection**: **Settings > Models** controls which verified compatible Gemini models are enabled for your workspace (server-enforced across chat, Automatic routing, and inspector explanations). Disabled models are excluded from all pickers and outbound calls. Inside **Ask PreBase**, each conversation thread chooses `Automatic` or an enabled model plus model-supported reasoning effort directly from the composer without mutating global Settings; higher reasoning effort may consume additional billed tokens and time.
   - **Local screening**: `.env`, private keys/PEMs, token patterns, excluded directories, and exact-key canaries are screened out locally before preview or transmission.
 - **Credential Storage**:
   - Keys can be stored in your OS native credential vault (macOS Keychain, Linux Secret Service, Windows Credential Manager) or kept in memory for the current session only.

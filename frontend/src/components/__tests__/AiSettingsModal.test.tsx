@@ -45,8 +45,8 @@ const makeSettings = (overrides?: Partial<AiSettingsResponse>): AiSettingsRespon
   ...overrides,
 });
 
-function extractModelSelectMarkup(html: string): string {
-  const match = html.match(/<select[^>]*aria-label="Selected Gemini model"[^>]*>([\s\S]*?)<\/select>/);
+function extractModelAvailabilityMarkup(html: string): string {
+  const match = html.match(/<section[^>]*aria-label="Available Models"[^>]*>([\s\S]*?)<\/section>/);
   expect(match).not.toBeNull();
   return match![0];
 }
@@ -140,30 +140,28 @@ describe('AiSettingsModal', () => {
       />
     );
 
-    const selectHtml = extractModelSelectMarkup(html);
+    const modelsHtml = extractModelAvailabilityMarkup(html);
 
-    // Zero disabled option rows, zero [No JSON Schema] text, zero orphan saved-preference <option>
-    expect(selectHtml).not.toMatch(/<option[^>]*\sdisabled(?:[\s=>])/);
-    expect(selectHtml).not.toContain('[No JSON Schema]');
-    expect(selectHtml).not.toContain('lyria-realtime-exp');
-    expect(selectHtml).not.toContain('Lyria');
-    expect(selectHtml).not.toContain('Nano Banana');
-    expect(selectHtml).not.toContain('TTS');
-    expect(selectHtml).not.toContain('Gemma');
+    // Incompatible & orphan models never render in Settings > Models
+    expect(modelsHtml).not.toContain('[No JSON Schema]');
+    expect(modelsHtml).not.toContain('lyria-realtime-exp');
+    expect(modelsHtml).not.toContain('Lyria');
+    expect(modelsHtml).not.toContain('Nano Banana');
+    expect(modelsHtml).not.toContain('TTS');
+    expect(modelsHtml).not.toContain('Gemma');
+    expect(modelsHtml).not.toContain('Selected Gemini model');
 
-    // Eligible Gemini 4 Hydrogen/Carbon and Flash rows render cleanly
-    expect(selectHtml).toContain('value="gemini-4-hydrogen-pro"');
-    expect(selectHtml).toContain('Gemini 4 Hydrogen (gemini-4-hydrogen-pro) ★ Recommended');
-    expect(selectHtml).toContain('value="gemini-4-carbon-flash"');
-    expect(selectHtml).toContain('Gemini 4 Carbon (gemini-4-carbon-flash) [Preview]');
-    expect(selectHtml).toContain('value="gemini-2.5-flash"');
-    expect(selectHtml).toContain('Gemini 2.5 Flash (gemini-2.5-flash)');
+    // Eligible Gemini 4 Hydrogen/Carbon rows render as labeled availability toggles
+    expect(modelsHtml).toContain('aria-label="Enable Gemini 4 Hydrogen"');
+    expect(modelsHtml).toContain('aria-label="Enable Gemini 4 Carbon"');
+    expect(modelsHtml).toContain('Preview');
+    expect(modelsHtml).toContain('aria-label="Enable Gemini 2.5 Flash"');
 
-    // Orphan saved preference surfaces an inline status notice outside <select> instead of an orphan <option>
-    expect(html).toContain('Saved model <code>lyria-realtime-exp</code> requires catalog verification or is not in the eligible list.');
+    // No stale 'Saved model ... requires catalog verification' warning in Settings
+    expect(html).not.toContain('requires catalog verification');
   });
 
-  it('keeps Automatic routing selectable and filters out incompatible models when catalog has no structured output models', () => {
+  it('shows setup guidance and filters out incompatible models when catalog has no structured output models', () => {
     const html = renderToStaticMarkup(
       <AiSettingsModal
         isOpen={true}
@@ -186,15 +184,15 @@ describe('AiSettingsModal', () => {
       />
     );
 
-    const selectHtml = extractModelSelectMarkup(html);
-    expect(selectHtml).not.toContain('disabled=""');
-    expect(selectHtml).toContain('Automatic (Task-aware Flash / Pro routing)');
-    expect(selectHtml).not.toContain('gemma-3-27b-it');
-    expect(selectHtml).not.toContain('gemini-4-hydrogen-pro');
+    const modelsHtml = extractModelAvailabilityMarkup(html);
+    expect(modelsHtml).toContain('No verified compatible models loaded yet');
+    expect(modelsHtml).not.toContain('gemma-3-27b-it');
+    expect(modelsHtml).not.toContain('gemini-4-hydrogen-pro');
     expect(html).toContain('Review data before sending (recommended)');
+    expect(html).toContain('class="ai-help-text"');
   });
 
-  it('renders Automatic model routing selection, effective reason, and Review data before sending toggle states', () => {
+  it('renders model availability toggle state, disabled-all warning, and Review data before sending toggle states', () => {
     const reviewHtml = renderToStaticMarkup(
       <AiSettingsModal
         isOpen={true}
@@ -207,22 +205,23 @@ describe('AiSettingsModal', () => {
         initialSettings={makeSettings({
           model_selection: { mode: 'automatic' },
           selected_model: null,
-          effective_model_reason: 'Automatic mode selects Gemini 4 Carbon for quick tasks.',
+          disabled_models: ['gemini:gemini-4-carbon-flash'],
           transmission_policy: { mode: 'review_each_request' },
           models: [
             makeModel({
               id: 'gemini-4-carbon-flash',
               display_name: 'Gemini 4 Carbon',
               structured_output_supported: true,
+              disabled: true,
             }),
           ],
         })}
       />
     );
 
-    const selectHtml = extractModelSelectMarkup(reviewHtml);
-    expect(selectHtml).toContain('<option value="" selected="">Automatic (Task-aware Flash / Pro routing)</option>');
-    expect(reviewHtml).toContain('Automatic mode selects Gemini 4 Carbon for quick tasks.');
+    const modelsHtml = extractModelAvailabilityMarkup(reviewHtml);
+    expect(modelsHtml).toContain('aria-label="Enable Gemini 4 Carbon"');
+    expect(modelsHtml).toContain('No models enabled. Enable at least one model');
     expect(reviewHtml).toContain('Review data before sending (recommended)');
     expect(reviewHtml).toContain('Every AI action shows a local payload preview before anything leaves your machine.');
 

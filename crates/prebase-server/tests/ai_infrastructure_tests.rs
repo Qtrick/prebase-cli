@@ -230,8 +230,8 @@ impl FakeGeminiTransport {
             list_calls: AtomicUsize::new(0),
             generate_calls: AtomicUsize::new(0),
             models: Mutex::new(vec![ModelMetadata {
-                id: "gemini-2.5-flash".to_string(),
-                display_name: "Gemini 2.5 Flash".to_string(),
+                id: "gemini-3.8-flash".to_string(),
+                display_name: "Gemini 3.8 Flash".to_string(),
                 version: Some("001".to_string()),
                 description: None,
                 input_token_limit: Some(1_000_000),
@@ -243,7 +243,13 @@ impl FakeGeminiTransport {
                 is_alias: false,
                 protocol:
                     prebase_server::ai::types::ModelProtocolProfile::GeminiGenerateContentJson,
-                capability_evidence: Some("gemini-2-text-structured-json".to_string()),
+                capability_evidence: Some("gemini-3-text-structured-json".to_string()),
+                effort_profile: prebase_server::ai::gemini::compute_effort_profile(
+                    "gemini-3.8-flash",
+                ),
+                is_deprecated: false,
+                deprecated_successor: None,
+                disabled: false,
             }]),
             models_partial: Mutex::new(false),
             next_generate: Mutex::new(None),
@@ -653,8 +659,8 @@ async fn test_gemini_transport_header_auth_and_pagination() {
     let page1 = serde_json::json!({
         "models": [
             {
-                "name": "models/gemini-2.5-flash",
-                "displayName": "Gemini 2.5 Flash",
+                "name": "models/gemini-3.8-flash",
+                "displayName": "Gemini 3.8 Flash",
                 "version": "001",
                 "supportedGenerationMethods": ["generateContent"]
             },
@@ -669,8 +675,8 @@ async fn test_gemini_transport_header_auth_and_pagination() {
     let page2 = serde_json::json!({
         "models": [
             {
-                "name": "models/gemini-2.5-pro",
-                "displayName": "Gemini 2.5 Pro",
+                "name": "models/gemini-3.5-flash-lite",
+                "displayName": "Gemini 3.5 Flash-Lite",
                 "version": "002",
                 "supportedGenerationMethods": ["generateContent"]
             }
@@ -690,10 +696,11 @@ async fn test_gemini_transport_header_auth_and_pagination() {
 
     assert!(!catalog.partial);
     assert_eq!(catalog.models.len(), 2);
-    assert_eq!(catalog.models[0].id, "gemini-2.5-flash");
-    assert!(catalog.models[0].is_recommended);
+    assert_eq!(catalog.models[0].id, "gemini-3.5-flash-lite");
+    assert!(!catalog.models[0].is_recommended);
     assert!(catalog.models[0].structured_output_supported);
-    assert_eq!(catalog.models[1].id, "gemini-2.5-pro");
+    assert_eq!(catalog.models[1].id, "gemini-3.8-flash");
+    assert!(catalog.models[1].is_recommended);
 
     let reqs = captured.lock().unwrap();
     assert_eq!(reqs.len(), 2);
@@ -3123,7 +3130,7 @@ async fn test_campaign05_service_guardrails_cold_start_partial_and_alias_epoch()
         )
         .await
         .expect("Campaign 06 cold-start prepare_task should auto-refresh eligible catalog");
-    assert_eq!(cold_preview.model_id, "gemini-2.5-flash");
+    assert_eq!(cold_preview.model_id, "gemini-3.8-flash");
     assert_eq!(transport.list_calls.load(Ordering::SeqCst), 1);
 
     // 2. Refresh models populates catalog, then update_settings rejects unverified/unsupported model
@@ -3141,6 +3148,16 @@ async fn test_campaign05_service_guardrails_cold_start_partial_and_alias_epoch()
     assert_eq!(upd_err.code, AiErrorCode::ModelIncompatible);
 
     // 3. Partial catalog preserves saved preference even if absent; full catalog reconciles it
+    service
+        .update_settings(
+            None,
+            Some(Some("gemini-3.8-flash".to_string())),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
     let hydrogen = normalize_model_metadata(raw_model_entry(
         "models/gemini-4-hydrogen",
         Some("Gemini 4 Hydrogen"),
@@ -3152,7 +3169,7 @@ async fn test_campaign05_service_guardrails_cold_start_partial_and_alias_epoch()
     let partial_res = service.test_connection_and_refresh_models().await.unwrap();
     assert_eq!(
         partial_res.selected_model.as_deref(),
-        Some("gemini-2.5-flash"),
+        Some("gemini-3.8-flash"),
         "partial catalog must preserve saved model preference"
     );
 
@@ -3649,6 +3666,12 @@ fn make_eligible_model(id: &str, display_name: &str) -> ModelMetadata {
         is_alias: false,
         protocol: ModelProtocolProfile::GeminiGenerateContentJson,
         capability_evidence: Some("test-eligible".to_string()),
+        effort_profile: prebase_server::ai::gemini::compute_effort_profile(id),
+        is_deprecated: prebase_server::ai::credentials::deprecation_successor_for_model(id)
+            .is_some(),
+        deprecated_successor: prebase_server::ai::credentials::deprecation_successor_for_model(id)
+            .map(str::to_string),
+        disabled: false,
     }
 }
 
@@ -3754,15 +3777,15 @@ async fn test_campaign06_automatic_coalesced_catalog_verification_on_cold_start(
 
 #[test]
 fn test_campaign06_task_aware_deterministic_model_router() {
-    let flash = make_eligible_model("gemini-2.0-flash", "Gemini 2.0 Flash");
-    let pro = make_eligible_model("gemini-2.5-pro", "Gemini 2.5 Pro");
+    let flash = make_eligible_model("gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite");
+    let pro = make_eligible_model("gemini-3.8-flash", "Gemini 3.8 Flash");
     let catalog = vec![pro.clone(), flash.clone()];
 
-    // Automatic: Flash for Diagnostic & FileOverview; Pro for RepositoryOverview & RelationshipOverview
+    // Automatic: Flash-Lite for Diagnostic & FileOverview; 3.8 Flash for RepositoryOverview & RelationshipOverview
     let (m_diag, mode_diag, _) =
         select_model_for_task(AiTaskKind::Diagnostic, &ModelSelection::Automatic, &catalog)
             .unwrap();
-    assert_eq!(m_diag.id, "gemini-2.0-flash");
+    assert_eq!(m_diag.id, "gemini-3.5-flash-lite");
     assert_eq!(mode_diag, "automatic");
 
     let (m_file, mode_file, _) = select_model_for_task(
@@ -3771,7 +3794,7 @@ fn test_campaign06_task_aware_deterministic_model_router() {
         &catalog,
     )
     .unwrap();
-    assert_eq!(m_file.id, "gemini-2.0-flash");
+    assert_eq!(m_file.id, "gemini-3.8-flash");
     assert_eq!(mode_file, "automatic");
 
     let (m_repo, mode_repo, _) = select_model_for_task(
@@ -3780,7 +3803,7 @@ fn test_campaign06_task_aware_deterministic_model_router() {
         &catalog,
     )
     .unwrap();
-    assert_eq!(m_repo.id, "gemini-2.5-pro");
+    assert_eq!(m_repo.id, "gemini-3.8-flash");
     assert_eq!(mode_repo, "automatic");
 
     let (m_rel, mode_rel, _) = select_model_for_task(
@@ -3789,30 +3812,30 @@ fn test_campaign06_task_aware_deterministic_model_router() {
         &catalog,
     )
     .unwrap();
-    assert_eq!(m_rel.id, "gemini-2.5-pro");
+    assert_eq!(m_rel.id, "gemini-3.8-flash");
     assert_eq!(mode_rel, "automatic");
 
     // Preferred override forces the chosen compatible model regardless of task complexity
     let (m_pref_flash, mode_pref, _) = select_model_for_task(
         AiTaskKind::RepositoryOverview,
         &ModelSelection::Preferred {
-            model_id: "gemini-2.0-flash".to_string(),
+            model_id: "gemini-3.5-flash-lite".to_string(),
         },
         &catalog,
     )
     .unwrap();
-    assert_eq!(m_pref_flash.id, "gemini-2.0-flash");
+    assert_eq!(m_pref_flash.id, "gemini-3.5-flash-lite");
     assert_eq!(mode_pref, "preferred");
 
     let (m_pref_pro, mode_pref_pro, _) = select_model_for_task(
         AiTaskKind::Diagnostic,
         &ModelSelection::Preferred {
-            model_id: "gemini-2.5-pro".to_string(),
+            model_id: "gemini-3.8-flash".to_string(),
         },
         &catalog,
     )
     .unwrap();
-    assert_eq!(m_pref_pro.id, "gemini-2.5-pro");
+    assert_eq!(m_pref_pro.id, "gemini-3.8-flash");
     assert_eq!(mode_pref_pro, "preferred");
 
     // Unavailable Preferred falls back deterministically
@@ -3824,7 +3847,7 @@ fn test_campaign06_task_aware_deterministic_model_router() {
         &catalog,
     )
     .unwrap();
-    assert_eq!(m_fb.id, "gemini-2.5-pro");
+    assert_eq!(m_fb.id, "gemini-3.8-flash");
     assert_eq!(mode_fb, "fallback");
 
     // Empty catalog rejects
@@ -3838,7 +3861,7 @@ async fn test_campaign06_adaptive_planner_thinking_and_max_tokens_retry_recovery
     // 1. Unit checks for plan_execution_for_model: Gemini 3/4 thinking_level vs Gemini 2.5 thinking_budget
     let g3 = make_eligible_model("gemini-3.8-flash", "Gemini 3.8 Flash");
     let g4 = make_eligible_model("gemini-4-hydrogen", "Gemini 4 Hydrogen");
-    let g25 = make_eligible_model("gemini-2.5-flash", "Gemini 2.5 Flash");
+    let g25 = make_eligible_model("gemini-2.5-flash-lite", "Gemini 2.5 Flash-Lite");
 
     let p_g3_simple = plan_execution_for_model(
         AiTaskKind::Diagnostic,
@@ -3889,7 +3912,7 @@ async fn test_campaign06_adaptive_planner_thinking_and_max_tokens_retry_recovery
     )
     .unwrap();
     assert_eq!(p_g25_complex.thinking_level, None);
-    assert_eq!(p_g25_complex.thinking_budget, Some(2048));
+    assert_eq!(p_g25_complex.thinking_budget, Some(1024));
     assert_eq!(p_g25_complex.output_allowance, 8192);
 
     let p_manual = plan_execution_for_model(
@@ -3966,9 +3989,11 @@ async fn test_campaign06_adaptive_planner_thinking_and_max_tokens_retry_recovery
         let recorded = transport.recorded_generate_inputs.lock().unwrap();
         assert_eq!(recorded.len(), 2);
         assert_eq!(recorded[0].max_output_tokens, 2048);
-        assert_eq!(recorded[0].thinking_budget, Some(512));
+        assert_eq!(recorded[0].thinking_level.as_deref(), Some("LOW"));
+        assert_eq!(recorded[0].thinking_budget, None);
         assert_eq!(recorded[1].max_output_tokens, 4096);
-        assert_eq!(recorded[1].thinking_budget, Some(0));
+        assert_eq!(recorded[1].thinking_level.as_deref(), Some("LOW"));
+        assert_eq!(recorded[1].thinking_budget, None);
     }
 
     // 3. No retry when BudgetSelection::Manual is used
@@ -4564,7 +4589,7 @@ fn test_campaign06_preferences_v1_to_v2_migration() {
     .unwrap();
     let (prefs1, warn1) = AiPreferencesStore::with_path(Some(p1)).load();
     assert!(warn1.is_none());
-    assert_eq!(prefs1.schema_version, 3);
+    assert_eq!(prefs1.schema_version, 4);
     assert_eq!(prefs1.budget_selection, BudgetSelection::Automatic);
     assert_eq!(prefs1.model_selection, ModelSelection::Automatic);
     assert_eq!(
@@ -4592,13 +4617,13 @@ fn test_campaign06_preferences_v1_to_v2_migration() {
     .unwrap();
     let (prefs2, warn2) = AiPreferencesStore::with_path(Some(p2)).load();
     assert!(warn2.is_none());
-    assert_eq!(prefs2.schema_version, 3);
+    assert_eq!(prefs2.schema_version, 4);
     assert!(prefs2.approved_auto_send_repos.is_empty());
     assert_eq!(prefs2.budget_selection, BudgetSelection::Automatic);
     assert_eq!(
         prefs2.model_selection,
         ModelSelection::Preferred {
-            model_id: "gemini-2.5-pro".to_string()
+            model_id: "gemini-3.8-flash".to_string()
         }
     );
     assert_eq!(
@@ -4625,7 +4650,7 @@ fn test_campaign06_preferences_v1_to_v2_migration() {
     .unwrap();
     let (prefs3, warn3) = AiPreferencesStore::with_path(Some(p3)).load();
     assert!(warn3.is_none());
-    assert_eq!(prefs3.schema_version, 3);
+    assert_eq!(prefs3.schema_version, 4);
     assert_eq!(
         prefs3.budget_selection,
         BudgetSelection::Manual {
@@ -5789,8 +5814,8 @@ async fn test_campaign09_repository_chat_retrieval_tool_loop_and_red_team() {
             if first_line.starts_with("GET ") && first_line.contains("/models") {
                 let models_json = serde_json::json!({
                     "models": [{
-                        "name": "models/gemini-2.5-flash",
-                        "displayName": "Gemini 2.5 Flash",
+                        "name": "models/gemini-3.8-flash",
+                        "displayName": "Gemini 3.8 Flash",
                         "version": "001",
                         "inputTokenLimit": 1000000,
                         "outputTokenLimit": 8192,
@@ -6147,4 +6172,368 @@ async fn test_campaign10_ai_off_gate_cross_daemon_sync_and_stream_terminal() {
             .load(std::sync::atomic::Ordering::SeqCst),
         gen_before
     );
+}
+
+#[tokio::test]
+async fn test_campaign11_policy_migration_effort_isolation_and_cross_daemon_races() {
+    use prebase_server::ai::gemini::{
+        build_generate_request_body, plan_execution_for_model_with_effort,
+        select_model_for_task_with_policy, GeminiGenerateInput,
+    };
+    use prebase_server::ai::types::{ExecutionOptions, ReasoningEffort, ToggleModelAvailability};
+
+    let dir = tempdir().unwrap();
+    let prefs_path = dir.path().join("ai_settings.json");
+
+    // B1 & B3: v3 -> v4 migration, deprecation (2.5-flash -> 3.5-flash-lite, 2.5-pro -> 3.8-flash), 2.5-flash-lite retained
+    fs::write(
+        &prefs_path,
+        serde_json::json!({
+            "schema_version": 3,
+            "enabled": true,
+            "selected_model": "gemini-2.5-flash",
+            "model_selection": { "mode": "preferred", "model_id": "gemini-2.5-flash" },
+            "approved_auto_send_repos": ["repo-keep"],
+            "disabled_models": ["gemini:gemini-3.8-flash"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (migrated, warn) = AiPreferencesStore::with_path(Some(prefs_path.clone())).load();
+    assert!(warn.is_none());
+    assert_eq!(migrated.schema_version, 4);
+    assert_eq!(
+        migrated.model_selection,
+        ModelSelection::Preferred {
+            model_id: "gemini-3.5-flash-lite".to_string()
+        }
+    );
+    assert_eq!(migrated.approved_auto_send_repos, vec!["repo-keep"]);
+    assert_eq!(migrated.disabled_models, vec!["gemini:gemini-3.8-flash"]);
+
+    // If successor is disabled, migration falls back to Automatic without resurrecting disabled model
+    let p_blocked = dir.path().join("blocked_successor.json");
+    fs::write(
+        &p_blocked,
+        serde_json::json!({
+            "schema_version": 3,
+            "enabled": true,
+            "model_selection": { "mode": "preferred", "model_id": "gemini-2.5-pro" },
+            "disabled_models": ["gemini:gemini-3.8-flash"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (migrated_blocked, _) = AiPreferencesStore::with_path(Some(p_blocked)).load();
+    assert_eq!(migrated_blocked.model_selection, ModelSelection::Automatic);
+
+    // B4: Capability-driven effort validation & wire exclusivity
+    let g4 = make_eligible_model("gemini-4-hydrogen", "Gemini 4 Hydrogen");
+    let g38 = make_eligible_model("gemini-3.8-flash", "Gemini 3.8 Flash");
+    let g25_lite = make_eligible_model("gemini-2.5-flash-lite", "Gemini 2.5 Flash-Lite");
+    let g20 = make_eligible_model("gemini-2.0-flash", "Gemini 2.0 Flash");
+
+    let xhigh_ok = plan_execution_for_model_with_effort(
+        AiTaskKind::RepositoryChat,
+        &g4,
+        "preferred".into(),
+        "explicit".into(),
+        &BudgetSelection::Automatic,
+        400,
+        ReasoningEffort::Xhigh,
+    )
+    .unwrap();
+    assert_eq!(xhigh_ok.thinking_level.as_deref(), Some("XHIGH"));
+    assert_eq!(xhigh_ok.thinking_budget, None);
+
+    let xhigh_err = plan_execution_for_model_with_effort(
+        AiTaskKind::RepositoryChat,
+        &g38,
+        "preferred".into(),
+        "explicit".into(),
+        &BudgetSelection::Automatic,
+        400,
+        ReasoningEffort::Xhigh,
+    )
+    .unwrap_err();
+    assert_eq!(xhigh_err.code, AiErrorCode::ModelIncompatible);
+
+    let g20_err = plan_execution_for_model_with_effort(
+        AiTaskKind::RepositoryChat,
+        &g20,
+        "preferred".into(),
+        "explicit".into(),
+        &BudgetSelection::Automatic,
+        400,
+        ReasoningEffort::Low,
+    )
+    .unwrap_err();
+    assert_eq!(g20_err.code, AiErrorCode::ModelIncompatible);
+
+    let budget_ok = plan_execution_for_model_with_effort(
+        AiTaskKind::RepositoryChat,
+        &g25_lite,
+        "preferred".into(),
+        "explicit".into(),
+        &BudgetSelection::Automatic,
+        400,
+        ReasoningEffort::High,
+    )
+    .unwrap();
+    assert_eq!(budget_ok.thinking_level, None);
+    assert_eq!(budget_ok.thinking_budget, Some(2048));
+
+    let body_bytes = build_generate_request_body(&GeminiGenerateInput {
+        task_kind: AiTaskKind::Diagnostic,
+        model_id: g4.id.clone(),
+        mode: DiagnosticMode::Synthetic,
+        context_note: None,
+        items: vec![],
+        max_output_tokens: 2048,
+        estimated_input_tokens: 100,
+        allowed_evidence_ids: std::collections::HashSet::new(),
+        thinking_level: xhigh_ok.thinking_level.clone(),
+        thinking_budget: xhigh_ok.thinking_budget,
+    })
+    .unwrap();
+    let body_str = String::from_utf8(body_bytes).unwrap();
+    assert!(body_str.contains("\"thinkingLevel\":\"XHIGH\""));
+    assert!(!body_str.contains("thinkingBudget"));
+
+    // B2, B5, B6, B7: Cross-daemon policy sync, per-request isolation, cache separation, consent/policy gate
+    let repo_dir = tempdir().unwrap();
+    let repo_root = repo_dir.path();
+    git_cmd(repo_root, &["init", "-b", "main"]);
+    git_cmd(repo_root, &["config", "user.name", "PreBase Test"]);
+    git_cmd(repo_root, &["config", "user.email", "test@prebase.local"]);
+    fs::create_dir_all(repo_root.join("src")).unwrap();
+    fs::write(repo_root.join("src/main.rs"), "pub fn main() {}\n").unwrap();
+    git_cmd(repo_root, &["add", "."]);
+    git_cmd(repo_root, &["commit", "-m", "init"]);
+
+    let shared_prefs = dir.path().join("shared_ai_settings.json");
+    let transport_a = Arc::new(FakeGeminiTransport::new());
+    *transport_a.models.lock().unwrap() = vec![g4.clone(), g38.clone()];
+    let transport_b = Arc::new(FakeGeminiTransport::new());
+    *transport_b.models.lock().unwrap() = vec![g4.clone(), g38.clone()];
+
+    let (service_a, _) = build_test_ai_service(Some(shared_prefs.clone()), transport_a.clone());
+    setup_enabled_service(&service_a, CredentialPersistenceMode::Session).await;
+    // Reset to Automatic global default
+    service_a
+        .update_settings_with_policy(
+            Some(true),
+            None,
+            Some(ModelSelection::Automatic),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(vec![]),
+            None,
+        )
+        .unwrap();
+
+    let state_a = build_app_state(repo_root, service_a.clone());
+    let snap = GraphSnapshot {
+        schema_version: "canonical-graph-v1".to_string(),
+        repository_id: state_a.repo_id.clone(),
+        revision: 1,
+        nodes: vec![FileNode {
+            id: "src/main.rs".to_string(),
+            relative_path: "src/main.rs".to_string(),
+            filename: "main.rs".to_string(),
+            language: "rust".to_string(),
+            size_bytes: 18,
+            file_kind: FileKind::Source,
+            analysis_status: NodeAnalysisStatus::Analyzed,
+            direct_dependency_count: 0,
+            direct_dependent_count: 0,
+        }],
+        edges: vec![],
+        coverage: AnalysisCoverage::default(),
+        issues: vec![],
+        insights: None,
+    };
+    let idx = GraphIndex::build(&snap);
+    state_a.publish_network(snap, idx, vec![], None).unwrap();
+
+    // B5: Per-request chat choice does NOT mutate global Automatic prefs
+    let prep_g38_low = service_a
+        .prepare_task_with_options(
+            &state_a,
+            "tab-c11",
+            AiPrepareTaskRequest::RepositoryChat {
+                context: AiContextSelector::WorkingTree {
+                    published_revision: 1,
+                },
+                question: "Explain main.rs".to_string(),
+                attached_paths: vec!["src/main.rs".to_string()],
+                history: vec![],
+            },
+            Some(ExecutionOptions {
+                model_selection: Some(ModelSelection::Preferred {
+                    model_id: "gemini-3.8-flash".to_string(),
+                }),
+                reasoning_effort: Some(ReasoningEffort::Low),
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prep_g38_low.model_id, "gemini-3.8-flash");
+    assert_eq!(
+        service_a.get_settings().model_selection,
+        ModelSelection::Automatic
+    );
+
+    // B6: Same question with High effort produces distinct payload_digest & misses cache
+    let prep_g38_high = service_a
+        .prepare_task_with_options(
+            &state_a,
+            "tab-c11",
+            AiPrepareTaskRequest::RepositoryChat {
+                context: AiContextSelector::WorkingTree {
+                    published_revision: 1,
+                },
+                question: "Explain main.rs".to_string(),
+                attached_paths: vec!["src/main.rs".to_string()],
+                history: vec![],
+            },
+            Some(ExecutionOptions {
+                model_selection: Some(ModelSelection::Preferred {
+                    model_id: "gemini-3.8-flash".to_string(),
+                }),
+                reasoning_effort: Some(ReasoningEffort::High),
+            }),
+        )
+        .await
+        .unwrap();
+    assert_ne!(prep_g38_low.payload_digest, prep_g38_high.payload_digest);
+
+    let r1 = service_a
+        .execute_preparation(
+            &state_a,
+            "tab-c11",
+            &prep_g38_low.preparation_id,
+            &prep_g38_low.payload_digest,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(!r1.cached);
+    let r2 = service_a
+        .execute_preparation(
+            &state_a,
+            "tab-c11",
+            &prep_g38_high.preparation_id,
+            &prep_g38_high.payload_digest,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(!r2.cached);
+    assert_eq!(
+        transport_a
+            .generate_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2
+    );
+
+    // B2 & B7: Cross-daemon disable blocks prepared execution on service_b and preserves repo approvals
+    let (service_b, _) = build_test_ai_service(Some(shared_prefs.clone()), transport_b.clone());
+    setup_enabled_service(&service_b, CredentialPersistenceMode::Session).await;
+    let prep_b = service_b
+        .prepare_task_with_options(
+            &state_a,
+            "tab-b",
+            AiPrepareTaskRequest::RepositoryChat {
+                context: AiContextSelector::WorkingTree {
+                    published_revision: 1,
+                },
+                question: "Explain main.rs".to_string(),
+                attached_paths: vec!["src/main.rs".to_string()],
+                history: vec![],
+            },
+            Some(ExecutionOptions {
+                model_selection: Some(ModelSelection::Preferred {
+                    model_id: "gemini-3.8-flash".to_string(),
+                }),
+                reasoning_effort: Some(ReasoningEffort::Low),
+            }),
+        )
+        .await
+        .unwrap();
+
+    // Daemon A disables gemini-3.8-flash; Daemon B must reject execution without outbound call
+    service_a
+        .update_settings_with_policy(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(ToggleModelAvailability {
+                model_id: "gemini-3.8-flash".to_string(),
+                enabled: false,
+            }),
+        )
+        .unwrap();
+    service_a
+        .set_repo_auto_send(&state_a.repo_id, true)
+        .unwrap();
+
+    let exec_err_b = service_b
+        .execute_preparation(
+            &state_a,
+            "tab-b",
+            &prep_b.preparation_id,
+            &prep_b.payload_digest,
+            true,
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        exec_err_b.code,
+        AiErrorCode::ConfigurationChanged
+            | AiErrorCode::InvalidPreparation
+            | AiErrorCode::ModelIncompatible
+    ));
+    assert_eq!(
+        transport_b
+            .generate_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+
+    // Verify select_model_for_task_with_policy rejects explicit disabled model
+    let err_disabled = select_model_for_task_with_policy(
+        AiTaskKind::RepositoryChat,
+        &ModelSelection::Preferred {
+            model_id: "gemini-3.8-flash".to_string(),
+        },
+        &[g4.clone(), g38.clone()],
+        &["gemini:gemini-3.8-flash".to_string()],
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(err_disabled.code, AiErrorCode::ModelIncompatible);
+
+    // Verify repo approval survived model toggle via atomic update()
+    let final_settings = service_b.get_settings();
+    assert!(final_settings
+        .approved_auto_send_repos
+        .contains(&state_a.repo_id));
+    assert!(final_settings
+        .disabled_models
+        .contains(&"gemini:gemini-3.8-flash".to_string()));
 }

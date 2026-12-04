@@ -68,11 +68,19 @@ def main() -> None:
 
     os.makedirs(SCREENSHOT_DIR, exist_ok=True)
     repo = create_fixture_repo()
+    isolated_home = tempfile.mkdtemp(prefix="prebase_ai_home_")
+    env = os.environ.copy()
+    env["HOME"] = isolated_home
+    env["XDG_CONFIG_HOME"] = isolated_home
+    env["APPDATA"] = isolated_home
+    env["LOCALAPPDATA"] = isolated_home
+    env["USERPROFILE"] = isolated_home
     port = find_free_port()
     proc = None
     try:
         proc = subprocess.Popen(
             [BIN, "map", repo, "--port", str(port), "--no-open"],
+            env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -141,10 +149,11 @@ def main() -> None:
             key_input.fill("")
             ok("3. Keyboard input isolation verified (`/` did not hijack search)")
 
-            # Verify clean model picker: zero disabled model options and zero [No JSON Schema] rows
-            expect(dialog.locator('select[aria-label="Selected Gemini model"] option[disabled]')).to_have_count(0)
+            # Verify Campaign 11 Settings model availability & separated Privacy & Data sections
+            expect(dialog.locator('select[aria-label="Selected Gemini model"]')).to_have_count(0)
             expect(dialog).not_to_contain_text("[No JSON Schema]")
-            expect(dialog).to_contain_text("Automatic (Task-aware Flash / Pro routing)")
+            expect(dialog.get_by_role("region", name="Available Models")).to_be_visible()
+            expect(dialog.get_by_role("region", name="Privacy and Data")).to_be_visible()
             expect(dialog).to_contain_text("Review data before sending (recommended)")
 
             page.screenshot(path=os.path.join(SCREENSHOT_DIR, "01-ai-settings-dark.png"))
@@ -152,7 +161,7 @@ def main() -> None:
             # Enable AI features for inline AI trigger checks below
             enable_ai = dialog.get_by_label("Enable AI features")
             if not enable_ai.is_checked():
-                enable_ai.check()
+                enable_ai.click()
                 expect(enable_ai).to_be_checked(timeout=5000)
 
             # Escape closes Settings and returns to workspace
@@ -370,6 +379,7 @@ def main() -> None:
             except subprocess.TimeoutExpired:
                 proc.kill()
         shutil.rmtree(repo, ignore_errors=True)
+        shutil.rmtree(isolated_home, ignore_errors=True)
 
 
 if __name__ == "__main__":
