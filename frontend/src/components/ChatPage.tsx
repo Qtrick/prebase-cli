@@ -23,6 +23,7 @@ import {
   ReasoningEffort,
 } from '../types/ai';
 import { formatCitationLabel } from '../utils/aiCitations';
+import { isDocumentMotionEnabled } from '../utils/motionPolicy';
 import { getEnabledChatModels } from '../utils/modelSelection';
 import { ModelPicker } from './ModelPicker';
 import {
@@ -52,6 +53,7 @@ export interface ChatPageProps {
   composerText: string;
   draftAttachedPaths: string[];
   aiSettings: AiSettingsResponse | null;
+  paneClosing?: boolean;
   isExpanded?: boolean;
   onToggleExpand?: () => void;
   onClosePane?: () => void;
@@ -95,6 +97,7 @@ export const ChatPage: React.FC<ChatPageProps> = ({
   composerText,
   draftAttachedPaths,
   aiSettings,
+  paneClosing = false,
   isExpanded = false,
   onToggleExpand,
   onClosePane,
@@ -200,7 +203,10 @@ export const ChatPage: React.FC<ChatPageProps> = ({
   ]);
 
   const jumpToLatest = () => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    messagesEndRef.current?.scrollIntoView({
+      behavior: isDocumentMotionEnabled() ? 'smooth' : 'auto',
+      block: 'end',
+    });
     setIsNearBottom(true);
     setHasUnreadBelow(false);
   };
@@ -256,6 +262,12 @@ export const ChatPage: React.FC<ChatPageProps> = ({
   const noModelsEnabled = Boolean(
     aiSettings && aiSettings.models.length > 0 && getEnabledChatModels(aiSettings).length === 0
   );
+
+  useEffect(() => {
+    if (paneClosing) {
+      setAttachMenuOpen(false);
+    }
+  }, [paneClosing]);
 
   const filteredAttachablePaths = useMemo(() => {
     const q = attachFilter.trim().toLowerCase();
@@ -787,7 +799,7 @@ export const ChatPage: React.FC<ChatPageProps> = ({
               aiSettings={aiSettings}
               modelSelection={activeModelSelection}
               reasoningEffort={activeReasoningEffort}
-              disabled={isRunning || hasPendingPreview}
+              disabled={isRunning || hasPendingPreview || paneClosing}
               onSelect={(sel, eff) => onSelectModelAndEffort?.(sel, eff)}
               onOpenModelSettings={() => onOpenModelSettings?.()}
             />

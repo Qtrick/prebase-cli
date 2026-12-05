@@ -28,6 +28,7 @@ import {
   resolveBackTargetName,
 } from '../graphs/relationship/relationshipHistory';
 import { usePresence } from '../utils/usePresence';
+import { MOTION_TIMINGS, useMotionPolicy } from '../utils/motionPolicy';
 const TemporalCanvas = lazy(() =>
   import('../graphs/temporal/TemporalCanvas').then((m) => ({ default: m.TemporalCanvas }))
 );
@@ -270,6 +271,7 @@ export const App: React.FC = () => {
   const [focusHistory, setFocusHistory] = useState<string[]>([]);
   const [missingFocusPath, setMissingFocusPath] = useState<string | null>(null);
   const [independent2DViewport, setIndependent2DViewport] = useState<Viewport2D>({ panX: 0, panY: 0, zoom: 1.0 });
+  const persistedNetworkCameraRef = useRef<{ repoId: string; camera: import('../types/graph').NetworkCamera } | null>(null);
   const [inspectorCollapsed, setInspectorCollapsed] = useState(false);
   const focusResolvedRef = useRef(false);
   const pendingNavFocusRef = useRef<string | null>(null);
@@ -351,10 +353,17 @@ export const App: React.FC = () => {
   const [settingsCategory, setSettingsCategory] = useState<SettingsCategory>('ai');
   const [workspacePreferences, setWorkspacePreferences] = useState(readWorkspacePreferences);
   const [preferencePersistenceError, setPreferencePersistenceError] = useState(false);
-  const updateWorkspacePreferences = (next: WorkspacePreferences) => {
-    setWorkspacePreferences(next);
-    setPreferencePersistenceError(!writeWorkspacePreferences(next));
-  };
+  const updateWorkspacePreferences = useCallback(
+    (next: WorkspacePreferences | ((prev: WorkspacePreferences) => WorkspacePreferences)) => {
+      setWorkspacePreferences((prev) => {
+        const resolved = typeof next === 'function' ? next(prev) : next;
+        setPreferencePersistenceError(!writeWorkspacePreferences(resolved));
+        return resolved;
+      });
+    },
+    []
+  );
+  const motionPolicy = useMotionPolicy(workspacePreferences.disableTransitionalAnimations);
   const workspaceDestinationOpenRef = useRef(false);
   workspaceDestinationOpenRef.current = isAiSettingsOpen || isAnalysisOpen;
   const [aiConfigGeneration, setAiConfigGeneration] = useState<number | null>(null);
@@ -1948,8 +1957,106 @@ export const App: React.FC = () => {
   }, [setIsAiSettingsOpen]);
 
   const aiEnabled = Boolean(aiReady?.enabled);
-  const leftPresence = usePresence(layoutPrefs.leftPaneOpen, 220);
-  const agentPresence = usePresence(aiEnabled && layoutPrefs.agentPaneMode !== 'closed', 220);
+  const leftPresence = usePresence(
+    layoutPrefs.leftPaneOpen,
+    motionPolicy.motionEnabled,
+    MOTION_TIMINGS.paneOpenMs,
+    MOTION_TIMINGS.paneCloseMs
+  );
+  const agentTargetOpen = aiEnabled && layoutPrefs.agentPaneMode !== 'closed';
+  const agentPresence = usePresence(
+    agentTargetOpen,
+    motionPolicy.motionEnabled,
+    MOTION_TIMINGS.paneOpenMs,
+    MOTION_TIMINGS.paneCloseMs
+  );
+
+  // Preserve the last non-closed right pane mode so closing from expanded does not snap to docked.
+  const settledAgentModeRef = useRef<'docked' | 'expanded'>(
+    layoutPrefs.agentPaneMode === 'expanded' ? 'expanded' : 'docked'
+  );
+  const [renderedAgentMode, setRenderedAgentMode] = useState<'docked' | 'expanded'>(
+    layoutPrefs.agentPaneMode === 'expanded' ? 'expanded' : 'docked'
+  );
+  const [agentModeSwitching, setAgentModeSwitching] = useState(false);
+  const agentModeTimerRef = useRef<number | null>(null);
+  const agentModeRafRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (agentModeTimerRef.current !== null) {
+      window.clearTimeout(agentModeTimerRef.current);
+      agentModeTimerRef.current = null;
+    }
+    if (agentModeRafRef.current !== null) {
+      window.cancelAnimationFrame(agentModeRafRef.current);
+      agentModeRafRef.current = null;
+    }
+    if (layoutPrefs.agentPaneMode === 'closed') {
+      setAgentModeSwitching(false);
+      return;
+    }
+    const nextMode = layoutPrefs.agentPaneMode;
+    settledAgentModeRef.current = nextMode;
+    if (!motionPolicy.motionEnabled || !agentPresence.mounted || renderedAgentMode === nextMode) {
+      setRenderedAgentMode(nextMode);
+      setAgentModeSwitching(false);
+      return;
+    }
+    // Dim content briefly, apply the single layout change, then reveal at the new width.
+    setAgentModeSwitching(true);
+    agentModeTimerRef.current = window.setTimeout(() => {
+      agentModeTimerRef.current = null;
+      setRenderedAgentMode(nextMode);
+      agentModeRafRef.current = window.requestAnimationFrame(() => {
+        agentModeRafRef.current = null;
+        setAgentModeSwitching(false);
+      });
+    }, 85);
+    return () => {
+      if (agentModeTimerRef.current !== null) {
+        window.clearTimeout(agentModeTimerRef.current);
+        agentModeTimerRef.current = null;
+      }
+      if (agentModeRafRef.current !== null) {
+        window.cancelAnimationFrame(agentModeRafRef.current);
+        agentModeRafRef.current = null;
+      }
+    };
+  }, [layoutPrefs.agentPaneMode, motionPolicy.motionEnabled, agentPresence.mounted, renderedAgentMode]);
+
+  const effectiveAgentMode: 'docked' | 'expanded' =
+    layoutPrefs.agentPaneMode === 'closed'
+      ? settledAgentModeRef.current
+      : renderedAgentMode;
+
+  const leftSlotRef = useRef<HTMLElement | null>(null);
+  const agentSlotRef = useRef<HTMLElement | null>(null);
+  const isLeftClosing = leftPresence.phase === 'closing';
+  const isAgentClosing = agentPresence.phase === 'closing';
+
+  useEffect(() => {
+    const el = leftSlotRef.current as (HTMLElement & { inert?: boolean }) | null;
+    if (!el) return;
+    el.inert = isLeftClosing;
+    if (isLeftClosing && document.activeElement && el.contains(document.activeElement)) {
+      const rafId = window.requestAnimationFrame(() => {
+        (document.querySelector('button[aria-label="Show repository inspector"]') as HTMLElement | null)?.focus();
+      });
+      return () => window.cancelAnimationFrame(rafId);
+    }
+  }, [isLeftClosing]);
+
+  useEffect(() => {
+    const el = agentSlotRef.current as (HTMLElement & { inert?: boolean }) | null;
+    if (!el) return;
+    el.inert = isAgentClosing;
+    if (isAgentClosing && document.activeElement && el.contains(document.activeElement)) {
+      const rafId = window.requestAnimationFrame(() => {
+        (document.querySelector('button[aria-label="Toggle Ask PreBase"]') as HTMLElement | null)?.focus();
+      });
+      return () => window.cancelAnimationFrame(rafId);
+    }
+  }, [isAgentClosing]);
   const attachablePaths = useMemo(() => {
     if (!activeSnapshot) return [];
     return activeSnapshot.nodes
@@ -1975,7 +2082,8 @@ export const App: React.FC = () => {
       {/* 1. Left Contextual Pane */}
       {leftPresence.mounted && (
       <aside
-        className={`sidebar left-inspector-pane presence-${leftPresence.phase}`}
+        ref={leftSlotRef}
+        className={`left-inspector-slot presence-${leftPresence.phase}`}
         style={{ width: leftPresence.phase === 'closing' || leftPresence.phase === 'entering' ? 0 : layoutPrefs.leftPaneWidth }}
         aria-hidden={leftPresence.phase === 'closing' ? true : undefined}
         onTransitionEnd={(e) => {
@@ -1984,6 +2092,10 @@ export const App: React.FC = () => {
           }
         }}
       >
+        <div
+          className="sidebar left-inspector-pane left-inspector-surface"
+          style={{ width: layoutPrefs.leftPaneWidth }}
+        >
         <div className="brand-header">
           <div className="brand-logo">
             <PreBaseMark size={18} />
@@ -2265,6 +2377,7 @@ export const App: React.FC = () => {
             </div>
           )}
         </div>
+        </div>
       </aside>
       )}
       {layoutPrefs.leftPaneOpen && (
@@ -2306,6 +2419,7 @@ export const App: React.FC = () => {
               toggleHideLabels={toggleHideGroupLabelsOnMovement}
               preferences={workspacePreferences}
               persistenceError={preferencePersistenceError}
+              systemReducedMotion={motionPolicy.systemReducedMotion}
               onPreferences={updateWorkspacePreferences}
               onOpenAnalysis={() => { setIsAnalysisOpen(true); }}
             >
@@ -2955,6 +3069,7 @@ export const App: React.FC = () => {
                       comparisonNodeStatuses={comparisonModel?.nodeStatusMap ?? null}
                       comparisonFilterActive={effectiveComparisonFilterActive}
                       comparisonMatchingIds={effectiveComparisonMatchingIds}
+                      persistedCameraRef={persistedNetworkCameraRef}
                     />
                   </div>
                   <div
@@ -3108,9 +3223,10 @@ export const App: React.FC = () => {
 
       {aiEnabled && agentPresence.mounted && (
         <aside
-          className={`agent-pane ${layoutPrefs.agentPaneMode === 'expanded' ? 'expanded' : 'docked'} presence-${agentPresence.phase}`}
+          ref={agentSlotRef}
+          className={`agent-pane-slot ${effectiveAgentMode} presence-${agentPresence.phase}${agentModeSwitching ? ' mode-switching' : ''}`}
           style={
-            layoutPrefs.agentPaneMode !== 'expanded'
+            effectiveAgentMode !== 'expanded'
               ? {
                   width:
                     agentPresence.phase === 'closing' || agentPresence.phase === 'entering'
@@ -3121,16 +3237,18 @@ export const App: React.FC = () => {
           }
           aria-hidden={agentPresence.phase === 'closing' ? true : undefined}
           onTransitionEnd={(e) => {
-            if (
-              e.target === e.currentTarget &&
-              (e.propertyName === 'width' || e.propertyName === 'opacity') &&
-              agentPresence.phase === 'closing'
-            ) {
+            if (e.target !== e.currentTarget || agentPresence.phase !== 'closing') return;
+            const expectedProp = effectiveAgentMode === 'expanded' ? 'transform' : 'width';
+            if (e.propertyName === expectedProp) {
               agentPresence.finishExit();
             }
           }}
           aria-label="Ask PreBase"
         >
+          <div
+            className={`agent-pane agent-pane-surface ${effectiveAgentMode}`}
+            style={effectiveAgentMode !== 'expanded' ? { width: layoutPrefs.rightPaneWidth } : undefined}
+          >
           <Suspense fallback={null}>
             <ChatPage
               currentContext={currentAiContext}
@@ -3141,6 +3259,7 @@ export const App: React.FC = () => {
               draftAttachedPaths={chatController.draftAttachedPaths}
               attachablePaths={attachablePaths}
               aiSettings={aiSettings}
+              paneClosing={isAgentClosing || agentModeSwitching}
               activeModelSelection={chatController.activeModelSelection}
               activeReasoningEffort={chatController.activeReasoningEffort}
               onSelectModelAndEffort={chatController.setActiveModelAndEffort}
@@ -3207,6 +3326,7 @@ export const App: React.FC = () => {
               onInspectFile={handleInspectChatCitation}
             />
           </Suspense>
+          </div>
         </aside>
       )}
       </div>

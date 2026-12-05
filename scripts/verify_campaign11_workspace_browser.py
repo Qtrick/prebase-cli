@@ -228,7 +228,8 @@ def main():
 
                 # P4: Draft & graph camera preservation across Analysis/Settings/Network + rapid toggles + reduced motion
                 page.locator('.chat-composer-input').fill('Draft question preserved across transitions')
-                cam_before = page.evaluate('() => window.__prebaseNetworkDebug?.getCameraState?.() ?? null')
+                cam_before = page.evaluate('() => window.__prebaseNetworkDebug?.getCamera?.() ?? null')
+                assert cam_before is not None, 'Expected __prebaseNetworkDebug.getCamera() before nav'
                 bottom_nav.get_by_role('button', name='Analysis').click()
                 expect(page.get_by_role('region', name='Analysis', exact=True)).to_be_visible()
                 bottom_nav.get_by_role('button', name='Settings').click()
@@ -236,9 +237,9 @@ def main():
                 bottom_nav.get_by_role('button', name='Network').click()
                 expect(page.locator('canvas.network-canvas')).to_be_visible()
                 assert page.locator('.chat-composer-input').input_value() == 'Draft question preserved across transitions'
-                cam_after = page.evaluate('() => window.__prebaseNetworkDebug?.getCameraState?.() ?? null')
-                if cam_before and cam_after:
-                    assert abs(cam_before['yaw'] - cam_after['yaw']) < 1e-4, f'Camera yaw drifted: {cam_before} vs {cam_after}'
+                cam_after = page.evaluate('() => window.__prebaseNetworkDebug?.getCamera?.() ?? null')
+                assert cam_after is not None, 'Expected __prebaseNetworkDebug.getCamera() after nav'
+                assert abs(cam_before['yaw'] - cam_after['yaw']) < 1e-4, f'Camera yaw drifted: {cam_before} vs {cam_after}'
 
                 # Reduced motion + 10 rapid pane toggles
                 page.emulate_media(reduced_motion='reduce')

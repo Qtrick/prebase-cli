@@ -79,49 +79,75 @@ fn reject_if_symlink(path: &Path) -> Result<(), Box<dyn std::error::Error + Send
     Ok(())
 }
 
-pub fn ensure_prebase_dir(
+#[cfg(windows)]
+fn ensure_prebase_dir_pinned(
     repo_root: &Path,
-) -> Result<PathBuf, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(PathBuf, fs::File), Box<dyn std::error::Error + Send + Sync>> {
     let prebase_dir = repo_root.join(".prebase");
     reject_if_symlink(&prebase_dir)?;
     fs::create_dir_all(&prebase_dir)?;
     reject_if_symlink(&prebase_dir)?;
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&prebase_dir, fs::Permissions::from_mode(0o700))?;
-    }
-    #[cfg(windows)]
-    {
-        restrict_to_current_user_acl(&prebase_dir)?;
-    }
-
-    #[cfg(windows)]
-    let _directory = pin_windows_state_directory(&prebase_dir)?;
+    let directory = pin_windows_state_directory(&prebase_dir)?;
+    restrict_to_current_user_acl(&prebase_dir)?;
 
     // Ensure .prebase directory is ignored by git without following symlinks
     let gitignore_file = prebase_dir.join(".gitignore");
     let mut gitignore_opts = OpenOptions::new();
     gitignore_opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        gitignore_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
     if let Ok(mut file) = gitignore_opts.open(&gitignore_file) {
         let _ = file.write_all(b"*\n");
     }
 
-    Ok(prebase_dir)
+    Ok((prebase_dir, directory))
+}
+
+pub fn ensure_prebase_dir(
+    repo_root: &Path,
+) -> Result<PathBuf, Box<dyn std::error::Error + Send + Sync>> {
+    #[cfg(windows)]
+    {
+        let (prebase_dir, _directory) = ensure_prebase_dir_pinned(repo_root)?;
+        return Ok(prebase_dir);
+    }
+
+    #[cfg(not(windows))]
+    {
+        let prebase_dir = repo_root.join(".prebase");
+        reject_if_symlink(&prebase_dir)?;
+        fs::create_dir_all(&prebase_dir)?;
+        reject_if_symlink(&prebase_dir)?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&prebase_dir, fs::Permissions::from_mode(0o700))?;
+        }
+
+        // Ensure .prebase directory is ignored by git without following symlinks
+        let gitignore_file = prebase_dir.join(".gitignore");
+        let mut gitignore_opts = OpenOptions::new();
+        gitignore_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            gitignore_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        if let Ok(mut file) = gitignore_opts.open(&gitignore_file) {
+            let _ = file.write_all(b"*\n");
+        }
+
+        Ok(prebase_dir)
+    }
 }
 
 pub fn open_secure_log_file(
     repo_root: &Path,
 ) -> Result<(PathBuf, fs::File), Box<dyn std::error::Error + Send + Sync>> {
-    let prebase_dir = ensure_prebase_dir(repo_root)?;
     #[cfg(windows)]
-    let _directory = pin_windows_state_directory(&prebase_dir)?;
+    let (prebase_dir, _directory) = ensure_prebase_dir_pinned(repo_root)?;
+    #[cfg(not(windows))]
+    let prebase_dir = ensure_prebase_dir(repo_root)?;
     let log_path = prebase_dir.join("server.log");
     reject_if_symlink(&log_path)?;
 
@@ -136,15 +162,18 @@ pub fn open_secure_log_file(
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, WRITE_DAC,
+        };
+        opts.access_mode(FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | WRITE_DAC)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .truncate(false);
     }
     let file = opts.open(&log_path)?;
     #[cfg(windows)]
     {
         reject_windows_reparse_handle(&file)?;
-        restrict_to_current_user_acl(&log_path)?;
+        restrict_handle_to_current_user_acl(&file)?;
         file.set_len(0)?;
     }
     Ok((log_path, file))
@@ -158,9 +187,10 @@ pub fn save_session(
     watch_filesystem: bool,
     session_token: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let prebase_dir = ensure_prebase_dir(repo_root)?;
     #[cfg(windows)]
-    let _directory = pin_windows_state_directory(&prebase_dir)?;
+    let (prebase_dir, _directory) = ensure_prebase_dir_pinned(repo_root)?;
+    #[cfg(not(windows))]
+    let prebase_dir = ensure_prebase_dir(repo_root)?;
 
     let session = DaemonSession {
         pid,
@@ -193,13 +223,23 @@ pub fn save_session(
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, WRITE_DAC,
+        };
+        opts.access_mode(FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | WRITE_DAC)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
 
     let write_res = (|| -> std::io::Result<()> {
         let mut file = opts.open(&tmp_path)?;
         #[cfg(windows)]
         {
-            // Restrict the unique new file before its first secret byte is written.
-            restrict_to_current_user_acl(&tmp_path).map_err(|e| {
+            reject_windows_reparse_handle(&file)?;
+            // Restrict the unique new file handle before its first secret byte is written.
+            restrict_handle_to_current_user_acl(&file).map_err(|e| {
                 std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
             })?;
         }
@@ -254,7 +294,6 @@ pub fn read_session(repo_root: &Path) -> Option<DaemonSession> {
     #[cfg(windows)]
     {
         reject_windows_reparse_handle(&file).ok()?;
-        restrict_to_current_user_acl(&session_file).ok()?;
     }
     let mut content = String::new();
     file.read_to_string(&mut content).ok()?;
@@ -271,7 +310,9 @@ pub fn remove_session(repo_root: &Path) {
 /// Remove `server.json` under startup lock only if it still matches our `(pid, port)`
 /// so a shutting-down instance never deletes a newer instance's session file.
 pub fn remove_session_if_owned(repo_root: &Path, pid: u32, port: u16) {
-    let _lock = acquire_startup_lock(repo_root).ok();
+    let Ok(_lock) = acquire_startup_lock(repo_root) else {
+        return;
+    };
     if let Some(current) = read_session(repo_root) {
         if current.pid == pid && current.port == port {
             remove_session(repo_root);
@@ -326,7 +367,10 @@ impl Drop for StartupLockGuard {
 pub fn acquire_startup_lock(
     repo_root: &Path,
 ) -> Result<StartupLockGuard, Box<dyn std::error::Error + Send + Sync>> {
-    ensure_prebase_dir(repo_root)?;
+    #[cfg(windows)]
+    let (_prebase_dir, directory) = ensure_prebase_dir_pinned(repo_root)?;
+    #[cfg(not(windows))]
+    let _prebase_dir = ensure_prebase_dir(repo_root)?;
     let lock_path = get_lock_file(repo_root);
     let deadline = Instant::now() + Duration::from_secs(10);
 
@@ -368,23 +412,24 @@ pub fn acquire_startup_lock(
         use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
         use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, HANDLE};
         use windows_sys::Win32::Storage::FileSystem::{
-            LockFileEx, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
-            LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+            LockFileEx, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+            WRITE_DAC,
         };
         use windows_sys::Win32::System::IO::OVERLAPPED;
 
-        let directory = pin_windows_state_directory(&repo_root.join(".prebase"))?;
         reject_if_symlink(&lock_path)?;
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
+            .access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE | WRITE_DAC)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .open(&lock_path)?;
         reject_windows_reparse_handle(&file)?;
-        restrict_to_current_user_acl(&lock_path)?;
+        restrict_handle_to_current_user_acl(&file)?;
 
         loop {
             let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
@@ -686,17 +731,15 @@ fn reject_windows_reparse_handle(file: &fs::File) -> std::io::Result<()> {
 }
 
 #[cfg(windows)]
-fn open_windows_state_handle(path: &Path) -> std::io::Result<fs::File> {
+fn open_windows_acl_handle(path: &Path) -> std::io::Result<fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL, WRITE_DAC,
     };
-    const READ_CONTROL_ACCESS: u32 = 0x0002_0000;
-    const WRITE_DAC_ACCESS: u32 = 0x0004_0000;
     let file = OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL_ACCESS | WRITE_DAC_ACCESS)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
     reject_windows_reparse_handle(&file)?;
@@ -707,9 +750,20 @@ fn open_windows_state_handle(path: &Path) -> std::io::Result<fs::File> {
 fn pin_windows_state_directory(
     path: &Path,
 ) -> Result<fs::File, Box<dyn std::error::Error + Send + Sync>> {
-    // No FILE_SHARE_DELETE: the state directory cannot be replaced while this
-    // handle is retained by a reader/writer or the startup lock guard.
-    let file = open_windows_state_handle(path)?;
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    // FILE_LIST_DIRECTORY sets ReadAccess in NT's SHARE_ACCESS tracker so omitting
+    // FILE_SHARE_DELETE blocks directory rename/delete while allowing concurrent
+    // read_dir, pinning, and child-file I/O.
+    let file = OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    reject_windows_reparse_handle(&file)?;
     if !file.metadata()?.is_dir() {
         return Err("PreBase state path is not a directory".into());
     }
@@ -719,6 +773,14 @@ fn pin_windows_state_directory(
 #[cfg(windows)]
 fn restrict_to_current_user_acl(
     path: &Path,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let file = open_windows_acl_handle(path)?;
+    restrict_handle_to_current_user_acl(&file)
+}
+
+#[cfg(windows)]
+fn restrict_handle_to_current_user_acl(
+    file: &fs::File,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, ERROR_SUCCESS, HANDLE, HLOCAL};
@@ -733,7 +795,6 @@ fn restrict_to_current_user_acl(
     use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-    let file = open_windows_state_handle(path)?;
     unsafe {
         let mut token: HANDLE = std::ptr::null_mut();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
@@ -1194,7 +1255,29 @@ mod tests {
         assert_eq!(session.session_token, "synthetic-second");
         let directory = root.join(".prebase");
         let pin = pin_windows_state_directory(&directory).unwrap();
-        assert!(fs::rename(&directory, root.join("moved-state")).is_err());
+        let rename_err = fs::rename(&directory, root.join("moved-state"))
+            .expect_err("Expected directory rename to fail while pin handle is live");
+        assert!(directory.exists());
+        assert!(!root.join("moved-state").exists());
+        let _ = rename_err;
+        assert!(fs::remove_dir(&directory).is_err());
+
+        // Concurrent legitimate directory read/pin/session/log operations succeed under the pin.
+        let second_pin = pin_windows_state_directory(&directory).unwrap();
+        assert!(directory.read_dir().is_ok());
+        save_session(
+            &root,
+            std::process::id(),
+            12347,
+            "fixture",
+            false,
+            "synthetic-third",
+        )
+        .unwrap();
+        assert_eq!(read_session(&root).unwrap().port, 12347);
+        let (_log_path, _log_file) = open_secure_log_file(&root).unwrap();
+        drop(second_pin);
+        drop(_log_file);
         drop(pin);
         fs::rename(&directory, root.join("moved-state")).unwrap();
         assert!(!root
@@ -1206,6 +1289,29 @@ mod tests {
                 .file_name()
                 .to_string_lossy()
                 .contains(".tmp.")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_startup_lock_pins_directory_and_allows_session_io() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let lock = acquire_startup_lock(&root).unwrap();
+        let directory = root.join(".prebase");
+        assert!(fs::rename(&directory, root.join("moved-locked")).is_err());
+        assert!(directory.exists());
+        save_session(
+            &root,
+            std::process::id(),
+            12350,
+            "fixture",
+            false,
+            "synthetic-locked",
+        )
+        .unwrap();
+        assert_eq!(read_session(&root).unwrap().port, 12350);
+        drop(lock);
+        fs::rename(&directory, root.join("moved-locked")).unwrap();
     }
 
     #[cfg(windows)]

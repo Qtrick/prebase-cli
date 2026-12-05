@@ -176,6 +176,9 @@ jobs:
       - name: Run Campaign 11 Composer, ModelPicker, Centering & Motion Browser Verification
         run: python3 scripts/verify_campaign11_workspace_browser.py
 
+      - name: Run Campaign 12 Motion, Geometry & Reduced-Motion Browser Verification
+        run: python3 scripts/verify_campaign12_motion_browser.py
+
       - name: Run Performance Benchmarks
         run: ./scripts/benchmark.sh
 
@@ -269,7 +272,10 @@ jobs:
           python scripts/verify_ai_infrastructure_browser.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/verify_architecture_comparison_browser.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/verify_campaign10_workspace_browser.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/verify_campaign11_workspace_browser.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/verify_campaign12_motion_browser.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

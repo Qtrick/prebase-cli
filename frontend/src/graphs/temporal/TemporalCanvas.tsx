@@ -11,6 +11,7 @@ import {
   LANE_WIDTH,
 } from './temporalLayout';
 import { computeTemporalTextLayout } from './temporalTextLayout';
+import { isDocumentMotionEnabled } from '../../utils/motionPolicy';
 
 interface TemporalCanvasProps {
   commits: CommitSummary[];
@@ -49,7 +50,10 @@ export const TemporalCanvas: React.FC<TemporalCanvasProps> = ({
   // Fit View helper: aligns view to top without squishing vertical timeline or altering scale
   const fitView = useCallback(() => {
     if (scrollContainerRef.current) {
-      scrollContainerRef.current.scrollTo({ top: 0, behavior: 'smooth' });
+      scrollContainerRef.current.scrollTo({
+        top: 0,
+        behavior: isDocumentMotionEnabled() ? 'smooth' : 'auto',
+      });
     }
     setTransform({ x: 0, y: 0, k: 1.0 });
   }, []);
@@ -393,7 +397,10 @@ export const TemporalCanvas: React.FC<TemporalCanvasProps> = ({
     if (!scrollContainerRef.current) return;
     const height = scrollContainerRef.current.clientHeight || 600;
     const targetY = Math.max(0, targetNode.y - height / 2);
-    scrollContainerRef.current.scrollTo({ top: targetY, behavior: 'smooth' });
+    scrollContainerRef.current.scrollTo({
+      top: targetY,
+      behavior: isDocumentMotionEnabled() ? 'smooth' : 'auto',
+    });
   };
 
   // Keyboard navigation for accessible commit selection

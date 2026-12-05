@@ -89,6 +89,14 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
     setMenuPos({ left, bottom, maxWidth, maxHeight, submenuSide, narrowDrillIn });
   }, []);
 
+  useEffect(() => {
+    if (disabled && open) {
+      setOpen(false);
+      setSubmenuModelId(null);
+      setDrillInModelId(null);
+    }
+  }, [disabled, open]);
+
   useLayoutEffect(() => {
     if (!open) return;
     updatePosition();

@@ -1,6 +1,24 @@
 /* Workspace destinations and scoped interaction controls share the existing theme. */
-.workspace-page { position: relative; width: 100%; height: 100%; flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--bg-primary); color: var(--text-primary); min-width: 0; container-type: inline-size; animation: workspacePageEnter 150ms cubic-bezier(0.16, 1, 0.3, 1); }
+.workspace-page { position: relative; width: 100%; height: 100%; flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--bg-primary); color: var(--text-primary); min-width: 0; container-type: inline-size; animation: workspacePageEnter 210ms cubic-bezier(0.22, 1, 0.36, 1); }
 @keyframes workspacePageEnter { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+@keyframes destinationFadeEnter { from { opacity: 0; } to { opacity: 1; } }
+@keyframes settingsGroupEnter { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
+@keyframes settingsCategoryEnter { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: translateY(0); } }
+.graph-container, .temporal-container { animation: destinationFadeEnter 240ms cubic-bezier(0.22, 1, 0.36, 1); }
+.settings-category-panel { animation: settingsCategoryEnter 180ms cubic-bezier(0.22, 1, 0.36, 1); }
+.settings-page .workspace-page-header { animation: settingsGroupEnter 210ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+.settings-page .settings-nav { animation: settingsGroupEnter 210ms cubic-bezier(0.22, 1, 0.36, 1) 24ms both; }
+.settings-page .ai-section:nth-child(1),
+.settings-page .settings-section > h2 { animation: settingsGroupEnter 220ms cubic-bezier(0.22, 1, 0.36, 1) 45ms both; }
+.settings-page .ai-section:nth-child(2),
+.settings-page .settings-section > p { animation: settingsGroupEnter 220ms cubic-bezier(0.22, 1, 0.36, 1) 78ms both; }
+.settings-page .ai-section:nth-child(3),
+.settings-page .settings-section > .settings-row:nth-of-type(1) { animation: settingsGroupEnter 220ms cubic-bezier(0.22, 1, 0.36, 1) 110ms both; }
+.settings-page .ai-section:nth-child(4),
+.settings-page .settings-section > .settings-row:nth-of-type(2) { animation: settingsGroupEnter 220ms cubic-bezier(0.22, 1, 0.36, 1) 140ms both; }
+.settings-page .ai-section:nth-child(5),
+.settings-page .settings-section > .settings-row:nth-of-type(3) { animation: settingsGroupEnter 220ms cubic-bezier(0.22, 1, 0.36, 1) 160ms both; }
+.settings-motion-os-note { font-size: 12px; color: var(--text-secondary); line-height: 1.5; margin-top: 12px; }
 @container (max-width: 720px) {
   .settings-layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
   .settings-nav { flex-direction: row; flex-wrap: nowrap; overflow-x: auto; border-right: 0; border-bottom: 1px solid var(--border-subtle); padding: 10px 16px; gap: 6px; }
@@ -94,7 +112,50 @@
 .path-explorer-panel .text-muted { color: var(--text-secondary); }
 @media (max-width: 1100px) { .settings-layout { grid-template-columns: 160px minmax(0, 1fr); } .workspace-page-header, .settings-scroll, .analysis-scroll { padding-left: 20px; padding-right: 20px; }  }
 @media (max-width: 760px) { .settings-layout { display: flex; flex-direction: column; } .settings-nav { flex-direction: row; flex-wrap: wrap; padding: 8px; border-right: 0; border-bottom: 1px solid var(--border-subtle); flex-shrink: 0; } .settings-nav > span { display: none; } .settings-nav button { padding: 8px; font-size: 11px; } .workspace-page-header { padding: 16px; flex-wrap: wrap; } .workspace-page-header h1 { font-size: 18px; } .settings-scroll, .analysis-scroll { padding: 16px; }  }
-@media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition-duration: .01ms !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; } }
+:root[data-motion='disabled'] .left-inspector-slot,
+:root[data-motion='disabled'] .agent-pane-slot,
+:root[data-motion='disabled'] .agent-pane,
+:root[data-motion='disabled'] .workspace-page,
+:root[data-motion='disabled'] .settings-category-panel,
+:root[data-motion='disabled'] .settings-page .workspace-page-header,
+:root[data-motion='disabled'] .settings-page .settings-nav,
+:root[data-motion='disabled'] .settings-page .ai-section,
+:root[data-motion='disabled'] .settings-page .settings-section > h2,
+:root[data-motion='disabled'] .settings-page .settings-section > p,
+:root[data-motion='disabled'] .settings-page .settings-section > .settings-row,
+:root[data-motion='disabled'] .graph-container,
+:root[data-motion='disabled'] .temporal-container,
+:root[data-motion='disabled'] .model-picker-popover,
+:root[data-motion='disabled'] .model-effort-submenu,
+:root[data-motion='disabled'] .chat-attach-popover,
+:root[data-motion='disabled'] .inspector-panel {
+  transition-duration: 0.01ms !important;
+  animation-duration: 0.01ms !important;
+  animation-delay: 0ms !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  .left-inspector-slot,
+  .agent-pane-slot,
+  .agent-pane,
+  .workspace-page,
+  .settings-category-panel,
+  .settings-page .workspace-page-header,
+  .settings-page .settings-nav,
+  .settings-page .ai-section,
+  .settings-page .settings-section > h2,
+  .settings-page .settings-section > p,
+  .settings-page .settings-section > .settings-row,
+  .graph-container,
+  .temporal-container,
+  .model-picker-popover,
+  .model-effort-submenu,
+  .chat-attach-popover,
+  .inspector-panel {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-delay: 0ms !important;
+  }
+}
 @media (forced-colors: active) { button, input, select { border: 1px solid ButtonText; } }
 .comparison-side-picker { position: absolute; top: 12px; left: 16px; z-index: 3; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; color: var(--text-secondary); font-size: 11px; }
 .comparison-side-picker button[aria-pressed="true"] { background: var(--bg-selected); border-color: var(--border-active); }

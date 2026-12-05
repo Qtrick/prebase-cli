@@ -83,13 +83,13 @@ describe('Workspace preference migration and storage failure', () => {
 
   it('preserves explicit false preferences and ignores malformed fields and unrelated security-looking keys', () => {
     vi.stubGlobal('localStorage', { getItem: () => JSON.stringify({ showAnalysisIndicators: false, showGraphTips: 'false', showLiveNotices: false, aiEnabled: true, consent: true }) });
-    expect(readWorkspacePreferences()).toEqual({ showAnalysisIndicators: false, showGraphTips: true, showLiveNotices: false });
+    expect(readWorkspacePreferences()).toEqual({ showAnalysisIndicators: false, showGraphTips: true, showLiveNotices: false, disableTransitionalAnimations: false });
   });
 
   it('survives unavailable or corrupt storage without blocking the workspace', () => {
     vi.stubGlobal('localStorage', { getItem: () => '{corrupt', setItem: () => { throw new Error('Storage unavailable'); } });
-    expect(readWorkspacePreferences()).toEqual({ showAnalysisIndicators: true, showGraphTips: true, showLiveNotices: true });
-    expect(() => writeWorkspacePreferences({ showAnalysisIndicators: false, showGraphTips: false, showLiveNotices: false })).not.toThrow();
+    expect(readWorkspacePreferences()).toEqual({ showAnalysisIndicators: true, showGraphTips: true, showLiveNotices: true, disableTransitionalAnimations: false });
+    expect(() => writeWorkspacePreferences({ showAnalysisIndicators: false, showGraphTips: false, showLiveNotices: false, disableTransitionalAnimations: false })).not.toThrow();
     vi.stubGlobal('localStorage', { getItem: () => { throw new Error('Denied'); } });
     expect(readWorkspacePreferences().showGraphTips).toBe(true);
   });

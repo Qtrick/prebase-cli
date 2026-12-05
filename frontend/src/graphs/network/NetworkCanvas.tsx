@@ -126,6 +126,7 @@ interface NetworkCanvasProps {
   comparisonNodeStatuses?: ReadonlyMap<string, ComparisonFileStatus> | null;
   comparisonFilterActive?: boolean;
   comparisonMatchingIds?: ReadonlySet<string> | null;
+  persistedCameraRef?: React.MutableRefObject<{ repoId: string; camera: NetworkCamera } | null>;
 }
 
 interface CameraAnimation {
@@ -163,6 +164,7 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
   theme = 'dark',
   hideInternalBreadcrumb = false,
   hideGroupLabelsOnMovement = false,
+  persistedCameraRef,
   showNavigationTips = true,
   onDismissNavigationTips,
   comparisonEdgeStatuses,
@@ -198,16 +200,34 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
 
   // Repository initialization tracker (fit ONLY on initial load, preserve on revisions)
   const initializedRepoIdRef = useRef<string | null>(null);
+  const restoredCameraRepoIdRef = useRef<string | null>(
+    persistedCameraRef?.current?.repoId ?? null
+  );
 
   // Authoritative Camera ref (eliminates React re-render churn during 60fps dragging)
-  const cameraRef = useRef<NetworkCamera>({
-    orientation: DEFAULT_ORIENTATION,
-    yaw: DEFAULT_YAW,
-    pitch: DEFAULT_PITCH,
-    panX: 400,
-    panY: 300,
-    zoom: DEFAULT_ZOOM,
-  });
+  const cameraRef = useRef<NetworkCamera>(
+    persistedCameraRef?.current && persistedCameraRef.current.repoId === snapshot.repository_id
+      ? { ...persistedCameraRef.current.camera }
+      : {
+          orientation: DEFAULT_ORIENTATION,
+          yaw: DEFAULT_YAW,
+          pitch: DEFAULT_PITCH,
+          panX: 400,
+          panY: 300,
+          zoom: DEFAULT_ZOOM,
+        }
+  );
+
+  useEffect(() => {
+    return () => {
+      if (persistedCameraRef && initializedRepoIdRef.current) {
+        persistedCameraRef.current = {
+          repoId: initializedRepoIdRef.current,
+          camera: { ...cameraRef.current },
+        };
+      }
+    };
+  }, [persistedCameraRef]);
   const selectedNodeIdRef = useRef<string | null>(selectedNodeId);
   selectedNodeIdRef.current = selectedNodeId;
 
@@ -535,7 +555,15 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
     initializedRepoIdRef.current = result.state.repositoryId;
 
     if (result.didTriggerInitialFit) {
-      cameraRef.current = result.state.camera;
+      if (
+        restoredCameraRepoIdRef.current === snapshot.repository_id &&
+        persistedCameraRef?.current?.repoId === snapshot.repository_id
+      ) {
+        cameraRef.current = { ...persistedCameraRef.current.camera };
+        restoredCameraRepoIdRef.current = null;
+      } else {
+        cameraRef.current = result.state.camera;
+      }
     }
 
     requestRender();

@@ -149,9 +149,32 @@ body,
 }
 
 /* Left Contextual Pane */
+.left-inspector-slot {
+  flex-shrink: 0;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  z-index: 10;
+  transition: width 300ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 220ms ease;
+}
+
+.left-inspector-slot.presence-entering {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.left-inspector-slot.presence-closing {
+  opacity: 0;
+  pointer-events: none;
+  transition: width 260ms cubic-bezier(0.4, 0, 1, 1),
+    opacity 180ms ease;
+}
+
 .sidebar,
 .left-inspector-pane {
   width: 300px;
+  height: 100%;
   background: var(--bg-secondary);
   border-right: 1px solid var(--border-subtle);
   display: flex;
@@ -162,20 +185,12 @@ body,
   z-index: 10;
   container-type: inline-size;
   overflow: hidden;
-  transition: width 190ms cubic-bezier(0.16, 1, 0.3, 1),
-    opacity 160ms ease,
-    background-color var(--transition-normal),
+  transition: background-color var(--transition-normal),
     border-color var(--transition-normal);
 }
 
-.left-inspector-pane.presence-entering,
-.left-inspector-pane.presence-closing {
-  opacity: 0;
-  padding-inline: 0;
-  border-right-width: 0;
-  pointer-events: none;
-}
-
+body.resizing-panes .left-inspector-slot,
+body.resizing-panes .agent-pane-slot,
 body.resizing-panes .left-inspector-pane,
 body.resizing-panes .agent-pane {
   transition: none !important;
@@ -3134,6 +3149,7 @@ button:focus-visible,
     row-gap: 8px;
     padding: 8px 4px;
   }
+
   .overview-metric-item:nth-child(2n)::after {
     display: none;
   }
@@ -7047,49 +7063,34 @@ button:focus-visible,
 }
 
 /* Integrated Right Agent Pane & Compact Bottom Navigation */
-.agent-pane {
-  display: flex;
-  flex-direction: column;
+.agent-pane-slot {
   min-height: 0;
+  overflow: hidden;
+  display: flex;
+}
+
+.agent-pane-slot.docked {
   flex-shrink: 0;
-  border-left: 1px solid var(--border-subtle);
-  background: var(--bg-secondary);
+  justify-content: flex-end;
   position: relative;
   z-index: 12;
-  container-type: inline-size;
-  overflow: hidden;
-  transition: width 190ms cubic-bezier(0.16, 1, 0.3, 1),
-    opacity 160ms ease,
-    transform 190ms cubic-bezier(0.16, 1, 0.3, 1);
+  transition: width 300ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 220ms ease;
 }
 
-.agent-pane.docked.presence-entering,
-.agent-pane.docked.presence-closing {
+.agent-pane-slot.docked.presence-entering {
   opacity: 0;
-  border-left-width: 0;
   pointer-events: none;
 }
 
-.agent-pane.expanded.presence-entering,
-.agent-pane.expanded.presence-closing {
+.agent-pane-slot.docked.presence-closing {
   opacity: 0;
-  transform: translateX(10px);
   pointer-events: none;
+  transition: width 260ms cubic-bezier(0.4, 0, 1, 1),
+    opacity 180ms ease;
 }
 
-@container (max-width: 400px) {
-  .chat-messages-scroll {
-    padding: 14px 12px;
-  }
-  .chat-example-grid {
-    grid-template-columns: 1fr;
-  }
-  .chat-composer-dock {
-    padding: 8px 10px 10px;
-  }
-}
-
-.agent-pane.expanded {
+.agent-pane-slot.expanded {
   position: absolute;
   right: 0;
   top: 0;
@@ -7097,6 +7098,61 @@ button:focus-visible,
   width: min(760px, 68vw);
   z-index: 30;
   box-shadow: -8px 0 28px rgba(0, 0, 0, 0.32);
+  transition: transform 300ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 220ms ease;
+}
+
+.agent-pane-slot.expanded.presence-entering {
+  opacity: 0;
+  transform: translateX(20px);
+  pointer-events: none;
+}
+
+.agent-pane-slot.expanded.presence-closing {
+  opacity: 0;
+  transform: translateX(20px);
+  pointer-events: none;
+  transition: transform 260ms cubic-bezier(0.4, 0, 1, 1),
+    opacity 180ms ease;
+}
+
+.agent-pane {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  height: 100%;
+  flex-shrink: 0;
+  border-left: 1px solid var(--border-subtle);
+  background: var(--bg-secondary);
+  position: relative;
+  z-index: 12;
+  container-type: inline-size;
+  overflow: hidden;
+  transition: opacity 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color var(--transition-normal),
+    border-color var(--transition-normal);
+}
+
+.agent-pane-slot.expanded .agent-pane {
+  width: 100%;
+}
+
+.agent-pane-slot.mode-switching .agent-pane {
+  opacity: 0;
+}
+
+@container (max-width: 400px) {
+  .chat-messages-scroll {
+    padding: 14px 12px;
+  }
+
+  .chat-example-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .chat-composer-dock {
+    padding: 8px 10px 10px;
+  }
 }
 
 .chat-pane-shell {
@@ -7254,6 +7310,7 @@ button:focus-visible,
   .bottom-status-pill {
     display: none;
   }
+
   .bottom-agent-toggle span,
   .bottom-utility-btn span {
     display: none;
@@ -7313,7 +7370,7 @@ button:focus-visible,
     display: none;
   }
 
-  .left-inspector-pane {
+  .left-inspector-slot {
     position: absolute;
     left: 0;
     top: 0;
@@ -7321,10 +7378,21 @@ button:focus-visible,
     width: min(300px, 85vw) !important;
     z-index: 28;
     box-shadow: 8px 0 24px rgba(0, 0, 0, 0.35);
+    transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 200ms ease;
   }
 
-  .agent-pane,
-  .agent-pane.expanded {
+  .left-inspector-slot.presence-entering,
+  .left-inspector-slot.presence-closing {
+    transform: translateX(-16px);
+  }
+
+  .left-inspector-slot .left-inspector-pane {
+    width: 100% !important;
+  }
+
+  .agent-pane-slot.docked,
+  .agent-pane-slot.expanded {
     position: absolute;
     right: 0;
     top: 0;
@@ -7332,6 +7400,19 @@ button:focus-visible,
     width: min(360px, 92vw) !important;
     z-index: 30;
     box-shadow: -8px 0 24px rgba(0, 0, 0, 0.35);
+    transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 200ms ease;
+  }
+
+  .agent-pane-slot.docked.presence-entering,
+  .agent-pane-slot.docked.presence-closing,
+  .agent-pane-slot.expanded.presence-entering,
+  .agent-pane-slot.expanded.presence-closing {
+    transform: translateX(16px);
+  }
+
+  .agent-pane-slot .agent-pane {
+    width: 100% !important;
   }
 
   .bottom-status-pill {
