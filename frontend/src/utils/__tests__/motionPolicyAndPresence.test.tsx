@@ -590,14 +590,6 @@ describe('usePresence lifecycle', () => {
     vi.unstubAllGlobals();
   });
 
-  function flushNextRafFrame() {
-    const entries = [...rafQueue.entries()];
-    rafQueue.clear();
-    for (const [, cb] of entries) {
-      cb(performance.now());
-    }
-  }
-
   it('starts directly in open when restored-open and unmounted when restored-closed', () => {
     const phases: PresencePhase[] = [];
     function OpenHarness() {
@@ -650,33 +642,46 @@ describe('usePresence lifecycle', () => {
     expect(latest!.phase).toBe('closing');
     const staleFinishExit = latest!.finishExit;
 
-    // Reopen mid-flight before finishExit or fallback timer fires
+    // Reopen mid-flight before finishExit or fallback timer fires: reverses directly to 'open'
+    // from current interpolated geometry without resetting width to 0.
     act(() => {
       root!.render(React.createElement(Harness, { targetOpen: true, motionEnabled: true }));
     });
-    expect(latest!.phase).toBe('entering');
+    expect(latest!.phase).toBe('open');
+    expect(latest!.isTransitioning).toBe(true);
+    expect(vi.getTimerCount()).toBe(1);
 
     // Stale finishExit must be a no-op because phase is no longer 'closing'
     act(() => {
       staleFinishExit();
     });
-    expect(latest!.phase).toBe('entering');
+    expect(latest!.phase).toBe('open');
     expect(latest!.mounted).toBe(true);
 
-    // Advance past close fallback duration (260 + 80 = 340ms): must not unmount!
+    // Advance past close fallback duration (260 + 80 = 340ms): must not unmount,
+    // and enterSettleTimerRef (300 + 40 = 340ms) settles isTransitioning to false.
     act(() => {
       vi.advanceTimersByTime(340);
     });
-    // At 340ms, close timer was cancelled and enter fallback timer is at 300 + 80 = 380ms
-    expect(latest!.mounted).toBe(true);
-
-    // Complete entering via RAF or remaining fallback
-    act(() => {
-      flushNextRafFrame();
-      flushNextRafFrame();
-    });
     expect(latest!.phase).toBe('open');
     expect(latest!.mounted).toBe(true);
+    expect(latest!.isTransitioning).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Close and reopen again, then verify finishEnter clears enterSettleTimerRef immediately
+    act(() => {
+      root!.render(React.createElement(Harness, { targetOpen: false, motionEnabled: true }));
+    });
+    act(() => {
+      root!.render(React.createElement(Harness, { targetOpen: true, motionEnabled: true }));
+    });
+    expect(latest!.isTransitioning).toBe(true);
+    expect(vi.getTimerCount()).toBe(1);
+    act(() => {
+      latest!.finishEnter();
+    });
+    expect(latest!.isTransitioning).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it('motionEnabled switching true -> false mid-entering or mid-closing settles immediately with zero pending timers', () => {

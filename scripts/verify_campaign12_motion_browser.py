@@ -139,8 +139,12 @@ def main():
         try:
             with sync_playwright() as p:
                 browser = p.chromium.launch(headless=True)
-                context = browser.new_context(viewport={'width': 1440, 'height': 900})
+                context = browser.new_context(
+                    viewport={'width': 1440, 'height': 900},
+                    reduced_motion='no-preference',
+                )
                 page = context.new_page()
+                root = page.locator('html')
                 errors = []
                 page.on('pageerror', lambda err: errors.append(str(err)))
 
@@ -160,7 +164,7 @@ def main():
                 surface_widths = {s['surfaceW'] for s in close_samples if s['surfaceW']}
                 assert len(surface_widths) == 1, f'Left surface width changed during close: {close_samples}'
                 assert any(s['inert'] is True for s in close_samples), f'Expected inert during closing: {close_samples}'
-                expect(page.locator('.left-inspector-slot')).to_have_count(0, timeout=2000)
+                expect(page.locator('.left-inspector-pane')).to_have_count(0, timeout=2000)
 
                 res_open = sample_left_pane_transition(
                     page, 'button[aria-label="Show repository inspector"]', 380
@@ -263,7 +267,7 @@ def main():
                 assert not overflow, 'Horizontal overflow after rapid toggles'
 
                 # Ensure open for W6 splitter & A2 300px ModelPicker check
-                if page.locator('.agent-pane-slot').count() == 0:
+                if page.locator('.agent-pane').count() == 0:
                     agent_toggle.click()
                     page.wait_for_timeout(340)
                 if page.locator('.agent-pane-slot.expanded').count() > 0:
@@ -285,17 +289,17 @@ def main():
                 disable_motion_cb = page.get_by_label('Disable transitional animations')
                 disable_motion_cb.click()
                 expect(disable_motion_cb).to_be_checked()
-                assert page.evaluate('document.documentElement.dataset.motion') == 'disabled'
+                expect(root).to_have_attribute('data-motion', 'disabled', timeout=3000)
                 page.screenshot(path=str(OUT / '02-settings-appearance-disabled-dark.png'))
 
                 # Close Ask PreBase immediately (zero exit delay)
                 agent_toggle.click()
-                expect(page.locator('.agent-pane-slot')).to_have_count(0, timeout=200)
+                expect(page.locator('.agent-pane')).to_have_count(0, timeout=200)
 
                 # Reload same origin -> preference persists
                 page.reload(wait_until='domcontentloaded')
                 expect(page.locator('canvas.network-canvas')).to_be_visible(timeout=15000)
-                assert page.evaluate('document.documentElement.dataset.motion') == 'disabled'
+                expect(root).to_have_attribute('data-motion', 'disabled', timeout=3000)
                 bottom_nav.get_by_role('button', name='Settings').click()
                 page.get_by_role('button', name='Appearance').click()
                 expect(page.get_by_label('Disable transitional animations')).to_be_checked()
@@ -303,15 +307,13 @@ def main():
                 # Uncheck user preference, then test M3 OS prefers-reduced-motion live change
                 page.get_by_label('Disable transitional animations').click()
                 expect(page.get_by_label('Disable transitional animations')).not_to_be_checked()
-                assert page.evaluate('document.documentElement.dataset.motion') == 'enabled'
+                expect(root).to_have_attribute('data-motion', 'enabled', timeout=3000)
 
                 page.emulate_media(reduced_motion='reduce')
-                page.wait_for_timeout(50)
-                assert page.evaluate('document.documentElement.dataset.motion') == 'disabled'
+                expect(root).to_have_attribute('data-motion', 'disabled', timeout=3000)
                 expect(page.get_by_text('System reduced-motion preference is active')).to_be_visible()
                 page.emulate_media(reduced_motion='no-preference')
-                page.wait_for_timeout(50)
-                assert page.evaluate('document.documentElement.dataset.motion') == 'enabled'
+                expect(root).to_have_attribute('data-motion', 'enabled', timeout=3000)
 
                 # Light theme + centered bottom nav check
                 page.locator('.left-inspector-pane').get_by_role('button', name='Switch to light mode').click()

@@ -115,6 +115,7 @@
 :root[data-motion='disabled'] .left-inspector-slot,
 :root[data-motion='disabled'] .agent-pane-slot,
 :root[data-motion='disabled'] .agent-pane,
+:root[data-motion='disabled'] .pane-splitter,
 :root[data-motion='disabled'] .workspace-page,
 :root[data-motion='disabled'] .settings-category-panel,
 :root[data-motion='disabled'] .settings-page .workspace-page-header,
@@ -137,6 +138,7 @@
   .left-inspector-slot,
   .agent-pane-slot,
   .agent-pane,
+  .pane-splitter,
   .workspace-page,
   .settings-category-panel,
   .settings-page .workspace-page-header,
@@ -159,7 +161,14 @@
 @media (forced-colors: active) { button, input, select { border: 1px solid ButtonText; } }
 .comparison-side-picker { position: absolute; top: 12px; left: 16px; z-index: 3; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; color: var(--text-secondary); font-size: 11px; }
 .comparison-side-picker button[aria-pressed="true"] { background: var(--bg-selected); border-color: var(--border-active); }
-.ai-task-bar, .ai-preview-actions, .ai-result-head-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.ai-preview-actions, .ai-result-head-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.ai-task-panel > .ai-task-bar { display: flex; flex-direction: column; align-items: stretch; gap: 6px; width: 100%; }
+.ai-task-panel > .ai-task-bar > .ai-task-trigger-btn,
+.ai-task-panel > .ai-task-bar > .ai-ask-btn { width: 100%; min-width: 0; min-height: 32px; padding: 6px 10px; justify-content: flex-start; border-radius: var(--radius-md); font-size: 12px; line-height: 1.3; text-align: left; }
+.ai-task-panel > .ai-task-bar > .ai-task-trigger-btn > svg,
+.ai-task-panel > .ai-task-bar > .ai-ask-btn > svg { flex-shrink: 0; }
+.ai-task-panel > .ai-task-bar > .ai-ask-btn { font-weight: 500; border-color: var(--border-subtle); background: var(--bg-secondary); }
+.ai-task-panel > .ai-task-bar > .ai-ask-btn:hover { background: var(--bg-hover); border-color: var(--border-strong); }
 .ai-task-panel { overflow-wrap: anywhere; }
 .ai-evidence-item, .ai-evidence-toggle, .ai-result-box, .ai-preview-box, .ai-structured-body { min-width: 0; max-width: 100%; }
 .ai-evidence-toggle { overflow-wrap: anywhere; }

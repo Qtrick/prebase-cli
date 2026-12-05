@@ -1,4 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useState } from 'react';
+
+const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
 
 export const MOTION_TIMINGS = {
   paneOpenMs: 300,
@@ -67,7 +69,7 @@ export function useMotionPolicy(disableTransitionalAnimations: boolean) {
   const systemReducedMotion = useSystemReducedMotion();
   const motionEnabled = deriveMotionEnabled(disableTransitionalAnimations, systemReducedMotion);
 
-  useEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     if (typeof document === 'undefined') return;
     document.documentElement.dataset.motion = motionEnabled ? 'enabled' : 'disabled';
     return () => {

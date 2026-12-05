@@ -2033,30 +2033,63 @@ export const App: React.FC = () => {
   const agentSlotRef = useRef<HTMLElement | null>(null);
   const isLeftClosing = leftPresence.phase === 'closing';
   const isAgentClosing = agentPresence.phase === 'closing';
+  const isAnyPaneTransitioning =
+    leftPresence.isTransitioning || agentPresence.isTransitioning || agentModeSwitching;
+
+  const toolbarTierLock = useMemo(() => {
+    if (!isAnyPaneTransitioning || typeof window === 'undefined') return undefined;
+    const vw = window.innerWidth;
+    if (vw <= 900) return undefined;
+    const leftWorst =
+      layoutPrefs.leftPaneOpen || leftPresence.mounted ? layoutPrefs.leftPaneWidth + 6 : 0;
+    const rightWorst =
+      aiEnabled &&
+      (layoutPrefs.agentPaneMode === 'docked' ||
+        (agentPresence.mounted && effectiveAgentMode === 'docked'))
+        ? layoutPrefs.rightPaneWidth + 6
+        : 0;
+    const minCenter = vw - leftWorst - rightWorst;
+    if (minCenter <= 480) return '480';
+    if (minCenter <= 620) return '620';
+    if (minCenter <= 820) return '820';
+    return undefined;
+  }, [
+    isAnyPaneTransitioning,
+    layoutPrefs.leftPaneOpen,
+    layoutPrefs.leftPaneWidth,
+    leftPresence.mounted,
+    aiEnabled,
+    layoutPrefs.agentPaneMode,
+    layoutPrefs.rightPaneWidth,
+    agentPresence.mounted,
+    effectiveAgentMode,
+  ]);
 
   useEffect(() => {
     const el = leftSlotRef.current as (HTMLElement & { inert?: boolean }) | null;
     if (!el) return;
-    el.inert = isLeftClosing;
+    const retired = !leftPresence.mounted || isLeftClosing;
+    el.inert = retired;
     if (isLeftClosing && document.activeElement && el.contains(document.activeElement)) {
       const rafId = window.requestAnimationFrame(() => {
         (document.querySelector('button[aria-label="Show repository inspector"]') as HTMLElement | null)?.focus();
       });
       return () => window.cancelAnimationFrame(rafId);
     }
-  }, [isLeftClosing]);
+  }, [leftPresence.mounted, isLeftClosing]);
 
   useEffect(() => {
     const el = agentSlotRef.current as (HTMLElement & { inert?: boolean }) | null;
     if (!el) return;
-    el.inert = isAgentClosing;
+    const retired = !agentPresence.mounted || isAgentClosing;
+    el.inert = retired;
     if (isAgentClosing && document.activeElement && el.contains(document.activeElement)) {
       const rafId = window.requestAnimationFrame(() => {
         (document.querySelector('button[aria-label="Toggle Ask PreBase"]') as HTMLElement | null)?.focus();
       });
       return () => window.cancelAnimationFrame(rafId);
     }
-  }, [isAgentClosing]);
+  }, [agentPresence.mounted, isAgentClosing]);
   const attachablePaths = useMemo(() => {
     if (!activeSnapshot) return [];
     return activeSnapshot.nodes
@@ -2080,18 +2113,21 @@ export const App: React.FC = () => {
     ><div className="app-shell">
       <div className="workspace-row">
       {/* 1. Left Contextual Pane */}
-      {leftPresence.mounted && (
       <aside
         ref={leftSlotRef}
         className={`left-inspector-slot presence-${leftPresence.phase}`}
-        style={{ width: leftPresence.phase === 'closing' || leftPresence.phase === 'entering' ? 0 : layoutPrefs.leftPaneWidth }}
-        aria-hidden={leftPresence.phase === 'closing' ? true : undefined}
+        style={{ width: leftPresence.phase === 'open' ? layoutPrefs.leftPaneWidth : 0 }}
+        aria-hidden={!leftPresence.mounted || isLeftClosing ? true : undefined}
         onTransitionEnd={(e) => {
-          if (e.target === e.currentTarget && e.propertyName === 'width' && leftPresence.phase === 'closing') {
+          if (e.target !== e.currentTarget || e.propertyName !== 'width') return;
+          if (leftPresence.phase === 'closing') {
             leftPresence.finishExit();
+          } else if (leftPresence.phase === 'open') {
+            leftPresence.finishEnter();
           }
         }}
       >
+        {leftPresence.mounted && (
         <div
           className="sidebar left-inspector-pane left-inspector-surface"
           style={{ width: layoutPrefs.leftPaneWidth }}
@@ -2378,25 +2414,24 @@ export const App: React.FC = () => {
           )}
         </div>
         </div>
+        )}
       </aside>
-      )}
-      {layoutPrefs.leftPaneOpen && (
-        <div
-          className="pane-splitter"
-          role="separator"
-          aria-orientation="vertical"
-          aria-label="Resize repository inspector"
-          aria-valuemin={MIN_LEFT_PANE_WIDTH}
-          aria-valuemax={MAX_LEFT_PANE_WIDTH}
-          aria-valuenow={layoutPrefs.leftPaneWidth}
-          tabIndex={0}
-          onPointerDown={(e) => startSplitterResize('left', e)}
-          onKeyDown={(e) => handleSplitterKeyDown('left', e)}
-        />
-      )}
+      <div
+        className={`pane-splitter${layoutPrefs.leftPaneOpen && !isLeftClosing ? '' : ' collapsed'}`}
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize repository inspector"
+        aria-valuemin={MIN_LEFT_PANE_WIDTH}
+        aria-valuemax={MAX_LEFT_PANE_WIDTH}
+        aria-valuenow={layoutPrefs.leftPaneWidth}
+        aria-hidden={!layoutPrefs.leftPaneOpen || isLeftClosing ? true : undefined}
+        tabIndex={layoutPrefs.leftPaneOpen && !isLeftClosing ? 0 : -1}
+        onPointerDown={(e) => startSplitterResize('left', e)}
+        onKeyDown={(e) => handleSplitterKeyDown('left', e)}
+      />
 
       {/* 2. Main Workspace */}
-      <main className="main-content">
+      <main className="main-content" data-toolbar-lock={toolbarTierLock}>
         {mainView === 'analysis' ? (
           <AnalysisPage
             snapshot={viewContext.kind === 'committed' ? committedSnapshot : snapshot}
@@ -3206,45 +3241,47 @@ export const App: React.FC = () => {
         {announcement}
       </div>
 
-      {aiEnabled && layoutPrefs.agentPaneMode === 'docked' && (
+      {aiEnabled && (
         <div
-          className="pane-splitter"
+          className={`pane-splitter${layoutPrefs.agentPaneMode === 'docked' && !isAgentClosing ? '' : ' collapsed'}`}
           role="separator"
           aria-orientation="vertical"
           aria-label="Resize Ask PreBase pane"
           aria-valuemin={MIN_RIGHT_PANE_WIDTH}
           aria-valuemax={MAX_RIGHT_PANE_WIDTH}
           aria-valuenow={layoutPrefs.rightPaneWidth}
-          tabIndex={0}
+          aria-hidden={layoutPrefs.agentPaneMode !== 'docked' || isAgentClosing ? true : undefined}
+          tabIndex={layoutPrefs.agentPaneMode === 'docked' && !isAgentClosing ? 0 : -1}
           onPointerDown={(e) => startSplitterResize('right', e)}
           onKeyDown={(e) => handleSplitterKeyDown('right', e)}
         />
       )}
 
-      {aiEnabled && agentPresence.mounted && (
+      {aiEnabled && (
         <aside
           ref={agentSlotRef}
           className={`agent-pane-slot ${effectiveAgentMode} presence-${agentPresence.phase}${agentModeSwitching ? ' mode-switching' : ''}`}
           style={
             effectiveAgentMode !== 'expanded'
               ? {
-                  width:
-                    agentPresence.phase === 'closing' || agentPresence.phase === 'entering'
-                      ? 0
-                      : layoutPrefs.rightPaneWidth,
+                  width: agentPresence.phase === 'open' ? layoutPrefs.rightPaneWidth : 0,
                 }
               : undefined
           }
-          aria-hidden={agentPresence.phase === 'closing' ? true : undefined}
+          aria-hidden={!agentPresence.mounted || isAgentClosing ? true : undefined}
           onTransitionEnd={(e) => {
-            if (e.target !== e.currentTarget || agentPresence.phase !== 'closing') return;
+            if (e.target !== e.currentTarget) return;
             const expectedProp = effectiveAgentMode === 'expanded' ? 'transform' : 'width';
-            if (e.propertyName === expectedProp) {
+            if (e.propertyName !== expectedProp) return;
+            if (agentPresence.phase === 'closing') {
               agentPresence.finishExit();
+            } else if (agentPresence.phase === 'open') {
+              agentPresence.finishEnter();
             }
           }}
           aria-label="Ask PreBase"
         >
+          {agentPresence.mounted && (
           <div
             className={`agent-pane agent-pane-surface ${effectiveAgentMode}`}
             style={effectiveAgentMode !== 'expanded' ? { width: layoutPrefs.rightPaneWidth } : undefined}
@@ -3327,6 +3364,7 @@ export const App: React.FC = () => {
             />
           </Suspense>
           </div>
+          )}
         </aside>
       )}
       </div>

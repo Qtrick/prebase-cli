@@ -102,43 +102,35 @@ fn ensure_prebase_dir_pinned(
     Ok((prebase_dir, directory))
 }
 
+#[cfg(not(windows))]
 pub fn ensure_prebase_dir(
     repo_root: &Path,
 ) -> Result<PathBuf, Box<dyn std::error::Error + Send + Sync>> {
-    #[cfg(windows)]
+    let prebase_dir = repo_root.join(".prebase");
+    reject_if_symlink(&prebase_dir)?;
+    fs::create_dir_all(&prebase_dir)?;
+    reject_if_symlink(&prebase_dir)?;
+
+    #[cfg(unix)]
     {
-        let (prebase_dir, _directory) = ensure_prebase_dir_pinned(repo_root)?;
-        return Ok(prebase_dir);
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&prebase_dir, fs::Permissions::from_mode(0o700))?;
     }
 
-    #[cfg(not(windows))]
+    // Ensure .prebase directory is ignored by git without following symlinks
+    let gitignore_file = prebase_dir.join(".gitignore");
+    let mut gitignore_opts = OpenOptions::new();
+    gitignore_opts.write(true).create_new(true);
+    #[cfg(unix)]
     {
-        let prebase_dir = repo_root.join(".prebase");
-        reject_if_symlink(&prebase_dir)?;
-        fs::create_dir_all(&prebase_dir)?;
-        reject_if_symlink(&prebase_dir)?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&prebase_dir, fs::Permissions::from_mode(0o700))?;
-        }
-
-        // Ensure .prebase directory is ignored by git without following symlinks
-        let gitignore_file = prebase_dir.join(".gitignore");
-        let mut gitignore_opts = OpenOptions::new();
-        gitignore_opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            gitignore_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
-        if let Ok(mut file) = gitignore_opts.open(&gitignore_file) {
-            let _ = file.write_all(b"*\n");
-        }
-
-        Ok(prebase_dir)
+        use std::os::unix::fs::OpenOptionsExt;
+        gitignore_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
+    if let Ok(mut file) = gitignore_opts.open(&gitignore_file) {
+        let _ = file.write_all(b"*\n");
+    }
+
+    Ok(prebase_dir)
 }
 
 pub fn open_secure_log_file(
@@ -1330,7 +1322,7 @@ mod tests {
             .output()
             .unwrap();
         assert!(status.status.success(), "Junction fixture creation failed");
-        assert!(ensure_prebase_dir(&root).is_err());
+        assert!(ensure_prebase_dir_pinned(&root).is_err());
         assert!(pin_windows_state_directory(&junction).is_err());
         assert!(read_session(&root).is_none());
         assert!(save_session(

@@ -179,6 +179,9 @@ jobs:
       - name: Run Campaign 12 Motion, Geometry & Reduced-Motion Browser Verification
         run: python3 scripts/verify_campaign12_motion_browser.py
 
+      - name: Run Campaign 13 Sidebar Symmetry, Toolbar Stability & Card Geometry Verification
+        run: python3 scripts/verify_campaign13_sidebar_browser.py
+
       - name: Run Performance Benchmarks
         run: ./scripts/benchmark.sh
 
@@ -279,3 +282,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/verify_campaign12_motion_browser.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/verify_campaign13_sidebar_browser.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload browser failure artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: browser-failure-artifacts-${{ runner.os }}
+          path: test-results/failure-artifacts/
+          if-no-files-found: ignore
+          retention-days: 7
