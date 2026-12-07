@@ -30,7 +30,7 @@ $$\text{AUDIT} \to \text{RESEARCH} \to \text{PLAN} \to \text{IMPLEMENT} \to \tex
   - `test-writer`: design meaningful edge-case and behavioral regression tests.
   - `test-runner`: execute checks and report truthful test baselines.
   - `security-reviewer`: trust boundaries, SSE streaming, origin validation, path sanitization.
-- Apply `UI/UX Pro Max` and frontend design principles (`ui-ensemble`, `pen-design`) to guarantee visual polish and interaction feel.
+- Apply `UI/UX Pro Max` and frontend design principles (`ui-ensemble`, `pen-design`) to guarantee visual polish and interaction feel, and execute `.agents/skills/prebase-ui-audit/SKILL.md` before and after every UI-affecting change.
 - Apply `Ponytail Code Reduction`: radical simplicity, zero gratuitous dependencies, reuse existing utilities, delete before adding, smallest working diff.
 
 ## 5. Source Safety

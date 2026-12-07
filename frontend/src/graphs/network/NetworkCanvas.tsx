@@ -91,6 +91,40 @@ export interface RevealRequest {
   onlyIfOutside?: boolean;
 }
 
+/**
+ * Determines which architectural area anchors are eligible to be painted in the current frame.
+ * Overview renders all area anchors; area focus retains only the selected area anchor;
+ * file focus, small repositories, and branch comparison overlays omit aggregate area anchors.
+ */
+export function getEligibleDrawnAreaAnchorIds(params: {
+  scope: 'overview' | 'area' | 'file';
+  isSmallRepo: boolean;
+  hasComparisonOverlay: boolean;
+  selectedAreaId: string | null;
+  allAreaIds: readonly string[];
+}): string[] {
+  const { scope, isSmallRepo, hasComparisonOverlay, selectedAreaId, allAreaIds } = params;
+  if (isSmallRepo || hasComparisonOverlay) {
+    return [];
+  }
+  if (scope === 'overview') {
+    return [...allAreaIds];
+  }
+  if (scope === 'area' && selectedAreaId) {
+    return allAreaIds.includes(selectedAreaId) ? [selectedAreaId] : [];
+  }
+  return [];
+}
+
+/**
+ * Computes area anchor badge opacity; selected anchors maintain a high minimum floor
+ * so they remain identifiable even when rotated toward the back of the orb.
+ */
+export function computeAreaAnchorAlpha(depth: number, isSelected: boolean): number {
+  const baseAlpha = 0.50 + 0.50 * depth;
+  return isSelected ? Math.max(0.86, baseAlpha) : baseAlpha;
+}
+
 interface NetworkCanvasProps {
   snapshot: GraphSnapshot;
   selectedNodeId: string | null;
@@ -351,6 +385,17 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
     depthShading: CameraDepthShading;
   }
   const projectedAreaAnchorsRef = useRef<Map<string, ProjectedAreaAnchor>>(new Map());
+  const renderedAreaAnchorIdsRef = useRef<Set<string>>(new Set());
+  const renderedAreaAnchorsRef = useRef<
+    Array<{
+      areaId: string;
+      screenX: number;
+      screenY: number;
+      radius: number;
+      alpha: number;
+      isSelected: boolean;
+    }>
+  >([]);
 
   interface RenderedAreaLabel {
     areaId: string;
@@ -429,6 +474,7 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
             ? { ...frameSnapshotRef.current, isInertiaActive: inertiaRafRef.current !== null }
             : null,
         getRenderedAreaLabels: () => Array.from(renderedAreaLabelsRef.current.values()),
+        getRenderedAreaAnchors: () => [...renderedAreaAnchorsRef.current],
         getFadeStates: () =>
           Array.from(labelFadeStatesRef.current.entries()).map(([k, v]) => ({
             id: k,
@@ -487,10 +533,10 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
         areaLabelMetricsCacheRef.current.delete(id);
       }
     }
-    if (scope !== 'overview') {
+    if (scope === 'file' || isSmallRepo || Boolean(comparisonEdgeStatuses)) {
       renderedAreaLabelsRef.current.clear();
     }
-  }, [repoStructure, scope]);
+  }, [repoStructure, scope, isSmallRepo, comparisonEdgeStatuses]);
   const applyCenterLock = useCallback(
     (immediate = false) => {
       if (!keepGraphCentered || !containerRef.current) return;
@@ -1293,56 +1339,89 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
         }
 
         // 3. Draw Area Anchor Badges & Overview Area Labels (Overview Mode Architectural Underlay)
-        if (scope === 'overview' && !isSmallRepo && !comparisonEdgeStatuses) {
-          const sortedAnchors = Array.from(areaAnchorsMap.values()).sort((a, b) => b.proj.z - a.proj.z);
+        const eligibleAnchorIds = getEligibleDrawnAreaAnchorIds({
+          scope,
+          isSmallRepo,
+          hasComparisonOverlay: Boolean(comparisonEdgeStatuses),
+          selectedAreaId,
+          allAreaIds: repoStructure.areas.map((a) => a.id),
+        });
+        const eligibleAnchorIdSet = new Set(eligibleAnchorIds);
+        renderedAreaAnchorIdsRef.current.clear();
+        renderedAreaAnchorsRef.current = [];
+
+        const drawAreaAnchorBadge = (pAnchor: ProjectedAreaAnchor, isAreaSelected: boolean) => {
+          const isAreaHovered = hoveredAreaId === pAnchor.area.id;
+          const areaColor = getAreaColor(pAnchor.area.id, theme);
+          const isLight = theme === 'light';
+          const alpha = computeAreaAnchorAlpha(pAnchor.depthShading.depth, isAreaSelected);
+
+          ctx.save();
+          ctx.globalAlpha = alpha;
+
+          // Outer glow ring
+          if (isAreaSelected || isAreaHovered) {
+            ctx.beginPath();
+            ctx.arc(pAnchor.screenX, pAnchor.screenY, pAnchor.radius + 4.5, 0, Math.PI * 2);
+            ctx.strokeStyle = areaColor;
+            ctx.lineWidth = isAreaSelected ? 3.0 : 2.0;
+            ctx.stroke();
+          }
+
+          // Badge fill
+          ctx.beginPath();
+          ctx.arc(pAnchor.screenX, pAnchor.screenY, pAnchor.radius, 0, Math.PI * 2);
+          ctx.fillStyle = areaColor;
+          ctx.fill();
+
+          // Badge border
+          ctx.strokeStyle = isLight ? 'rgba(255, 255, 255, 0.95)' : 'rgba(15, 23, 42, 0.90)';
+          ctx.lineWidth = 1.8;
+          ctx.stroke();
+
+          // Monogram text (disambiguated uniquely across repository areas)
+          const parts = pAnchor.area.name.split(/[-_/ ]+/).filter(Boolean);
+          const fallbackMonogram = (parts.length >= 2 ? parts[0][0] + parts[1][0] : pAnchor.area.name.slice(0, 2)).toUpperCase();
+          const monogram = areaMonograms.get(pAnchor.area.id) || fallbackMonogram;
+          ctx.fillStyle = '#ffffff';
+          ctx.font = `700 ${Math.round(pAnchor.radius * 0.8)}px "JetBrains Mono", ui-monospace, monospace`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(monogram, pAnchor.screenX, pAnchor.screenY + 0.5);
+          ctx.restore();
+
+          renderedAreaAnchorIdsRef.current.add(pAnchor.area.id);
+          renderedAreaAnchorsRef.current.push({
+            areaId: pAnchor.area.id,
+            screenX: pAnchor.screenX,
+            screenY: pAnchor.screenY,
+            radius: pAnchor.radius,
+            alpha,
+            isSelected: isAreaSelected,
+          });
+        };
+
+        let deferredSelectedAnchor: ProjectedAreaAnchor | null = null;
+        if (eligibleAnchorIdSet.size > 0) {
+          const sortedAnchors = Array.from(areaAnchorsMap.values())
+            .filter((pAnchor) => eligibleAnchorIdSet.has(pAnchor.area.id))
+            .sort((a, b) => b.proj.z - a.proj.z);
           for (let i = 0; i < sortedAnchors.length; i++) {
             const pAnchor = sortedAnchors[i];
-            const isAreaHovered = hoveredAreaId === pAnchor.area.id;
-            const isAreaSelected = selectedAreaId === pAnchor.area.id;
-            const areaColor = getAreaColor(pAnchor.area.id, theme);
-            const isLight = theme === 'light';
-
-            ctx.save();
-            ctx.globalAlpha = 0.50 + 0.50 * pAnchor.depthShading.depth;
-
-            // Outer glow ring
-            if (isAreaSelected || isAreaHovered) {
-              ctx.beginPath();
-              ctx.arc(pAnchor.screenX, pAnchor.screenY, pAnchor.radius + 4.5, 0, Math.PI * 2);
-              ctx.strokeStyle = areaColor;
-              ctx.lineWidth = isAreaSelected ? 3.0 : 2.0;
-              ctx.stroke();
+            if (selectedAreaId === pAnchor.area.id) {
+              deferredSelectedAnchor = pAnchor;
+              continue;
             }
-
-            // Badge fill
-            ctx.beginPath();
-            ctx.arc(pAnchor.screenX, pAnchor.screenY, pAnchor.radius, 0, Math.PI * 2);
-            ctx.fillStyle = areaColor;
-            ctx.fill();
-
-            // Badge border
-            ctx.strokeStyle = isLight ? 'rgba(255, 255, 255, 0.95)' : 'rgba(15, 23, 42, 0.90)';
-            ctx.lineWidth = 1.8;
-            ctx.stroke();
-
-            // Monogram text (disambiguated uniquely across repository areas)
-            const parts = pAnchor.area.name.split(/[-_/ ]+/).filter(Boolean);
-            const fallbackMonogram = (parts.length >= 2 ? parts[0][0] + parts[1][0] : pAnchor.area.name.slice(0, 2)).toUpperCase();
-            const monogram = areaMonograms.get(pAnchor.area.id) || fallbackMonogram;
-            ctx.fillStyle = '#ffffff';
-            ctx.font = `700 ${Math.round(pAnchor.radius * 0.8)}px "JetBrains Mono", ui-monospace, monospace`;
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'middle';
-            ctx.fillText(monogram, pAnchor.screenX, pAnchor.screenY + 0.5);
-            ctx.restore();
+            drawAreaAnchorBadge(pAnchor, false);
           }
         }
 
         // 4. Draw Nodes (sorted far-to-near for Painter's algorithm — rendered ON TOP of area backdrops)
         const obstacleGrid = new LabelCollisionGrid(80);
 
-        // Register architectural area anchors into the obstacle collision grid
+        // Register only actually drawn architectural area anchors into the obstacle collision grid
         for (const pAnchor of areaAnchorsMap.values()) {
+          if (!eligibleAnchorIdSet.has(pAnchor.area.id)) continue;
           obstacleGrid.insert({
             x1: pAnchor.screenX - pAnchor.radius - 2,
             y1: pAnchor.screenY - pAnchor.radius - 2,
@@ -1502,11 +1581,16 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
           }
         }
 
+        // Draw the selected area anchor once after nodes so member/dimmed nodes never obscure parent identity
+        if (deferredSelectedAnchor) {
+          drawAreaAnchorBadge(deferredSelectedAnchor, true);
+        }
+
         // 4.5 Draw Architectural Area Labels (Fixed Anchor Attachment + Foreground Depth Visibility + Hold Fade)
         isAnyLabelTransitionActive = false;
         renderedAreaLabelsRef.current.clear();
 
-        if (scope === 'overview' && !isSmallRepo && !comparisonEdgeStatuses) {
+        if (eligibleAnchorIdSet.size > 0) {
           const now = timestamp || performance.now();
           const fadeMap = labelFadeStatesRef.current;
           const metricsCache = areaLabelMetricsCacheRef.current;
@@ -1527,7 +1611,9 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
 
           // Painter's order: draw farther anchors first, nearer anchors on top,
           // and hovered/selected anchors last on top.
-          const allAnchors = Array.from(areaAnchorsMap.values());
+          const allAnchors = Array.from(areaAnchorsMap.values()).filter((a) =>
+            eligibleAnchorIdSet.has(a.area.id)
+          );
           allAnchors.sort((a, b) => {
             const aSel = a.area.id === selectedAreaId ? 1 : 0;
             const bSel = b.area.id === selectedAreaId ? 1 : 0;
@@ -1579,7 +1665,10 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
             const existingFadeState = fadeMap.get(pAnchor.area.id);
             const wasEligible = existingFadeState ? existingFadeState.targetOpacity > 0.5 : pAnchor.isFront;
 
-            const depthTarget = computeLabelTargetOpacity(pAnchor.proj.z, wasEligible);
+            const depthTarget =
+              isSelected && scope === 'area'
+                ? 1.0
+                : computeLabelTargetOpacity(pAnchor.proj.z, wasEligible);
             const viewportEligible = doesRectIntersectViewport(rect, width, height, insets);
             const targetOpacity = depthTarget > 0.5 && viewportEligible ? 1.0 : 0.0;
 
@@ -2004,6 +2093,7 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
       let bestDist = Infinity;
 
       for (const [, projAnchor] of projectedAreaAnchorsRef.current.entries()) {
+        if (!renderedAreaAnchorIdsRef.current.has(projAnchor.area.id)) continue;
         const dist = Math.hypot(projAnchor.screenX - screenX, projAnchor.screenY - screenY);
         // Constrain hit radius to the anchor badge boundary so it never intercepts clicks intended for surrounding file nodes
         const hitRadius = projAnchor.radius + 2;
@@ -2018,7 +2108,7 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
       const renderedLabels = Array.from(renderedAreaLabelsRef.current.values());
       for (let i = renderedLabels.length - 1; i >= 0; i--) {
         const rendered = renderedLabels[i];
-        if (rendered.opacity <= 0.1) continue;
+        if (rendered.opacity <= 0.1 || !renderedAreaAnchorIdsRef.current.has(rendered.areaId)) continue;
         const { rect } = rendered;
         if (
           screenX >= rect.x1 &&
@@ -2223,8 +2313,8 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
       return;
     }
 
-    // Hover hit test with hysteresis based on scope
-    if (scope === 'overview' && !isSmallRepo && !comparisonEdgeStatuses) {
+    // Hover hit test with hysteresis based on actually drawn anchors and scope
+    if (renderedAreaAnchorIdsRef.current.size > 0) {
       const hitArea = findAreaAnchorAtPoint(e.clientX, e.clientY);
       if (hitArea) {
         if (hoveredAreaId !== hitArea.id) {
@@ -2239,7 +2329,12 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
         setHoveredAreaId(null);
         requestRender();
       }
+    } else if (hoveredAreaId !== null) {
+      setHoveredAreaId(null);
+      requestRender();
+    }
 
+    if (scope === 'overview' && !isSmallRepo && !comparisonEdgeStatuses) {
       const hitAreaEdge = findAreaEdgeAtPoint(e.clientX, e.clientY);
       if (hitAreaEdge) {
         if (hoveredAreaEdgeId !== hitAreaEdge.id) {
@@ -2257,10 +2352,6 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
       hoverControllerRef.current?.handlePointerMoveOverEmpty();
       if (canvasRef.current) canvasRef.current.style.cursor = '';
     } else {
-      if (hoveredAreaId !== null) {
-        setHoveredAreaId(null);
-        requestRender();
-      }
       if (hoveredAreaEdgeId !== null) {
         setHoveredAreaEdgeId(null);
         requestRender();
@@ -2369,12 +2460,16 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
           onAnnounce?.(`Selected relationship ${hitEdge.relationship_kind}`);
         } else {
           const hitArea = findAreaAnchorAtPoint(e.clientX, e.clientY);
-          if (hitArea && hitArea.id !== selectedAreaId) {
-            onSelectArea?.(hitArea.id);
+          if (hitArea) {
+            if (hitArea.id !== selectedAreaId) {
+              onSelectArea?.(hitArea.id);
+              onAnnounce?.(`Switched to area ${hitArea.name}`);
+            } else {
+              onAnnounce?.(`Selected architectural area ${hitArea.name}`);
+            }
             onSelectNode(null);
             onSelectEdge(null);
             onSelectAreaEdge?.(null);
-            onAnnounce?.(`Switched to area ${hitArea.name}`);
           } else {
             if (selectedNodeId) {
               onSelectNode(null);

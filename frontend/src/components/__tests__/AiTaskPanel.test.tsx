@@ -484,4 +484,86 @@ describe('AiTaskPanel RelationshipOverview rendering', () => {
     expect(fileHtml).toContain('Explain file');
     expect(fileHtml).toContain('Ask about this');
   });
+
+  it('omits redundant AI-Generated pill and renders structured architectural_area_overview hierarchy', () => {
+    const base = makeFileOverviewResult();
+    const areaResult: AiRequestResult = {
+      ...base,
+      request_id: 'req-area-15',
+      provenance: {
+        ...base.provenance,
+        model_id: 'gemini-3.5-flash-lite',
+        model_version: undefined,
+        context: { kind: 'working_tree', published_revision: 1 },
+        context_label: 'Working tree (r1) · Area `architecture`',
+        payload_digest: 'sha256:area15',
+        task_kind: 'architectural_area_overview',
+      },
+      manifest: {
+        ...base.manifest,
+        context: { kind: 'working_tree', published_revision: 1 },
+        context_label: 'Working tree (r1) · Area `architecture`',
+      },
+      cited_items: [
+        {
+          id: 'ev-cov-1',
+          kind: 'source_excerpt',
+          text: 'Area `architecture` (`docs/architecture`): 6 validated files (0 supported).',
+          reason: 'Coverage summary',
+          path: 'docs/architecture',
+        },
+      ],
+      output: {
+        task_kind: 'architectural_area_overview',
+        schema_version: 'v1',
+        limitations: ['Contains 0 supported files out of 6 validated files.'],
+        summary: 'Area `architecture` covers docs/architecture containing 6 validated files.',
+        responsibilities: [
+          {
+            claim: 'Contains validated architectural documentation files within docs/architecture.',
+            claim_type: 'observed_implementation',
+            evidence_ids: ['ev-cov-1'],
+          },
+        ],
+        contribution: 'Serves as the path-based structural cluster for architectural documentation.',
+        starting_points: [
+          {
+            target: 'docs/architecture',
+            reason: 'Primary path-based cluster for the architecture area.',
+            evidence_ids: ['ev-cov-1'],
+          },
+        ],
+        connections: [],
+      },
+    };
+
+    const html = renderToStaticMarkup(
+      <AiTaskPanel
+        taskKey="area:docs/architecture:wt:1"
+        buttonLabel="Explain area"
+        prepareArgs={{
+          task_kind: 'architectural_area_overview',
+          context: { kind: 'working_tree', published_revision: 1 },
+          area: { area_id: 'docs/architecture', area_label: 'architecture', member_paths: ['docs/architecture/01-design.md'] },
+        }}
+        aiReady={{ enabled: true, configured: true }}
+        onOpenAiSettings={() => {}}
+        onOpenInChat={() => {}}
+        initialResult={areaResult}
+      />
+    );
+
+    expect(html).not.toContain('AI-Generated');
+    expect(html).toContain('<h4 class="ai-result-title">Area summary</h4>');
+    expect(html).toContain('Fresh');
+    expect(html).toContain('gemini-3.5-flash-lite');
+    expect(html).toContain('Responsibilities');
+    expect(html).toContain('Contribution');
+    expect(html).toContain('Inspect Next');
+    expect(html).toContain('Contains 0 supported files out of 6 validated files.');
+    expect(html).toContain('aria-label="Open in chat"');
+    expect(html).toContain('aria-label="Regenerate AI summary"');
+    expect(html).toContain('aria-label="Toggle AI summary details"');
+    expect(html).toContain('aria-label="Dismiss AI summary"');
+  });
 });

@@ -73,7 +73,7 @@ Agents must utilize appropriate specialists throughout development:
 - **`test-writer`**: Independently identifies coverage gaps, edge cases, state transitions, and writes high-value behavioral regression tests (avoiding trivial passthrough tests).
 - **`test-runner`**: Runs unit, integration, typecheck, lint, and browser E2E test suites; reports truthful pass/fail baselines without editing production code.
 - **`security-reviewer`**: Audits trust boundaries, auth/session tokens, SSE streams, CORS/origin validation, path traversal guards, and network safety.
-- **UI/UX & Design Review**: Utilize UI/UX Pro Max, available design-taste skills (`ui-ensemble`, `pen-design`), and frontend reviews for high-fidelity visual and interaction validation.
+- **UI/UX & Design Review**: Utilize UI/UX Pro Max, available design-taste skills (`ui-ensemble`, `pen-design`), and frontend reviews for high-fidelity visual and interaction validation. Whenever a task changes visible UI, styling, typography, theme, canvas rendering, layout, accessibility, interaction, motion, or data presentation, read and execute `.agents/skills/prebase-ui-audit/SKILL.md` before implementation and again before declaring completion.
 - **`Ponytail Code Reduction`**: Enforce radical simplicity: reuse existing code, avoid unnecessary abstractions/dependencies, prefer stdlib/native solutions, and produce the smallest safe working diff.
 
 *Honesty Requirement*: Never claim a specialist was invoked or a test passed unless it actually ran and produced verifiable evidence.

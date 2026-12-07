@@ -1,0 +1,6 @@
+---
+trigger: always_on
+description: Require evidence-led research, real-browser visual audit, and iterative design review for every PreBase UI-affecting change.
+---
+# PreBase UI Quality Gate
+Whenever work changes visible UI, styling, typography, theme, canvas rendering, layout, accessibility, interaction, motion, or data presentation, read and execute `.agents/skills/prebase-ui-audit/SKILL.md` before implementation and again before declaring completion. Use the installed UI/UX Pro Max/design-taste skills and independent reviewer where available. Research current relevant product launches and actual product interfaces; record concrete comparisons, not merely links. Capture baseline and final running PreBase in light/dark and narrow/normal layouts; inspect populated, empty, error and interactive states as applicable. Fix scope-relevant defects and rerun tests/review until the gate passes. Preserve brand, accessibility, security, motion settings, and no-commit governance. If access or runtime is blocked, record exact missing evidence; never report a visual pass without it. For non-UI tasks state why the gate is not applicable. Do not modify unrelated screens, copy assets or send private data to research sites.

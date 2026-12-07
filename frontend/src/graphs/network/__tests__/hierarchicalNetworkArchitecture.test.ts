@@ -12,7 +12,11 @@ import {
   resolveAreaEdgeVisual,
   resolveNetworkEdgeVisual,
 } from '../render/networkEdgeVisual';
-import { NetworkCanvas } from '../NetworkCanvas';
+import {
+  NetworkCanvas,
+  getEligibleDrawnAreaAnchorIds,
+  computeAreaAnchorAlpha,
+} from '../NetworkCanvas';
 import { Inspector } from '../../../inspector/Inspector';
 import {
   deriveRepositoryStructure,
@@ -841,6 +845,73 @@ describe('Hierarchical Network Graph Architecture Regression Suite', () => {
       expect(hitTestAnchor(220, 200, mockProjectedAnchor)).toBe(true); // 20px <= 26px
       // Miss outside radius
       expect(hitTestAnchor(230, 200, mockProjectedAnchor)).toBe(false); // 30px > 26px
+    });
+  });
+
+  // =========================================================================
+  // 8. Selected Area Anchor Visibility & Alpha Contract (Campaign 15)
+  // =========================================================================
+  describe('8. Selected Area Anchor Visibility & Alpha Contract', () => {
+    const allAreaIds = ['docs/architecture', 'src/api', 'src/core'];
+
+    it('retains only the selected area anchor when entering area focus', () => {
+      expect(
+        getEligibleDrawnAreaAnchorIds({
+          scope: 'area',
+          isSmallRepo: false,
+          hasComparisonOverlay: false,
+          selectedAreaId: 'docs/architecture',
+          allAreaIds,
+        })
+      ).toEqual(['docs/architecture']);
+    });
+
+    it('renders all area anchors in overview and none in file, small-repo, or comparison mode', () => {
+      expect(
+        getEligibleDrawnAreaAnchorIds({
+          scope: 'overview',
+          isSmallRepo: false,
+          hasComparisonOverlay: false,
+          selectedAreaId: null,
+          allAreaIds,
+        })
+      ).toEqual(allAreaIds);
+
+      expect(
+        getEligibleDrawnAreaAnchorIds({
+          scope: 'file',
+          isSmallRepo: false,
+          hasComparisonOverlay: false,
+          selectedAreaId: 'docs/architecture',
+          allAreaIds,
+        })
+      ).toEqual([]);
+
+      expect(
+        getEligibleDrawnAreaAnchorIds({
+          scope: 'area',
+          isSmallRepo: true,
+          hasComparisonOverlay: false,
+          selectedAreaId: 'docs/architecture',
+          allAreaIds,
+        })
+      ).toEqual([]);
+
+      expect(
+        getEligibleDrawnAreaAnchorIds({
+          scope: 'area',
+          isSmallRepo: false,
+          hasComparisonOverlay: true,
+          selectedAreaId: 'docs/architecture',
+          allAreaIds,
+        })
+      ).toEqual([]);
+    });
+
+    it('maintains high minimum opacity for selected area anchors even at back-facing depth', () => {
+      expect(computeAreaAnchorAlpha(0, true)).toBeGreaterThanOrEqual(0.86);
+      expect(computeAreaAnchorAlpha(0, false)).toBeCloseTo(0.5);
+      expect(computeAreaAnchorAlpha(1, true)).toBeCloseTo(1.0);
     });
   });
 });

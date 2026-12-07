@@ -28,6 +28,39 @@ pub struct GitEngine {
     pub(crate) root_path: PathBuf,
 }
 
+/// Parses NUL-delimited `git status --porcelain=v1 -z` bytes without trimming
+/// leading or trailing whitespace from filenames.
+pub(crate) fn parse_porcelain_z_dirty_files(status_bytes: &[u8]) -> Vec<String> {
+    let mut dirty_files = Vec::new();
+    let mut tokens = status_bytes.split(|&b| b == 0);
+    while let Some(tok) = tokens.next() {
+        if tok.len() < 3 {
+            continue;
+        }
+        // Porcelain -z format: XY <path>\0 [orig_path\0]
+        // First two bytes are status codes; third byte is ASCII space separator.
+        // The filename bytes strictly preserve leading and trailing whitespace.
+        if tok[2] == b' ' {
+            let status_code = &tok[..2];
+            let file_path = String::from_utf8_lossy(&tok[3..]).to_string();
+
+            // If status is rename (R) or copy (C), next token is original path
+            if status_code[0] == b'R'
+                || status_code[0] == b'C'
+                || status_code[1] == b'R'
+                || status_code[1] == b'C'
+            {
+                let _ = tokens.next(); // consume orig_path
+            }
+
+            if !file_path.is_empty() {
+                dirty_files.push(file_path);
+            }
+        }
+    }
+    dirty_files
+}
+
 impl GitEngine {
     pub fn new(root_path: PathBuf) -> Self {
         Self { root_path }
@@ -303,32 +336,7 @@ impl GitEngine {
         let mut status_known = false;
         if let Ok(status_bytes) = self.run_git_cmd(&["status", "--porcelain=v1", "-z", "-uall"]) {
             status_known = true;
-            let mut tokens = status_bytes.split(|&b| b == 0);
-            while let Some(tok) = tokens.next() {
-                if tok.len() < 3 {
-                    continue;
-                }
-                // Porcelain -z format: XY <path>\0 [orig_path\0]
-                // First two bytes are status codes; third byte is ASCII space separator.
-                // The filename bytes strictly preserve leading and trailing whitespace.
-                if tok[2] == b' ' {
-                    let status_code = &tok[..2];
-                    let file_path = String::from_utf8_lossy(&tok[3..]).to_string();
-
-                    // If status is rename (R) or copy (C), next token is original path
-                    if status_code[0] == b'R'
-                        || status_code[0] == b'C'
-                        || status_code[1] == b'R'
-                        || status_code[1] == b'C'
-                    {
-                        let _ = tokens.next(); // consume orig_path
-                    }
-
-                    if !file_path.is_empty() {
-                        dirty_files.push(file_path);
-                    }
-                }
-            }
+            dirty_files = parse_porcelain_z_dirty_files(&status_bytes);
         }
 
         let is_dirty = !dirty_files.is_empty();

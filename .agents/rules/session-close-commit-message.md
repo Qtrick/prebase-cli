@@ -1,3 +1,7 @@
+---
+trigger: always_on
+description: Mandatory session close rule requiring a plain-text single-quote-only Conventional Commit message and strict no-commit governance.
+---
 # Mandatory Session Close Rule: Suggested Commit Message (Plain Text Only)
 
 ALWAYS, after every work session, the agent (Codex, Cursor, Antigravity, or any other AI assistant) MUST provide a suggested commit message following Conventional Commits standards.

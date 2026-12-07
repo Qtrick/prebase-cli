@@ -423,10 +423,9 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
         <div className="ai-result-box ai-reveal-block" role="region" aria-label="AI explanation result">
           <div className="ai-result-head">
             <div className="ai-result-title-group">
-              <span className="ai-result-title">
+              <h4 className="ai-result-title">
                 {TASK_TITLES[result.output.task_kind] ?? 'AI summary'}
-              </span>
-              <span className="ai-status-pill active">AI-Generated</span>
+              </h4>
             </div>
             <div className="ai-result-head-actions">
               {effectiveOpenInChat && (

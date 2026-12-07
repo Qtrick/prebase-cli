@@ -5279,11 +5279,11 @@ button:focus-visible,
 }
 
 .ai-result-head {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
-  font-size: 12px;
+  justify-content: space-between;
+  gap: 6px 8px;
 }
 
 .ai-result-title-group {
@@ -5291,24 +5291,36 @@ button:focus-visible,
   align-items: center;
   gap: 6px;
   min-width: 0;
+  flex: 1 1 130px;
 }
 
 .ai-result-title {
-  font-size: 12px;
+  margin: 0;
+  font-size: 13px;
   font-weight: 600;
+  line-height: 1.35;
   color: var(--text-primary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-wrap: break-word;
 }
 
 .ai-result-meta {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 6px 8px;
   font-size: 11px;
+  line-height: 1.4;
   color: var(--text-secondary);
+}
+
+.ai-result-meta .ai-status-pill {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ai-result-meta .mono {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .ai-reveal-block {
@@ -5432,13 +5444,55 @@ button:focus-visible,
 }
 
 .ai-result-obs {
+  margin: 0;
   font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-primary);
+}
+
+.ai-structured-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 2px;
+}
+
+.ai-subblock {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ai-subblock-title {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-secondary);
+}
+
+.ai-claim-text {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-primary);
+}
+
+.ai-verify-list {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
   line-height: 1.45;
   color: var(--text-primary);
 }
 
-.ai-result-cites,
-.ai-result-meta {
+.ai-result-cites {
   font-size: 11px;
   color: var(--text-muted);
   display: flex;
@@ -5447,8 +5501,13 @@ button:focus-visible,
 }
 
 .ai-result-limits {
-  margin-left: 16px;
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
   font-size: 11.5px;
+  line-height: 1.45;
   color: var(--text-secondary);
 }
 
@@ -5805,6 +5864,12 @@ button:focus-visible,
 .ai-cite-chip:hover,
 .ai-citation-chip:hover {
   background: rgba(56, 189, 248, 0.14);
+}
+
+[data-theme='light'] .ai-cite-chip,
+[data-theme='light'] .ai-citation-chip,
+[data-theme='light'] .ai-target-link {
+  color: #0369a1;
 }
 
 .ai-citation-row {

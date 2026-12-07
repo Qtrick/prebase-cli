@@ -161,7 +161,9 @@
 @media (forced-colors: active) { button, input, select { border: 1px solid ButtonText; } }
 .comparison-side-picker { position: absolute; top: 12px; left: 16px; z-index: 3; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; color: var(--text-secondary); font-size: 11px; }
 .comparison-side-picker button[aria-pressed="true"] { background: var(--bg-selected); border-color: var(--border-active); }
-.ai-preview-actions, .ai-result-head-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.ai-preview-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.ai-result-head-actions { display: inline-flex; align-items: center; flex-wrap: nowrap; gap: 2px; flex-shrink: 0; margin-left: auto; }
+.ai-result-head-actions .ai-icon-btn { min-width: 26px; min-height: 26px; padding: 4px; }
 .ai-task-panel > .ai-task-bar { display: flex; flex-direction: column; align-items: stretch; gap: 6px; width: 100%; }
 .ai-task-panel > .ai-task-bar > .ai-task-trigger-btn,
 .ai-task-panel > .ai-task-bar > .ai-ask-btn { width: 100%; min-width: 0; min-height: 32px; padding: 6px 12px; justify-content: center; border-radius: var(--radius-md); font-size: 12px; line-height: 1.3; text-align: center; }
@@ -172,12 +174,13 @@
 .ai-task-panel > .ai-task-bar > .ai-ask-btn > svg { flex-shrink: 0; }
 .ai-task-panel > .ai-task-bar > .ai-ask-btn { font-weight: 500; border-color: var(--border-strong); background: var(--bg-secondary); color: var(--text-primary); }
 .ai-task-panel > .ai-task-bar > .ai-ask-btn:hover { background: var(--bg-hover); border-color: var(--border-active); }
-.ai-task-panel { overflow-wrap: anywhere; }
+.ai-task-panel { overflow-wrap: break-word; }
 .ai-evidence-item, .ai-evidence-toggle, .ai-result-box, .ai-preview-box, .ai-structured-body { min-width: 0; max-width: 100%; }
 .ai-evidence-toggle { overflow-wrap: anywhere; }
 .ai-evidence-toggle > svg { flex-shrink: 0; }
 .ai-evidence-pre { overflow-wrap: anywhere; overflow-x: auto; }
-.ai-error-content, .ai-claim-text { min-width: 0; overflow-wrap: anywhere; }
+.ai-error-content, .ai-claim-text, .ai-result-obs, .ai-captured-context, .ai-micro-note { min-width: 0; overflow-wrap: anywhere; margin: 0; }
+.ai-status-pill, .ai-claim-badge { white-space: nowrap; }
 .ai-cite-group { display: inline-flex; flex-wrap: wrap; gap: 4px; }
 .ai-evidence-drawer-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .ai-workflow-steps { margin: 4px 0 0; padding-left: 18px; font-size: 12px; line-height: 1.45; color: var(--text-primary); }

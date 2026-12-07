@@ -104,6 +104,29 @@ mod tests {
     }
 
     #[test]
+    fn test_porcelain_z_parser_preserves_exact_whitespace_and_renames() {
+        let raw = b"??    leading_space.txt\0?? trailing_space.txt   \0R  renamed file with spaces.txt\0file_a.txt\0C  copied -> file.txt\0orig.txt\0 M weird\tname \xf0\x9f\x8c\x9f.txt\0";
+        let parsed = engine::parse_porcelain_z_dirty_files(raw);
+        assert_eq!(
+            parsed,
+            vec![
+                "   leading_space.txt",
+                "trailing_space.txt   ",
+                "renamed file with spaces.txt",
+                "copied -> file.txt",
+                "weird\tname 🌟.txt",
+            ]
+        );
+        assert!(!parsed.contains(&"file_a.txt".to_string()));
+        assert!(!parsed.contains(&"orig.txt".to_string()));
+
+        // Copy/rename in second status column, empty/trailing NUL, and malformed short records
+        let edge_raw = b"\0xx\0XYno_space\0 R dest_col1.txt\0src_col1.txt\0 C copy_col1.txt\0src_copy1.txt\0??    \0";
+        let edge_parsed = engine::parse_porcelain_z_dirty_files(edge_raw);
+        assert_eq!(edge_parsed, vec!["dest_col1.txt", "copy_col1.txt", "   "]);
+    }
+
+    #[test]
     fn test_git_status_filename_exactness_spaces_and_renames() {
         let dir = setup_test_git_repo();
         let path = dir.path();
@@ -112,7 +135,7 @@ mod tests {
         // 1. Untracked file with leading spaces
         fs::write(path.join("   leading_space.txt"), "leading").unwrap();
 
-        // 2. Untracked file with trailing spaces
+        // 2. Untracked file with trailing spaces (materialized name depends on host OS/filesystem)
         fs::write(path.join("trailing_space.txt   "), "trailing").unwrap();
 
         // 3. Staged rename with spaces
@@ -122,10 +145,16 @@ mod tests {
         };
         run(&["mv", "file_a.txt", "renamed file with spaces.txt"]);
 
+        let materialized_names: Vec<String> = fs::read_dir(path)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .collect();
+
         let status = engine.get_status().expect("failed to get status");
         assert!(status.is_dirty);
 
-        // Verify exact filename preservation (leading and trailing spaces must NOT be trimmed)
+        // Verify exact filename preservation against what is actually on disk
         assert!(
             status
                 .dirty_files
@@ -133,18 +162,48 @@ mod tests {
             "Expected leading spaces preserved, got: {:?}",
             status.dirty_files
         );
-        assert!(
-            status
-                .dirty_files
-                .contains(&"trailing_space.txt   ".to_string()),
-            "Expected trailing spaces preserved, got: {:?}",
-            status.dirty_files
-        );
+
+        #[cfg(not(windows))]
+        {
+            assert!(
+                materialized_names.contains(&"trailing_space.txt   ".to_string()),
+                "Expected Unix filesystem to preserve trailing spaces, got: {:?}",
+                materialized_names
+            );
+            assert!(
+                status
+                    .dirty_files
+                    .contains(&"trailing_space.txt   ".to_string()),
+                "Expected trailing spaces preserved on Unix, got: {:?}",
+                status.dirty_files
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            let actual_trailing_name = materialized_names
+                .iter()
+                .find(|name| name.starts_with("trailing_space.txt"))
+                .expect("Expected trailing_space.txt file on disk")
+                .clone();
+            assert!(
+                status.dirty_files.contains(&actual_trailing_name),
+                "Expected engine output to match materialized Windows filename {:?}, got: {:?}",
+                actual_trailing_name,
+                status.dirty_files
+            );
+        }
+
         assert!(
             status
                 .dirty_files
                 .contains(&"renamed file with spaces.txt".to_string()),
             "Expected renamed destination path preserved, got: {:?}",
+            status.dirty_files
+        );
+        assert!(
+            !status.dirty_files.contains(&"file_a.txt".to_string()),
+            "Expected original rename source path consumed, got: {:?}",
             status.dirty_files
         );
     }
