@@ -36,8 +36,9 @@ use crate::ai::types::{
     AiRequestResult, AiSessionUsageSummary, AiSettingsResponse, AiTaskKind, AiTaskOutput,
     AiUsageMetadata, AreaScopeInput, BudgetSelection, ChatHistoryTurn, ConnectionStatus,
     CredentialPersistenceMode, CredentialSourceKind, CredentialState, DiagnosticMode,
-    ExecutionOptions, ModelMetadata, ModelSelection, PreparedRequestPreview, ReasoningEffort,
-    RepositoryChatResponse, ToggleModelAvailability, TransmissionPolicy, HARD_MAX_INPUT_TOKENS,
+    ExecutionOptions, GraphContextReference, ModelMetadata, ModelSelection, PreparedRequestPreview,
+    ReasoningEffort, RepositoryChatResponse, ToggleModelAvailability, TransmissionPolicy,
+    HARD_MAX_INPUT_TOKENS,
 };
 use crate::state::AppState;
 
@@ -109,6 +110,7 @@ pub enum AiPrepareTaskRequest {
         context: AiContextSelector,
         question: String,
         attached_paths: Vec<String>,
+        context_references: Vec<GraphContextReference>,
         history: Vec<ChatHistoryTurn>,
     },
 }
@@ -1397,6 +1399,7 @@ impl AiService {
                 context,
                 question,
                 attached_paths,
+                context_references,
                 history,
             } => {
                 prepare_repository_chat_bundle(
@@ -1404,6 +1407,7 @@ impl AiService {
                     context,
                     question,
                     attached_paths,
+                    context_references,
                     history,
                     input_budget,
                     output_budget,

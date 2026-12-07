@@ -171,7 +171,9 @@ export class AiTaskSession {
 }
 const SessionContext = createContext<AiTaskSession | null>(null);
 const OpenInChatContext = createContext<((result: AiRequestResult) => void) | undefined>(undefined);
-const AskAboutContext = createContext<((promptText: string, attachedPaths?: string[]) => void) | undefined>(undefined);
+const AskAboutContext = createContext<
+  ((promptText: string, attachedPaths?: string[], contextReferences?: import('../types/ai').GraphContextReference[]) => void) | undefined
+>(undefined);
 
 export function useAiOpenInChat() {
   return useContext(OpenInChatContext);
@@ -197,7 +199,11 @@ export function AiTaskSessionProvider({
   children: React.ReactNode;
   configGeneration?: number | null;
   onOpenInChat?: (result: AiRequestResult) => void;
-  onAskAbout?: (promptText: string, attachedPaths?: string[]) => void;
+  onAskAbout?: (
+    promptText: string,
+    attachedPaths?: string[],
+    contextReferences?: import('../types/ai').GraphContextReference[]
+  ) => void;
 }) {
   const session = useRef(new AiTaskSession());
   const lifetime = useRef(createAiSessionLifetime(() => session.current.dispose()));

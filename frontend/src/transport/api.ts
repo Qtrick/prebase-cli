@@ -515,6 +515,7 @@ export const api = {
       parent_index?: number | null;
       question?: string;
       attached_paths?: string[];
+      context_references?: import('../types/ai').GraphContextReference[];
       history?: import('../types/ai').ChatHistoryTurn[];
       execution_options?: import('../types/ai').ExecutionOptions;
     },

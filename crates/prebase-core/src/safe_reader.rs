@@ -231,6 +231,7 @@ pub fn safe_read_file_to_string(
         }
         let normalized_rel = rel_path.replace('\\', "/");
         let mut cur = canonical_root.clone();
+        let mut last_meta: Option<std::fs::Metadata> = None;
         for comp in std::path::Path::new(&normalized_rel).components() {
             if let std::path::Component::Normal(seg) = comp {
                 cur.push(seg);
@@ -248,6 +249,12 @@ pub fn safe_read_file_to_string(
                         "Refusing reparse point or symlink component in {rel_path}"
                     )));
                 }
+                last_meta = Some(meta);
+            }
+        }
+        if let Some(final_meta) = last_meta {
+            if !final_meta.file_type().is_file() {
+                return Err(SafeReadError::NotARegularFile(rel_path.to_string()));
             }
         }
     }

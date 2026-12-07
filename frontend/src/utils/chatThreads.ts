@@ -2,6 +2,7 @@ import {
   AiContextSelector,
   AiOperationEvent,
   AiRequestResult,
+  GraphContextReference,
   ModelSelection,
   PreparedRequestPreview,
   ReasoningEffort,
@@ -14,6 +15,8 @@ export interface ChatTurn {
   id: string;
   role: 'user' | 'assistant';
   text: string;
+  contextReferences?: GraphContextReference[];
+  contextLabel?: string;
   result?: AiRequestResult | null;
   error?: { message: string; action?: string } | null;
   pendingPreview?: PreparedRequestPreview | null;
@@ -28,6 +31,7 @@ export interface ChatThread {
   context: AiContextSelector;
   contextLabel: string;
   attachedPaths: string[];
+  contextReferences?: GraphContextReference[];
   turns: ChatTurn[];
   createdAt: number;
   modelSelection?: ModelSelection;
@@ -88,6 +92,7 @@ export function importResultToChatThread(
     context,
     contextLabel,
     attachedPaths,
+    contextReferences: attachedPaths.map((path) => ({ kind: 'file', path })),
     createdAt: Date.now(),
     turns: [
       {

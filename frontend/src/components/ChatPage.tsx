@@ -5,6 +5,10 @@ import {
   Bot,
   ChevronDown,
   FileCode2,
+  Folder,
+  GitCommitHorizontal,
+  Layers,
+  Link2,
   Maximize2,
   MessageSquarePlus,
   Minimize2,
@@ -18,10 +22,17 @@ import {
   AiContextSelector,
   AiSettingsResponse,
   EvidenceItem,
+  GraphContextReference,
   ModelSelection,
   PreparedRequestPreview,
   ReasoningEffort,
 } from '../types/ai';
+import {
+  formatGraphRefLabel,
+  formatGraphRefTitle,
+  graphRefKey,
+  makeFileRef,
+} from '../utils/graphContextRefs';
 import { formatCitationLabel } from '../utils/aiCitations';
 import { isDocumentMotionEnabled } from '../utils/motionPolicy';
 import { getEnabledChatModels } from '../utils/modelSelection';
@@ -52,6 +63,7 @@ export interface ChatPageProps {
   activeThreadId: string | null;
   composerText: string;
   draftAttachedPaths: string[];
+  draftContextRefs?: GraphContextReference[];
   aiSettings: AiSettingsResponse | null;
   paneClosing?: boolean;
   isExpanded?: boolean;
@@ -63,6 +75,8 @@ export interface ChatPageProps {
   onAttachPath?: (path: string) => void;
   onRemoveDraftPath: (path: string) => void;
   onRemoveThreadPath: (threadId: string, path: string) => void;
+  onRemoveDraftContextRef?: (key: string) => void;
+  onRemoveThreadContextRef?: (threadId: string, key: string) => void;
   attachablePaths?: string[];
   activeModelSelection?: ModelSelection;
   activeReasoningEffort?: ReasoningEffort;
@@ -96,6 +110,7 @@ export const ChatPage: React.FC<ChatPageProps> = ({
   activeThreadId,
   composerText,
   draftAttachedPaths,
+  draftContextRefs,
   aiSettings,
   paneClosing = false,
   isExpanded = false,
@@ -107,6 +122,8 @@ export const ChatPage: React.FC<ChatPageProps> = ({
   onAttachPath,
   onRemoveDraftPath,
   onRemoveThreadPath,
+  onRemoveDraftContextRef,
+  onRemoveThreadContextRef,
   attachablePaths = [],
   activeModelSelection = { mode: 'automatic' },
   activeReasoningEffort = 'automatic',
@@ -171,6 +188,32 @@ export const ChatPage: React.FC<ChatPageProps> = ({
   );
 
   const effectiveAttachedPaths = activeThread ? activeThread.attachedPaths : draftAttachedPaths;
+  const effectiveContextRefs: GraphContextReference[] = useMemo(() => {
+    if (activeThread) {
+      return activeThread.contextReferences && activeThread.contextReferences.length > 0
+        ? activeThread.contextReferences
+        : activeThread.attachedPaths.map(makeFileRef);
+    }
+    if (draftContextRefs && draftContextRefs.length > 0) return draftContextRefs;
+    return draftAttachedPaths.map(makeFileRef);
+  }, [activeThread, draftContextRefs, draftAttachedPaths]);
+
+  const renderContextIcon = (kind: GraphContextReference['kind']) => {
+    switch (kind) {
+      case 'file':
+        return <FileCode2 size={12} />;
+      case 'dependency_edge':
+      case 'area_connection':
+        return <Link2 size={12} />;
+      case 'area':
+      case 'area_set':
+        return <Layers size={12} />;
+      case 'folder':
+        return <Folder size={12} />;
+      case 'file_pair':
+        return <GitCommitHorizontal size={12} />;
+    }
+  };
   const isRunning = Boolean(
     activeThread?.turns.some((t) => t.role === 'assistant' && t.isStreaming)
   );
@@ -276,15 +319,6 @@ export const ChatPage: React.FC<ChatPageProps> = ({
       .filter((p) => !q || p.toLowerCase().includes(q))
       .slice(0, 24);
   }, [attachablePaths, effectiveAttachedPaths, attachFilter]);
-
-  const basenameCounts = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const p of effectiveAttachedPaths) {
-      const base = p.split('/').pop() ?? p;
-      counts.set(base, (counts.get(base) ?? 0) + 1);
-    }
-    return counts;
-  }, [effectiveAttachedPaths]);
 
   const renderEvidenceBadges = (
     evidenceIds: string[],
@@ -466,7 +500,29 @@ export const ChatPage: React.FC<ChatPageProps> = ({
                   {turn.role === 'assistant' ? <Bot size={14} /> : <span>You</span>}
                 </div>
                 <div className="chat-turn-body">
-                  {turn.role === 'user' && <p className="chat-user-text">{turn.text}</p>}
+                  {turn.role === 'user' && (
+                    <>
+                      {turn.contextReferences && turn.contextReferences.length > 0 && (
+                        <div className="chat-turn-context-chips">
+                          {turn.contextReferences.map((ref) => {
+                            const key = graphRefKey(ref);
+                            const label = formatGraphRefLabel(ref, turn.contextReferences);
+                            return (
+                              <span
+                                key={key}
+                                className="chat-turn-context-chip"
+                                title={formatGraphRefTitle(ref)}
+                              >
+                                {renderContextIcon(ref.kind)}
+                                <span>{label}</span>
+                              </span>
+                            );
+                          })}
+                        </div>
+                      )}
+                      <p className="chat-user-text">{turn.text}</p>
+                    </>
+                  )}
 
                   {turn.role === 'assistant' && turn.isStreaming && (
                     <div className="chat-streaming-state" role="status">
@@ -697,26 +753,32 @@ export const ChatPage: React.FC<ChatPageProps> = ({
           </div>
         )}
         <div className="chat-composer-shell">
-          {effectiveAttachedPaths.length > 0 && (
+          {effectiveContextRefs.length > 0 && (
             <div className="chat-attached-chips">
-              {effectiveAttachedPaths.map((p) => {
-                const base = p.split('/').pop() ?? p;
-                const display =
-                  (basenameCounts.get(base) ?? 0) > 1
-                    ? p.split('/').slice(-2).join('/')
-                    : base;
+              {effectiveContextRefs.map((ref) => {
+                const key = graphRefKey(ref);
+                const display = formatGraphRefLabel(ref, effectiveContextRefs);
+                const title = formatGraphRefTitle(ref);
                 return (
-                  <span key={p} className="chat-attached-chip" title={p}>
-                    <FileCode2 size={12} />
+                  <span key={key} className="chat-attached-chip" title={title} data-context-kind={ref.kind}>
+                    {renderContextIcon(ref.kind)}
                     <span className="chat-attached-basename">{display}</span>
                     <button
                       type="button"
-                      aria-label={`Remove ${p}`}
-                      onClick={() =>
-                        activeThread
-                          ? onRemoveThreadPath(activeThread.id, p)
-                          : onRemoveDraftPath(p)
-                      }
+                      aria-label={`Remove context ${display}`}
+                      onClick={() => {
+                        if (activeThread) {
+                          if (onRemoveThreadContextRef) {
+                            onRemoveThreadContextRef(activeThread.id, key);
+                          } else if (ref.kind === 'file') {
+                            onRemoveThreadPath(activeThread.id, ref.path);
+                          }
+                        } else if (onRemoveDraftContextRef) {
+                          onRemoveDraftContextRef(key);
+                        } else if (ref.kind === 'file') {
+                          onRemoveDraftPath(ref.path);
+                        }
+                      }}
                     >
                       <X size={12} />
                     </button>

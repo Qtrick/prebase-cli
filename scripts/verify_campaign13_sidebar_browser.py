@@ -135,9 +135,18 @@ def start_raf_sampler(page, slot_selector: str, surface_selector: str, duration_
     )
 
 
-def collect_raf_samples(page):
-    page.wait_for_function('() => window.__c13Done === true', timeout=3000)
-    return page.evaluate('() => window.__c13Samples')
+def collect_raf_samples(page, timeout_s: float = 3.5):
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        result = page.evaluate('''() => ({
+          done: window.__c13Done === true,
+          samples: window.__c13Samples ?? [],
+        })''')
+        if result['done']:
+            assert result['samples'], 'Motion sampler completed without samples'
+            return result['samples']
+        time.sleep(0.025)
+    raise AssertionError('Motion sampler did not complete before deadline')
 
 
 def main():
@@ -191,7 +200,6 @@ def main():
                   const cr = cmp.getBoundingClientRect();
                   const ar = aiBar.getBoundingClientRect();
                   const p1 = aiPrimary.getBoundingClientRect();
-                  const p2 = aiAsk.getBoundingClientRect();
                   return {
                     branchRowW: rr.width,
                     branchSpanW: cr.right - pr.left,
@@ -199,9 +207,7 @@ def main():
                     cmpH: cr.height,
                     aiBarW: ar.width,
                     aiPrimaryW: p1.width,
-                    aiAskW: p2.width,
-                    aiPrimaryH: p1.height,
-                    aiAskH: p2.height,
+                    overviewHasAsk: Boolean(aiAsk),
                   };
                 }''')
                 assert abs(card_metrics['branchRowW'] - card_metrics['branchSpanW']) <= 2.5, (
@@ -213,19 +219,32 @@ def main():
                 assert abs(card_metrics['aiBarW'] - card_metrics['aiPrimaryW']) <= 2.5, (
                     f'AI primary button does not fill card width: {card_metrics}'
                 )
-                assert abs(card_metrics['aiBarW'] - card_metrics['aiAskW']) <= 2.5, (
-                    f'AI Ask button does not fill card width: {card_metrics}'
-                )
-                assert abs(card_metrics['aiPrimaryH'] - card_metrics['aiAskH']) <= 2.0, (
-                    f'AI action heights mismatched: {card_metrics}'
+                assert not card_metrics['overviewHasAsk'], (
+                    f'Overview should hide generic Ask about this: {card_metrics}'
                 )
                 page.screenshot(path=str(OUT / '01-settled-dark-cards.png'))
 
-                # Test functional Ask about this callback
+                # Select a file node via Search to test dual AI action buttons & Ask about this
+                search_input = page.locator('input.search-input')
+                search_input.click()
+                search_input.fill('index.ts')
+                page.locator('#search-dropdown-list [role="option"]').first.click()
+                expect(page.locator('.ai-task-panel .ai-ask-btn')).to_be_visible()
+                file_card = page.evaluate('''() => {
+                  const aiBar = document.querySelector('.ai-task-panel > .ai-task-bar');
+                  const p1 = aiBar.querySelector('.ai-task-trigger-btn').getBoundingClientRect();
+                  const p2 = aiBar.querySelector('.ai-ask-btn').getBoundingClientRect();
+                  const ar = aiBar.getBoundingClientRect();
+                  return { aiBarW: ar.width, w1: p1.width, w2: p2.width, h1: p1.height, h2: p2.height };
+                }''')
+                assert abs(file_card['aiBarW'] - file_card['w1']) <= 2.5, file_card
+                assert abs(file_card['aiBarW'] - file_card['w2']) <= 2.5, file_card
+                assert abs(file_card['h1'] - file_card['h2']) <= 2.0, file_card
+
                 page.locator('.ai-task-panel .ai-ask-btn').click()
                 expect(page.locator('.agent-pane-slot.docked')).to_be_visible()
+                expect(page.locator('.chat-attached-chip').first).to_be_visible()
                 page.wait_for_timeout(350)
-                expect(page.locator('.chat-composer-input')).to_contain_text('')
 
                 # M01/M02: Left close (golden) -> Left open (symmetric visible reveal)
                 start_raf_sampler(page, '.left-inspector-slot', '.left-inspector-pane', 360)

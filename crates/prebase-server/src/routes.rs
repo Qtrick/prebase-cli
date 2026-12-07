@@ -1387,6 +1387,8 @@ pub struct PrepareAiRequest {
     pub semantics: Option<String>,
     pub question: Option<String>,
     pub attached_paths: Option<Vec<String>>,
+    #[serde(default)]
+    pub context_references: Vec<crate::ai::GraphContextReference>,
     pub history: Option<Vec<crate::ai::ChatHistoryTurn>>,
     pub execution_options: Option<crate::ai::ExecutionOptions>,
 }
@@ -1569,6 +1571,7 @@ pub async fn handle_ai_prepare(
                 context: ctx,
                 question,
                 attached_paths: req.attached_paths.unwrap_or_default(),
+                context_references: req.context_references,
                 history: req.history.unwrap_or_default(),
             }
         }

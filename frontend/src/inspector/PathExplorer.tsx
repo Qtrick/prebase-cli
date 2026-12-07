@@ -569,6 +569,13 @@ export const PathExplorer: React.FC<PathExplorerProps> = ({
           <div style={{ marginTop: '12px' }}>
             <AiTaskPanel
               taskKey={`path-rel:${activeRev ?? `wt:${snapshot?.revision ?? 0}`}:${sourceId}->${targetId}:${includeTypes}`}
+              selectionReference={{
+                kind: 'file_pair',
+                first_path:
+                  snapshot?.nodes.find((n) => n.id === sourceId)?.relative_path ?? sourceId,
+                second_path:
+                  snapshot?.nodes.find((n) => n.id === targetId)?.relative_path ?? targetId,
+              }}
               buttonLabel={
                 result?.status === 'not_found'
                   ? 'Explore possible relationship'

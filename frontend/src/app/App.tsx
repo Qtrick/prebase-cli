@@ -1832,9 +1832,13 @@ export const App: React.FC = () => {
   );
 
   const handleAskAbout = useCallback(
-    (promptText: string, attachedPaths: string[] = []) => {
+    (
+      promptText: string,
+      attachedPaths: string[] = [],
+      contextReferences: import('../types/ai').GraphContextReference[] = []
+    ) => {
       if (!aiReady?.enabled) return;
-      chatController.seedDraft(promptText, attachedPaths);
+      chatController.seedDraft(promptText, attachedPaths, contextReferences);
       updateLayoutPrefs((prev) => ({
         ...prev,
         agentPaneMode: prev.agentPaneMode === 'closed' ? 'docked' : prev.agentPaneMode,
@@ -2271,6 +2275,7 @@ export const App: React.FC = () => {
           onSelectArea={(areaId) => handleSelectArea(areaId)}
           networkViewMode={networkViewMode}
           onSwitchTo3D={() => handleSwitchNetworkMode('3d')}
+          aiEnabled={Boolean(aiReady?.enabled)}
         />
       ) : (
         <Inspector
@@ -3318,34 +3323,19 @@ export const App: React.FC = () => {
               onSelectThread={chatController.setActiveThreadId}
               onNewThread={chatController.createNewThread}
               onComposerTextChange={chatController.setComposerText}
+              draftContextRefs={chatController.draftContextRefs}
+              onRemoveDraftContextRef={chatController.removeDraftContextRef}
+              onRemoveThreadContextRef={chatController.removeThreadContextRef}
               onAttachPath={(path) => {
-                if (chatController.activeThreadId) {
-                  chatController.setThreads((prev) =>
-                    prev.map((th) =>
-                      th.id === chatController.activeThreadId
-                        ? {
-                            ...th,
-                            attachedPaths: Array.from(new Set([...th.attachedPaths, path])).slice(0, 6),
-                          }
-                        : th
-                    )
-                  );
-                } else {
-                  chatController.setDraftAttachedPaths((prev) =>
-                    Array.from(new Set([...prev, path])).slice(0, 6)
-                  );
-                }
+                chatController.seedDraft('', [path]);
               }}
               onRemoveDraftPath={(path) =>
-                chatController.setDraftAttachedPaths((prev) => prev.filter((x) => x !== path))
+                chatController.removeDraftContextRef(`file:${path.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')}`)
               }
               onRemoveThreadPath={(threadId, path) =>
-                chatController.setThreads((prev) =>
-                  prev.map((th) =>
-                    th.id === threadId
-                      ? { ...th, attachedPaths: th.attachedPaths.filter((x) => x !== path) }
-                      : th
-                  )
+                chatController.removeThreadContextRef(
+                  threadId,
+                  `file:${path.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')}`
                 )
               }
               onSendQuestion={() => void chatController.sendQuestion()}

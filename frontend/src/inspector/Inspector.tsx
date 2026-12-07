@@ -21,12 +21,22 @@ import { useCopyFeedback } from '../utils/clipboard';
 import { PathExplorer } from './PathExplorer';
 import { CycleGroupInspector } from './CycleGroupInspector';
 import { AiTaskPanel } from '../components/AiTaskPanel';
+import { useAiAskAbout } from '../components/AiTaskSession';
 import { AiContextSelector } from '../types/ai';
+import {
+  buildDefaultQuestionForRef,
+  makeAreaConnectionRef,
+  makeAreaRef,
+  makeAreaSetRef,
+  makeDependencyEdgeRef,
+  makeFileRef,
+} from '../utils/graphContextRefs';
 import {
   X,
   ArrowRight,
   FileCode,
   Layers,
+  MessageSquare,
   ExternalLink,
   Clock,
   LocateFixed,
@@ -169,6 +179,7 @@ export const Inspector: React.FC<InspectorProps> = ({
   onOpenAiSettings = () => {},
 }) => {
   const [inspection, setInspection] = useState<FileInspection | null>(null);
+  const contextAskAbout = useAiAskAbout();
   const [loading, setLoading] = useState(false);
   const [sourcePreview, setSourcePreview] = useState<string | null>(null);
   const [impactAnalysis, setImpactAnalysis] = useState<FileImpactAnalysis | null>(null);
@@ -398,6 +409,37 @@ export const Inspector: React.FC<InspectorProps> = ({
             </div>
           </div>
 
+          {aiReady?.enabled && contextAskAbout && (
+            <div className="ai-task-panel">
+              <div className="ai-task-bar">
+                <button
+                  type="button"
+                  className="ai-secondary-btn ai-ask-btn"
+                  onClick={() => {
+                    const srcMemberPaths = (snapshot?.nodes ?? [])
+                      .filter((n) => getAreaIdForPath(n.relative_path) === focusedAreaEdge.sourceAreaId)
+                      .map((n) => n.relative_path)
+                      .slice(0, 100);
+                    const tgtMemberPaths = (snapshot?.nodes ?? [])
+                      .filter((n) => getAreaIdForPath(n.relative_path) === focusedAreaEdge.targetAreaId)
+                      .map((n) => n.relative_path)
+                      .slice(0, 100);
+                    const ref = makeAreaConnectionRef(
+                      focusedAreaEdge.sourceAreaId,
+                      focusedAreaEdge.targetAreaId,
+                      srcMemberPaths,
+                      tgtMemberPaths
+                    );
+                    contextAskAbout(buildDefaultQuestionForRef(ref), [], [ref]);
+                  }}
+                >
+                  <MessageSquare size={12} />
+                  <span>Ask about this</span>
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="relations-section" style={{ marginTop: '10px' }}>
             <div className="section-title">
               <Layers size={14} />
@@ -534,6 +576,32 @@ export const Inspector: React.FC<InspectorProps> = ({
               <span className="stat-value">{totalInternalEdges}</span>
             </div>
           </div>
+
+          {aiReady?.enabled && contextAskAbout && (
+            <div className="ai-task-panel">
+              <div className="ai-task-bar">
+                <button
+                  type="button"
+                  className="ai-secondary-btn ai-ask-btn"
+                  onClick={() => {
+                    const areasInput = selectedAreas.map((a) => ({
+                      area_id: a.id,
+                      area_label: a.name,
+                      member_paths: (snapshot?.nodes ?? [])
+                        .filter((n) => getAreaIdForPath(n.relative_path) === a.id)
+                        .map((n) => n.relative_path)
+                        .slice(0, 100),
+                    }));
+                    const ref = makeAreaSetRef(selectedAreaIds, areasInput);
+                    contextAskAbout(buildDefaultQuestionForRef(ref), [], [ref]);
+                  }}
+                >
+                  <MessageSquare size={12} />
+                  <span>Ask about this</span>
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Cross-Area Relationships */}
           <div className="relations-section" style={{ marginTop: '14px' }}>
@@ -690,6 +758,14 @@ export const Inspector: React.FC<InspectorProps> = ({
             <AiTaskPanel
               taskKey={`area:${selectedAreaId}:${activeRev ?? `wt:${workingTreeRevision ?? snapshot.revision}`}`}
               buttonLabel="Explain area"
+              selectionReference={makeAreaRef(
+                selectedAreaId,
+                currentArea?.name || selectedAreaId,
+                snapshot.nodes
+                  .filter((n) => getAreaIdForPath(n.relative_path) === selectedAreaId)
+                  .map((n) => n.relative_path)
+                  .slice(0, 200)
+              )}
               prepareArgs={{
                 task_kind: 'architectural_area_overview',
                 context: activeRev
@@ -1305,6 +1381,13 @@ export const Inspector: React.FC<InspectorProps> = ({
                   <AiTaskPanel
                     taskKey={relTaskKey}
                     buttonLabel="Explain relationship"
+                    selectionReference={makeDependencyEdgeRef(
+                      snapshot?.nodes.find((n) => n.id === selectedEdge.source_file_id)
+                        ?.relative_path ?? selectedEdge.source_file_id,
+                      snapshot?.nodes.find((n) => n.id === selectedEdge.target_file_id)
+                        ?.relative_path ?? selectedEdge.target_file_id,
+                      selectedEdge.id
+                    )}
                     prepareArgs={{
                       task_kind: 'relationship_overview',
                       context: relContext,
@@ -1508,6 +1591,7 @@ export const Inspector: React.FC<InspectorProps> = ({
           <AiTaskPanel
             taskKey={`file:${selectedNode.relative_path}:${activeRev ?? `wt:${workingTreeRevision ?? snapshot.revision}`}`}
             buttonLabel="Explain file"
+            selectionReference={makeFileRef(selectedNode.relative_path)}
             prepareArgs={{
               task_kind: 'file_overview',
               context: activeRev

@@ -19,6 +19,7 @@ use crate::ai::context::{
 use crate::ai::types::{
     AiContextSelector, AiError, AiErrorCode, AiTaskKind, AreaScopeInput, ChatHistoryTurn,
     DiagnosticMode, EvidenceItem, EvidenceItemKind, EvidenceManifest, EvidenceOmission,
+    GraphContextReference,
 };
 use crate::state::AppState;
 
@@ -2530,17 +2531,160 @@ fn tokenize_chat_question(question: &str) -> Vec<String> {
     tokens
 }
 
+fn sanitize_ref_label(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .take(120)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn validate_indexed_node<'a>(
+    resolved: &'a ResolvedSingleContext,
+    raw_path: &str,
+    active_key_canary: Option<&str>,
+) -> Result<&'a prebase_core::model::FileNode, AiError> {
+    let p = raw_path.trim();
+    if p.is_empty()
+        || !is_safe_relative_path(p)
+        || RepositoryScanner::is_excluded_relative_path(p)
+        || contains_suspected_secret(p, active_key_canary)
+    {
+        return Err(AiError::new(
+            AiErrorCode::ContextUnavailable,
+            format!(
+                "Selected path `{}` is unsafe or excluded.",
+                sanitize_ref_label(p)
+            ),
+            false,
+            "Select an eligible indexed repository file.",
+        ));
+    }
+    resolved.index.get_file_by_path(p).ok_or_else(|| {
+        AiError::new(
+            AiErrorCode::ContextUnavailable,
+            format!(
+                "Selected file `{}` was not found in the pinned snapshot.",
+                sanitize_ref_label(p)
+            ),
+            false,
+            "Refresh or select a file present in the active revision.",
+        )
+    })
+}
+
+fn canonical_ref_identity(r: &GraphContextReference) -> String {
+    match r {
+        GraphContextReference::File { path } => format!("file:{}", path.trim()),
+        GraphContextReference::DependencyEdge {
+            source_path,
+            target_path,
+            edge_id,
+        } => format!(
+            "edge:{}->{}:{}",
+            source_path.trim(),
+            target_path.trim(),
+            edge_id.as_deref().unwrap_or("")
+        ),
+        GraphContextReference::Area { area_id, .. } => format!("area:{}", area_id.trim()),
+        GraphContextReference::Folder { path } => {
+            format!("folder:{}", path.trim().trim_matches('/'))
+        }
+        GraphContextReference::AreaConnection {
+            source_area_id,
+            target_area_id,
+            ..
+        } => format!(
+            "area_conn:{}->{}",
+            source_area_id.trim(),
+            target_area_id.trim()
+        ),
+        GraphContextReference::AreaSet { area_ids, .. } => {
+            let mut ids: Vec<String> = area_ids.iter().map(|s| s.trim().to_string()).collect();
+            ids.sort();
+            ids.dedup();
+            format!("area_set:{}", ids.join("+"))
+        }
+        GraphContextReference::FilePair {
+            first_path,
+            second_path,
+        } => {
+            let mut pair = [
+                first_path.trim().to_string(),
+                second_path.trim().to_string(),
+            ];
+            pair.sort();
+            format!("pair:{}|{}", pair[0], pair[1])
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn prepare_repository_chat_bundle(
     state: &Arc<AppState>,
     context: AiContextSelector,
     question: String,
     attached_paths: Vec<String>,
+    context_references: Vec<GraphContextReference>,
     history: Vec<ChatHistoryTurn>,
     input_token_budget: u32,
     output_token_budget: u32,
     active_key_canary: Option<&str>,
 ) -> Result<BuiltEvidenceBundle, AiError> {
+    if context_references.len() > 6 {
+        return Err(AiError::new(
+            AiErrorCode::InvalidStructuredResponse,
+            "At most 6 explicit graph context references may be attached per turn.",
+            false,
+            "Remove extra context chips before sending.",
+        ));
+    }
+    for r in &context_references {
+        let metadata_fields: Vec<&str> = match r {
+            GraphContextReference::DependencyEdge { edge_id, .. } => {
+                edge_id.iter().map(String::as_str).collect()
+            }
+            GraphContextReference::Area {
+                area_id,
+                area_label,
+                ..
+            } => {
+                let mut v = vec![area_id.as_str()];
+                if let Some(lbl) = area_label.as_deref() {
+                    v.push(lbl);
+                }
+                v
+            }
+            GraphContextReference::AreaConnection {
+                source_area_id,
+                target_area_id,
+                ..
+            } => vec![source_area_id.as_str(), target_area_id.as_str()],
+            GraphContextReference::AreaSet { area_ids, areas } => {
+                let mut v: Vec<&str> = area_ids.iter().map(String::as_str).collect();
+                for a in areas {
+                    v.push(a.area_id.as_str());
+                    v.push(a.area_label.as_str());
+                }
+                v
+            }
+            GraphContextReference::File { .. }
+            | GraphContextReference::Folder { .. }
+            | GraphContextReference::FilePair { .. } => vec![],
+        };
+        if metadata_fields
+            .into_iter()
+            .any(|s| contains_suspected_secret(s, active_key_canary))
+        {
+            return Err(AiError::new(
+                AiErrorCode::NoEligibleEvidence,
+                "Blocked graph context reference containing a potential secret or API key.",
+                false,
+                "Remove sensitive values before sending.",
+            ));
+        }
+    }
     let trimmed_q = question.trim().to_string();
     if trimmed_q.is_empty() || trimmed_q.len() > 2000 {
         return Err(AiError::new(
@@ -2637,7 +2781,24 @@ pub async fn prepare_repository_chat_bundle(
         }
     }
 
+    let mut deduped_refs: Vec<GraphContextReference> = Vec::new();
+    let mut seen_ref_keys: HashSet<String> = HashSet::new();
+    let mut canonical_ref_lines: Vec<String> = Vec::new();
+    for r in context_references {
+        let key = canonical_ref_identity(&r);
+        if seen_ref_keys.insert(key.clone()) {
+            canonical_ref_lines.push(key);
+            deduped_refs.push(r);
+        }
+    }
+
     let mut prompt_context = format!("User Question:\n{trimmed_q}");
+    if !canonical_ref_lines.is_empty() {
+        prompt_context.push_str(&format!(
+            "\n\nSelected Graph References:\n{}",
+            canonical_ref_lines.join("\n")
+        ));
+    }
     if !clean_attached.is_empty() {
         prompt_context.push_str(&format!(
             "\n\nAttached Context Paths:\n{}",
@@ -2661,14 +2822,525 @@ pub async fn prepare_repository_chat_bundle(
         commit_id: None,
         content_digest: None,
         text: prompt_context,
-        reason: "User question, attached context paths, and bounded session history".to_string(),
+        reason:
+            "User question, explicit graph references, attached paths, and bounded session history"
+                .to_string(),
     });
+
+    let mut scores: HashMap<String, i32> = HashMap::new();
+    let mut ref_evidence_idx = 3usize;
+    let node_by_id: HashMap<&str, &prebase_core::model::FileNode> = resolved
+        .snapshot
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n))
+        .collect();
+
+    for graph_ref in &deduped_refs {
+        if items.len() >= MAX_AI_EVIDENCE_ITEMS {
+            omissions.push(EvidenceOmission {
+                label: Some(canonical_ref_identity(graph_ref)),
+                reason: "Evidence item limit reached before resolving remaining graph reference"
+                    .to_string(),
+            });
+            continue;
+        }
+        let next_id = format!("e{ref_evidence_idx}");
+        ref_evidence_idx += 1;
+
+        match graph_ref {
+            GraphContextReference::File { path } => {
+                let node = validate_indexed_node(&resolved, path, active_key_canary)?;
+                let deps: Vec<String> = resolved
+                    .index
+                    .get_dependencies(&node.id)
+                    .into_iter()
+                    .take(6)
+                    .map(|d| d.relative_path)
+                    .collect();
+                let dep_by: Vec<String> = resolved
+                    .index
+                    .get_dependents(&node.id)
+                    .into_iter()
+                    .take(6)
+                    .map(|d| d.relative_path)
+                    .collect();
+                let summary = format!(
+                    "Selected File: {}\nKind: {:?} | Language: {} | Status: {:?}\nDirect dependencies ({}): {}\nDirect dependents ({}): {}",
+                    node.relative_path,
+                    node.file_kind,
+                    node.language,
+                    node.analysis_status,
+                    node.direct_dependency_count,
+                    if deps.is_empty() { "none".to_string() } else { deps.join(", ") },
+                    node.direct_dependent_count,
+                    if dep_by.is_empty() { "none".to_string() } else { dep_by.join(", ") },
+                );
+                total_bytes += summary.len();
+                items.push(EvidenceItem {
+                    id: next_id,
+                    kind: EvidenceItemKind::FileMetadata,
+                    path: Some(node.relative_path.clone()),
+                    start_line: None,
+                    end_line: None,
+                    side: None,
+                    commit_id: None,
+                    content_digest: None,
+                    text: summary,
+                    reason: "Explicitly selected file node structural metadata".to_string(),
+                });
+                *scores.entry(node.relative_path.clone()).or_insert(0) += 1200;
+            }
+            GraphContextReference::DependencyEdge {
+                source_path,
+                target_path,
+                edge_id,
+            } => {
+                let src = validate_indexed_node(&resolved, source_path, active_key_canary)?;
+                let tgt = validate_indexed_node(&resolved, target_path, active_key_canary)?;
+                let mut matching: Vec<&prebase_core::model::DependencyEdge> = resolved
+                    .snapshot
+                    .edges
+                    .iter()
+                    .filter(|e| e.source_file_id == src.id && e.target_file_id == tgt.id)
+                    .collect();
+                if let Some(eid) = edge_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                    let exact: Vec<_> = matching.iter().copied().filter(|e| e.id == eid).collect();
+                    if !exact.is_empty() {
+                        matching = exact;
+                    }
+                }
+                if matching.is_empty() {
+                    return Err(AiError::new(
+                        AiErrorCode::ContextUnavailable,
+                        format!(
+                            "Selected dependency edge `{} -> {}` does not exist in this revision.",
+                            src.relative_path, tgt.relative_path
+                        ),
+                        false,
+                        "Select a current dependency connection.",
+                    ));
+                }
+                let mut lines = Vec::new();
+                for e in matching.iter().take(4) {
+                    let ev_str = e
+                        .evidence
+                        .iter()
+                        .take(3)
+                        .filter_map(|ev| {
+                            let spec = sanitize_ref_label(&ev.import_specifier);
+                            if contains_suspected_secret(&spec, active_key_canary) {
+                                None
+                            } else {
+                                Some(format!(
+                                    "L{}: `{}` (type-only: {})",
+                                    ev.line, spec, ev.is_type_only
+                                ))
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    lines.push(format!(
+                        "- Kind: {:?} | Resolution: {:?}{}",
+                        e.relationship_kind,
+                        e.resolution_status,
+                        if ev_str.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" | Evidence: {ev_str}")
+                        }
+                    ));
+                }
+                let text = format!(
+                    "Selected Directed Connection: {} -> {}\nMatching directed edges: {}\n{}",
+                    src.relative_path,
+                    tgt.relative_path,
+                    matching.len(),
+                    lines.join("\n")
+                );
+                total_bytes += text.len();
+                items.push(EvidenceItem {
+                    id: next_id,
+                    kind: EvidenceItemKind::DependencyRecord,
+                    path: Some(src.relative_path.clone()),
+                    start_line: matching
+                        .first()
+                        .and_then(|e| e.evidence.first())
+                        .and_then(|ev| u32::try_from(ev.line).ok()),
+                    end_line: matching
+                        .first()
+                        .and_then(|e| e.evidence.first())
+                        .and_then(|ev| u32::try_from(ev.line).ok()),
+                    side: None,
+                    commit_id: None,
+                    content_digest: None,
+                    text,
+                    reason: "Explicitly selected directed dependency edge".to_string(),
+                });
+                *scores.entry(src.relative_path.clone()).or_insert(0) += 1200;
+                *scores.entry(tgt.relative_path.clone()).or_insert(0) += 1200;
+            }
+            GraphContextReference::Folder { path } => {
+                let folder = path.trim().trim_matches('/');
+                if folder.is_empty()
+                    || !is_safe_relative_path(folder)
+                    || RepositoryScanner::is_excluded_relative_path(folder)
+                    || contains_suspected_secret(folder, active_key_canary)
+                {
+                    return Err(AiError::new(
+                        AiErrorCode::ContextUnavailable,
+                        "Selected folder path is invalid or excluded.",
+                        false,
+                        "Select a valid repository folder.",
+                    ));
+                }
+                let prefix = format!("{folder}/");
+                let mut descendants: Vec<&prebase_core::model::FileNode> = resolved
+                    .snapshot
+                    .nodes
+                    .iter()
+                    .filter(|n| {
+                        n.relative_path.starts_with(&prefix)
+                            && is_safe_relative_path(&n.relative_path)
+                            && !RepositoryScanner::is_excluded_relative_path(&n.relative_path)
+                    })
+                    .collect();
+                if descendants.is_empty() {
+                    return Err(AiError::new(
+                        AiErrorCode::ContextUnavailable,
+                        format!(
+                            "Selected folder `{folder}` has no indexed files in this revision."
+                        ),
+                        false,
+                        "Select an indexed folder.",
+                    ));
+                }
+                descendants.sort_by(|a, b| {
+                    (b.direct_dependent_count + b.direct_dependency_count)
+                        .cmp(&(a.direct_dependent_count + a.direct_dependency_count))
+                        .then_with(|| a.relative_path.cmp(&b.relative_path))
+                });
+                let desc_ids: HashSet<&str> = descendants.iter().map(|n| n.id.as_str()).collect();
+                let direct_files = descendants
+                    .iter()
+                    .filter(|n| !n.relative_path[prefix.len()..].contains('/'))
+                    .count();
+                let mut internal = 0usize;
+                let mut outbound = 0usize;
+                let mut inbound = 0usize;
+                for e in &resolved.snapshot.edges {
+                    let s_in = desc_ids.contains(e.source_file_id.as_str());
+                    let t_in = desc_ids.contains(e.target_file_id.as_str());
+                    match (s_in, t_in) {
+                        (true, true) => internal += 1,
+                        (true, false) => outbound += 1,
+                        (false, true) => inbound += 1,
+                        (false, false) => {}
+                    }
+                }
+                let rep_paths: Vec<String> = descendants
+                    .iter()
+                    .take(10)
+                    .map(|n| n.relative_path.clone())
+                    .collect();
+                for p in rep_paths.iter().take(3) {
+                    *scores.entry(p.clone()).or_insert(0) += 1200;
+                }
+                let text = format!(
+                    "Selected Folder: {folder}/\nDirect files: {direct_files} | Total indexed descendants: {}\nEdges: {internal} internal, {outbound} outbound, {inbound} inbound\nRepresentative files: {}",
+                    descendants.len(),
+                    rep_paths.join(", ")
+                );
+                total_bytes += text.len();
+                items.push(EvidenceItem {
+                    id: next_id,
+                    kind: EvidenceItemKind::FileMetadata,
+                    path: rep_paths.first().cloned(),
+                    start_line: None,
+                    end_line: None,
+                    side: None,
+                    commit_id: None,
+                    content_digest: None,
+                    text,
+                    reason: "Explicitly selected folder structural summary".to_string(),
+                });
+            }
+            GraphContextReference::Area {
+                area_id,
+                area_label,
+                member_paths,
+            } => {
+                let mut valid_nodes: Vec<&prebase_core::model::FileNode> = Vec::new();
+                for raw in member_paths.iter().take(MAX_AREA_SELECTOR_PATHS) {
+                    if let Ok(node) = validate_indexed_node(&resolved, raw, active_key_canary) {
+                        if !valid_nodes.iter().any(|n| n.id == node.id) {
+                            valid_nodes.push(node);
+                        }
+                    }
+                }
+                if valid_nodes.is_empty() {
+                    return Err(AiError::new(
+                        AiErrorCode::ContextUnavailable,
+                        format!(
+                            "Selected area `{}` has no valid indexed members.",
+                            sanitize_ref_label(area_id)
+                        ),
+                        false,
+                        "Select an area with indexed files.",
+                    ));
+                }
+                valid_nodes.sort_by(|a, b| {
+                    (b.direct_dependent_count + b.direct_dependency_count)
+                        .cmp(&(a.direct_dependent_count + a.direct_dependency_count))
+                        .then_with(|| a.relative_path.cmp(&b.relative_path))
+                });
+                let area_ids_set: HashSet<&str> =
+                    valid_nodes.iter().map(|n| n.id.as_str()).collect();
+                let (mut internal, mut outbound, mut inbound) = (0usize, 0usize, 0usize);
+                for e in &resolved.snapshot.edges {
+                    match (
+                        area_ids_set.contains(e.source_file_id.as_str()),
+                        area_ids_set.contains(e.target_file_id.as_str()),
+                    ) {
+                        (true, true) => internal += 1,
+                        (true, false) => outbound += 1,
+                        (false, true) => inbound += 1,
+                        (false, false) => {}
+                    }
+                }
+                let rep_paths: Vec<String> = valid_nodes
+                    .iter()
+                    .take(10)
+                    .map(|n| n.relative_path.clone())
+                    .collect();
+                for p in rep_paths.iter().take(3) {
+                    *scores.entry(p.clone()).or_insert(0) += 1200;
+                }
+                let label = area_label
+                    .as_deref()
+                    .map(sanitize_ref_label)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| sanitize_ref_label(area_id));
+                let text = format!(
+                    "Selected Area: {label} (id: {})\nValidated members: {}\nEdges: {internal} internal, {outbound} outbound, {inbound} inbound\nRepresentative members: {}",
+                    sanitize_ref_label(area_id),
+                    valid_nodes.len(),
+                    rep_paths.join(", ")
+                );
+                total_bytes += text.len();
+                items.push(EvidenceItem {
+                    id: next_id,
+                    kind: EvidenceItemKind::FileMetadata,
+                    path: rep_paths.first().cloned(),
+                    start_line: None,
+                    end_line: None,
+                    side: None,
+                    commit_id: None,
+                    content_digest: None,
+                    text,
+                    reason: "Explicitly selected architectural area scope".to_string(),
+                });
+            }
+            GraphContextReference::AreaConnection {
+                source_area_id,
+                target_area_id,
+                source_member_paths,
+                target_member_paths,
+            } => {
+                let mut src_ids = HashSet::new();
+                let mut tgt_ids = HashSet::new();
+                for raw in source_member_paths.iter().take(MAX_AREA_SELECTOR_PATHS) {
+                    if let Ok(n) = validate_indexed_node(&resolved, raw, active_key_canary) {
+                        src_ids.insert(n.id.as_str());
+                    }
+                }
+                for raw in target_member_paths.iter().take(MAX_AREA_SELECTOR_PATHS) {
+                    if let Ok(n) = validate_indexed_node(&resolved, raw, active_key_canary) {
+                        tgt_ids.insert(n.id.as_str());
+                    }
+                }
+                let matching: Vec<&prebase_core::model::DependencyEdge> = resolved
+                    .snapshot
+                    .edges
+                    .iter()
+                    .filter(|e| {
+                        src_ids.contains(e.source_file_id.as_str())
+                            && tgt_ids.contains(e.target_file_id.as_str())
+                    })
+                    .collect();
+                if matching.is_empty() {
+                    return Err(AiError::new(
+                        AiErrorCode::ContextUnavailable,
+                        format!(
+                            "No directed edges exist from `{}` to `{}` in this revision.",
+                            sanitize_ref_label(source_area_id),
+                            sanitize_ref_label(target_area_id)
+                        ),
+                        false,
+                        "Select a current area connection.",
+                    ));
+                }
+                let mut pairs = Vec::new();
+                for e in matching.iter().take(8) {
+                    if let (Some(sn), Some(tn)) = (
+                        node_by_id.get(e.source_file_id.as_str()),
+                        node_by_id.get(e.target_file_id.as_str()),
+                    ) {
+                        pairs.push(format!(
+                            "{} -> {} ({:?})",
+                            sn.relative_path, tn.relative_path, e.relationship_kind
+                        ));
+                        *scores.entry(sn.relative_path.clone()).or_insert(0) += 1200;
+                        *scores.entry(tn.relative_path.clone()).or_insert(0) += 1200;
+                    }
+                }
+                let text = format!(
+                    "Selected Area Connection: {} -> {}\nVerified directed edges: {}\nRepresentative contributing file pairs:\n- {}",
+                    sanitize_ref_label(source_area_id),
+                    sanitize_ref_label(target_area_id),
+                    matching.len(),
+                    pairs.join("\n- ")
+                );
+                total_bytes += text.len();
+                items.push(EvidenceItem {
+                    id: next_id,
+                    kind: EvidenceItemKind::DependencyRecord,
+                    path: None,
+                    start_line: None,
+                    end_line: None,
+                    side: None,
+                    commit_id: None,
+                    content_digest: None,
+                    text,
+                    reason: "Explicitly selected directed area-to-area connection".to_string(),
+                });
+            }
+            GraphContextReference::AreaSet { area_ids, areas } => {
+                if area_ids.is_empty() || area_ids.len() > 6 || areas.len() > 6 {
+                    return Err(AiError::new(
+                        AiErrorCode::InvalidStructuredResponse,
+                        "Multi-area selection must include between 1 and 6 areas.",
+                        false,
+                        "Select up to 6 areas.",
+                    ));
+                }
+                let mut area_member_sets: Vec<(String, HashSet<&str>)> = Vec::new();
+                for area in areas {
+                    let mut ids = HashSet::new();
+                    for raw in area.member_paths.iter().take(MAX_AREA_SELECTOR_PATHS) {
+                        if let Ok(n) = validate_indexed_node(&resolved, raw, active_key_canary) {
+                            ids.insert(n.id.as_str());
+                            if ids.len() <= 2 {
+                                *scores.entry(n.relative_path.clone()).or_insert(0) += 1200;
+                            }
+                        }
+                    }
+                    area_member_sets.push((sanitize_ref_label(&area.area_label), ids));
+                }
+                let mut coupling_lines = Vec::new();
+                for (i, (la, sa)) in area_member_sets.iter().enumerate() {
+                    for (lb, sb) in area_member_sets.iter().skip(i + 1) {
+                        let ab = resolved
+                            .snapshot
+                            .edges
+                            .iter()
+                            .filter(|e| {
+                                sa.contains(e.source_file_id.as_str())
+                                    && sb.contains(e.target_file_id.as_str())
+                            })
+                            .count();
+                        let ba = resolved
+                            .snapshot
+                            .edges
+                            .iter()
+                            .filter(|e| {
+                                sb.contains(e.source_file_id.as_str())
+                                    && sa.contains(e.target_file_id.as_str())
+                            })
+                            .count();
+                        coupling_lines
+                            .push(format!("{la} <-> {lb}: {ab} forward, {ba} reverse edges"));
+                    }
+                }
+                let text = format!(
+                    "Selected Area Set ({} areas): {}\nInter-area coupling:\n- {}",
+                    area_ids.len(),
+                    area_ids
+                        .iter()
+                        .map(|s| sanitize_ref_label(s))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    if coupling_lines.is_empty() {
+                        "No pairwise inter-area links observed".to_string()
+                    } else {
+                        coupling_lines.join("\n- ")
+                    }
+                );
+                total_bytes += text.len();
+                items.push(EvidenceItem {
+                    id: next_id,
+                    kind: EvidenceItemKind::DependencyRecord,
+                    path: None,
+                    start_line: None,
+                    end_line: None,
+                    side: None,
+                    commit_id: None,
+                    content_digest: None,
+                    text,
+                    reason: "Explicitly selected multi-area coupling summary".to_string(),
+                });
+            }
+            GraphContextReference::FilePair {
+                first_path,
+                second_path,
+            } => {
+                let first = validate_indexed_node(&resolved, first_path, active_key_canary)?;
+                let second = validate_indexed_node(&resolved, second_path, active_key_canary)?;
+                let fwd = resolved
+                    .snapshot
+                    .edges
+                    .iter()
+                    .filter(|e| e.source_file_id == first.id && e.target_file_id == second.id)
+                    .count();
+                let rev = resolved
+                    .snapshot
+                    .edges
+                    .iter()
+                    .filter(|e| e.source_file_id == second.id && e.target_file_id == first.id)
+                    .count();
+                let text = format!(
+                    "Selected File Pair: {} / {}\nDirect edges: {} ({} -> {}), {} ({} -> {})",
+                    first.relative_path,
+                    second.relative_path,
+                    fwd,
+                    first.relative_path,
+                    second.relative_path,
+                    rev,
+                    second.relative_path,
+                    first.relative_path
+                );
+                total_bytes += text.len();
+                items.push(EvidenceItem {
+                    id: next_id,
+                    kind: EvidenceItemKind::DependencyRecord,
+                    path: Some(first.relative_path.clone()),
+                    start_line: None,
+                    end_line: None,
+                    side: None,
+                    commit_id: None,
+                    content_digest: None,
+                    text,
+                    reason: "Explicitly selected file pair relationship summary".to_string(),
+                });
+                *scores.entry(first.relative_path.clone()).or_insert(0) += 1200;
+                *scores.entry(second.relative_path.clone()).or_insert(0) += 1200;
+            }
+        }
+    }
 
     let tokens = tokenize_chat_question(&trimmed_q);
     let q_lower = trimmed_q.to_ascii_lowercase();
     let attached_set: HashSet<&str> = clean_attached.iter().map(String::as_str).collect();
-
-    let mut scores: HashMap<String, i32> = HashMap::new();
     for node in &resolved.snapshot.nodes {
         let rel = &node.relative_path;
         if !is_safe_relative_path(rel) || RepositoryScanner::is_excluded_relative_path(rel) {
@@ -2695,7 +3367,7 @@ pub async fn prepare_repository_chat_bundle(
         }
         if score > 0 {
             score += ((node.direct_dependent_count + node.direct_dependency_count).min(30)) as i32;
-            scores.insert(rel.clone(), score);
+            *scores.entry(rel.clone()).or_insert(0) += score;
         }
     }
 

@@ -7,9 +7,11 @@ import {
   AreaScopeInput,
   ClaimType,
   EvidenceItem,
+  GraphContextReference,
   GroundedClaim,
   StartingPointSuggestion,
 } from '../types/ai';
+import { buildDefaultQuestionForRef } from '../utils/graphContextRefs';
 import { ComparisonMode } from '../types/temporal';
 import {
   AlertTriangle,
@@ -57,6 +59,7 @@ interface AiTaskPanelProps {
   onInspectPath?: (path: string, side?: string | null) => void;
   onOpenInChat?: (result: AiRequestResult) => void;
   initialResult?: AiRequestResult | null;
+  selectionReference?: GraphContextReference;
 }
 
 const TASK_TITLES: Record<AiTaskKind, string> = {
@@ -87,6 +90,7 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
   onInspectPath,
   onOpenInChat,
   initialResult = null,
+  selectionReference,
 }) => {
   const contextOpenInChat = useAiOpenInChat();
   const contextAskAbout = useAiAskAbout();
@@ -242,21 +246,18 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
             <span>{result ? `Refresh: ${buttonLabel}` : buttonLabel}</span>
           </button>
         )}
-        {contextAskAbout && (
+        {contextAskAbout && selectionReference && (
           <button
             type="button"
             className="ai-secondary-btn ai-ask-btn"
             onClick={() => {
-              const attached = [
-                ...(prepareArgs.target_file ? [prepareArgs.target_file] : []),
-                ...(prepareArgs.source_file ? [prepareArgs.source_file] : []),
-              ];
-              const seed = prepareArgs.target_file
-                ? `Explain ${prepareArgs.target_file} and its role in this repository.`
-                : prepareArgs.area
-                  ? `Explain the ${prepareArgs.area.area_label} area and its key dependencies.`
-                  : 'How is this part of the codebase structured?';
-              contextAskAbout(seed, attached);
+              const attached =
+                selectionReference.kind === 'file' ? [selectionReference.path] : [];
+              contextAskAbout(
+                buildDefaultQuestionForRef(selectionReference),
+                attached,
+                [selectionReference]
+              );
             }}
             title="Ask a follow-up question in Chat"
           >

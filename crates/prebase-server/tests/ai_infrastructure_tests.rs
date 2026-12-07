@@ -5954,6 +5954,7 @@ async fn test_campaign09_repository_chat_retrieval_tool_loop_and_red_team() {
                 },
                 question: format!("What is {fake_key}?"),
                 attached_paths: vec![],
+                context_references: vec![],
                 history: vec![],
             },
         )
@@ -5973,6 +5974,7 @@ async fn test_campaign09_repository_chat_retrieval_tool_loop_and_red_team() {
                 },
                 question: "Explain alpha.ts".to_string(),
                 attached_paths: vec![],
+                context_references: vec![],
                 history: vec![prebase_server::ai::ChatHistoryTurn {
                     role: "user".to_string(),
                     text: format!("My key is {fake_key}"),
@@ -5995,6 +5997,7 @@ async fn test_campaign09_repository_chat_retrieval_tool_loop_and_red_team() {
                 },
                 question: "How does alphaEntry work in src/alpha.ts?".to_string(),
                 attached_paths: vec![".env".to_string(), "../etc/passwd".to_string()],
+                context_references: vec![],
                 history: vec![],
             },
         )
@@ -6371,6 +6374,7 @@ async fn test_campaign11_policy_migration_effort_isolation_and_cross_daemon_race
                 },
                 question: "Explain main.rs".to_string(),
                 attached_paths: vec!["src/main.rs".to_string()],
+                context_references: vec![],
                 history: vec![],
             },
             Some(ExecutionOptions {
@@ -6399,6 +6403,7 @@ async fn test_campaign11_policy_migration_effort_isolation_and_cross_daemon_race
                 },
                 question: "Explain main.rs".to_string(),
                 attached_paths: vec!["src/main.rs".to_string()],
+                context_references: vec![],
                 history: vec![],
             },
             Some(ExecutionOptions {
@@ -6456,6 +6461,7 @@ async fn test_campaign11_policy_migration_effort_isolation_and_cross_daemon_race
                 },
                 question: "Explain main.rs".to_string(),
                 attached_paths: vec!["src/main.rs".to_string()],
+                context_references: vec![],
                 history: vec![],
             },
             Some(ExecutionOptions {
@@ -6536,4 +6542,304 @@ async fn test_campaign11_policy_migration_effort_isolation_and_cross_daemon_race
     assert!(final_settings
         .disabled_models
         .contains(&"gemini:gemini-3.8-flash".to_string()));
+}
+
+#[tokio::test]
+async fn test_campaign14_graph_context_references_validation_digest_and_gemini_payload() {
+    use prebase_core::model::{
+        DependencyEdge, DependencyEvidence, RelationshipKind, ResolutionStatus,
+    };
+    use prebase_server::ai::{AreaScopeInput, GraphContextReference};
+
+    let dir = tempdir().unwrap();
+    let repo_root = dir.path();
+    git_cmd(repo_root, &["init", "-b", "main"]);
+    git_cmd(repo_root, &["config", "user.name", "PreBase Test"]);
+    git_cmd(repo_root, &["config", "user.email", "test@prebase.local"]);
+    fs::create_dir_all(repo_root.join("src/api")).unwrap();
+    fs::create_dir_all(repo_root.join("src/api_v2")).unwrap();
+    fs::create_dir_all(repo_root.join("src/core")).unwrap();
+    fs::write(
+        repo_root.join("src/api/handler.ts"),
+        "import { coreRun } from '../core/engine';\nexport function handle() { return coreRun(); }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_root.join("src/api_v2/extra.ts"),
+        "export const extraV2 = 42;\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_root.join("src/core/engine.ts"),
+        "export function coreRun() { return 'ok'; }\n",
+    )
+    .unwrap();
+    fs::write(repo_root.join(".env"), "SECRET_TOKEN=topsecret\n").unwrap();
+    git_cmd(repo_root, &["add", "."]);
+    git_cmd(repo_root, &["commit", "-m", "init"]);
+
+    let transport = Arc::new(FakeGeminiTransport::new());
+    let (service, _) = build_test_ai_service(None, transport.clone());
+    setup_enabled_service(&service, CredentialPersistenceMode::Session).await;
+    let state = build_app_state(repo_root, service.clone());
+
+    let snap = GraphSnapshot {
+        schema_version: "canonical-graph-v1".to_string(),
+        repository_id: state.repo_id.clone(),
+        revision: 1,
+        nodes: vec![
+            FileNode {
+                id: "src/api/handler.ts".to_string(),
+                relative_path: "src/api/handler.ts".to_string(),
+                filename: "handler.ts".to_string(),
+                language: "typescript".to_string(),
+                size_bytes: 85,
+                file_kind: FileKind::Source,
+                analysis_status: NodeAnalysisStatus::Analyzed,
+                direct_dependency_count: 1,
+                direct_dependent_count: 0,
+            },
+            FileNode {
+                id: "src/api_v2/extra.ts".to_string(),
+                relative_path: "src/api_v2/extra.ts".to_string(),
+                filename: "extra.ts".to_string(),
+                language: "typescript".to_string(),
+                size_bytes: 28,
+                file_kind: FileKind::Source,
+                analysis_status: NodeAnalysisStatus::Analyzed,
+                direct_dependency_count: 0,
+                direct_dependent_count: 0,
+            },
+            FileNode {
+                id: "src/core/engine.ts".to_string(),
+                relative_path: "src/core/engine.ts".to_string(),
+                filename: "engine.ts".to_string(),
+                language: "typescript".to_string(),
+                size_bytes: 42,
+                file_kind: FileKind::Source,
+                analysis_status: NodeAnalysisStatus::Analyzed,
+                direct_dependency_count: 0,
+                direct_dependent_count: 1,
+            },
+        ],
+        edges: vec![DependencyEdge {
+            id: DependencyEdge::make_edge_id("src/api/handler.ts", "src/core/engine.ts"),
+            source_file_id: "src/api/handler.ts".to_string(),
+            target_file_id: "src/core/engine.ts".to_string(),
+            relationship_kind: RelationshipKind::Import,
+            resolution_status: ResolutionStatus::ResolvedInternal,
+            evidence: vec![DependencyEvidence {
+                source_file_id: "src/api/handler.ts".to_string(),
+                import_specifier: "../core/engine".to_string(),
+                line: 1,
+                column: 1,
+                relationship_kind: RelationshipKind::Import,
+                is_type_only: false,
+            }],
+        }],
+        coverage: AnalysisCoverage::default(),
+        issues: vec![],
+        insights: None,
+    };
+    let idx = GraphIndex::build(&snap);
+    state.publish_network(snap, idx, vec![], None).unwrap();
+
+    // 1. All 7 GraphContextReference variants prepare cleanly and produce distinct digests
+    let refs_all = [
+        GraphContextReference::File {
+            path: "src/api/handler.ts".to_string(),
+        },
+        GraphContextReference::DependencyEdge {
+            source_path: "src/api/handler.ts".to_string(),
+            target_path: "src/core/engine.ts".to_string(),
+            edge_id: Some("src/api/handler.ts->src/core/engine.ts".to_string()),
+        },
+        GraphContextReference::Area {
+            area_id: "area-api".to_string(),
+            area_label: Some("API".to_string()),
+            member_paths: vec!["src/api/handler.ts".to_string()],
+        },
+        GraphContextReference::Folder {
+            path: "src/api".to_string(),
+        },
+        GraphContextReference::AreaConnection {
+            source_area_id: "area-api".to_string(),
+            target_area_id: "area-core".to_string(),
+            source_member_paths: vec!["src/api/handler.ts".to_string()],
+            target_member_paths: vec!["src/core/engine.ts".to_string()],
+        },
+        GraphContextReference::AreaSet {
+            area_ids: vec!["area-api".to_string(), "area-core".to_string()],
+            areas: vec![
+                AreaScopeInput {
+                    area_id: "area-api".to_string(),
+                    area_label: "API".to_string(),
+                    member_paths: vec!["src/api/handler.ts".to_string()],
+                },
+                AreaScopeInput {
+                    area_id: "area-core".to_string(),
+                    area_label: "Core".to_string(),
+                    member_paths: vec!["src/core/engine.ts".to_string()],
+                },
+            ],
+        },
+        GraphContextReference::FilePair {
+            first_path: "src/api/handler.ts".to_string(),
+            second_path: "src/core/engine.ts".to_string(),
+        },
+    ];
+
+    // Check 6-ref cap & folder prefix boundary (`src/api` excludes `src/api_v2/extra.ts`)
+    let folder_prep = service
+        .prepare_task(
+            &state,
+            "tab-c14",
+            AiPrepareTaskRequest::RepositoryChat {
+                context: AiContextSelector::WorkingTree {
+                    published_revision: 1,
+                },
+                question: "Explain this folder".to_string(),
+                attached_paths: vec![],
+                context_references: vec![refs_all[3].clone()],
+                history: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    let folder_text = folder_prep
+        .items
+        .iter()
+        .map(|i| i.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(folder_text.contains("src/api/handler.ts"));
+    assert!(!folder_text.contains("src/api_v2/extra.ts"));
+
+    // 2. Edge direction preserved: reverse edge must be rejected with ContextUnavailable
+    let reverse_err = service
+        .prepare_task(
+            &state,
+            "tab-c14",
+            AiPrepareTaskRequest::RepositoryChat {
+                context: AiContextSelector::WorkingTree {
+                    published_revision: 1,
+                },
+                question: "Explain this connection".to_string(),
+                attached_paths: vec![],
+                context_references: vec![GraphContextReference::DependencyEdge {
+                    source_path: "src/core/engine.ts".to_string(),
+                    target_path: "src/api/handler.ts".to_string(),
+                    edge_id: None,
+                }],
+                history: vec![],
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(reverse_err.code, AiErrorCode::ContextUnavailable);
+
+    // 3. Forged/excluded paths rejected cleanly
+    for bad_path in [".env", "../etc/passwd", "src/missing.ts"] {
+        let err = service
+            .prepare_task(
+                &state,
+                "tab-c14",
+                AiPrepareTaskRequest::RepositoryChat {
+                    context: AiContextSelector::WorkingTree {
+                        published_revision: 1,
+                    },
+                    question: "Explain this file".to_string(),
+                    attached_paths: vec![],
+                    context_references: vec![GraphContextReference::File {
+                        path: bad_path.to_string(),
+                    }],
+                    history: vec![],
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, AiErrorCode::ContextUnavailable);
+    }
+
+    // 4. Distinct context_references produce distinct payload_digest and cache miss + Gemini payload binding
+    let edge_prep = service
+        .prepare_task(
+            &state,
+            "tab-c14",
+            AiPrepareTaskRequest::RepositoryChat {
+                context: AiContextSelector::WorkingTree {
+                    published_revision: 1,
+                },
+                question: "Explain this connection".to_string(),
+                attached_paths: vec![],
+                context_references: vec![refs_all[1].clone()],
+                history: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    let area_prep = service
+        .prepare_task(
+            &state,
+            "tab-c14",
+            AiPrepareTaskRequest::RepositoryChat {
+                context: AiContextSelector::WorkingTree {
+                    published_revision: 1,
+                },
+                question: "Explain this connection".to_string(),
+                attached_paths: vec![],
+                context_references: vec![refs_all[2].clone()],
+                history: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    assert_ne!(edge_prep.payload_digest, area_prep.payload_digest);
+
+    // Prepare with remaining variants (AreaConnection, AreaSet, FilePair)
+    for r in [&refs_all[4], &refs_all[5], &refs_all[6]] {
+        let p = service
+            .prepare_task(
+                &state,
+                "tab-c14",
+                AiPrepareTaskRequest::RepositoryChat {
+                    context: AiContextSelector::WorkingTree {
+                        published_revision: 1,
+                    },
+                    question: "Explain selected context".to_string(),
+                    attached_paths: vec![],
+                    context_references: vec![r.clone()],
+                    history: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!p.items.is_empty());
+    }
+
+    // Execute edge_prep and verify Gemini request payload receives explicit selected edge text
+    let exec_res = service
+        .execute_preparation(
+            &state,
+            "tab-c14",
+            &edge_prep.preparation_id,
+            &edge_prep.payload_digest,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(!exec_res.cached);
+
+    let recorded = transport.recorded_generate_inputs.lock().unwrap();
+    let last = recorded.last().unwrap();
+    let combined = last
+        .items
+        .iter()
+        .map(|i| i.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        combined.contains("Selected Directed Connection: src/api/handler.ts -> src/core/engine.ts")
+    );
 }

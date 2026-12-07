@@ -5,6 +5,7 @@ import {
   AiContextSelector,
   AiSettingsResponse,
   ChatHistoryTurn,
+  GraphContextReference,
   ModelSelection,
   PreparedRequestPreview,
   ReasoningEffort,
@@ -14,10 +15,17 @@ import {
   ChatThread,
   ChatTurn,
   deriveThreadTitle,
+  formatContextKey,
   importResultToChatThread,
   MAX_CHAT_THREADS,
   MAX_TURNS_PER_THREAD,
 } from './chatThreads';
+import {
+  dedupAndCapGraphRefs,
+  deriveAttachedPathsFromRefs,
+  graphRefKey,
+  makeFileRef,
+} from './graphContextRefs';
 
 export interface WorkspaceLayoutPrefs {
   leftPaneOpen: boolean;
@@ -98,6 +106,7 @@ export function useChatController(
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
   const [composerText, setComposerText] = useState('');
   const [draftAttachedPaths, setDraftAttachedPaths] = useState<string[]>([]);
+  const [draftContextRefs, setDraftContextRefs] = useState<GraphContextReference[]>([]);
   const [draftModelSelection, setDraftModelSelection] = useState<ModelSelection>({ mode: 'automatic' });
   const [draftReasoningEffort, setDraftReasoningEffort] = useState<ReasoningEffort>('automatic');
   const [modelNotice, setModelNotice] = useState<string | null>(null);
@@ -199,6 +208,7 @@ export function useChatController(
       context: currentContext,
       contextLabel: currentContextLabel,
       attachedPaths: draftAttachedPaths,
+      contextReferences: draftContextRefs,
       turns: [],
       createdAt: Date.now(),
       modelSelection: { mode: 'automatic' },
@@ -207,11 +217,12 @@ export function useChatController(
     setThreads((prev) => [next, ...prev].slice(0, MAX_CHAT_THREADS));
     setActiveThreadId(id);
     setDraftAttachedPaths([]);
+    setDraftContextRefs([]);
     setDraftModelSelection({ mode: 'automatic' });
     setDraftReasoningEffort('automatic');
     setModelNotice(null);
     return id;
-  }, [currentContext, currentContextLabel, draftAttachedPaths]);
+  }, [currentContext, currentContextLabel, draftAttachedPaths, draftContextRefs]);
 
   const importResult = useCallback(
     (result: import('../types/ai').AiRequestResult, attachedPaths: string[] = []) => {
@@ -227,14 +238,89 @@ export function useChatController(
     []
   );
 
-  const seedDraft = useCallback((promptText: string, attachedPaths: string[] = []) => {
-    setComposerText((prev) => {
-      if (!prev.trim()) return promptText;
-      return `${prev.trim()}\n\n${promptText}`;
-    });
-    if (attachedPaths.length > 0) {
-      setDraftAttachedPaths((prev) => Array.from(new Set([...prev, ...attachedPaths])).slice(0, 6));
-    }
+  const seedDraft = useCallback(
+    (
+      promptText: string,
+      attachedPaths: string[] = [],
+      contextReferences: GraphContextReference[] = []
+    ) => {
+      setComposerText((prev) => (prev.trim() ? prev : promptText));
+      const incoming = dedupAndCapGraphRefs([
+        ...contextReferences,
+        ...attachedPaths.map(makeFileRef),
+      ]).refs;
+      if (incoming.length === 0) return;
+
+      const activeThread = threads.find((t) => t.id === activeThreadId) ?? null;
+      const canReuseActive = Boolean(
+        activeThread &&
+          formatContextKey(activeThread.context) === formatContextKey(currentContext) &&
+          !activeOpsRef.current.has(activeThread.id) &&
+          !activeThread.turns.some((t) => t.pendingPreview)
+      );
+
+      if (canReuseActive && activeThread) {
+        const existing =
+          activeThread.contextReferences ?? activeThread.attachedPaths.map(makeFileRef);
+        const merged = dedupAndCapGraphRefs([...existing, ...incoming]);
+        setThreads((prev) =>
+          prev.map((t) => {
+            if (t.id !== activeThread.id) return t;
+            const cur = t.contextReferences ?? t.attachedPaths.map(makeFileRef);
+            const nextMerged = dedupAndCapGraphRefs([...cur, ...incoming]);
+            return {
+              ...t,
+              contextReferences: nextMerged.refs,
+              attachedPaths: deriveAttachedPathsFromRefs(nextMerged.refs),
+            };
+          })
+        );
+        if (merged.capped) {
+          setModelNotice('Context limit reached (6 items max). Remove an item to attach another.');
+        }
+        return;
+      }
+
+      if (activeThread) {
+        // Active thread belongs to another revision/comparison or is busy: open a fresh draft.
+        setActiveThreadId(null);
+        setDraftContextRefs(incoming);
+        setDraftAttachedPaths(deriveAttachedPathsFromRefs(incoming));
+        return;
+      }
+
+      const merged = dedupAndCapGraphRefs([...draftContextRefs, ...incoming]);
+      setDraftContextRefs(merged.refs);
+      setDraftAttachedPaths(deriveAttachedPathsFromRefs(merged.refs));
+      if (merged.capped) {
+        setModelNotice('Context limit reached (6 items max). Remove an item to attach another.');
+      }
+    },
+    [threads, activeThreadId, currentContext, draftContextRefs]
+  );
+
+  const removeDraftContextRef = useCallback(
+    (key: string) => {
+      const next = draftContextRefs.filter((r) => graphRefKey(r) !== key);
+      setDraftContextRefs(next);
+      setDraftAttachedPaths(deriveAttachedPathsFromRefs(next));
+    },
+    [draftContextRefs]
+  );
+
+  const removeThreadContextRef = useCallback((threadId: string, key: string) => {
+    setThreads((prev) =>
+      prev.map((t) => {
+        if (t.id !== threadId) return t;
+        const existing = t.contextReferences ?? t.attachedPaths.map(makeFileRef);
+        const next = existing.filter((r) => graphRefKey(r) !== key);
+        return {
+          ...t,
+          contextReferences: next,
+          attachedPaths: deriveAttachedPathsFromRefs(next),
+        };
+      })
+    );
   }, []);
 
   const executePreparedTurn = useCallback(
@@ -346,12 +432,17 @@ export function useChatController(
 
       if (!targetThread) {
         const id = `thread-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const initialRefs =
+          draftContextRefs.length > 0
+            ? draftContextRefs
+            : draftAttachedPaths.map(makeFileRef);
         targetThread = {
           id,
           title: deriveThreadTitle(question),
           context: currentContext,
           contextLabel: currentContextLabel,
-          attachedPaths: draftAttachedPaths,
+          attachedPaths: deriveAttachedPathsFromRefs(initialRefs),
+          contextReferences: initialRefs,
           turns: [],
           createdAt: Date.now(),
           modelSelection: draftModelSelection,
@@ -360,6 +451,7 @@ export function useChatController(
         setThreads((prev) => [targetThread!, ...prev].slice(0, MAX_CHAT_THREADS));
         setActiveThreadId(id);
         setDraftAttachedPaths([]);
+        setDraftContextRefs([]);
       }
 
       const frozenModelSelection: ModelSelection = targetThread.modelSelection ?? { mode: 'automatic' };
@@ -367,6 +459,10 @@ export function useChatController(
         frozenModelSelection.mode === 'automatic'
           ? 'automatic'
           : (targetThread.reasoningEffort ?? 'automatic');
+
+      const frozenContextRefs = (
+        targetThread.contextReferences ?? targetThread.attachedPaths.map(makeFileRef)
+      ).slice();
 
       const threadId = targetThread.id;
       const history: ChatHistoryTurn[] = targetThread.turns
@@ -378,6 +474,8 @@ export function useChatController(
         id: `turn-${Date.now()}-u`,
         role: 'user',
         text: question,
+        contextReferences: frozenContextRefs,
+        contextLabel: targetThread.contextLabel,
       };
       const assistantTurnId = `turn-${Date.now()}-a`;
       const assistantTurn: ChatTurn = {
@@ -418,6 +516,7 @@ export function useChatController(
             context: targetThread.context,
             question,
             attached_paths: targetThread.attachedPaths,
+            context_references: frozenContextRefs,
             history,
             execution_options: {
               model_selection: frozenModelSelection,
@@ -554,6 +653,10 @@ export function useChatController(
       setComposerText,
       draftAttachedPaths,
       setDraftAttachedPaths,
+      draftContextRefs,
+      setDraftContextRefs,
+      removeDraftContextRef,
+      removeThreadContextRef,
       activeModelSelection,
       activeReasoningEffort,
       setActiveModelAndEffort,
@@ -574,6 +677,9 @@ export function useChatController(
       activeThreadId,
       composerText,
       draftAttachedPaths,
+      draftContextRefs,
+      removeDraftContextRef,
+      removeThreadContextRef,
       activeModelSelection,
       activeReasoningEffort,
       setActiveModelAndEffort,

@@ -7,6 +7,8 @@ import {
 } from '../utils/repositoryFolders';
 import { getFileTypeColor } from '../graphs/network/fileTypeColors';
 import { useCopyFeedback } from '../utils/clipboard';
+import { useAiAskAbout } from '../components/AiTaskSession';
+import { buildDefaultQuestionForRef, makeFolderRef } from '../utils/graphContextRefs';
 import {
   ArrowLeft,
   Check,
@@ -14,6 +16,7 @@ import {
   Copy,
   Folder,
   Layers,
+  MessageSquare,
   PanelRightClose,
   X,
 } from 'lucide-react';
@@ -32,6 +35,7 @@ interface FolderInspectorProps {
   onSelectArea?: (areaId: string) => void;
   networkViewMode?: '3d' | '2d';
   onSwitchTo3D?: () => void;
+  aiEnabled?: boolean;
 }
 
 export const FolderInspector: React.FC<FolderInspectorProps> = ({
@@ -48,7 +52,9 @@ export const FolderInspector: React.FC<FolderInspectorProps> = ({
   onSelectArea,
   networkViewMode = '3d',
   onSwitchTo3D,
+  aiEnabled = true,
 }) => {
+  const contextAskAbout = useAiAskAbout();
   const { copied, copy } = useCopyFeedback();
   const folder = folderIndex.folderMap.get(folderPath);
 
@@ -138,6 +144,24 @@ export const FolderInspector: React.FC<FolderInspectorProps> = ({
             </button>
           )}
         </div>
+
+        {aiEnabled && contextAskAbout && (
+          <div className="ai-task-panel">
+            <div className="ai-task-bar">
+              <button
+                type="button"
+                className="ai-secondary-btn ai-ask-btn"
+                onClick={() => {
+                  const ref = makeFolderRef(folder.path);
+                  contextAskAbout(buildDefaultQuestionForRef(ref), [], [ref]);
+                }}
+              >
+                <MessageSquare size={12} />
+                <span>Ask about this</span>
+              </button>
+            </div>
+          </div>
+        )}
 
         {networkViewMode === '2d' && (
           <p className="folder-mode-note">

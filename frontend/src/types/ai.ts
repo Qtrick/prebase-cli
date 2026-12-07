@@ -105,6 +105,39 @@ export interface AreaScopeInput {
   member_paths: string[];
 }
 
+export type GraphContextReference =
+  | { kind: 'file'; path: string }
+  | {
+      kind: 'dependency_edge';
+      source_path: string;
+      target_path: string;
+      edge_id?: string | null;
+    }
+  | {
+      kind: 'area';
+      area_id: string;
+      area_label?: string | null;
+      member_paths?: string[];
+    }
+  | { kind: 'folder'; path: string }
+  | {
+      kind: 'area_connection';
+      source_area_id: string;
+      target_area_id: string;
+      source_member_paths?: string[];
+      target_member_paths?: string[];
+    }
+  | {
+      kind: 'area_set';
+      area_ids: string[];
+      areas?: AreaScopeInput[];
+    }
+  | {
+      kind: 'file_pair';
+      first_path: string;
+      second_path: string;
+    };
+
 export type DiagnosticMode = 'synthetic' | 'evidence' | 'metadata_only';
 
 export type EvidenceItemKind =

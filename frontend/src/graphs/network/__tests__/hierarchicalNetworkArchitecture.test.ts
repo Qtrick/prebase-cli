@@ -483,11 +483,11 @@ describe('Hierarchical Network Graph Architecture Regression Suite', () => {
       const visualDark = resolveAreaEdgeVisual(edge, false, true, 1.0, 'dark');
       expect(visualDark.priority).toBe(120);
       expect(visualDark.alpha).toBe(0.95);
-      expect(visualDark.color).toBe('#5e6ad2');
+      expect(visualDark.color).toBe('#7c8aff');
       expect(visualDark.showArrow).toBe(true);
 
       const visualLight = resolveAreaEdgeVisual(edge, false, true, 1.0, 'light');
-      expect(visualLight.color).toBe('#4f46e5');
+      expect(visualLight.color).toBe('#4554b1');
     });
 
     it('shows arrows on default area edges only when zoom >= 0.45 to prevent far-zoom clutter', () => {

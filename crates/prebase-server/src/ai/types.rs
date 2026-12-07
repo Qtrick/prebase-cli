@@ -22,7 +22,7 @@ pub const AI_RELATIONSHIP_OVERVIEW_PROMPT_VERSION: &str = "relationship_overview
 pub const AI_MULTI_BRANCH_OVERVIEW_SCHEMA_VERSION: &str = "prebase.multi_branch_overview.v1";
 pub const AI_MULTI_BRANCH_OVERVIEW_PROMPT_VERSION: &str = "multi_branch_overview.v1";
 pub const AI_REPO_CHAT_SCHEMA_VERSION: &str = "prebase.repo_chat.v1";
-pub const AI_REPO_CHAT_PROMPT_VERSION: &str = "repo_chat.v1";
+pub const AI_REPO_CHAT_PROMPT_VERSION: &str = "repo_chat.v2";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -406,6 +406,47 @@ pub struct AreaScopeInput {
     pub area_id: String,
     pub area_label: String,
     pub member_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GraphContextReference {
+    File {
+        path: String,
+    },
+    DependencyEdge {
+        source_path: String,
+        target_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        edge_id: Option<String>,
+    },
+    Area {
+        area_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        area_label: Option<String>,
+        #[serde(default)]
+        member_paths: Vec<String>,
+    },
+    Folder {
+        path: String,
+    },
+    AreaConnection {
+        source_area_id: String,
+        target_area_id: String,
+        #[serde(default)]
+        source_member_paths: Vec<String>,
+        #[serde(default)]
+        target_member_paths: Vec<String>,
+    },
+    AreaSet {
+        area_ids: Vec<String>,
+        #[serde(default)]
+        areas: Vec<AreaScopeInput>,
+    },
+    FilePair {
+        first_path: String,
+        second_path: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]

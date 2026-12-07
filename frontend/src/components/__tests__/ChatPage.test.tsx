@@ -162,4 +162,46 @@ describe('ChatPage', () => {
     );
     expect(formatContextKey({ kind: 'committed', commit_id: 'deadbeef' })).toBe('committed:deadbeef');
   });
+
+  it('renders typed graph context chips in composer and immutable snapshot chips on sent user turns', () => {
+    const threadWithTypedTurn: ChatThread = {
+      id: 'thread-typed',
+      title: 'Edge & folder inspection',
+      context: { kind: 'working_tree', published_revision: 1 },
+      contextLabel: 'Working tree (r1)',
+      attachedPaths: ['src/main.rs'],
+      contextReferences: [
+        { kind: 'dependency_edge', source_path: 'src/a.ts', target_path: 'src/b.ts' },
+        { kind: 'folder', path: 'src/utils' },
+      ],
+      createdAt: 1000,
+      turns: [
+        {
+          id: 'u1',
+          role: 'user',
+          text: 'How do these connect?',
+          contextReferences: [{ kind: 'area', area_id: 'area-core', area_label: 'Core' }],
+          contextLabel: 'Working tree (r1)',
+        },
+      ],
+    };
+
+    const html = renderToStaticMarkup(
+      <ChatPage
+        {...baseChatProps}
+        currentContext={{ kind: 'working_tree', published_revision: 1 }}
+        currentContextLabel="Working tree (r1)"
+        threads={[threadWithTypedTurn]}
+        activeThreadId={threadWithTypedTurn.id}
+        onSelectThread={vi.fn()}
+        onInspectFile={vi.fn()}
+      />
+    );
+    expect(html).toContain('data-context-kind="dependency_edge"');
+    expect(html).toContain('a.ts → b.ts');
+    expect(html).toContain('data-context-kind="folder"');
+    expect(html).toContain('src/utils/');
+    expect(html).toContain('chat-turn-context-chip');
+    expect(html).toContain('Core');
+  });
 });

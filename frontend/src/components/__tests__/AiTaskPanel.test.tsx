@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { AiTaskPanel } from '../AiTaskPanel';
+import { AiTaskSessionProvider } from '../AiTaskSession';
 import { formatCitationLabel } from '../../utils/aiCitations';
 import { AiRequestResult } from '../../types/ai';
 
@@ -451,5 +452,36 @@ describe('AiTaskPanel RelationshipOverview rendering', () => {
     expect(formatCitationLabel('e1', items[0], items).label).toBe('[base] a/index.ts · 1–12');
     expect(formatCitationLabel('e2', items[1], items).label).toBe('b/index.ts · 5–9');
     expect(formatCitationLabel('e3', items[2], items).label).toBe('Coverage');
+  });
+
+  it('hides Ask about this on repository_overview and shows it when selectionReference is provided', () => {
+    const overviewHtml = renderToStaticMarkup(
+      <AiTaskSessionProvider onAskAbout={() => {}}>
+        <AiTaskPanel
+          taskKey="repo:r1"
+          buttonLabel="Understand repository"
+          prepareArgs={{ task_kind: 'repository_overview' }}
+          aiReady={{ enabled: true, configured: true }}
+          onOpenAiSettings={() => {}}
+        />
+      </AiTaskSessionProvider>
+    );
+    expect(overviewHtml).toContain('Understand repository');
+    expect(overviewHtml).not.toContain('Ask about this');
+
+    const fileHtml = renderToStaticMarkup(
+      <AiTaskSessionProvider onAskAbout={() => {}}>
+        <AiTaskPanel
+          taskKey="file:src/main.rs:r1"
+          buttonLabel="Explain file"
+          selectionReference={{ kind: 'file', path: 'src/main.rs' }}
+          prepareArgs={{ task_kind: 'file_overview', target_file: 'src/main.rs' }}
+          aiReady={{ enabled: true, configured: true }}
+          onOpenAiSettings={() => {}}
+        />
+      </AiTaskSessionProvider>
+    );
+    expect(fileHtml).toContain('Explain file');
+    expect(fileHtml).toContain('Ask about this');
   });
 });
