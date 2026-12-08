@@ -20,6 +20,8 @@ export interface LayoutNode {
   isFocus: boolean;
   columnIndex: number;
   rowIndex: number;
+  laneIndex?: number;
+  laneCount?: number;
   inPort: LayoutPort;
   outPort: LayoutPort;
 }
@@ -65,6 +67,7 @@ export interface LayoutColumnHeader {
   height: number;
   omittedCount: number;
   totalCount: number;
+  laneCount?: number;
 }
 
 export interface RelationshipLayoutResult {
@@ -81,7 +84,21 @@ const NEIGHBOR_WIDTH = 220;
 const NEIGHBOR_HEIGHT = 48;
 const COL_SPACING = 300;
 const ROW_GAP = 14;
+const LANE_GAP = 24;
+const BAND_GUTTER = 68;
 const HEADER_OFFSET_Y = 52;
+const TARGET_READABLE_ZOOM = 0.85;
+
+function computeMaxRowsPerLane(viewportHeight: number): number {
+  const effectiveH = viewportHeight > 0 ? viewportHeight : 800;
+  const usableWorldH = Math.max(360, (effectiveH - 140) / TARGET_READABLE_ZOOM);
+  return Math.max(5, Math.min(12, Math.floor((usableWorldH + ROW_GAP) / (NEIGHBOR_HEIGHT + ROW_GAP))));
+}
+
+function computeLaneCount(count: number, maxRowsPerLane: number): number {
+  if (count <= maxRowsPerLane) return 1;
+  return Math.min(6, Math.max(1, Math.ceil(count / maxRowsPerLane)));
+}
 
 export function computeRelationshipLayout(
   graphData: RelationshipGraphData,
@@ -105,111 +122,289 @@ export function computeRelationshipLayout(
 
   if (!isVertical) {
     // -------------------------------------------------------------------------
-    // HORIZONTAL 3-to-5 COLUMN LAYOUT (Dependents -> Focus -> Dependencies)
-    // Dynamic widescreen column spacing: expands comfortably on displays >= 1600px
+    // ADAPTIVE HORIZONTAL BANDS (Dependents -> Focus -> Dependencies)
+    // Preserves classic single-lane column spacing when all bands fit cleanly,
+    // and packs dense bands into balanced multi-lane banks outward from focus.
     // -------------------------------------------------------------------------
     const effectiveColSpacing =
       viewport.width >= 1600
         ? Math.min(460, Math.round(COL_SPACING * (viewport.width / 1300)))
         : COL_SPACING;
+    const maxRowsPerLane = computeMaxRowsPerLane(viewport.height);
+    const anyMultiLane = graphData.columns.some(
+      (col) => col.role !== 'focus' && computeLaneCount(col.nodes.length, maxRowsPerLane) > 1
+    );
 
-    for (const col of graphData.columns) {
-      const colX = col.columnIndex * effectiveColSpacing;
+    const placeHorizontalBand = (
+      col: (typeof graphData.columns)[number],
+      bankRightEdgeX: number | null,
+      bankLeftEdgeX: number | null
+    ): { minX: number; maxX: number } => {
       const count = col.nodes.length;
       const isFocusCol = col.role === 'focus';
       const cardWidth = isFocusCol ? FOCUS_WIDTH : NEIGHBOR_WIDTH;
       const cardHeight = isFocusCol ? FOCUS_HEIGHT : NEIGHBOR_HEIGHT;
 
-      const totalHeight = count > 0 ? count * cardHeight + (count - 1) * ROW_GAP : cardHeight;
-      const startY = -totalHeight / 2 + cardHeight / 2;
-
-      col.nodes.forEach((relNode, rIdx) => {
-        const y = startY + rIdx * (cardHeight + ROW_GAP);
-        const lNode: LayoutNode = {
-          id: relNode.node.id,
-          role: relNode.role,
-          x: colX,
-          y,
-          width: cardWidth,
-          height: cardHeight,
-          node: relNode.node,
-          isFocus: isFocusCol,
+      if (isFocusCol) {
+        const colX = 0;
+        const totalHeight = count > 0 ? count * cardHeight + (count - 1) * ROW_GAP : cardHeight;
+        const startY = -totalHeight / 2 + cardHeight / 2;
+        col.nodes.forEach((relNode, rIdx) => {
+          const y = startY + rIdx * (cardHeight + ROW_GAP);
+          const lNode: LayoutNode = {
+            id: relNode.node.id,
+            role: relNode.role,
+            x: colX,
+            y,
+            width: cardWidth,
+            height: cardHeight,
+            node: relNode.node,
+            isFocus: true,
+            columnIndex: col.columnIndex,
+            rowIndex: rIdx,
+            laneIndex: 0,
+            laneCount: 1,
+            inPort: { x: colX - cardWidth / 2, y },
+            outPort: { x: colX + cardWidth / 2, y },
+          };
+          layoutNodes.push(lNode);
+          nodesById.set(lNode.id, lNode);
+        });
+        const headerH = col.omittedCount > 0 ? 54 : 40;
+        const topY = count > 0 ? startY - cardHeight / 2 - HEADER_OFFSET_Y : -HEADER_OFFSET_Y;
+        headers.push({
+          role: col.role,
           columnIndex: col.columnIndex,
-          rowIndex: rIdx,
-          inPort: { x: colX - cardWidth / 2, y },
-          outPort: { x: colX + cardWidth / 2, y },
-        };
-        layoutNodes.push(lNode);
-        nodesById.set(lNode.id, lNode);
-      });
+          title: col.title,
+          subtitle: col.subtitle,
+          x: colX,
+          y: topY,
+          width: cardWidth,
+          height: headerH,
+          omittedCount: col.omittedCount,
+          totalCount: col.totalCount,
+          laneCount: 1,
+        });
+        return { minX: -cardWidth / 2, maxX: cardWidth / 2 };
+      }
 
-      // Position column header above highest node or at default top offset
+      const laneCount = computeLaneCount(count, maxRowsPerLane);
+      const laneStep = cardWidth + LANE_GAP;
+      const bankWidth = laneCount * cardWidth + (laneCount - 1) * LANE_GAP;
+
+      let bankMinX: number;
+      let bankMaxX: number;
+      if (!anyMultiLane) {
+        const centerX = col.columnIndex * effectiveColSpacing;
+        bankMinX = centerX - bankWidth / 2;
+        bankMaxX = centerX + bankWidth / 2;
+      } else if (col.columnIndex < 0) {
+        bankMaxX = bankRightEdgeX ?? -FOCUS_WIDTH / 2 - BAND_GUTTER;
+        bankMinX = bankMaxX - bankWidth;
+      } else {
+        bankMinX = bankLeftEdgeX ?? FOCUS_WIDTH / 2 + BAND_GUTTER;
+        bankMaxX = bankMinX + bankWidth;
+      }
+
+      const baseRows = laneCount > 0 ? Math.floor(count / laneCount) : 0;
+      const extraRows = laneCount > 0 ? count % laneCount : 0;
+      let nodeOffset = 0;
+      let maxLaneHeight = cardHeight;
+      let minTopNodeY = 0;
+
+      for (let laneIdx = 0; laneIdx < laneCount; laneIdx++) {
+        const rowsInLane = baseRows + (laneIdx < extraRows ? 1 : 0);
+        // For dependents (left side), fill innermost lane (closest to focus) first
+        const visualLaneFromLeft =
+          col.columnIndex < 0 ? laneCount - 1 - laneIdx : laneIdx;
+        const laneX = bankMinX + cardWidth / 2 + visualLaneFromLeft * laneStep;
+        const totalHeight =
+          rowsInLane > 0 ? rowsInLane * cardHeight + (rowsInLane - 1) * ROW_GAP : cardHeight;
+        const startY = -totalHeight / 2 + cardHeight / 2;
+        if (rowsInLane > 0) {
+          maxLaneHeight = Math.max(maxLaneHeight, totalHeight);
+          minTopNodeY = Math.min(minTopNodeY, startY - cardHeight / 2);
+        }
+
+        for (let rIdx = 0; rIdx < rowsInLane; rIdx++) {
+          const relNode = col.nodes[nodeOffset++];
+          const y = startY + rIdx * (cardHeight + ROW_GAP);
+          const lNode: LayoutNode = {
+            id: relNode.node.id,
+            role: relNode.role,
+            x: laneX,
+            y,
+            width: cardWidth,
+            height: cardHeight,
+            node: relNode.node,
+            isFocus: false,
+            columnIndex: col.columnIndex,
+            rowIndex: rIdx,
+            laneIndex: laneIdx,
+            laneCount,
+            inPort: { x: laneX - cardWidth / 2, y },
+            outPort: { x: laneX + cardWidth / 2, y },
+          };
+          layoutNodes.push(lNode);
+          nodesById.set(lNode.id, lNode);
+        }
+      }
+
       const headerH = col.omittedCount > 0 ? 54 : 40;
-      const topY = count > 0 ? startY - cardHeight / 2 - HEADER_OFFSET_Y : -HEADER_OFFSET_Y;
+      const topY = count > 0 ? minTopNodeY - HEADER_OFFSET_Y : -HEADER_OFFSET_Y;
       headers.push({
         role: col.role,
         columnIndex: col.columnIndex,
         title: col.title,
-        subtitle: col.subtitle,
-        x: colX,
+        subtitle: laneCount > 1 ? `${col.subtitle} · ${laneCount} lanes` : col.subtitle,
+        x: (bankMinX + bankMaxX) / 2,
         y: topY,
-        width: cardWidth,
+        width: Math.max(cardWidth, bankWidth),
         height: headerH,
         omittedCount: col.omittedCount,
         totalCount: col.totalCount,
+        laneCount,
       });
+
+      return { minX: bankMinX, maxX: bankMaxX };
+    };
+
+    const focusCol = graphData.columns.find((c) => c.role === 'focus');
+    if (focusCol) {
+      placeHorizontalBand(focusCol, null, null);
+    }
+
+    const leftCols = graphData.columns
+      .filter((c) => c.columnIndex < 0)
+      .sort((a, b) => b.columnIndex - a.columnIndex); // -1 before -2
+    let leftCursor = -FOCUS_WIDTH / 2 - BAND_GUTTER;
+    for (const col of leftCols) {
+      const extent = placeHorizontalBand(col, leftCursor, null);
+      leftCursor = extent.minX - BAND_GUTTER;
+    }
+
+    const rightCols = graphData.columns
+      .filter((c) => c.columnIndex > 0)
+      .sort((a, b) => a.columnIndex - b.columnIndex); // 1 before 2
+    let rightCursor = FOCUS_WIDTH / 2 + BAND_GUTTER;
+    for (const col of rightCols) {
+      const extent = placeHorizontalBand(col, null, rightCursor);
+      rightCursor = extent.maxX + BAND_GUTTER;
     }
   } else {
     // -------------------------------------------------------------------------
-    // VERTICAL FALLBACK LAYOUT (Dependents (top) -> Focus (mid) -> Dependencies (bot))
+    // COMPACT VERTICAL FALLBACK GRID (Dependents (top) -> Focus (mid) -> Dependencies (bot))
+    // Wraps dense bands into bounded multi-column grids instead of one wide row.
     // -------------------------------------------------------------------------
-    const ROW_SPACING = 180;
     const HORIZONTAL_GAP = 14;
+    const BAND_GAP_Y = 78;
+    const usableW = Math.max(260, (viewport.width > 0 ? viewport.width : 480) - 48);
+    const maxColsPerRow = Math.max(
+      1,
+      Math.min(3, Math.floor((usableW + HORIZONTAL_GAP) / (NEIGHBOR_WIDTH + HORIZONTAL_GAP)))
+    );
+    const anyMultiRow = graphData.columns.some(
+      (col) => col.role !== 'focus' && col.nodes.length > maxColsPerRow
+    );
 
-    for (const col of graphData.columns) {
-      // Invert columnIndex so dependents are negative (top) and dependencies are positive (bottom)
-      const rowY = col.columnIndex * ROW_SPACING;
+    const placeVerticalBand = (
+      col: (typeof graphData.columns)[number],
+      anchorY: number,
+      growUpward: boolean
+    ): { minY: number; maxY: number } => {
       const count = col.nodes.length;
       const isFocusCol = col.role === 'focus';
       const cardWidth = isFocusCol ? FOCUS_WIDTH : NEIGHBOR_WIDTH;
       const cardHeight = isFocusCol ? FOCUS_HEIGHT : NEIGHBOR_HEIGHT;
+      const cols = isFocusCol ? 1 : Math.min(maxColsPerRow, Math.max(1, count));
+      const rows = count > 0 ? Math.ceil(count / cols) : 1;
+      const totalGridH = rows * cardHeight + (rows - 1) * ROW_GAP;
 
-      const totalWidth = count > 0 ? count * cardWidth + (count - 1) * HORIZONTAL_GAP : cardWidth;
-      const startX = -totalWidth / 2 + cardWidth / 2;
+      const gridTopY = isFocusCol
+        ? -cardHeight / 2
+        : !anyMultiRow
+          ? col.columnIndex * 180 - cardHeight / 2
+          : growUpward
+            ? anchorY - totalGridH
+            : anchorY;
 
-      col.nodes.forEach((relNode, cIdx) => {
-        const x = startX + cIdx * (cardWidth + HORIZONTAL_GAP);
-        const lNode: LayoutNode = {
-          id: relNode.node.id,
-          role: relNode.role,
-          x,
-          y: rowY,
-          width: cardWidth,
-          height: cardHeight,
-          node: relNode.node,
-          isFocus: isFocusCol,
-          columnIndex: col.columnIndex,
-          rowIndex: cIdx,
-          inPort: { x, y: rowY - cardHeight / 2 },
-          outPort: { x, y: rowY + cardHeight / 2 },
-        };
-        layoutNodes.push(lNode);
-        nodesById.set(lNode.id, lNode);
-      });
+      let maxRowW = cardWidth;
+      for (let r = 0; r < rows; r++) {
+        const startIdx = r * cols;
+        const rowCount = Math.min(cols, Math.max(0, count - startIdx));
+        const rowW =
+          rowCount > 0 ? rowCount * cardWidth + (rowCount - 1) * HORIZONTAL_GAP : cardWidth;
+        maxRowW = Math.max(maxRowW, rowW);
+        const startX = -rowW / 2 + cardWidth / 2;
+        const y = gridTopY + cardHeight / 2 + r * (cardHeight + ROW_GAP);
+
+        for (let c = 0; c < rowCount; c++) {
+          const relNode = col.nodes[startIdx + c];
+          const x = startX + c * (cardWidth + HORIZONTAL_GAP);
+          const lNode: LayoutNode = {
+            id: relNode.node.id,
+            role: relNode.role,
+            x,
+            y,
+            width: cardWidth,
+            height: cardHeight,
+            node: relNode.node,
+            isFocus: isFocusCol,
+            columnIndex: col.columnIndex,
+            rowIndex: r,
+            laneIndex: c,
+            laneCount: cols,
+            inPort: { x, y: y - cardHeight / 2 },
+            outPort: { x, y: y + cardHeight / 2 },
+          };
+          layoutNodes.push(lNode);
+          nodesById.set(lNode.id, lNode);
+        }
+      }
 
       const headerH = col.omittedCount > 0 ? 54 : 40;
+      const headerY = gridTopY - 32;
       headers.push({
         role: col.role,
         columnIndex: col.columnIndex,
         title: col.title,
         subtitle: col.subtitle,
         x: 0,
-        y: rowY - cardHeight / 2 - 32,
-        width: Math.max(totalWidth, cardWidth),
+        y: headerY,
+        width: Math.max(maxRowW, cardWidth),
         height: headerH,
         omittedCount: col.omittedCount,
         totalCount: col.totalCount,
+        laneCount: cols,
       });
+
+      return {
+        minY: headerY - headerH / 2,
+        maxY: gridTopY + totalGridH,
+      };
+    };
+
+    const focusCol = graphData.columns.find((c) => c.role === 'focus');
+    if (focusCol) {
+      placeVerticalBand(focusCol, 0, false);
+    }
+
+    const topCols = graphData.columns
+      .filter((c) => c.columnIndex < 0)
+      .sort((a, b) => b.columnIndex - a.columnIndex);
+    let topCursor = -FOCUS_HEIGHT / 2 - BAND_GAP_Y;
+    for (const col of topCols) {
+      const extent = placeVerticalBand(col, topCursor, true);
+      topCursor = extent.minY - BAND_GAP_Y;
+    }
+
+    const botCols = graphData.columns
+      .filter((c) => c.columnIndex > 0)
+      .sort((a, b) => a.columnIndex - b.columnIndex);
+    let botCursor = FOCUS_HEIGHT / 2 + BAND_GAP_Y;
+    for (const col of botCols) {
+      const extent = placeVerticalBand(col, botCursor, false);
+      botCursor = extent.maxY + BAND_GAP_Y;
     }
   }
 

@@ -52,19 +52,33 @@ def http_get(url):
 
 
 def wait_for_motion_settled(page, timeout_sec=5.0):
-    """CSP-safe polling loop that waits for all label fade, rAF, and inertia transitions to settle."""
+    """CSP-safe polling loop that waits for all label fade, rAF, and inertia transitions to settle
+    and confirms two consecutive stable observations of the same completed frame generation."""
     start = time.monotonic()
+    last_gen = None
+    stable_since = None
     while time.monotonic() - start < timeout_sec:
         snap = page.evaluate("() => window.__prebaseNetworkDebug?.getFrameSnapshot?.() || null")
-        if (
+        settled = (
             snap is not None
             and not snap.get("isAnyFadeActive", False)
             and not snap.get("rafScheduled", False)
             and not snap.get("isInertiaActive", False)
-        ):
-            return True
+            and not snap.get("hasPendingRender", False)
+        )
+        if settled:
+            gen = snap.get("frameGeneration")
+            if gen is not None and gen == last_gen:
+                if time.monotonic() - stable_since >= 0.06:
+                    return snap
+            else:
+                last_gen = gen
+                stable_since = time.monotonic()
+        else:
+            last_gen = None
+            stable_since = None
         time.sleep(0.025)
-    return False
+    return None
 
 
 def wait_for_gesture_opacity(page, target_opacity: float, timeout_sec=3.0):
@@ -234,15 +248,14 @@ def main():
             page.goto(startup_url, wait_until="domcontentloaded", timeout=15000)
             page.wait_for_selector(".network-canvas", timeout=15000)
             page.wait_for_selector(".status-indicator:has-text('Index Ready')", timeout=15000)
-            assert wait_for_motion_settled(page, timeout_sec=5.0), "Initial motion failed to settle"
-            time.sleep(0.15)
+            init_snap = wait_for_motion_settled(page, timeout_sec=5.0)
+            assert init_snap is not None, "Initial motion failed to settle"
 
             canvas_box = page.locator(".network-canvas").bounding_box()
             cx = canvas_box["x"] + canvas_box["width"] / 2
             cy = canvas_box["y"] + canvas_box["height"] / 2
 
             # --- TEST A: 100% foreground coverage, 0 rear leakage, fixed attachment ---
-            init_snap = page.evaluate("() => window.__prebaseNetworkDebug.getFrameSnapshot()")
             assert not init_snap["hideGroupLabelsOnMovement"], "Hide-on-hold must default to unchecked"
             fg_count = assert_foreground_visibility_oracle(init_snap, canvas_box, "default")
             assert_fixed_attachment(init_snap, "default")

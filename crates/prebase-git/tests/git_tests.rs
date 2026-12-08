@@ -18,10 +18,13 @@ fn run_git(dir: &std::path::Path, args: &[&str]) {
     );
 }
 
-/// Defect G1: Literal Pathspec Handling
+/// Defect G1: Literal Pathspec Handling (Unix real-disk magic/wildcard names)
 ///
 /// `get_file_history` must treat `:(top)private.txt` or `*.txt` as literal filenames
 /// and must not expand them as git pathspec magic or wildcards.
+/// Windows Win32 ordinary creation forbids `:` and `*`; cross-platform literal pathspec
+/// coverage runs in `test_literal_pathspec_portable_bracket_glob_and_leading_dash`.
+#[cfg(not(windows))]
 #[test]
 fn test_defect_g1_literal_pathspec_handling() {
     let dir = tempdir().expect("failed to create tempdir");
@@ -118,6 +121,66 @@ fn test_defect_g1_literal_pathspec_handling() {
     assert_eq!(
         history_star.commits[0].summary,
         "commit 5: add literal *.txt"
+    );
+}
+
+/// Cross-platform literal pathspec verification using OS-legal filenames (`file[ab].txt`
+/// bracket glob and `-dash_file.txt` leading dash) that Git would expand or reject
+/// as options without `GIT_LITERAL_PATHSPECS=1` and `--`.
+#[test]
+fn test_literal_pathspec_portable_bracket_glob_and_leading_dash() {
+    let dir = tempdir().expect("failed to create tempdir");
+    let repo_path = dir.path();
+
+    run_git(repo_path, &["init", "-b", "main"]);
+    run_git(repo_path, &["config", "user.name", "PreBase Test"]);
+    run_git(repo_path, &["config", "user.email", "test@prebase.dev"]);
+
+    fs::write(repo_path.join("file[ab].txt"), "literal bracket glob\n").unwrap();
+    run_git(
+        repo_path,
+        &["--literal-pathspecs", "add", "--", "file[ab].txt"],
+    );
+    run_git(
+        repo_path,
+        &["commit", "-m", "commit 1: add literal file[ab].txt"],
+    );
+
+    fs::write(repo_path.join("filea.txt"), "distractor a\n").unwrap();
+    fs::write(repo_path.join("fileb.txt"), "distractor b\n").unwrap();
+    run_git(repo_path, &["add", "filea.txt", "fileb.txt"]);
+    run_git(
+        repo_path,
+        &["commit", "-m", "commit 2: add filea and fileb"],
+    );
+
+    fs::write(repo_path.join("-dash_file.txt"), "leading dash\n").unwrap();
+    run_git(
+        repo_path,
+        &["--literal-pathspecs", "add", "--", "-dash_file.txt"],
+    );
+    run_git(repo_path, &["commit", "-m", "commit 3: add -dash_file.txt"]);
+
+    let engine = GitEngine::new(repo_path.to_path_buf());
+
+    let bracket_history = engine
+        .get_file_history("file[ab].txt", 10, None)
+        .expect("get_file_history for file[ab].txt failed");
+    assert_eq!(bracket_history.total_commits, Some(1));
+    assert_eq!(bracket_history.commits.len(), 1);
+    assert_eq!(
+        bracket_history.commits[0].summary,
+        "commit 1: add literal file[ab].txt"
+    );
+
+    let dash_history = engine
+        .get_file_history("-dash_file.txt", 10, None)
+        .expect("get_file_history for -dash_file.txt failed");
+    assert_eq!(dash_history.total_commits, Some(1));
+    assert_eq!(dash_history.commits.len(), 1);
+    assert_eq!(
+        dash_history.commits[0].summary,
+        "commit 3: add -dash_file.txt"
     );
 }
 

@@ -11,8 +11,9 @@ export interface CanvasSize {
   height: number;
 }
 
-export const MIN_FIT_ZOOM = 0.25;
+export const MIN_FIT_ZOOM = 0.15;
 export const MAX_FIT_ZOOM = 1.6;
+export const READABLE_ENTRY_MIN_ZOOM = 0.72;
 
 const MIN_PADDING = 32;
 const MAX_PADDING = 64;
@@ -52,6 +53,34 @@ export function fitViewportToBounds(
   return {
     panX: width / 2 - bounds.centerX * zoom,
     panY: height / 2 - bounds.centerY * zoom,
+    zoom,
+  };
+}
+
+/**
+ * Frames the focus neighborhood at a readable scale on initial entry:
+ * uses full fit when cards remain >= READABLE_ENTRY_MIN_ZOOM (~11px text),
+ * otherwise frames around the focus node at ~0.85 zoom with bias toward the populated side.
+ */
+export function frameFocusReadable(
+  bounds: LayoutBounds,
+  focusPos: { x: number; y: number },
+  width: number,
+  height: number
+): Viewport2D {
+  const fullFit = fitViewportToBounds(bounds, width, height);
+  if (width <= 0 || height <= 0 || bounds.width <= 0 || bounds.height <= 0) {
+    return fullFit;
+  }
+  if (fullFit.zoom >= READABLE_ENTRY_MIN_ZOOM) {
+    return fullFit;
+  }
+  const zoom = 0.85;
+  const biasX = Math.max(-width * 0.18, Math.min(width * 0.18, (focusPos.x - bounds.centerX) * zoom * 0.35));
+  const biasY = Math.max(-height * 0.12, Math.min(height * 0.12, (focusPos.y - bounds.centerY) * zoom * 0.25));
+  return {
+    panX: width / 2 - focusPos.x * zoom + biasX,
+    panY: height / 2 - focusPos.y * zoom + biasY,
     zoom,
   };
 }

@@ -417,7 +417,9 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
   const areaLabelMetricsCacheRef = useRef<
     Map<string, { key: string; labelText: string; countText: string; boxWidth: number; boxHeight: number }>
   >(new Map());
+  const frameGenerationRef = useRef<number>(0);
   const frameSnapshotRef = useRef<{
+    frameGeneration: number;
     timestamp: number;
     camera: NetworkCamera;
     anchors: {
@@ -471,7 +473,12 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
           })),
         getFrameSnapshot: () =>
           frameSnapshotRef.current
-            ? { ...frameSnapshotRef.current, isInertiaActive: inertiaRafRef.current !== null }
+            ? {
+                ...frameSnapshotRef.current,
+                isInertiaActive: inertiaRafRef.current !== null,
+                hasPendingRender:
+                  isDirtyRef.current || rafIdRef.current !== null || inertiaRafRef.current !== null,
+              }
             : null,
         getRenderedAreaLabels: () => Array.from(renderedAreaLabelsRef.current.values()),
         getRenderedAreaAnchors: () => [...renderedAreaAnchorsRef.current],
@@ -1892,7 +1899,9 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
 
       // If animation or opacity fade is still running, mark dirty and schedule next frame
       const rafScheduled = Boolean(cameraAnimRef.current || isAnyLabelTransitionActive);
+      frameGenerationRef.current += 1;
       frameSnapshotRef.current = {
+        frameGeneration: frameGenerationRef.current,
         timestamp: timestamp || performance.now(),
         camera: { ...cameraRef.current },
         anchors: Array.from(projectedAreaAnchorsRef.current.values()).map((a) => ({

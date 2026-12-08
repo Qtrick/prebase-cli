@@ -14,6 +14,10 @@ import { api, initSession, defaultNetworkCoordinator } from '../transport/api';
 import { registerWorkspaceNavigateHandler } from '../transport/workspaceNavigation';
 import { NetworkCanvas, RevealRequest } from '../graphs/network/NetworkCanvas';
 import { RelationshipCanvas, Viewport2D } from '../graphs/relationship/RelationshipCanvas';
+import type {
+  FocusedNetworkLayoutPreset,
+  RelationshipLayoutMode,
+} from '../graphs/relationship/focusedNetworkPhysics';
 import {
   resolveWatcherStatusInfo,
   reconcileSelectedNodeOnSnapshot,
@@ -267,6 +271,9 @@ export const App: React.FC = () => {
   );
   const [aiSettings, setAiSettings] = useState<AiSettingsResponse | null>(null);
   const [networkViewMode, setNetworkViewMode] = useState<'3d' | '2d'>(initialParams.networkViewMode);
+  const [relationshipLayoutMode, setRelationshipLayoutMode] = useState<RelationshipLayoutMode>('layered');
+  const [relationshipNetworkPreset, setRelationshipNetworkPreset] = useState<FocusedNetworkLayoutPreset>('balanced');
+  const [relationshipLayoutResetCounter, setRelationshipLayoutResetCounter] = useState(0);
   const [focusNodeId, setFocusNodeId] = useState<string | null>(null);
   const [focusHistory, setFocusHistory] = useState<string[]>([]);
   const [missingFocusPath, setMissingFocusPath] = useState<string | null>(null);
@@ -2305,6 +2312,10 @@ export const App: React.FC = () => {
           onViewFileHistory={handleViewFileHistory}
           onRevealNode={handleExplicitRevealNode}
           networkViewMode={networkViewMode}
+          relationshipLayoutMode={relationshipLayoutMode}
+          relationshipNetworkPreset={relationshipNetworkPreset}
+          onSelectRelationshipNetworkPreset={setRelationshipNetworkPreset}
+          onResetRelationshipNetworkLayout={() => setRelationshipLayoutResetCounter((c) => c + 1)}
           focusNodeId={focusNodeId}
           onExplore2D={(node) => {
             handleSwitchNetworkMode('2d');
@@ -3144,6 +3155,11 @@ export const App: React.FC = () => {
                       theme={theme}
                       onAnnounce={setAnnouncement}
                       isVisible={networkViewMode === '2d' && !isAiSettingsOpen && !isAnalysisOpen}
+                      layoutMode={relationshipLayoutMode}
+                      onLayoutModeChange={setRelationshipLayoutMode}
+                      networkPreset={relationshipNetworkPreset}
+                      layoutResetCounter={relationshipLayoutResetCounter}
+                      onResetNetworkLayout={() => setRelationshipLayoutResetCounter((c) => c + 1)}
                     />
                   </div>
                 </div>

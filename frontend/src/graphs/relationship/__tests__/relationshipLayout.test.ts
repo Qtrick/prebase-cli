@@ -322,4 +322,57 @@ describe('computeRelationshipLayout', () => {
       expect(Number.isNaN(layout.bounds.centerY)).toBe(false);
     });
   });
+
+  describe('Adaptive Multi-Lane Packing for High-Degree Neighborhoods', () => {
+    it('packs 72 direct dependents into balanced multi-lane horizontal columns with zero overlaps', () => {
+      const nodes = [makeNode('focus', 'src/types/graph.ts')];
+      const edges: DependencyEdge[] = [];
+      for (let i = 1; i <= 72; i++) {
+        const id = `consumer_${String(i).padStart(2, '0')}`;
+        nodes.push(makeNode(id, `src/consumers/${id}.ts`));
+        edges.push(makeEdge(id, 'focus'));
+      }
+      const snapshot = makeSnapshot(nodes, edges);
+      const graphData = deriveRelationshipGraph(snapshot, 'focus', { depth: 1, direction: 'both' });
+
+      const layout = computeRelationshipLayout(graphData, desktopViewport);
+      expect(layout.nodes).toHaveLength(73);
+      // Dramatically shorter than 4450px single-column stack
+      expect(layout.bounds.height).toBeLessThan(950);
+
+      const depNodes = layout.nodes.filter((n) => n.role === 'dependent-1');
+      expect(depNodes).toHaveLength(72);
+      const distinctLanes = new Set(depNodes.map((n) => n.laneIndex));
+      expect(distinctLanes.size).toBeGreaterThanOrEqual(4);
+
+      // All cards strictly non-overlapping
+      for (let i = 0; i < layout.nodes.length; i++) {
+        const a = layout.nodes[i];
+        for (let j = i + 1; j < layout.nodes.length; j++) {
+          const b = layout.nodes[j];
+          const overlapX = Math.abs(a.x - b.x) < (a.width + b.width) / 2;
+          const overlapY = Math.abs(a.y - b.y) < (a.height + b.height) / 2;
+          expect(overlapX && overlapY).toBe(false);
+        }
+      }
+    });
+
+    it('packs 72 direct dependents into compact vertical grid on narrow (<640px) viewports', () => {
+      const nodes = [makeNode('focus', 'src/types/graph.ts')];
+      const edges: DependencyEdge[] = [];
+      for (let i = 1; i <= 72; i++) {
+        const id = `consumer_${String(i).padStart(2, '0')}`;
+        nodes.push(makeNode(id, `src/consumers/${id}.ts`));
+        edges.push(makeEdge(id, 'focus'));
+      }
+      const snapshot = makeSnapshot(nodes, edges);
+      const graphData = deriveRelationshipGraph(snapshot, 'focus', { depth: 1, direction: 'both' });
+
+      const layout = computeRelationshipLayout(graphData, { width: 540, height: 760 });
+      expect(layout.isVertical).toBe(true);
+      expect(layout.nodes).toHaveLength(73);
+      // Bounded grid width (at most 2-3 columns), not a 72-card-wide horizontal row
+      expect(layout.bounds.width).toBeLessThan(800);
+    });
+  });
 });

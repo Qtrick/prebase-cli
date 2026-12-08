@@ -98,6 +98,10 @@ interface InspectorProps {
     repoId?: string;
   } | null;
   onOpenAiSettings?: () => void;
+  relationshipLayoutMode?: 'layered' | 'network';
+  relationshipNetworkPreset?: 'balanced' | 'directional' | 'spread';
+  onSelectRelationshipNetworkPreset?: (preset: 'balanced' | 'directional' | 'spread') => void;
+  onResetRelationshipNetworkLayout?: () => void;
 }
 
 export function getNodeRelationshipSentence(
@@ -177,12 +181,62 @@ export const Inspector: React.FC<InspectorProps> = ({
   workingTreeRevision,
   aiReady = null,
   onOpenAiSettings = () => {},
+  relationshipLayoutMode = 'layered',
+  relationshipNetworkPreset = 'balanced',
+  onSelectRelationshipNetworkPreset,
+  onResetRelationshipNetworkLayout,
 }) => {
   const [inspection, setInspection] = useState<FileInspection | null>(null);
   const contextAskAbout = useAiAskAbout();
   const [loading, setLoading] = useState(false);
   const [sourcePreview, setSourcePreview] = useState<string | null>(null);
   const [impactAnalysis, setImpactAnalysis] = useState<FileImpactAnalysis | null>(null);
+
+  const renderNetworkLayoutPresetSection = () => {
+    if (networkViewMode !== '2d' || relationshipLayoutMode !== 'network' || !focusNodeId) {
+      return null;
+    }
+    const presets: Array<{ id: 'balanced' | 'directional' | 'spread'; label: string; hint: string }> = [
+      { id: 'balanced', label: 'Balanced', hint: 'Even radial distribution around focus' },
+      { id: 'directional', label: 'Directional', hint: 'Dependents left, dependencies right' },
+      { id: 'spread', label: 'Spread out', hint: 'Wider spacing for dense hubs' },
+    ];
+    return (
+      <section className="network-layout-preset-card" aria-label="Network layout presets">
+        <div className="network-layout-preset-head">
+          <span className="network-layout-preset-title">Network layout</span>
+          {onResetRelationshipNetworkLayout && (
+            <button
+              type="button"
+              className="network-preset-reset-btn"
+              onClick={onResetRelationshipNetworkLayout}
+              title="Reset network node positions to original layout"
+            >
+              Reset layout
+            </button>
+          )}
+        </div>
+        <div className="network-preset-grid" role="radiogroup" aria-label="Network layout distribution">
+          {presets.map((p) => {
+            const active = relationshipNetworkPreset === p.id;
+            return (
+              <button
+                key={p.id}
+                type="button"
+                role="radio"
+                aria-checked={active}
+                className={`network-preset-btn ${active ? 'active' : ''}`}
+                onClick={() => onSelectRelationshipNetworkPreset?.(p.id)}
+                title={p.hint}
+              >
+                {p.label}
+              </button>
+            );
+          })}
+        </div>
+      </section>
+    );
+  };
   const [impactLoading, setImpactLoading] = useState(false);
   const [showAllImpact, setShowAllImpact] = useState<boolean>(false);
   const [showAllDeps, setShowAllDeps] = useState<boolean>(false);
@@ -924,6 +978,7 @@ export const Inspector: React.FC<InspectorProps> = ({
           )}
         </div>
         <div key="overview" className="inspector-content animate-reveal">
+        {renderNetworkLayoutPresetSection()}
           {/* Compact 4-stat metric strip */}
           <div className="overview-metric-strip">
             <div className="overview-metric-item">
@@ -1274,6 +1329,7 @@ export const Inspector: React.FC<InspectorProps> = ({
         </div>
 
         <div key={selectedEdge.id} className="inspector-content animate-reveal">
+        {renderNetworkLayoutPresetSection()}
           <div className="edge-plain-summary">
             {summarySentence}
           </div>
@@ -1455,6 +1511,7 @@ export const Inspector: React.FC<InspectorProps> = ({
       </div>
 
       <div key={selectedNode?.id} className="inspector-content animate-reveal">
+        {renderNetworkLayoutPresetSection()}
         <div className="file-path-wrap">
           <div className="file-path-bar mono">{selectedNode?.relative_path}</div>
           {selectedNode?.relative_path && (
