@@ -1,7 +1,6 @@
 import { DependencyEdge, FileNode } from '../../types/graph';
 import { RelationshipGraphData, RelationshipRole } from './relationshipTypes';
 
-export type RelationshipLayoutMode = 'layered' | 'network';
 export type FocusedNetworkLayoutPreset = 'balanced' | 'directional' | 'spread';
 
 export interface SimNode {
@@ -49,14 +48,16 @@ function roleSortOrder(role: RelationshipRole): number {
   switch (role) {
     case 'focus':
       return 0;
-    case 'dependent-1':
+    case 'area-member':
       return 1;
-    case 'dependency-1':
+    case 'dependent-1':
       return 2;
-    case 'dependent-2':
+    case 'dependency-1':
       return 3;
-    case 'dependency-2':
+    case 'dependent-2':
       return 4;
+    case 'dependency-2':
+      return 5;
   }
 }
 
@@ -68,12 +69,12 @@ function getPresetSpacing(preset: FocusedNetworkLayoutPreset): {
 } {
   switch (preset) {
     case 'directional':
-      return { baseRing1: 155, ringStep: 95, collisionPad: 10, linkScale: 1.0 };
+      return { baseRing1: 204, ringStep: 112, collisionPad: 14, linkScale: 1.1 };
     case 'spread':
-      return { baseRing1: 215, ringStep: 125, collisionPad: 18, linkScale: 1.38 };
+      return { baseRing1: 245, ringStep: 135, collisionPad: 20, linkScale: 1.4 };
     case 'balanced':
     default:
-      return { baseRing1: 150, ringStep: 90, collisionPad: 10, linkScale: 1.0 };
+      return { baseRing1: 196, ringStep: 108, collisionPad: 14, linkScale: 1.1 };
   }
 }
 
@@ -82,9 +83,11 @@ function computeTargetOffsets(
   preset: FocusedNetworkLayoutPreset
 ): Map<string, { dx: number; dy: number; radius: number }> {
   const targets = new Map<string, { dx: number; dy: number; radius: number }>();
-  if (!graphData.focusNode) return targets;
+  const focusId =
+    graphData.focusNode?.id ??
+    (graphData.focusArea ? `__area_focus__:${graphData.focusArea.id}` : null);
+  if (!focusId) return targets;
 
-  const focusId = graphData.focusNode.id;
   targets.set(focusId, { dx: 0, dy: 0, radius: ROOT_RADIUS });
 
   const { baseRing1, ringStep, collisionPad } = getPresetSpacing(preset);
@@ -99,6 +102,7 @@ function computeTargetOffsets(
         a.node.id.localeCompare(b.node.id)
     );
 
+  const members = nonFocus.filter((n) => n.role === 'area-member');
   const hop1 = nonFocus.filter((n) => n.role === 'dependent-1' || n.role === 'dependency-1');
   const hop2 = nonFocus.filter((n) => n.role === 'dependent-2' || n.role === 'dependency-2');
 
@@ -169,7 +173,12 @@ function computeTargetOffsets(
   };
 
   const isDir = preset === 'directional';
-  const maxR1 = placeRingBand(hop1, baseRing1, DIRECT_RADIUS, isDir);
+  let nextRingStart = baseRing1;
+  if (members.length > 0) {
+    const maxMemberR = placeRingBand(members, baseRing1 * 0.78, DIRECT_RADIUS, false);
+    nextRingStart = maxMemberR + ringStep * 0.85;
+  }
+  const maxR1 = placeRingBand(hop1, nextRingStart, DIRECT_RADIUS, isDir);
   if (hop2.length > 0) {
     placeRingBand(hop2, maxR1 + ringStep, SECOND_HOP_RADIUS, isDir);
   }
@@ -184,7 +193,9 @@ export function computeFocusedNetworkSeed(
   graphData: RelationshipGraphData,
   preset: FocusedNetworkLayoutPreset = 'balanced'
 ): SimState {
-  const focusId = graphData.focusNode?.id ?? null;
+  const focusId =
+    graphData.focusNode?.id ??
+    (graphData.focusArea ? `__area_focus__:${graphData.focusArea.id}` : null);
   const targets = computeTargetOffsets(graphData, preset);
   const { linkScale } = getPresetSpacing(preset);
 
@@ -252,7 +263,10 @@ export function reconcileFocusedNetworkSimulation(
   graphData: RelationshipGraphData,
   preset: FocusedNetworkLayoutPreset
 ): SimState {
-  if (!prev || prev.focusId !== (graphData.focusNode?.id ?? null)) {
+  const nextFocusId =
+    graphData.focusNode?.id ??
+    (graphData.focusArea ? `__area_focus__:${graphData.focusArea.id}` : null);
+  if (!prev || prev.focusId !== nextFocusId) {
     return computeFocusedNetworkSeed(graphData, preset);
   }
 

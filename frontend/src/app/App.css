@@ -7044,6 +7044,27 @@ button:focus-visible,
   flex-direction: column;
   padding: 6px;
   gap: 4px;
+  transform-origin: bottom left;
+  transition: opacity 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.model-picker-popover[data-presence='entering'] {
+  opacity: 0;
+  transform: translateY(6px) scale(0.97);
+}
+
+.model-picker-popover[data-presence='open'] {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+}
+
+.model-picker-popover[data-presence='closing'] {
+  opacity: 0;
+  transform: translateY(4px) scale(0.98);
+  pointer-events: none;
+  transition: opacity 140ms cubic-bezier(0.4, 0, 1, 1),
+    transform 140ms cubic-bezier(0.4, 0, 1, 1);
 }
 
 .model-picker-scroll {
@@ -7064,6 +7085,38 @@ button:focus-visible,
 
 .model-picker-row-wrap {
   position: relative;
+}
+
+.model-picker-row-split {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.model-picker-row-main-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.model-picker-chevron-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.model-picker-chevron-btn:hover,
+.model-picker-chevron-btn:focus-visible {
+  background: var(--bg-hover);
+  color: var(--text-primary);
 }
 
 .model-picker-row,
@@ -7142,14 +7195,52 @@ button:focus-visible,
   display: flex;
   flex-direction: column;
   gap: 2px;
+  transition: opacity 150ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.model-effort-submenu::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 10px;
 }
 
 .model-effort-submenu.side-left {
   right: calc(100% + 4px);
+  transform-origin: right center;
+}
+
+.model-effort-submenu.side-left::before {
+  left: 100%;
 }
 
 .model-effort-submenu.side-right {
   left: calc(100% + 4px);
+  transform-origin: left center;
+}
+
+.model-effort-submenu.side-right::before {
+  right: 100%;
+}
+
+.model-effort-submenu[data-presence='entering'] {
+  opacity: 0;
+  transform: scale(0.96);
+}
+
+.model-effort-submenu[data-presence='open'] {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.model-effort-submenu[data-presence='closing'] {
+  opacity: 0;
+  transform: scale(0.97);
+  pointer-events: none;
+  transition: opacity 120ms cubic-bezier(0.4, 0, 1, 1),
+    transform 120ms cubic-bezier(0.4, 0, 1, 1);
 }
 
 .model-picker-empty {

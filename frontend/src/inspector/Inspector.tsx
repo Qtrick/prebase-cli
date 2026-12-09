@@ -98,7 +98,7 @@ interface InspectorProps {
     repoId?: string;
   } | null;
   onOpenAiSettings?: () => void;
-  relationshipLayoutMode?: 'layered' | 'network';
+  relationshipArrangement?: 'network' | 'dense';
   relationshipNetworkPreset?: 'balanced' | 'directional' | 'spread';
   onSelectRelationshipNetworkPreset?: (preset: 'balanced' | 'directional' | 'spread') => void;
   onResetRelationshipNetworkLayout?: () => void;
@@ -181,7 +181,7 @@ export const Inspector: React.FC<InspectorProps> = ({
   workingTreeRevision,
   aiReady = null,
   onOpenAiSettings = () => {},
-  relationshipLayoutMode = 'layered',
+  relationshipArrangement = 'network',
   relationshipNetworkPreset = 'balanced',
   onSelectRelationshipNetworkPreset,
   onResetRelationshipNetworkLayout,
@@ -193,7 +193,8 @@ export const Inspector: React.FC<InspectorProps> = ({
   const [impactAnalysis, setImpactAnalysis] = useState<FileImpactAnalysis | null>(null);
 
   const renderNetworkLayoutPresetSection = () => {
-    if (networkViewMode !== '2d' || relationshipLayoutMode !== 'network' || !focusNodeId) {
+    const hasValidFocus = Boolean(focusNodeId || (selectedAreaIds && selectedAreaIds.length === 1) || selectedAreaId);
+    if (networkViewMode !== '2d' || relationshipArrangement !== 'network' || !hasValidFocus) {
       return null;
     }
     const presets: Array<{ id: 'balanced' | 'directional' | 'spread'; label: string; hint: string }> = [

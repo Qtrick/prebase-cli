@@ -845,7 +845,7 @@ describe('SettingsPage Appearance toggle', () => {
 
     expect(htmlWithOsNote).toContain('Disable transitional animations');
     expect(htmlWithOsNote).toContain(
-      'Open, close, expand and collapse sidebars, switch workspace tabs, and show menus instantly without transition animations.'
+      'Open, close, expand and collapse sidebars, switch workspace tabs, transition between 3D and 2D graphs, and show menus instantly without transition animations.'
     );
     expect(htmlWithOsNote).toContain(
       'System reduced-motion preference is active; transitional animations remain disabled automatically.'

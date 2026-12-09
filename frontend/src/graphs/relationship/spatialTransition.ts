@@ -1,0 +1,221 @@
+import type { FileNode, GraphSnapshot } from '../../types/graph';
+import type { DerivedRepositoryStructure } from '../../utils/repositoryAreas';
+import { deriveFocusedRelationshipGraph } from './deriveRelationshipGraph';
+import {
+  computeFocusedNetworkSeed,
+  FocusedNetworkLayoutPreset,
+} from './focusedNetworkPhysics';
+import {
+  computeRelationshipLayout,
+  selectEffectiveArrangement,
+} from './relationshipLayout';
+import type {
+  RelationshipArrangement,
+  RelationshipFocus,
+  RelationshipNodeAppearance,
+} from './relationshipTypes';
+import { frameFocusReadable, type Viewport2D } from './relationshipViewport';
+
+export interface SpatialSourceMark {
+  id: string;
+  kind: 'file' | 'area';
+  screenX: number;
+  screenY: number;
+  radius: number;
+  alpha: number;
+  color?: string;
+}
+
+export interface SpatialSourceFrame {
+  revisionKey: string;
+  frameGeneration: number;
+  stageWidth: number;
+  stageHeight: number;
+  marksById: Map<string, SpatialSourceMark>;
+}
+
+export interface SpatialActivationIntent {
+  target:
+    | { kind: 'file'; node: FileNode }
+    | { kind: 'area'; areaId: string; areaName: string };
+  sourceFrame: SpatialSourceFrame;
+}
+
+export interface SpatialTargetMark {
+  id: string;
+  kind: 'file' | 'area';
+  label: string;
+  targetX: number;
+  targetY: number;
+  targetRadius: number;
+  isFocus: boolean;
+  color: string;
+}
+
+export interface SpatialTargetEdge {
+  sourceId: string;
+  targetId: string;
+}
+
+export interface SpatialMorphPlan {
+  focusKey: string;
+  focusId: string;
+  arrangement: RelationshipArrangement;
+  viewport: Viewport2D;
+  marks: SpatialTargetMark[];
+  edges: SpatialTargetEdge[];
+  stageWidth: number;
+  stageHeight: number;
+}
+
+/**
+ * Computes the deterministic 2D target screen coordinates for a drill-down
+ * intent so the spatial morph lands within <= 1px of the mounted 2D frame.
+ */
+export function buildSpatialMorphPlan(
+  intent: SpatialActivationIntent,
+  snapshot: GraphSnapshot,
+  repoStructure: DerivedRepositoryStructure | null,
+  preset: FocusedNetworkLayoutPreset,
+  appearance: RelationshipNodeAppearance
+): SpatialMorphPlan | null {
+  const { stageWidth, stageHeight } = intent.sourceFrame;
+  if (stageWidth <= 0 || stageHeight <= 0) return null;
+
+  const focus: RelationshipFocus =
+    intent.target.kind === 'file'
+      ? { kind: 'file', nodeId: intent.target.node.id }
+      : { kind: 'area', areaId: intent.target.areaId };
+
+  const graphData = deriveFocusedRelationshipGraph(snapshot, focus, repoStructure, {
+    depth: 1,
+    direction: 'both',
+    maxNodes: 120,
+    maxEdges: 240,
+  });
+
+  if (!graphData.focusNode && !graphData.focusArea) return null;
+
+  const arrangement = selectEffectiveArrangement(graphData, {
+    width: stageWidth,
+    height: stageHeight,
+  });
+
+  const focusId =
+    graphData.focusNode?.id ??
+    (graphData.focusArea ? `__area_focus__:${graphData.focusArea.id}` : '');
+  const focusKey =
+    intent.target.kind === 'file'
+      ? `file:${intent.target.node.id}`
+      : `area:${intent.target.areaId}`;
+
+  const marks: SpatialTargetMark[] = [];
+  const edges: SpatialTargetEdge[] = graphData.edges.map((e) => ({
+    sourceId: e.edge.source_file_id,
+    targetId: e.edge.target_file_id,
+  }));
+
+  let viewport: Viewport2D;
+
+  if (arrangement === 'network') {
+    const sim = computeFocusedNetworkSeed(graphData, preset);
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const n of sim.nodes) {
+      const pad = n.radius + 40;
+      minX = Math.min(minX, n.x - pad);
+      maxX = Math.max(maxX, n.x + pad);
+      minY = Math.min(minY, n.y - pad);
+      maxY = Math.max(maxY, n.y + pad);
+    }
+    const bounds =
+      sim.nodes.length > 0
+        ? {
+            minX,
+            maxX,
+            minY,
+            maxY,
+            width: maxX - minX,
+            height: maxY - minY,
+            centerX: (minX + maxX) / 2,
+            centerY: (minY + maxY) / 2,
+          }
+        : { minX: -200, maxX: 200, minY: -150, maxY: 150, width: 400, height: 300, centerX: 0, centerY: 0 };
+
+    viewport = frameFocusReadable(bounds, { x: sim.rootX, y: sim.rootY }, stageWidth, stageHeight);
+
+    if (graphData.focusKind === 'area' && graphData.focusArea) {
+      marks.push({
+        id: graphData.focusArea.id,
+        kind: 'area',
+        label: graphData.focusArea.name,
+        targetX: viewport.panX + sim.rootX * viewport.zoom,
+        targetY: viewport.panY + sim.rootY * viewport.zoom,
+        targetRadius: 22 * viewport.zoom,
+        isFocus: true,
+        color: '#2dd4bf',
+      });
+    }
+
+    for (const n of sim.nodes) {
+      marks.push({
+        id: n.id,
+        kind: 'file',
+        label: n.node.filename,
+        targetX: viewport.panX + n.x * viewport.zoom,
+        targetY: viewport.panY + n.y * viewport.zoom,
+        targetRadius: (appearance === 'detailed' ? 18 : n.radius) * viewport.zoom,
+        isFocus: n.isFocus,
+        color: n.isFocus ? '#2dd4bf' : n.role.startsWith('dependent') ? '#38bdf8' : '#2dd4bf',
+      });
+    }
+  } else {
+    const layout = computeRelationshipLayout(graphData, { width: stageWidth, height: stageHeight });
+    const fNode = layout.nodes.find((n) => n.isFocus);
+    viewport = frameFocusReadable(
+      layout.bounds,
+      fNode ? { x: fNode.x, y: fNode.y } : { x: 0, y: 0 },
+      stageWidth,
+      stageHeight
+    );
+
+    if (graphData.focusKind === 'area' && graphData.focusArea) {
+      marks.push({
+        id: graphData.focusArea.id,
+        kind: 'area',
+        label: graphData.focusArea.name,
+        targetX: viewport.panX,
+        targetY: viewport.panY,
+        targetRadius: 20 * viewport.zoom,
+        isFocus: true,
+        color: '#2dd4bf',
+      });
+    }
+
+    for (const n of layout.nodes) {
+      marks.push({
+        id: n.id,
+        kind: 'file',
+        label: n.node.filename,
+        targetX: viewport.panX + n.x * viewport.zoom,
+        targetY: viewport.panY + n.y * viewport.zoom,
+        targetRadius: (n.isFocus ? 18 : 11) * viewport.zoom,
+        isFocus: n.isFocus,
+        color: n.isFocus ? '#2dd4bf' : n.role.startsWith('dependent') ? '#38bdf8' : '#2dd4bf',
+      });
+    }
+  }
+
+  return {
+    focusKey,
+    focusId,
+    arrangement,
+    viewport,
+    marks,
+    edges,
+    stageWidth,
+    stageHeight,
+  };
+}

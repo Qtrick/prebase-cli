@@ -16,7 +16,6 @@ import { NetworkCanvas, RevealRequest } from '../graphs/network/NetworkCanvas';
 import { RelationshipCanvas, Viewport2D } from '../graphs/relationship/RelationshipCanvas';
 import type {
   FocusedNetworkLayoutPreset,
-  RelationshipLayoutMode,
 } from '../graphs/relationship/focusedNetworkPhysics';
 import {
   resolveWatcherStatusInfo,
@@ -33,6 +32,15 @@ import {
 } from '../graphs/relationship/relationshipHistory';
 import { usePresence } from '../utils/usePresence';
 import { MOTION_TIMINGS, useMotionPolicy } from '../utils/motionPolicy';
+import type {
+  RelationshipArrangement,
+  RelationshipFocus,
+  RelationshipNodeAppearance,
+} from '../graphs/relationship/relationshipTypes';
+import {
+  buildSpatialMorphPlan,
+  type SpatialActivationIntent,
+} from '../graphs/relationship/spatialTransition';
 const TemporalCanvas = lazy(() =>
   import('../graphs/temporal/TemporalCanvas').then((m) => ({ default: m.TemporalCanvas }))
 );
@@ -271,10 +279,22 @@ export const App: React.FC = () => {
   );
   const [aiSettings, setAiSettings] = useState<AiSettingsResponse | null>(null);
   const [networkViewMode, setNetworkViewMode] = useState<'3d' | '2d'>(initialParams.networkViewMode);
-  const [relationshipLayoutMode, setRelationshipLayoutMode] = useState<RelationshipLayoutMode>('layered');
+  const [nodeAppearance, setNodeAppearance] = useState<RelationshipNodeAppearance>('compact');
+  const [effective2DArrangement, setEffective2DArrangement] = useState<RelationshipArrangement>('network');
   const [relationshipNetworkPreset, setRelationshipNetworkPreset] = useState<FocusedNetworkLayoutPreset>('balanced');
   const [relationshipLayoutResetCounter, setRelationshipLayoutResetCounter] = useState(0);
-  const [focusNodeId, setFocusNodeId] = useState<string | null>(null);
+  const [relationshipFocus, setRelationshipFocus] = useState<RelationshipFocus>(null);
+  const focusNodeId = relationshipFocus?.kind === 'file' ? relationshipFocus.nodeId : null;
+  const setFocusNodeId = useCallback(
+    (next: string | null | ((prev: string | null) => string | null)) => {
+      setRelationshipFocus((prev) => {
+        const prevFileId = prev?.kind === 'file' ? prev.nodeId : null;
+        const resolved = typeof next === 'function' ? next(prevFileId) : next;
+        return resolved ? { kind: 'file', nodeId: resolved } : null;
+      });
+    },
+    []
+  );
   const [focusHistory, setFocusHistory] = useState<string[]>([]);
   const [missingFocusPath, setMissingFocusPath] = useState<string | null>(null);
   const [independent2DViewport, setIndependent2DViewport] = useState<Viewport2D>({ panX: 0, panY: 0, zoom: 1.0 });
@@ -335,6 +355,8 @@ export const App: React.FC = () => {
   const [selectedAreaEdge, setSelectedAreaEdge] = useState<AreaEdge | null>(null);
   const [selectedAreaIds, setSelectedAreaIds] = useState<string[]>([]);
   const selectedAreaId = selectedAreaIds.length === 1 ? selectedAreaIds[0] : null;
+  const selectedAreaIdRef = useRef(selectedAreaId);
+  selectedAreaIdRef.current = selectedAreaId;
   const [selectedFolderPath, setSelectedFolderPath] = useState<string | null>(null);
   const [gitEventVersion, setGitEventVersion] = useState(0);
 
@@ -359,14 +381,16 @@ export const App: React.FC = () => {
   const [settingsKeyResetToken, setSettingsKeyResetToken] = useState(0);
   const [settingsCategory, setSettingsCategory] = useState<SettingsCategory>('ai');
   const [workspacePreferences, setWorkspacePreferences] = useState(readWorkspacePreferences);
+  const workspacePreferencesRef = useRef(workspacePreferences);
+  workspacePreferencesRef.current = workspacePreferences;
   const [preferencePersistenceError, setPreferencePersistenceError] = useState(false);
   const updateWorkspacePreferences = useCallback(
     (next: WorkspacePreferences | ((prev: WorkspacePreferences) => WorkspacePreferences)) => {
-      setWorkspacePreferences((prev) => {
-        const resolved = typeof next === 'function' ? next(prev) : next;
-        setPreferencePersistenceError(!writeWorkspacePreferences(resolved));
-        return resolved;
-      });
+      const resolved =
+        typeof next === 'function' ? next(workspacePreferencesRef.current) : next;
+      workspacePreferencesRef.current = resolved;
+      setWorkspacePreferences(resolved);
+      setPreferencePersistenceError(!writeWorkspacePreferences(resolved));
     },
     []
   );
@@ -1095,9 +1119,15 @@ export const App: React.FC = () => {
           setNetworkViewMode((prev) => {
             const next = prev === '3d' ? '2d' : '3d';
             const curSelected = selectedNodeRef.current;
-            if (next === '2d' && curSelected) {
-              setFocusNodeId(curSelected.id);
-              setMissingFocusPath(null);
+            const curAreaId = selectedAreaIdRef.current;
+            if (next === '2d') {
+              if (curSelected) {
+                setRelationshipFocus({ kind: 'file', nodeId: curSelected.id });
+                setMissingFocusPath(null);
+              } else if (curAreaId) {
+                setRelationshipFocus({ kind: 'area', areaId: curAreaId });
+                setMissingFocusPath(null);
+              }
             }
             return next;
           });
@@ -1114,13 +1144,16 @@ export const App: React.FC = () => {
     (mode: '3d' | '2d') => {
       if (mode === '2d') {
         if (selectedNode) {
-          setFocusNodeId(selectedNode.id);
+          setRelationshipFocus({ kind: 'file', nodeId: selectedNode.id });
+          setMissingFocusPath(null);
+        } else if (selectedAreaId) {
+          setRelationshipFocus({ kind: 'area', areaId: selectedAreaId });
           setMissingFocusPath(null);
         }
       }
       setNetworkViewMode(mode);
     },
-    [selectedNode]
+    [selectedNode, selectedAreaId]
   );
 
   const comparisonModel = useMemo(
@@ -1292,10 +1325,15 @@ export const App: React.FC = () => {
       const nextFolders = deriveRepositoryFolders(targetSnap.nodes);
       return reconcileFolderPath(prev, nextFolders.folderMap);
     });
-    setFocusNodeId((prev) => {
-      const { nextFocusNodeId, missingNotice } = reconcileFocusNodeOnSnapshot(prev, targetSnap.nodes);
+    setRelationshipFocus((prev) => {
+      if (!prev) return null;
+      if (prev.kind === 'area') {
+        const nextStruct = deriveRepositoryStructure(targetSnap.nodes, targetSnap.edges);
+        return nextStruct.areaMap.has(prev.areaId) ? prev : null;
+      }
+      const { nextFocusNodeId, missingNotice } = reconcileFocusNodeOnSnapshot(prev.nodeId, targetSnap.nodes);
       if (missingNotice) setMissingFocusPath(missingNotice);
-      return nextFocusNodeId;
+      return nextFocusNodeId ? { kind: 'file', nodeId: nextFocusNodeId } : null;
     });
     setFocusHistory((prev) => reconcileFocusHistoryOnSnapshot(prev, targetSnap.nodes));
   }, []);
@@ -1698,6 +1736,243 @@ export const App: React.FC = () => {
     setSelectedAreaIds([]);
     setSelectedAreaEdge(null);
   }, []);
+
+  const [spatialMorphActive, setSpatialMorphActive] = useState(false);
+  const morphCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const morphGenRef = useRef(0);
+  const morphRafRef = useRef<number | null>(null);
+
+  const cancelSpatialMorph = useCallback(() => {
+    morphGenRef.current += 1;
+    if (morphRafRef.current !== null) {
+      cancelAnimationFrame(morphRafRef.current);
+      morphRafRef.current = null;
+    }
+    setSpatialMorphActive(false);
+    if (typeof window !== 'undefined') {
+      const dbg = (window as unknown as { __prebaseSpatialTransitionDebug?: { phase: string } }).__prebaseSpatialTransitionDebug;
+      if (dbg && dbg.phase === 'morphing') {
+        dbg.phase = 'cancelled';
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!motionPolicy.motionEnabled || networkViewMode !== '2d' || activeTab !== 'network' || isAiSettingsOpen || isAnalysisOpen) {
+      cancelSpatialMorph();
+    }
+  }, [motionPolicy.motionEnabled, networkViewMode, activeTab, isAiSettingsOpen, isAnalysisOpen, cancelSpatialMorph]);
+
+  useEffect(() => () => cancelSpatialMorph(), [cancelSpatialMorph]);
+
+  const handleDrillDownIntent = useCallback(
+    (intent: SpatialActivationIntent) => {
+      cancelSpatialMorph();
+      const gen = ++morphGenRef.current;
+
+      if (intent.target.kind === 'file') {
+        setSelectedNode(intent.target.node);
+        setSelectedAreaIds([]);
+        setSelectedEdge(null);
+        setSelectedAreaEdge(null);
+        setSelectedCycleGroup(null);
+        setSelectedFolderPath(null);
+        setInspectorCollapsed(false);
+        setRelationshipFocus({ kind: 'file', nodeId: intent.target.node.id });
+        setMissingFocusPath(null);
+      } else {
+        setSelectedAreaIds([intent.target.areaId]);
+        setSelectedNode(null);
+        setSelectedEdge(null);
+        setSelectedAreaEdge(null);
+        setSelectedCycleGroup(null);
+        setSelectedFolderPath(null);
+        setInspectorCollapsed(false);
+        setRelationshipFocus({ kind: 'area', areaId: intent.target.areaId });
+        setMissingFocusPath(null);
+      }
+      setNetworkViewMode('2d');
+
+      const targetId = intent.target.kind === 'file' ? intent.target.node.id : intent.target.areaId;
+      if (!motionPolicy.motionEnabled || !activeSnapshot) {
+        if (typeof window !== 'undefined') {
+          (window as unknown as { __prebaseSpatialTransitionDebug?: unknown }).__prebaseSpatialTransitionDebug = {
+            phase: 'committed',
+            generation: gen,
+            targetKind: intent.target.kind,
+            targetId,
+            durationMs: 0,
+            frames: [],
+          };
+        }
+        return;
+      }
+
+      const plan = buildSpatialMorphPlan(
+        intent,
+        activeSnapshot,
+        repoStructure,
+        relationshipNetworkPreset,
+        nodeAppearance
+      );
+      if (!plan) return;
+
+      const durationMs = 420;
+      const startTime = performance.now();
+      const focusSource = intent.sourceFrame.marksById.get(targetId);
+      const focusStart = focusSource
+        ? { x: focusSource.screenX, y: focusSource.screenY, r: focusSource.radius }
+        : { x: plan.stageWidth / 2, y: plan.stageHeight / 2, r: 16 };
+      const framesLog: Array<{ t: number; focusScreenX: number; focusScreenY: number; matchedCount: number }> = [];
+
+      if (typeof window !== 'undefined') {
+        (window as unknown as { __prebaseSpatialTransitionDebug?: unknown }).__prebaseSpatialTransitionDebug = {
+          phase: 'morphing',
+          generation: gen,
+          targetKind: intent.target.kind,
+          targetId,
+          durationMs,
+          frames: framesLog,
+        };
+      }
+
+      setSpatialMorphActive(true);
+      const isLightTheme = theme === 'light';
+
+      const step = (now: number) => {
+        if (morphGenRef.current !== gen) return;
+        const rawT = Math.min(1, Math.max(0, (now - startTime) / durationMs));
+        const ease = 1 - Math.pow(1 - rawT, 3);
+
+        const canvas = morphCanvasRef.current;
+        if (canvas) {
+          const dpr = window.devicePixelRatio || 1;
+          const w = plan.stageWidth;
+          const h = plan.stageHeight;
+          if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+            canvas.width = Math.round(w * dpr);
+            canvas.height = Math.round(h * dpr);
+          }
+          const ctx = canvas.getContext('2d');
+          if (ctx) {
+            ctx.save();
+            ctx.scale(dpr, dpr);
+            ctx.clearRect(0, 0, w, h);
+
+            // 1. Fade out unmatched source marks early
+            const targetIds = new Set(plan.marks.map((m) => m.id));
+            if (rawT < 0.45) {
+              const fadeAlpha = Math.max(0, 1 - rawT / 0.45) * 0.6;
+              ctx.save();
+              for (const srcMark of intent.sourceFrame.marksById.values()) {
+                if (targetIds.has(srcMark.id)) continue;
+                ctx.globalAlpha = fadeAlpha * srcMark.alpha;
+                ctx.beginPath();
+                ctx.arc(srcMark.screenX, srcMark.screenY, srcMark.radius, 0, Math.PI * 2);
+                ctx.fillStyle = isLightTheme ? '#94a3b8' : '#475569';
+                ctx.fill();
+              }
+              ctx.restore();
+            }
+
+            // 2. Compute current interpolated positions for target marks
+            const currentPos = new Map<string, { x: number; y: number; r: number; alpha: number }>();
+            let matchedCount = 0;
+            for (const m of plan.marks) {
+              const src = intent.sourceFrame.marksById.get(m.id);
+              if (src) {
+                matchedCount += 1;
+                currentPos.set(m.id, {
+                  x: src.screenX + (m.targetX - src.screenX) * ease,
+                  y: src.screenY + (m.targetY - src.screenY) * ease,
+                  r: src.radius + (m.targetRadius - src.radius) * ease,
+                  alpha: m.isFocus ? 1 : Math.min(1, 0.7 + 0.3 * ease),
+                });
+              } else {
+                const startX = focusStart.x + (m.targetX - focusStart.x) * 0.25;
+                const startY = focusStart.y + (m.targetY - focusStart.y) * 0.25;
+                currentPos.set(m.id, {
+                  x: startX + (m.targetX - startX) * ease,
+                  y: startY + (m.targetY - startY) * ease,
+                  r: Math.max(3, m.targetRadius * (0.5 + 0.5 * ease)),
+                  alpha: Math.min(1, ease),
+                });
+              }
+            }
+
+            // 3. Fade in matched edges in second half
+            if (rawT > 0.3) {
+              const edgeAlpha = Math.min(0.65, ((rawT - 0.3) / 0.7) * 0.65);
+              ctx.save();
+              ctx.globalAlpha = edgeAlpha;
+              ctx.strokeStyle = isLightTheme ? '#64748b' : '#64748b';
+              ctx.lineWidth = 1.25;
+              for (const edge of plan.edges) {
+                const sp = currentPos.get(edge.sourceId);
+                const tp = currentPos.get(edge.targetId);
+                if (!sp || !tp) continue;
+                ctx.beginPath();
+                ctx.moveTo(sp.x, sp.y);
+                ctx.lineTo(tp.x, tp.y);
+                ctx.stroke();
+              }
+              ctx.restore();
+            }
+
+            // 4. Draw interpolated marks (focus last/topmost)
+            const ordered = [...plan.marks].sort((a, b) => (a.isFocus ? 1 : 0) - (b.isFocus ? 1 : 0));
+            for (const m of ordered) {
+              const pos = currentPos.get(m.id);
+              if (!pos) continue;
+              ctx.save();
+              ctx.globalAlpha = pos.alpha;
+              ctx.beginPath();
+              ctx.arc(pos.x, pos.y, pos.r, 0, Math.PI * 2);
+              ctx.fillStyle = m.isFocus
+                ? (isLightTheme ? '#ffffff' : '#111827')
+                : (isLightTheme ? '#ffffff' : '#0f172a');
+              ctx.fill();
+              ctx.lineWidth = m.isFocus ? 2.2 : 1.5;
+              ctx.strokeStyle = m.color;
+              ctx.stroke();
+              if (m.isFocus) {
+                ctx.font = '600 12.5px system-ui, -apple-system, sans-serif';
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'top';
+                ctx.fillStyle = isLightTheme ? '#0f172a' : '#f8fafc';
+                ctx.fillText(m.label, pos.x, pos.y + pos.r + 5);
+                if (framesLog.length < 120) {
+                  framesLog.push({
+                    t: Math.round(now - startTime),
+                    focusScreenX: pos.x,
+                    focusScreenY: pos.y,
+                    matchedCount,
+                  });
+                }
+              }
+              ctx.restore();
+            }
+
+            ctx.restore();
+          }
+        }
+
+        if (rawT < 1) {
+          morphRafRef.current = requestAnimationFrame(step);
+        } else {
+          morphRafRef.current = null;
+          setSpatialMorphActive(false);
+          if (typeof window !== 'undefined') {
+            const dbg = (window as unknown as { __prebaseSpatialTransitionDebug?: { phase: string } }).__prebaseSpatialTransitionDebug;
+            if (dbg) dbg.phase = 'committed';
+          }
+        }
+      };
+
+      morphRafRef.current = requestAnimationFrame(step);
+    },
+    [cancelSpatialMorph, motionPolicy.motionEnabled, activeSnapshot, repoStructure, relationshipNetworkPreset, nodeAppearance, theme]
+  );
 
   const handleExportCanvasImage = useCallback(() => {
     const activeCanvasSelector =
@@ -2312,7 +2587,7 @@ export const App: React.FC = () => {
           onViewFileHistory={handleViewFileHistory}
           onRevealNode={handleExplicitRevealNode}
           networkViewMode={networkViewMode}
-          relationshipLayoutMode={relationshipLayoutMode}
+          relationshipArrangement={effective2DArrangement}
           relationshipNetworkPreset={relationshipNetworkPreset}
           onSelectRelationshipNetworkPreset={setRelationshipNetworkPreset}
           onResetRelationshipNetworkLayout={() => setRelationshipLayoutResetCounter((c) => c + 1)}
@@ -3067,6 +3342,7 @@ export const App: React.FC = () => {
                   <div
                     className={`canvas-view-layer ${networkViewMode === '3d' ? 'active' : 'inactive'}`}
                     aria-hidden={networkViewMode !== '3d'}
+                    ref={(el) => { if (el) el.inert = networkViewMode !== '3d'; }}
                   >
                     <NetworkCanvas
                       snapshot={activeSnapshot}
@@ -3116,25 +3392,32 @@ export const App: React.FC = () => {
                       hideInternalBreadcrumb={true}
                       hideGroupLabelsOnMovement={hideGroupLabelsOnMovement}
                       showNavigationTips={workspacePreferences.showGraphTips}
-                      onDismissNavigationTips={() => updateWorkspacePreferences({ ...workspacePreferences, showGraphTips: false })}
+                      onDismissNavigationTips={() => updateWorkspacePreferences((prev) => ({ ...prev, showGraphTips: false }))}
                       comparisonNodeStatuses={comparisonModel?.nodeStatusMap ?? null}
                       comparisonFilterActive={effectiveComparisonFilterActive}
                       comparisonMatchingIds={effectiveComparisonMatchingIds}
                       persistedCameraRef={persistedNetworkCameraRef}
+                      onDrillDownIntent={handleDrillDownIntent}
                     />
                   </div>
                   <div
                     className={`canvas-view-layer ${networkViewMode === '2d' ? 'active' : 'inactive'}`}
                     aria-hidden={networkViewMode !== '2d'}
+                    ref={(el) => { if (el) el.inert = networkViewMode !== '2d'; }}
+                    style={spatialMorphActive ? { opacity: 0, pointerEvents: 'none' } : undefined}
                   >
                     {comparison && <div className="comparison-side-picker"><span>Canonical relationships:</span><button type="button" className="workspace-button" disabled={!comparisonCanonical?.base} aria-pressed={comparisonSide === 'base'} onClick={() => setComparisonSide('base')}>Base</button><button type="button" className="workspace-button" aria-pressed={comparisonSide === 'target'} onClick={() => setComparisonSide('target')}>Target</button></div>}
                     <RelationshipCanvas
                       snapshot={comparison ? comparisonSideSnapshot ?? comparisonCanonical!.target : activeSnapshot}
+                      focus={relationshipFocus}
                       focusNodeId={focusNodeId}
+                      repoStructure={repoStructure}
                       selectedNodeId={selectedNode?.id || null}
+                      selectedAreaId={selectedAreaId}
                       selectedEdgeId={selectedEdge?.id || null}
                       languageFilter={selectedLanguageFilter}
                       onSelectNode={handleSelectNode}
+                      onSelectArea={(areaId) => handleSelectArea(areaId)}
                       onSelectEdge={edge => {
                         if (comparison && edge && architectureData) {
                           const delta = architectureData.delta.relationships.find(r => (comparisonSide === 'base' ? r.base_edge_id : r.target_edge_id) === edge.id);
@@ -3155,13 +3438,29 @@ export const App: React.FC = () => {
                       theme={theme}
                       onAnnounce={setAnnouncement}
                       isVisible={networkViewMode === '2d' && !isAiSettingsOpen && !isAnalysisOpen}
-                      layoutMode={relationshipLayoutMode}
-                      onLayoutModeChange={setRelationshipLayoutMode}
+                      nodeAppearance={nodeAppearance}
+                      onNodeAppearanceChange={setNodeAppearance}
+                      onEffectiveArrangementChange={setEffective2DArrangement}
                       networkPreset={relationshipNetworkPreset}
                       layoutResetCounter={relationshipLayoutResetCounter}
                       onResetNetworkLayout={() => setRelationshipLayoutResetCounter((c) => c + 1)}
                     />
                   </div>
+                  {spatialMorphActive && (
+                    <canvas
+                      ref={morphCanvasRef}
+                      className="spatial-morph-canvas"
+                      aria-hidden="true"
+                      style={{
+                        position: 'absolute',
+                        inset: 0,
+                        width: '100%',
+                        height: '100%',
+                        pointerEvents: 'none',
+                        zIndex: 25,
+                      }}
+                    />
+                  )}
                 </div>
               </>
             )}

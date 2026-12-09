@@ -319,9 +319,11 @@ def main() -> int:
                         '''() => window.__prebaseNetworkDebug.getRenderedAreaAnchors().length === 1''',
                     )
 
-                # Verify clicking the visible selected anchor reaffirms selection (does not deselect)
+                # Verify Alt+Clicking the visible selected anchor inspects in 3D without drilling to 2D
                 sel_anchor = page.evaluate('() => window.__prebaseNetworkDebug.getRenderedAreaAnchors()[0]')
+                page.keyboard.down('Alt')
                 page.mouse.click(box['x'] + sel_anchor['screenX'], box['y'] + sel_anchor['screenY'])
+                page.keyboard.up('Alt')
                 page.wait_for_timeout(150)
                 after_click = page.evaluate('''() => ({
                     scope: window.__prebaseNetworkDebug.getScope(),

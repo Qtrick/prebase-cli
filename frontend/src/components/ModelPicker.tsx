@@ -16,10 +16,13 @@ import {
 } from '../types/ai';
 import {
   formatEffortLabel,
+  getDefaultExplicitEffortForModel,
   getEnabledChatModels,
   getSupportedEffortsForModel,
   resolveDraftEffortForModel,
 } from '../utils/modelSelection';
+import { isDocumentMotionEnabled, MOTION_TIMINGS } from '../utils/motionPolicy';
+import { usePresence } from '../utils/usePresence';
 
 export interface ModelPickerProps {
   aiSettings: AiSettingsResponse | null;
@@ -60,6 +63,8 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
 
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const motionEnabled = isDocumentMotionEnabled();
+  const popoverPresence = usePresence(open, motionEnabled, MOTION_TIMINGS.menuMs, 140);
 
   const enabledModels = useMemo(() => getEnabledChatModels(aiSettings), [aiSettings]);
   const selectedModelMeta = useMemo(
@@ -178,20 +183,48 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
   const activeEffortList = activeEffortModel
     ? getSupportedEffortsForModel(activeEffortModel)
     : [];
+  const submenuOpenTarget = Boolean(
+    open &&
+      !menuPos.narrowDrillIn &&
+      submenuModelId &&
+      activeEffortModel &&
+      activeEffortList.length > 0
+  );
+  const submenuPresence = usePresence(submenuOpenTarget, motionEnabled, 150, 120);
+  const lastSubmenuRef = useRef<{
+    model: ModelMetadata;
+    efforts: ReasoningEffort[];
+  } | null>(null);
+  if (submenuOpenTarget && activeEffortModel) {
+    lastSubmenuRef.current = { model: activeEffortModel, efforts: activeEffortList };
+  } else if (!submenuPresence.mounted) {
+    lastSubmenuRef.current = null;
+  }
+  const renderedSubmenu = submenuOpenTarget && activeEffortModel
+    ? { model: activeEffortModel, efforts: activeEffortList }
+    : lastSubmenuRef.current;
 
   const openSubmenuForRow = (modelId: string, rowEl: HTMLElement | null) => {
     if (rowEl && menuRef.current) {
       const rowRect = rowEl.getBoundingClientRect();
       const menuRect = menuRef.current.getBoundingClientRect();
-      setSubmenuTop(Math.max(4, Math.round(rowRect.top - menuRect.top)));
+      const estimatedSubmenuH = 176;
+      const maxTop = Math.max(4, menuRect.height - estimatedSubmenuH);
+      setSubmenuTop(Math.max(4, Math.min(maxTop, Math.round(rowRect.top - menuRect.top))));
     }
     setSubmenuModelId(modelId);
   };
 
   const handleMenuKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === 'Tab') {
+      setOpen(false);
+      setSubmenuModelId(null);
+      setDrillInModelId(null);
+      return;
+    }
     const items = Array.from(
       menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"], [role="menuitem"]') ?? []
-    );
+    ).filter((el) => !el.closest('[inert]'));
     if (items.length === 0) return;
     const idx = items.indexOf(document.activeElement as HTMLButtonElement);
     if (e.key === 'ArrowDown') {
@@ -200,6 +233,12 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
       items[(idx - 1 + items.length) % items.length]?.focus();
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      items[0]?.focus();
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      items[items.length - 1]?.focus();
     } else if (e.key === 'ArrowLeft' && (drillInModelId || submenuModelId)) {
       e.preventDefault();
       setDrillInModelId(null);
@@ -238,14 +277,19 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
         <ChevronDown size={12} className="model-picker-caret" aria-hidden="true" />
       </button>
 
-      {open &&
+      {popoverPresence.mounted &&
         typeof document !== 'undefined' &&
         createPortal(
           <div
-            ref={menuRef}
+            ref={(el) => {
+              menuRef.current = el;
+              if (el) el.inert = popoverPresence.phase === 'closing';
+            }}
             className="model-picker-popover"
+            data-presence={popoverPresence.phase}
             role="menu"
             aria-label="Select model and reasoning effort"
+            aria-hidden={popoverPresence.phase === 'closing' || undefined}
             style={{
               left: `${menuPos.left}px`,
               bottom: `${menuPos.bottom}px`,
@@ -266,22 +310,6 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
                 <span>{activeEffortModel.display_name}</span>
               </button>
               <div className="model-picker-section-label">Thinking effort</div>
-              <button
-                type="button"
-                role="menuitemradio"
-                aria-checked={
-                  modelSelection.mode === 'preferred' &&
-                  modelSelection.model_id === activeEffortModel.id &&
-                  reasoningEffort === 'automatic'
-                }
-                className="model-picker-row"
-                onClick={() => commitModel(activeEffortModel, 'automatic')}
-              >
-                <span className="model-picker-row-title">Automatic</span>
-                {modelSelection.mode === 'preferred' &&
-                  modelSelection.model_id === activeEffortModel.id &&
-                  reasoningEffort === 'automatic' && <Check size={13} />}
-              </button>
               {activeEffortList.map((eff) => {
                 const isSelected =
                   modelSelection.mode === 'preferred' &&
@@ -339,7 +367,7 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
                     return (
                       <div
                         key={m.id}
-                        className="model-picker-row-wrap"
+                        className="model-picker-row-wrap model-picker-row-split"
                         onMouseEnter={(e) => {
                           if (!menuPos.narrowDrillIn && hasEfforts) {
                             openSubmenuForRow(m.id, e.currentTarget);
@@ -352,11 +380,7 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
                           type="button"
                           role="menuitemradio"
                           aria-checked={isSelected}
-                          aria-haspopup={hasEfforts ? 'menu' : undefined}
-                          aria-expanded={
-                            hasEfforts ? submenuModelId === m.id || drillInModelId === m.id : undefined
-                          }
-                          className="model-picker-row"
+                          className="model-picker-row model-picker-row-main-btn"
                           onKeyDown={(e) => {
                             if (hasEfforts && e.key === 'ArrowRight') {
                               e.preventDefault();
@@ -364,20 +388,12 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
                               if (menuPos.narrowDrillIn) {
                                 setDrillInModelId(m.id);
                               } else {
-                                openSubmenuForRow(m.id, e.currentTarget);
+                                openSubmenuForRow(m.id, e.currentTarget.closest('.model-picker-row-wrap'));
                               }
                             }
                           }}
-                          onClick={(e) => {
-                            if (!hasEfforts) {
-                              commitModel(m, 'automatic');
-                            } else if (menuPos.narrowDrillIn) {
-                              setDrillInModelId(m.id);
-                            } else if (submenuModelId === m.id) {
-                              setSubmenuModelId(null);
-                            } else {
-                              openSubmenuForRow(m.id, e.currentTarget);
-                            }
+                          onClick={() => {
+                            commitModel(m, getDefaultExplicitEffortForModel(m));
                           }}
                         >
                           <span className="model-picker-row-main">
@@ -385,54 +401,61 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
                               {m.display_name}
                               {m.is_preview && <span className="ai-model-badge">Preview</span>}
                             </span>
-                            {isSelected && hasEfforts && (
+                            {isSelected && hasEfforts && reasoningEffort !== 'automatic' && (
                               <span className="model-picker-row-sub">
                                 {formatEffortLabel(reasoningEffort)}
                               </span>
                             )}
                           </span>
-                          <span className="model-picker-row-end">
-                            {isSelected && <Check size={13} />}
-                            {hasEfforts && <ChevronRight size={13} />}
-                          </span>
+                          {isSelected && (
+                            <span className="model-picker-row-end">
+                              <Check size={13} />
+                            </span>
+                          )}
                         </button>
+                        {hasEfforts && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="model-picker-chevron-btn"
+                            aria-label={`Thinking effort for ${m.display_name}`}
+                            aria-haspopup="menu"
+                            aria-expanded={submenuModelId === m.id || drillInModelId === m.id}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (menuPos.narrowDrillIn) {
+                                setDrillInModelId(m.id);
+                              } else if (submenuModelId === m.id) {
+                                setSubmenuModelId(null);
+                              } else {
+                                openSubmenuForRow(m.id, e.currentTarget.closest('.model-picker-row-wrap'));
+                              }
+                            }}
+                          >
+                            <ChevronRight size={13} />
+                          </button>
+                        )}
                       </div>
                     );
                   })
                 )}
               </div>
 
-              {!menuPos.narrowDrillIn &&
-                submenuModelId &&
-                activeEffortModel &&
-                activeEffortList.length > 0 && (
+              {submenuPresence.mounted && renderedSubmenu && (
                   <div
+                    ref={(el) => { if (el) el.inert = submenuPresence.phase === 'closing'; }}
                     className={`model-effort-submenu side-${menuPos.submenuSide}`}
+                    data-presence={submenuPresence.phase}
                     style={{ top: `${submenuTop}px` }}
                     role="menu"
-                    aria-label={`${activeEffortModel.display_name} thinking effort`}
+                    aria-label={`${renderedSubmenu.model.display_name} thinking effort`}
+                    aria-hidden={submenuPresence.phase === 'closing' || undefined}
                   >
                     <div className="model-picker-section-label">Thinking effort</div>
-                    <button
-                      type="button"
-                      role="menuitemradio"
-                      aria-checked={
-                        modelSelection.mode === 'preferred' &&
-                        modelSelection.model_id === activeEffortModel.id &&
-                        reasoningEffort === 'automatic'
-                      }
-                      className="model-picker-row"
-                      onClick={() => commitModel(activeEffortModel, 'automatic')}
-                    >
-                      <span className="model-picker-row-title">Automatic</span>
-                      {modelSelection.mode === 'preferred' &&
-                        modelSelection.model_id === activeEffortModel.id &&
-                        reasoningEffort === 'automatic' && <Check size={13} />}
-                    </button>
-                    {activeEffortList.map((eff) => {
+                    {renderedSubmenu.efforts.map((eff) => {
                       const effSelected =
                         modelSelection.mode === 'preferred' &&
-                        modelSelection.model_id === activeEffortModel.id &&
+                        modelSelection.model_id === renderedSubmenu.model.id &&
                         reasoningEffort === eff;
                       return (
                         <button
@@ -441,7 +464,7 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
                           role="menuitemradio"
                           aria-checked={effSelected}
                           className="model-picker-row"
-                          onClick={() => commitModel(activeEffortModel, eff)}
+                          onClick={() => commitModel(renderedSubmenu.model, eff)}
                         >
                           <span className="model-picker-row-title">
                             {formatEffortLabel(eff)}

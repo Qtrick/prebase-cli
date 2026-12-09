@@ -1,10 +1,20 @@
 import { DependencyEdge, FileNode, RelationshipKind } from '../../types/graph';
+import type { RepositoryArea } from '../../utils/repositoryAreas';
 
 export type RelationshipDepth = 1 | 2;
 export type RelationshipDirection = 'both' | 'dependencies' | 'dependents';
 
+export type RelationshipFocus =
+  | { kind: 'file'; nodeId: string }
+  | { kind: 'area'; areaId: string }
+  | null;
+
+export type RelationshipNodeAppearance = 'compact' | 'detailed';
+export type RelationshipArrangement = 'network' | 'dense';
+
 export type RelationshipRole =
   | 'focus'
+  | 'area-member'
   | 'dependent-1'
   | 'dependent-2'
   | 'dependency-1'
@@ -29,6 +39,8 @@ export interface RelationshipEdge {
 }
 
 export interface OmissionStats {
+  totalMembers?: number;
+  omittedMembers?: number;
   totalDirectDependents: number;
   omittedDirectDependents: number;
   totalDirectDependencies: number;
@@ -53,7 +65,9 @@ export interface RelationshipColumn {
 }
 
 export interface RelationshipGraphData {
+  focusKind: 'file' | 'area' | null;
   focusNode: FileNode | null;
+  focusArea: RepositoryArea | null;
   nodes: RelationshipNode[];
   edges: RelationshipEdge[];
   nodesById: Map<string, RelationshipNode>;

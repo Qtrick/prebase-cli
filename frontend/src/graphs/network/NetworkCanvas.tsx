@@ -83,6 +83,7 @@ import {
   HOVER_RELEASE_GRACE_PERIOD_MS,
 } from './hoverHysteresis';
 import { ComparisonFileStatus } from '../../types/temporal';
+import type { SpatialActivationIntent, SpatialSourceFrame, SpatialSourceMark } from '../relationship/spatialTransition';
 import { X, Lightbulb } from 'lucide-react';
 
 export interface RevealRequest {
@@ -161,6 +162,7 @@ interface NetworkCanvasProps {
   comparisonFilterActive?: boolean;
   comparisonMatchingIds?: ReadonlySet<string> | null;
   persistedCameraRef?: React.MutableRefObject<{ repoId: string; camera: NetworkCamera } | null>;
+  onDrillDownIntent?: (intent: SpatialActivationIntent) => void;
 }
 
 interface CameraAnimation {
@@ -206,6 +208,7 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
   comparisonNodeStatuses = null,
   comparisonFilterActive = false,
   comparisonMatchingIds = null,
+  onDrillDownIntent,
 }): React.ReactElement => {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -2406,6 +2409,49 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
     [requestRender]
   );
 
+  const captureSpatialSourceFrame = useCallback((): SpatialSourceFrame => {
+    const canvas = canvasRef.current;
+    const rect = canvas?.getBoundingClientRect();
+    const stageWidth = rect?.width || canvas?.clientWidth || 800;
+    const stageHeight = rect?.height || canvas?.clientHeight || 600;
+    const marksById = new Map<string, SpatialSourceMark>();
+
+    const projNodes = projectedDataRef.current?.projectedList ?? [];
+    for (const pNode of projNodes) {
+      if (pNode.screenX < -40 || pNode.screenX > stageWidth + 40 || pNode.screenY < -40 || pNode.screenY > stageHeight + 40) {
+        continue;
+      }
+      marksById.set(pNode.node.id, {
+        id: pNode.node.id,
+        kind: 'file',
+        screenX: pNode.screenX,
+        screenY: pNode.screenY,
+        radius: Math.max(4, pNode.radius),
+        alpha: 1,
+      });
+    }
+
+    for (const pAnchor of projectedAreaAnchorsRef.current.values()) {
+      if (!renderedAreaAnchorIdsRef.current.has(pAnchor.area.id)) continue;
+      marksById.set(pAnchor.area.id, {
+        id: pAnchor.area.id,
+        kind: 'area',
+        screenX: pAnchor.screenX,
+        screenY: pAnchor.screenY,
+        radius: Math.max(12, pAnchor.radius),
+        alpha: 1,
+      });
+    }
+
+    return {
+      revisionKey: `${snapshot.repository_id}:${snapshot.revision}`,
+      frameGeneration: frameGenerationRef.current,
+      stageWidth,
+      stageHeight,
+      marksById,
+    };
+  }, [snapshot.repository_id, snapshot.revision]);
+
   const handlePointerUp = (e: React.PointerEvent) => {
     const gesture = gestureRef.current;
     if (!gesture.active || gesture.pointerId !== e.pointerId) {
@@ -2424,12 +2470,27 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
 
     cleanUpPointerGesture(e);
 
-    // If primary click below threshold: perform selection WITHOUT moving the camera
+    // If primary click below threshold: perform selection or spatial drill-down WITHOUT moving the camera
     if (!wasDragging && e.button === 0) {
+      const inspectOnly =
+        e.altKey ||
+        e.shiftKey ||
+        e.metaKey ||
+        e.ctrlKey ||
+        Boolean(comparisonEdgeStatuses);
+
       // 1. File nodes have first-class selection precedence over area anchors & edges
       const hitNode = findNodeAtPoint(e.clientX, e.clientY);
       if (hitNode) {
         hoverControllerRef.current?.handleClickNode(hitNode.id);
+        if (!inspectOnly && onDrillDownIntent) {
+          onDrillDownIntent({
+            target: { kind: 'file', node: hitNode },
+            sourceFrame: captureSpatialSourceFrame(),
+          });
+          onAnnounce?.(`Drilling down into ${hitNode.filename} in 2D`);
+          return;
+        }
         onSelectNode(hitNode);
         onSelectEdge(null);
         onSelectAreaEdge?.(null);
@@ -2440,6 +2501,14 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
       if (scope === 'overview' && !isSmallRepo && !comparisonEdgeStatuses) {
         const hitArea = findAreaAnchorAtPoint(e.clientX, e.clientY);
         if (hitArea) {
+          if (!inspectOnly && onDrillDownIntent) {
+            onDrillDownIntent({
+              target: { kind: 'area', areaId: hitArea.id, areaName: hitArea.name },
+              sourceFrame: captureSpatialSourceFrame(),
+            });
+            onAnnounce?.(`Drilling down into architectural area ${hitArea.name} in 2D`);
+            return;
+          }
           onSelectArea?.(hitArea.id);
           onSelectNode(null);
           onSelectEdge(null);
@@ -2470,6 +2539,14 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
         } else {
           const hitArea = findAreaAnchorAtPoint(e.clientX, e.clientY);
           if (hitArea) {
+            if (!inspectOnly && onDrillDownIntent) {
+              onDrillDownIntent({
+                target: { kind: 'area', areaId: hitArea.id, areaName: hitArea.name },
+                sourceFrame: captureSpatialSourceFrame(),
+              });
+              onAnnounce?.(`Drilling down into architectural area ${hitArea.name} in 2D`);
+              return;
+            }
             if (hitArea.id !== selectedAreaId) {
               onSelectArea?.(hitArea.id);
               onAnnounce?.(`Switched to area ${hitArea.name}`);

@@ -1,4 +1,5 @@
 import { DependencyEdge, FileNode, GraphSnapshot } from '../../types/graph';
+import type { DerivedRepositoryStructure, RepositoryArea } from '../../utils/repositoryAreas';
 import {
   DeriveRelationshipOptions,
   OmissionStats,
@@ -6,6 +7,7 @@ import {
   RelationshipDepth,
   RelationshipDirection,
   RelationshipEdge,
+  RelationshipFocus,
   RelationshipGraphData,
   RelationshipNode,
 } from './relationshipTypes';
@@ -13,18 +15,8 @@ import {
 const DEFAULT_MAX_NODES = 120;
 const DEFAULT_MAX_EDGES = 240;
 
-export function deriveRelationshipGraph(
-  snapshot: GraphSnapshot | null,
-  focusNodeId: string | null,
-  options: DeriveRelationshipOptions = {}
-): RelationshipGraphData {
-  const depth: RelationshipDepth = options.depth ?? 1;
-  const direction: RelationshipDirection = options.direction ?? 'both';
-  const filterKinds = options.filterKinds && options.filterKinds.length > 0 ? options.filterKinds : null;
-  const maxNodes = options.maxNodes ?? DEFAULT_MAX_NODES;
-  const maxEdges = options.maxEdges ?? DEFAULT_MAX_EDGES;
-
-  const emptyOmission: OmissionStats = {
+function emptyOmissionStats(): OmissionStats {
+  return {
     totalDirectDependents: 0,
     omittedDirectDependents: 0,
     totalDirectDependencies: 0,
@@ -37,18 +29,111 @@ export function deriveRelationshipGraph(
     omittedEdges: 0,
     isCapped: false,
   };
+}
+
+function emptyGraphData(
+  depth: RelationshipDepth,
+  direction: RelationshipDirection
+): RelationshipGraphData {
+  return {
+    focusKind: null,
+    focusNode: null,
+    focusArea: null,
+    nodes: [],
+    edges: [],
+    nodesById: new Map(),
+    columns: [],
+    omission: emptyOmissionStats(),
+    depth,
+    direction,
+  };
+}
+
+function splitBudget(
+  a: FileNode[],
+  b: FileNode[],
+  budget: number
+): { keptA: FileNode[]; keptB: FileNode[]; remaining: number } {
+  const total = a.length + b.length;
+  if (total <= budget) {
+    return { keptA: a, keptB: b, remaining: budget - total };
+  }
+  const half = Math.floor(budget / 2);
+  if (a.length <= half) {
+    return { keptA: a, keptB: b.slice(0, budget - a.length), remaining: 0 };
+  }
+  if (b.length <= half) {
+    return { keptA: a.slice(0, budget - b.length), keptB: b, remaining: 0 };
+  }
+  return { keptA: a.slice(0, half), keptB: b.slice(0, budget - half), remaining: 0 };
+}
+
+function collectFinalEdges(
+  relevantEdges: DependencyEdge[],
+  nodesById: Map<string, RelationshipNode>,
+  isDirectEdge: (edge: DependencyEdge) => boolean,
+  maxEdges: number
+): { finalEdges: RelationshipEdge[]; totalCandidateEdges: number; omittedEdgesCount: number } {
+  const edgePairKeys = new Set<string>();
+  const mutualPairKeys = new Set<string>();
+
+  for (const edge of relevantEdges) {
+    if (nodesById.has(edge.source_file_id) && nodesById.has(edge.target_file_id)) {
+      const pairKey = `${edge.source_file_id}->${edge.target_file_id}`;
+      const reverseKey = `${edge.target_file_id}->${edge.source_file_id}`;
+      edgePairKeys.add(pairKey);
+      if (edgePairKeys.has(reverseKey)) {
+        mutualPairKeys.add(pairKey);
+        mutualPairKeys.add(reverseKey);
+      }
+    }
+  }
+
+  const edgePriority = (edge: DependencyEdge): number => {
+    if (isDirectEdge(edge)) return 1;
+    const src = nodesById.get(edge.source_file_id);
+    const tgt = nodesById.get(edge.target_file_id);
+    if (src?.isDirectNeighbor && tgt?.isDirectNeighbor) return 2;
+    return 3;
+  };
+
+  const candidateEdges = relevantEdges
+    .filter((edge) => nodesById.has(edge.source_file_id) && nodesById.has(edge.target_file_id))
+    .sort((a, b) => edgePriority(a) - edgePriority(b) || a.id.localeCompare(b.id));
+
+  const totalCandidateEdges = candidateEdges.length;
+  const keptEdgesList = candidateEdges.slice(0, maxEdges);
+  const omittedEdgesCount = Math.max(0, totalCandidateEdges - maxEdges);
+
+  const finalEdges: RelationshipEdge[] = keptEdgesList.map((edge) => {
+    const srcNode = nodesById.get(edge.source_file_id)!;
+    const tgtNode = nodesById.get(edge.target_file_id)!;
+    return {
+      edge,
+      sourceRole: srcNode.role,
+      targetRole: tgtNode.role,
+      isDirectToFocus: isDirectEdge(edge),
+      isMutual: mutualPairKeys.has(`${edge.source_file_id}->${edge.target_file_id}`),
+      isSelfLoop: edge.source_file_id === edge.target_file_id,
+    };
+  });
+
+  return { finalEdges, totalCandidateEdges, omittedEdgesCount };
+}
+
+export function deriveRelationshipGraph(
+  snapshot: GraphSnapshot | null,
+  focusNodeId: string | null,
+  options: DeriveRelationshipOptions = {}
+): RelationshipGraphData {
+  const depth: RelationshipDepth = options.depth ?? 1;
+  const direction: RelationshipDirection = options.direction ?? 'both';
+  const filterKinds = options.filterKinds && options.filterKinds.length > 0 ? options.filterKinds : null;
+  const maxNodes = options.maxNodes ?? DEFAULT_MAX_NODES;
+  const maxEdges = options.maxEdges ?? DEFAULT_MAX_EDGES;
 
   if (!snapshot || !focusNodeId) {
-    return {
-      focusNode: null,
-      nodes: [],
-      edges: [],
-      nodesById: new Map(),
-      columns: [],
-      omission: emptyOmission,
-      depth,
-      direction,
-    };
+    return emptyGraphData(depth, direction);
   }
 
   const nodeMap = new Map<string, FileNode>();
@@ -58,16 +143,7 @@ export function deriveRelationshipGraph(
 
   const focusNode = nodeMap.get(focusNodeId) || null;
   if (!focusNode) {
-    return {
-      focusNode: null,
-      nodes: [],
-      edges: [],
-      nodesById: new Map(),
-      columns: [],
-      omission: emptyOmission,
-      depth,
-      direction,
-    };
+    return emptyGraphData(depth, direction);
   }
 
   // Pre-filter snapshot edges by relationship kind if requested
@@ -148,54 +224,20 @@ export function deriveRelationshipGraph(
   let remainingNodeBudget = Math.max(0, maxNodes - 1);
 
   // Allocate direct neighbors first
-  const totalDirect = allDirectDependents.length + allDirectDependencies.length;
-  let keptDirectDependents: FileNode[] = [];
-  let keptDirectDependencies: FileNode[] = [];
-
-  if (totalDirect <= remainingNodeBudget) {
-    keptDirectDependents = allDirectDependents;
-    keptDirectDependencies = allDirectDependencies;
-    remainingNodeBudget -= totalDirect;
-  } else {
-    // Proportional allocation or fair split
-    const halfBudget = Math.floor(remainingNodeBudget / 2);
-    if (allDirectDependents.length <= halfBudget) {
-      keptDirectDependents = allDirectDependents;
-      keptDirectDependencies = allDirectDependencies.slice(0, remainingNodeBudget - keptDirectDependents.length);
-    } else if (allDirectDependencies.length <= halfBudget) {
-      keptDirectDependencies = allDirectDependencies;
-      keptDirectDependents = allDirectDependents.slice(0, remainingNodeBudget - keptDirectDependencies.length);
-    } else {
-      keptDirectDependents = allDirectDependents.slice(0, halfBudget);
-      keptDirectDependencies = allDirectDependencies.slice(0, remainingNodeBudget - halfBudget);
-    }
-    remainingNodeBudget = 0;
-  }
+  const directSplit = splitBudget(allDirectDependents, allDirectDependencies, remainingNodeBudget);
+  const keptDirectDependents = directSplit.keptA;
+  const keptDirectDependencies = directSplit.keptB;
+  remainingNodeBudget = directSplit.remaining;
 
   // Allocate second-hop neighbors with remaining budget
   let keptSecondHopDependents: FileNode[] = [];
   let keptSecondHopDependencies: FileNode[] = [];
 
   if (remainingNodeBudget > 0 && depth === 2) {
-    const totalSecondHop = allSecondHopDependents.length + allSecondHopDependencies.length;
-    if (totalSecondHop <= remainingNodeBudget) {
-      keptSecondHopDependents = allSecondHopDependents;
-      keptSecondHopDependencies = allSecondHopDependencies;
-      remainingNodeBudget -= totalSecondHop;
-    } else {
-      const halfBudget = Math.floor(remainingNodeBudget / 2);
-      if (allSecondHopDependents.length <= halfBudget) {
-        keptSecondHopDependents = allSecondHopDependents;
-        keptSecondHopDependencies = allSecondHopDependencies.slice(0, remainingNodeBudget - keptSecondHopDependents.length);
-      } else if (allSecondHopDependencies.length <= halfBudget) {
-        keptSecondHopDependencies = allSecondHopDependencies;
-        keptSecondHopDependents = allSecondHopDependents.slice(0, remainingNodeBudget - keptSecondHopDependencies.length);
-      } else {
-        keptSecondHopDependents = allSecondHopDependents.slice(0, halfBudget);
-        keptSecondHopDependencies = allSecondHopDependencies.slice(0, remainingNodeBudget - halfBudget);
-      }
-      remainingNodeBudget = 0;
-    }
+    const secondSplit = splitBudget(allSecondHopDependents, allSecondHopDependencies, remainingNodeBudget);
+    keptSecondHopDependents = secondSplit.keptA;
+    keptSecondHopDependencies = secondSplit.keptB;
+    remainingNodeBudget = secondSplit.remaining;
   }
 
   // Build finalized nodes list and map
@@ -274,60 +316,12 @@ export function deriveRelationshipGraph(
     nodesById.set(n.id, relNode);
   });
 
-  // 3. Collect and classify edges between all included nodes
-  // Detect bidirectional/mutual pairs: (source, target) & (target, source)
-  const edgePairKeys = new Set<string>();
-  const mutualPairKeys = new Set<string>();
-
-  for (const edge of relevantEdges) {
-    if (nodesById.has(edge.source_file_id) && nodesById.has(edge.target_file_id)) {
-      const pairKey = `${edge.source_file_id}->${edge.target_file_id}`;
-      const reverseKey = `${edge.target_file_id}->${edge.source_file_id}`;
-      edgePairKeys.add(pairKey);
-      if (edgePairKeys.has(reverseKey)) {
-        mutualPairKeys.add(pairKey);
-        mutualPairKeys.add(reverseKey);
-      }
-    }
-  }
-
-  // Prioritize edges:
-  // Priority 1: edges connected directly to focus
-  // Priority 2: edges between direct neighbors
-  // Priority 3: second hop edges
-  const edgePriority = (edge: DependencyEdge): number => {
-    const touchesFocus = edge.source_file_id === focusNodeId || edge.target_file_id === focusNodeId;
-    if (touchesFocus) return 1;
-    const src = nodesById.get(edge.source_file_id);
-    const tgt = nodesById.get(edge.target_file_id);
-    if (src?.isDirectNeighbor && tgt?.isDirectNeighbor) return 2;
-    return 3;
-  };
-
-  const candidateEdges = relevantEdges
-    .filter((edge) => nodesById.has(edge.source_file_id) && nodesById.has(edge.target_file_id))
-    .sort((a, b) => edgePriority(a) - edgePriority(b));
-
-  const totalCandidateEdges = candidateEdges.length;
-  const keptEdgesList = candidateEdges.slice(0, maxEdges);
-  const omittedEdgesCount = Math.max(0, totalCandidateEdges - maxEdges);
-
-  const finalEdges: RelationshipEdge[] = keptEdgesList.map((edge) => {
-    const srcNode = nodesById.get(edge.source_file_id)!;
-    const tgtNode = nodesById.get(edge.target_file_id)!;
-    const isDirectToFocus = edge.source_file_id === focusNodeId || edge.target_file_id === focusNodeId;
-    const isSelfLoop = edge.source_file_id === edge.target_file_id;
-    const isMutual = mutualPairKeys.has(`${edge.source_file_id}->${edge.target_file_id}`);
-
-    return {
-      edge,
-      sourceRole: srcNode.role,
-      targetRole: tgtNode.role,
-      isDirectToFocus,
-      isMutual,
-      isSelfLoop,
-    };
-  });
+  const { finalEdges, totalCandidateEdges, omittedEdgesCount } = collectFinalEdges(
+    relevantEdges,
+    nodesById,
+    (edge) => edge.source_file_id === focusNodeId || edge.target_file_id === focusNodeId,
+    maxEdges
+  );
 
   // Calculate Omission Stats
   const omittedDirectDependents = allDirectDependents.length - keptDirectDependents.length;
@@ -418,7 +412,9 @@ export function deriveRelationshipGraph(
   }
 
   return {
+    focusKind: 'file',
     focusNode,
+    focusArea: null,
     nodes: finalNodes,
     edges: finalEdges,
     nodesById,
@@ -427,4 +423,275 @@ export function deriveRelationshipGraph(
     depth,
     direction,
   };
+}
+
+export function deriveAreaRelationshipGraph(
+  snapshot: GraphSnapshot | null,
+  area: RepositoryArea | null,
+  options: DeriveRelationshipOptions = {}
+): RelationshipGraphData {
+  const depth: RelationshipDepth = options.depth ?? 1;
+  const direction: RelationshipDirection = options.direction ?? 'both';
+  const filterKinds = options.filterKinds && options.filterKinds.length > 0 ? options.filterKinds : null;
+  const maxNodes = options.maxNodes ?? DEFAULT_MAX_NODES;
+  const maxEdges = options.maxEdges ?? DEFAULT_MAX_EDGES;
+
+  if (!snapshot || !area) {
+    return emptyGraphData(depth, direction);
+  }
+
+  const nodeMap = new Map<string, FileNode>();
+  for (const node of snapshot.nodes) {
+    nodeMap.set(node.id, node);
+  }
+
+  const memberIds = new Set<string>();
+  const allMembers: FileNode[] = [];
+  for (const id of area.nodeIds) {
+    const file = nodeMap.get(id);
+    if (file && !memberIds.has(id)) {
+      memberIds.add(id);
+      allMembers.push(file);
+    }
+  }
+  allMembers.sort(
+    (a, b) => a.relative_path.localeCompare(b.relative_path) || a.id.localeCompare(b.id)
+  );
+
+  if (allMembers.length === 0) {
+    return emptyGraphData(depth, direction);
+  }
+
+  const relevantEdges = filterKinds
+    ? snapshot.edges.filter((e) => filterKinds.includes(e.relationship_kind))
+    : snapshot.edges;
+
+  const includeDependents = direction === 'both' || direction === 'dependents';
+  const includeDependencies = direction === 'both' || direction === 'dependencies';
+
+  const extDependentIds = new Set<string>();
+  const extDependencyIds = new Set<string>();
+
+  for (const edge of relevantEdges) {
+    const srcIn = memberIds.has(edge.source_file_id);
+    const tgtIn = memberIds.has(edge.target_file_id);
+    if (tgtIn && !srcIn && nodeMap.has(edge.source_file_id)) {
+      extDependentIds.add(edge.source_file_id);
+    }
+    if (srcIn && !tgtIn && nodeMap.has(edge.target_file_id)) {
+      extDependencyIds.add(edge.target_file_id);
+    }
+  }
+
+  const secondHopDepIds = new Set<string>();
+  const secondHopUseIds = new Set<string>();
+  if (depth === 2) {
+    if (includeDependents) {
+      for (const edge of relevantEdges) {
+        if (
+          extDependentIds.has(edge.target_file_id) &&
+          !memberIds.has(edge.source_file_id) &&
+          !extDependentIds.has(edge.source_file_id) &&
+          !extDependencyIds.has(edge.source_file_id) &&
+          nodeMap.has(edge.source_file_id)
+        ) {
+          secondHopDepIds.add(edge.source_file_id);
+        }
+      }
+    }
+    if (includeDependencies) {
+      for (const edge of relevantEdges) {
+        if (
+          extDependencyIds.has(edge.source_file_id) &&
+          !memberIds.has(edge.target_file_id) &&
+          !extDependencyIds.has(edge.target_file_id) &&
+          !extDependentIds.has(edge.target_file_id) &&
+          !secondHopDepIds.has(edge.target_file_id) &&
+          nodeMap.has(edge.target_file_id)
+        ) {
+          secondHopUseIds.add(edge.target_file_id);
+        }
+      }
+    }
+  }
+
+  const sortByPath = (ids: Set<string>): FileNode[] =>
+    Array.from(ids)
+      .map((id) => nodeMap.get(id)!)
+      .filter(Boolean)
+      .sort((a, b) => a.relative_path.localeCompare(b.relative_path) || a.id.localeCompare(b.id));
+
+  const allExtDependents = includeDependents ? sortByPath(extDependentIds) : [];
+  const allExtDependencies = includeDependencies ? sortByPath(extDependencyIds) : [];
+  const allSecondDependents = includeDependents && depth === 2 ? sortByPath(secondHopDepIds) : [];
+  const allSecondDependencies = includeDependencies && depth === 2 ? sortByPath(secondHopUseIds) : [];
+
+  // Reserve 1 visual slot for the central area anchor so total painted items <= maxNodes.
+  let remainingBudget = Math.max(0, maxNodes - 1);
+  const keptMembers = allMembers.slice(0, remainingBudget);
+  remainingBudget = Math.max(0, remainingBudget - keptMembers.length);
+
+  const extSplit = splitBudget(allExtDependents, allExtDependencies, remainingBudget);
+  const keptExtDependents = extSplit.keptA;
+  const keptExtDependencies = extSplit.keptB;
+  remainingBudget = extSplit.remaining;
+
+  let keptSecondDependents: FileNode[] = [];
+  let keptSecondDependencies: FileNode[] = [];
+  if (remainingBudget > 0 && depth === 2) {
+    const secSplit = splitBudget(allSecondDependents, allSecondDependencies, remainingBudget);
+    keptSecondDependents = secSplit.keptA;
+    keptSecondDependencies = secSplit.keptB;
+  }
+
+  const finalNodes: RelationshipNode[] = [];
+  const nodesById = new Map<string, RelationshipNode>();
+  const appendNodes = (
+    list: FileNode[],
+    role: RelationshipNode['role'],
+    columnIndex: number,
+    isDirectNeighbor: boolean,
+    hopDistance: number
+  ) => {
+    list.forEach((n, idx) => {
+      if (nodesById.has(n.id)) return;
+      const relNode: RelationshipNode = {
+        node: n,
+        role,
+        columnIndex,
+        rowIndex: idx,
+        isDirectNeighbor,
+        hopDistance,
+      };
+      finalNodes.push(relNode);
+      nodesById.set(n.id, relNode);
+    });
+  };
+
+  appendNodes(keptMembers, 'area-member', 0, true, 0);
+  appendNodes(keptExtDependents, 'dependent-1', -1, true, 1);
+  appendNodes(keptExtDependencies, 'dependency-1', 1, true, 1);
+  appendNodes(keptSecondDependents, 'dependent-2', -2, false, 2);
+  appendNodes(keptSecondDependencies, 'dependency-2', 2, false, 2);
+
+  const { finalEdges, totalCandidateEdges, omittedEdgesCount } = collectFinalEdges(
+    relevantEdges,
+    nodesById,
+    (edge) => memberIds.has(edge.source_file_id) || memberIds.has(edge.target_file_id),
+    maxEdges
+  );
+
+  const omittedMembers = allMembers.length - keptMembers.length;
+  const omittedDirectDependents = allExtDependents.length - keptExtDependents.length;
+  const omittedDirectDependencies = allExtDependencies.length - keptExtDependencies.length;
+  const omittedSecondHopDependents = allSecondDependents.length - keptSecondDependents.length;
+  const omittedSecondHopDependencies = allSecondDependencies.length - keptSecondDependencies.length;
+
+  const isCapped =
+    omittedMembers > 0 ||
+    omittedDirectDependents > 0 ||
+    omittedDirectDependencies > 0 ||
+    omittedSecondHopDependents > 0 ||
+    omittedSecondHopDependencies > 0 ||
+    omittedEdgesCount > 0;
+
+  const omission: OmissionStats = {
+    totalMembers: allMembers.length,
+    omittedMembers,
+    totalDirectDependents: allExtDependents.length,
+    omittedDirectDependents,
+    totalDirectDependencies: allExtDependencies.length,
+    omittedDirectDependencies,
+    totalSecondHopDependents: allSecondDependents.length,
+    omittedSecondHopDependents,
+    totalSecondHopDependencies: allSecondDependencies.length,
+    omittedSecondHopDependencies,
+    totalEdges: totalCandidateEdges,
+    omittedEdges: omittedEdgesCount,
+    isCapped,
+  };
+
+  const columns: RelationshipColumn[] = [];
+  if (includeDependents && depth === 2) {
+    columns.push({
+      role: 'dependent-2',
+      columnIndex: -2,
+      title: 'Files using external dependents',
+      subtitle: '2nd-hop external dependents',
+      nodes: finalNodes.filter((n) => n.role === 'dependent-2'),
+      omittedCount: omittedSecondHopDependents,
+      totalCount: allSecondDependents.length,
+    });
+  }
+  if (includeDependents) {
+    columns.push({
+      role: 'dependent-1',
+      columnIndex: -1,
+      title: 'External dependents',
+      subtitle: 'Files outside area using members',
+      nodes: finalNodes.filter((n) => n.role === 'dependent-1'),
+      omittedCount: omittedDirectDependents,
+      totalCount: allExtDependents.length,
+    });
+  }
+  columns.push({
+    role: 'area-member',
+    columnIndex: 0,
+    title: area.name,
+    subtitle: `${allMembers.length} member${allMembers.length === 1 ? '' : 's'} · ${area.displayPath}`,
+    nodes: finalNodes.filter((n) => n.role === 'area-member'),
+    omittedCount: omittedMembers,
+    totalCount: allMembers.length,
+  });
+  if (includeDependencies) {
+    columns.push({
+      role: 'dependency-1',
+      columnIndex: 1,
+      title: 'External dependencies',
+      subtitle: 'Files outside area used by members',
+      nodes: finalNodes.filter((n) => n.role === 'dependency-1'),
+      omittedCount: omittedDirectDependencies,
+      totalCount: allExtDependencies.length,
+    });
+  }
+  if (includeDependencies && depth === 2) {
+    columns.push({
+      role: 'dependency-2',
+      columnIndex: 2,
+      title: 'Files used by external dependencies',
+      subtitle: '2nd-hop external dependencies',
+      nodes: finalNodes.filter((n) => n.role === 'dependency-2'),
+      omittedCount: omittedSecondHopDependencies,
+      totalCount: allSecondDependencies.length,
+    });
+  }
+
+  return {
+    focusKind: 'area',
+    focusNode: null,
+    focusArea: area,
+    nodes: finalNodes,
+    edges: finalEdges,
+    nodesById,
+    columns,
+    omission,
+    depth,
+    direction,
+  };
+}
+
+export function deriveFocusedRelationshipGraph(
+  snapshot: GraphSnapshot | null,
+  focus: RelationshipFocus,
+  repoStructure: DerivedRepositoryStructure | null,
+  options: DeriveRelationshipOptions = {}
+): RelationshipGraphData {
+  if (!focus) {
+    return emptyGraphData(options.depth ?? 1, options.direction ?? 'both');
+  }
+  if (focus.kind === 'file') {
+    return deriveRelationshipGraph(snapshot, focus.nodeId, options);
+  }
+  const area = repoStructure?.areaMap.get(focus.areaId) ?? null;
+  return deriveAreaRelationshipGraph(snapshot, area, options);
 }

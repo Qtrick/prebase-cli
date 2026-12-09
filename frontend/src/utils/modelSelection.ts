@@ -44,20 +44,42 @@ export function getEnabledChatModels(settings: AiSettingsResponse | null): Model
 export function getSupportedEffortsForModel(model: ModelMetadata | null): ReasoningEffort[] {
   if (!model?.effort_profile) return [];
   if (model.effort_profile.wire_mode === 'none') return [];
-  return model.effort_profile.supported_efforts ?? [];
+  const raw = model.effort_profile.supported_efforts ?? [];
+  const seen = new Set<ReasoningEffort>();
+  const out: ReasoningEffort[] = [];
+  for (const eff of raw) {
+    if (eff !== 'automatic' && !seen.has(eff)) {
+      seen.add(eff);
+      out.push(eff);
+    }
+  }
+  return out;
+}
+
+export function getDefaultExplicitEffortForModel(model: ModelMetadata | null): ReasoningEffort {
+  if (!model) return 'automatic';
+  const supported = getSupportedEffortsForModel(model);
+  if (supported.length === 0) return 'automatic';
+  if (supported.includes('medium')) return 'medium';
+  const declared = model.effort_profile?.default_effort;
+  if (declared && declared !== 'automatic' && supported.includes(declared)) {
+    return declared;
+  }
+  for (const fallback of ['low', 'minimal', 'high', 'xhigh'] as const) {
+    if (supported.includes(fallback)) return fallback;
+  }
+  return supported[0];
 }
 
 export function resolveDraftEffortForModel(
   model: ModelMetadata | null,
   currentEffort: ReasoningEffort
 ): ReasoningEffort {
-  if (!model || currentEffort === 'automatic') return 'automatic';
+  if (!model) return 'automatic';
   const supported = getSupportedEffortsForModel(model);
   if (supported.length === 0) return 'automatic';
-  if (supported.includes(currentEffort)) return currentEffort;
-  return model.effort_profile?.default_effort && supported.includes(model.effort_profile.default_effort)
-    ? model.effort_profile.default_effort
-    : 'automatic';
+  if (currentEffort !== 'automatic' && supported.includes(currentEffort)) return currentEffort;
+  return getDefaultExplicitEffortForModel(model);
 }
 
 export function reconcileDraftModelSelection(

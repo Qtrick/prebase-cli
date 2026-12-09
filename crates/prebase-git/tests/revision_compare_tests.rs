@@ -166,24 +166,29 @@ fn test_list_tree_entries_classification_whitespace_and_read_blobs_batch() {
         ],
     );
 
-    // Add a tab-containing path in the index to verify parser resilience
-    let tab_oid = String::from_utf8(git_cmd_bytes(
-        repo,
-        &["hash-object", "-w", "--stdin"],
-        Some(b"tab content"),
-    ))
-    .unwrap()
-    .trim()
-    .to_string();
-    git_cmd(
-        repo,
-        &[
-            "update-index",
-            "--add",
-            "--cacheinfo",
-            &format!("100644,{tab_oid},has\ttab.txt"),
-        ],
-    );
+    // Add a tab-containing path in the index on Unix to verify real-tree parser resilience.
+    // Git for Windows rejects control characters in index paths; unconditional raw
+    // parse_ls_tree_output coverage below verifies the same guard on all platforms.
+    #[cfg(not(windows))]
+    {
+        let tab_oid = String::from_utf8(git_cmd_bytes(
+            repo,
+            &["hash-object", "-w", "--stdin"],
+            Some(b"tab content"),
+        ))
+        .unwrap()
+        .trim()
+        .to_string();
+        git_cmd(
+            repo,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("100644,{tab_oid},has\ttab.txt"),
+            ],
+        );
+    }
 
     git_cmd(repo, &["commit", "-m", "initial tree"]);
     let first_sha = git_cmd(repo, &["rev-parse", "HEAD"]).trim().to_string();
@@ -254,6 +259,69 @@ fn test_list_tree_entries_classification_whitespace_and_read_blobs_batch() {
         b"regular content\n"
     );
     assert!(!small_limit.contains_key(&spaced.object_id));
+}
+
+#[test]
+fn test_parse_ls_tree_output_filters_unsafe_and_malformed_records() {
+    use prebase_git::engine::parse_ls_tree_output;
+
+    let oid_a = "1111111111111111111111111111111111111111";
+    let oid_b = "2222222222222222222222222222222222222222";
+    let oid_c = "3333333333333333333333333333333333333333";
+    let oid_d = "4444444444444444444444444444444444444444";
+    let oid_e = "5555555555555555555555555555555555555555";
+
+    let mut raw = Vec::new();
+    // Valid regular blob
+    raw.extend_from_slice(format!("100644 blob {oid_a}      16\tregular.txt\0").as_bytes());
+    // Unsafe control characters after first TAB (tab and bell)
+    raw.extend_from_slice(format!("100644 blob {oid_b}      11\thas\ttab.txt\0").as_bytes());
+    raw.extend_from_slice(format!("100644 blob {oid_b}      11\tbell\x07.txt\0").as_bytes());
+    // Malformed: missing TAB delimiter
+    raw.extend_from_slice(format!("100644 blob {oid_b}      11 no_tab.txt\0").as_bytes());
+    // Unsafe: traversal, empty segment, absolute paths
+    raw.extend_from_slice(format!("100644 blob {oid_b}      11\t../escape.txt\0").as_bytes());
+    raw.extend_from_slice(format!("100644 blob {oid_b}      11\ta/../b.txt\0").as_bytes());
+    raw.extend_from_slice(format!("100644 blob {oid_b}      11\ta//b.txt\0").as_bytes());
+    raw.extend_from_slice(format!("100644 blob {oid_b}      11\t/abs.txt\0").as_bytes());
+    raw.extend_from_slice(format!("100644 blob {oid_b}      11\t\\win_abs.txt\0").as_bytes());
+    // Invalid UTF-8 path
+    raw.extend_from_slice(format!("100644 blob {oid_b}      11\t").as_bytes());
+    raw.extend_from_slice(b"bad_\xff_utf8.txt\0");
+    // Unsupported mode (tree 040000) and invalid OID
+    raw.extend_from_slice(format!("040000 tree {oid_b}       -\tsubdir\0").as_bytes());
+    raw.extend_from_slice(b"100644 blob notanoid      11\tbad_oid.txt\0");
+    // Valid spaced blob, symlink, and gitlink surrounding the unsafe records
+    raw.extend_from_slice(
+        format!("100644 blob {oid_c}      19\tdir with spaces/file name.txt\0").as_bytes(),
+    );
+    raw.extend_from_slice(format!("120000 blob {oid_d}      11\tsymlink.txt\0").as_bytes());
+    raw.extend_from_slice(format!("160000 commit {oid_e}       -\tsubmod\0").as_bytes());
+
+    let entries = parse_ls_tree_output(&raw);
+    assert_eq!(entries.len(), 4);
+
+    assert_eq!(entries[0].relative_path, "dir with spaces/file name.txt");
+    assert_eq!(entries[0].object_id, oid_c);
+    assert_eq!(entries[0].kind, GitTreeEntryKind::Blob);
+    assert_eq!(entries[0].size_bytes, 19);
+
+    assert_eq!(entries[1].relative_path, "regular.txt");
+    assert_eq!(entries[1].object_id, oid_a);
+    assert_eq!(entries[1].kind, GitTreeEntryKind::Blob);
+    assert_eq!(entries[1].size_bytes, 16);
+
+    assert_eq!(entries[2].relative_path, "submod");
+    assert_eq!(entries[2].object_id, oid_e);
+    assert_eq!(entries[2].kind, GitTreeEntryKind::Gitlink);
+    assert_eq!(entries[2].mode, "160000");
+    assert_eq!(entries[2].size_bytes, 0);
+
+    assert_eq!(entries[3].relative_path, "symlink.txt");
+    assert_eq!(entries[3].object_id, oid_d);
+    assert_eq!(entries[3].kind, GitTreeEntryKind::Symlink);
+    assert_eq!(entries[3].mode, "120000");
+    assert_eq!(entries[3].size_bytes, 11);
 }
 
 #[test]

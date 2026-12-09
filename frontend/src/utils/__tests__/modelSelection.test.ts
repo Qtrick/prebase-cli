@@ -5,6 +5,7 @@ import { ModelPicker } from '../../components/ModelPicker';
 import { AiSettingsResponse, ModelMetadata } from '../../types/ai';
 import {
   formatEffortLabel,
+  getDefaultExplicitEffortForModel,
   getEnabledChatModels,
   getManageableModels,
   getSupportedEffortsForModel,
@@ -135,5 +136,53 @@ describe('modelSelection & ModelPicker', () => {
     );
     expect(html).toContain('Gemini 4 Hydrogen · Extra High');
     expect(html).toContain('aria-haspopup="menu"');
+  });
+
+  it('filters automatic and duplicates from getSupportedEffortsForModel and resolves default explicit efforts', () => {
+    const withDupesAndAuto = makeModel({
+      effort_profile: {
+        wire_mode: 'level',
+        supported_efforts: ['automatic', 'low', 'medium', 'low', 'high', 'medium'],
+        default_effort: 'low',
+      },
+    });
+    expect(getSupportedEffortsForModel(withDupesAndAuto)).toEqual(['low', 'medium', 'high']);
+
+    // Selects 'medium' when supported even if default_effort is 'low'
+    expect(getDefaultExplicitEffortForModel(withDupesAndAuto)).toBe('medium');
+
+    // Falls back to verified default_effort ('low') when 'medium' is not supported
+    const lowHighOnly = makeModel({
+      effort_profile: {
+        wire_mode: 'level',
+        supported_efforts: ['low', 'high'],
+        default_effort: 'low',
+      },
+    });
+    expect(getDefaultExplicitEffortForModel(lowHighOnly)).toBe('low');
+
+    // Returns 'automatic' when wire_mode === 'none' or no supported efforts
+    const wireNone = makeModel({
+      effort_profile: {
+        wire_mode: 'none',
+        supported_efforts: ['low', 'medium'],
+        default_effort: 'medium',
+      },
+    });
+    expect(getDefaultExplicitEffortForModel(wireNone)).toBe('automatic');
+
+    const emptySupported = makeModel({
+      effort_profile: {
+        wire_mode: 'level',
+        supported_efforts: ['automatic'],
+        default_effort: 'automatic',
+      },
+    });
+    expect(getDefaultExplicitEffortForModel(emptySupported)).toBe('automatic');
+
+    // Migrates legacy 'automatic' on a named model to getDefaultExplicitEffortForModel(model)
+    expect(resolveDraftEffortForModel(withDupesAndAuto, 'automatic')).toBe('medium');
+    expect(resolveDraftEffortForModel(lowHighOnly, 'automatic')).toBe('low');
+    expect(resolveDraftEffortForModel(wireNone, 'automatic')).toBe('automatic');
   });
 });

@@ -365,10 +365,12 @@ def main():
             assert hovered_outside is None, f"Hover must clear when leaving canvas! Got {hovered_outside}"
             success("Hover successfully cancelled upon leaving canvas.")
 
-            # 2e. Immediate click selection without delay
-            log(f"Verifying immediate click selection on node {target_node['id']}...")
+            # 2e. Immediate Alt+Click inspect-in-3D selection without delay or leaving 3D
+            log(f"Verifying immediate Alt+Click 3D selection on node {target_node['id']}...")
             t_click_start = time.time()
+            page.keyboard.down("Alt")
             page.mouse.click(node_screen_x, node_screen_y)
+            page.keyboard.up("Alt")
             page.wait_for_timeout(100)
             selected_node = page.evaluate("() => window.__prebaseNetworkDebug.getSelectedNodeId()")
             assert selected_node == target_node["id"], (

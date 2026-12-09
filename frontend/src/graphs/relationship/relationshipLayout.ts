@@ -1,5 +1,6 @@
 import { DependencyEdge, FileNode, RelationshipKind } from '../../types/graph';
 import {
+  RelationshipArrangement,
   RelationshipGraphData,
   RelationshipRole,
 } from './relationshipTypes';
@@ -106,7 +107,7 @@ export function computeRelationshipLayout(
 ): RelationshipLayoutResult {
   const isVertical = viewport.width > 0 && viewport.width < 640;
 
-  if (!graphData.focusNode || graphData.nodes.length === 0) {
+  if ((!graphData.focusNode && !graphData.focusArea) || graphData.nodes.length === 0) {
     return {
       nodes: [],
       edges: [],
@@ -142,6 +143,7 @@ export function computeRelationshipLayout(
     ): { minX: number; maxX: number } => {
       const count = col.nodes.length;
       const isFocusCol = col.role === 'focus';
+      const isCenterMemberCol = col.role === 'area-member';
       const cardWidth = isFocusCol ? FOCUS_WIDTH : NEIGHBOR_WIDTH;
       const cardHeight = isFocusCol ? FOCUS_HEIGHT : NEIGHBOR_HEIGHT;
 
@@ -194,7 +196,10 @@ export function computeRelationshipLayout(
 
       let bankMinX: number;
       let bankMaxX: number;
-      if (!anyMultiLane) {
+      if (isCenterMemberCol) {
+        bankMinX = -bankWidth / 2;
+        bankMaxX = bankWidth / 2;
+      } else if (!anyMultiLane) {
         const centerX = col.columnIndex * effectiveColSpacing;
         bankMinX = centerX - bankWidth / 2;
         bankMaxX = centerX + bankWidth / 2;
@@ -269,15 +274,15 @@ export function computeRelationshipLayout(
       return { minX: bankMinX, maxX: bankMaxX };
     };
 
-    const focusCol = graphData.columns.find((c) => c.role === 'focus');
-    if (focusCol) {
-      placeHorizontalBand(focusCol, null, null);
-    }
+    const centerCol = graphData.columns.find((c) => c.columnIndex === 0);
+    const centerExtent = centerCol
+      ? placeHorizontalBand(centerCol, null, null)
+      : { minX: -FOCUS_WIDTH / 2, maxX: FOCUS_WIDTH / 2 };
 
     const leftCols = graphData.columns
       .filter((c) => c.columnIndex < 0)
       .sort((a, b) => b.columnIndex - a.columnIndex); // -1 before -2
-    let leftCursor = -FOCUS_WIDTH / 2 - BAND_GUTTER;
+    let leftCursor = centerExtent.minX - BAND_GUTTER;
     for (const col of leftCols) {
       const extent = placeHorizontalBand(col, leftCursor, null);
       leftCursor = extent.minX - BAND_GUTTER;
@@ -286,7 +291,7 @@ export function computeRelationshipLayout(
     const rightCols = graphData.columns
       .filter((c) => c.columnIndex > 0)
       .sort((a, b) => a.columnIndex - b.columnIndex); // 1 before 2
-    let rightCursor = FOCUS_WIDTH / 2 + BAND_GUTTER;
+    let rightCursor = centerExtent.maxX + BAND_GUTTER;
     for (const col of rightCols) {
       const extent = placeHorizontalBand(col, null, rightCursor);
       rightCursor = extent.maxX + BAND_GUTTER;
@@ -384,15 +389,15 @@ export function computeRelationshipLayout(
       };
     };
 
-    const focusCol = graphData.columns.find((c) => c.role === 'focus');
-    if (focusCol) {
-      placeVerticalBand(focusCol, 0, false);
-    }
+    const centerCol = graphData.columns.find((c) => c.columnIndex === 0);
+    const centerExtent = centerCol
+      ? placeVerticalBand(centerCol, 0, false)
+      : { minY: -FOCUS_HEIGHT / 2, maxY: FOCUS_HEIGHT / 2 };
 
     const topCols = graphData.columns
       .filter((c) => c.columnIndex < 0)
       .sort((a, b) => b.columnIndex - a.columnIndex);
-    let topCursor = -FOCUS_HEIGHT / 2 - BAND_GAP_Y;
+    let topCursor = centerExtent.minY - BAND_GAP_Y;
     for (const col of topCols) {
       const extent = placeVerticalBand(col, topCursor, true);
       topCursor = extent.minY - BAND_GAP_Y;
@@ -401,7 +406,7 @@ export function computeRelationshipLayout(
     const botCols = graphData.columns
       .filter((c) => c.columnIndex > 0)
       .sort((a, b) => a.columnIndex - b.columnIndex);
-    let botCursor = FOCUS_HEIGHT / 2 + BAND_GAP_Y;
+    let botCursor = centerExtent.maxY + BAND_GAP_Y;
     for (const col of botCols) {
       const extent = placeVerticalBand(col, botCursor, false);
       botCursor = extent.maxY + BAND_GAP_Y;
@@ -602,4 +607,46 @@ export function computeRelationshipLayout(
     headers,
     isVertical,
   };
+}
+
+/**
+ * Selects the effective 2D arrangement ('network' vs 'dense') using
+ * appearance-independent neighborhood counts, truncation status, and
+ * settled viewport capacity, with hysteresis to prevent oscillation.
+ */
+export function selectEffectiveArrangement(
+  graphData: RelationshipGraphData,
+  viewport: { width: number; height: number },
+  previousArrangement?: RelationshipArrangement
+): RelationshipArrangement {
+  const { omission } = graphData;
+  const directCount =
+    (omission.totalMembers ?? 0) +
+    omission.totalDirectDependents +
+    omission.totalDirectDependencies;
+  const totalVisible = graphData.nodes.length;
+  const tightViewport =
+    viewport.width > 0 &&
+    viewport.height > 0 &&
+    Math.min(viewport.width, viewport.height) < 520;
+
+  if (previousArrangement === 'dense') {
+    const canExitDense =
+      !omission.isCapped &&
+      directCount <= 28 &&
+      totalVisible <= 36 &&
+      (!tightViewport || totalVisible <= 22);
+    return canExitDense ? 'network' : 'dense';
+  }
+
+  if (
+    omission.isCapped ||
+    directCount > 40 ||
+    totalVisible > 50 ||
+    (tightViewport && totalVisible > 28 && directCount >= 25)
+  ) {
+    return 'dense';
+  }
+
+  return 'network';
 }

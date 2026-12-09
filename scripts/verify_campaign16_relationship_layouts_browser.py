@@ -49,6 +49,13 @@ def build_fixture(repo: Path) -> None:
             "import { GraphNode } from '../types/graph';\nexport const n: GraphNode = { id: 'x' };\n",
             encoding='utf-8',
         )
+    (repo / 'frontend/src/small').mkdir(parents=True, exist_ok=True)
+    (repo / 'frontend/src/small/core.ts').write_text('export const core = 1;\n', encoding='utf-8')
+    for i in range(1, 5):
+        (repo / f'frontend/src/small/user_{i}.ts').write_text(
+            "import { core } from './core';\nexport const u = core;\n",
+            encoding='utf-8',
+        )
     (repo / 'package.json').write_text('{"name":"c16-fixture","version":"1.0.0"}\n', encoding='utf-8')
     git(repo, 'init', '-b', 'main')
     git(repo, 'config', 'user.name', 'PreBase Test')
@@ -141,7 +148,7 @@ def main() -> int:
                     page,
                     '''() => {
                         const d = window.__prebaseRelationshipDebug;
-                        return d && d.mode === 'layered' && d.renderedNodeCount === 73 ? d : null;
+                        return d && d.mode === 'dense' && d.renderedNodeCount === 73 ? d : null;
                     }''',
                 )
                 assert layered_dbg['layout']['bounds']['height'] < 950, layered_dbg['layout']['bounds']
@@ -154,7 +161,7 @@ def main() -> int:
                 }''')
                 assert not meta_overflow, 'Expected .meta-tags to wrap without horizontal overflow'
 
-                # Presets must NOT appear in layered mode
+                # Presets must NOT appear in dense mode
                 expect(page.get_by_role('region', name='Network layout presets')).to_have_count(0)
                 page.screenshot(path=str(OUT / '01-layered-72dep-dark.png'))
 
@@ -163,13 +170,16 @@ def main() -> int:
                 page.wait_for_timeout(150)
                 page.screenshot(path=str(OUT / '02-layered-72dep-fit.png'))
 
-                # Toggle Layered -> Network
-                page.get_by_role('radio', name='Network').click()
+                # Navigate to sparse 4-dependent file (core.ts) -> automatic network arrangement
+                base_origin = page.url.split('?')[0]
+                page.goto(f'{base_origin}?view=2d&focus=frontend/src/small/core.ts', wait_until='domcontentloaded')
+                expect(page.locator('.relationship-canvas')).to_be_visible(timeout=15000)
+
                 net_dbg = poll_until(
                     page,
                     '''() => {
                         const d = window.__prebaseRelationshipDebug;
-                        return d && d.mode === 'network' && d.simSettled && d.simNodeCount === 73 ? d : null;
+                        return d && d.mode === 'network' && d.simSettled && d.simNodeCount === 5 ? d : null;
                     }''',
                 )
                 expect(page.get_by_role('region', name='Network layout presets')).to_be_visible()
