@@ -364,10 +364,17 @@ def main() -> int:
                 expect(page.locator('.model-picker-drill')).to_be_visible()
                 expect(page.locator('.model-picker-drill').get_by_role('menuitemradio', name='Automatic')).to_have_count(0)
                 page.screenshot(path=str(OUT / '07-model-picker-narrow-dark.png'))
+
+                # First Escape exits drill-in back to parent popover; second Escape closes popover
                 page.keyboard.press('Escape')
+                expect(page.locator('.model-picker-drill')).to_have_count(0)
+                expect(popover).to_be_visible()
+                page.keyboard.press('Escape')
+                expect(popover).to_have_count(0, timeout=2000)
 
                 # Reduced motion closes immediately
                 page.emulate_media(reduced_motion='reduce')
+                poll_until(page, "() => document.documentElement.dataset.motion === 'disabled'", timeout_s=2.0)
                 page.locator('.model-picker-trigger').click()
                 expect(popover).to_be_visible()
                 page.keyboard.press('Escape')

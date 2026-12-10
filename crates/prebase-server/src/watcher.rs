@@ -17,9 +17,57 @@ pub struct RepoWatcherHandle {
     pub task_handle: tokio::task::JoinHandle<()>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatcherEventKind {
+    Create,
+    ModifyDataOrName,
+    ModifyMetadata,
+    Remove,
+    Other,
+}
+
+#[derive(Debug, Clone)]
+struct WatcherEvent {
+    kind: WatcherEventKind,
+    path: PathBuf,
+    is_rescan: bool,
+}
+
+fn classify_notify_kind(kind: &EventKind) -> Option<WatcherEventKind> {
+    match kind {
+        EventKind::Access(_) => None,
+        EventKind::Create(_) => Some(WatcherEventKind::Create),
+        EventKind::Modify(notify::event::ModifyKind::Metadata(_)) => {
+            Some(WatcherEventKind::ModifyMetadata)
+        }
+        EventKind::Modify(_) => Some(WatcherEventKind::ModifyDataOrName),
+        EventKind::Remove(_) => Some(WatcherEventKind::Remove),
+        EventKind::Any | EventKind::Other => Some(WatcherEventKind::Other),
+    }
+}
+
+/// Returns `true` when an event should be treated as non-semantic directory/metadata churn
+/// rather than a repository content or tree change.
+fn is_non_semantic_dir_or_metadata_event(
+    kind: WatcherEventKind,
+    abs_path: &Path,
+    rel_path: &Path,
+) -> bool {
+    if kind == WatcherEventKind::ModifyMetadata {
+        return true;
+    }
+    if rel_path.as_os_str().is_empty() {
+        return true;
+    }
+    if abs_path.is_dir() && kind == WatcherEventKind::ModifyDataOrName {
+        return true;
+    }
+    false
+}
+
 pub fn start_repo_watcher(state: Arc<AppState>) -> Result<RepoWatcherHandle, notify::Error> {
     let root_path = state.root_path.clone();
-    let (tx, mut rx) = mpsc::channel::<PathBuf>(1024);
+    let (tx, mut rx) = mpsc::channel::<WatcherEvent>(1024);
 
     let overflow_flag = Arc::new(AtomicBool::new(false));
     let overflow_cb = overflow_flag.clone();
@@ -28,30 +76,43 @@ pub fn start_repo_watcher(state: Arc<AppState>) -> Result<RepoWatcherHandle, not
     let tx_clone = tx.clone();
     let mut watcher = RecommendedWatcher::new(
         move |res: Result<Event, notify::Error>| match res {
-            Ok(event) => match event.kind {
-                EventKind::Access(_) => {}
-                _ => {
-                    if event.paths.is_empty() {
-                        overflow_cb.store(true, Ordering::SeqCst);
-                        let _ = tx_clone.try_send(PathBuf::new());
-                    } else {
-                        for path in event.paths {
-                            if let Err(mpsc::error::TrySendError::Full(_)) = tx_clone.try_send(path)
-                            {
-                                warn!(
-                                    "Filesystem watcher channel full, setting overflow flag for rescan"
-                                );
-                                overflow_cb.store(true, Ordering::SeqCst);
-                            }
+            Ok(event) => {
+                let Some(kind) = classify_notify_kind(&event.kind) else {
+                    return;
+                };
+                if event.paths.is_empty() {
+                    overflow_cb.store(true, Ordering::SeqCst);
+                    let _ = tx_clone.try_send(WatcherEvent {
+                        kind,
+                        path: PathBuf::new(),
+                        is_rescan: true,
+                    });
+                } else {
+                    for path in event.paths {
+                        if let Err(mpsc::error::TrySendError::Full(_)) =
+                            tx_clone.try_send(WatcherEvent {
+                                kind,
+                                path,
+                                is_rescan: false,
+                            })
+                        {
+                            warn!(
+                                "Filesystem watcher channel full, setting overflow flag for rescan"
+                            );
+                            overflow_cb.store(true, Ordering::SeqCst);
                         }
                     }
                 }
-            },
+            }
             Err(e) => {
                 warn!("Filesystem watcher event error: {e}");
                 overflow_cb.store(true, Ordering::SeqCst);
                 state_cb.set_watcher_health(WatcherHealth::Degraded);
-                let _ = tx_clone.try_send(PathBuf::new());
+                let _ = tx_clone.try_send(WatcherEvent {
+                    kind: WatcherEventKind::Other,
+                    path: PathBuf::new(),
+                    is_rescan: true,
+                });
             }
         },
         notify::Config::default(),
@@ -115,11 +176,15 @@ pub fn start_repo_watcher(state: Arc<AppState>) -> Result<RepoWatcherHandle, not
                     }
 
                     match msg_opt {
-                        Some(path) => {
-                            if path.as_os_str().is_empty() {
+                        Some(ev) => {
+                            if ev.is_rescan || ev.path.as_os_str().is_empty() {
                                 continue;
                             }
-                            if let Some(rel) = extract_relative_path(&path, &state.root_path, &state.canonical_root) {
+                            if let Some(rel) = extract_relative_path(
+                                &ev.path,
+                                &state.root_path,
+                                &state.canonical_root,
+                            ) {
                                 if is_git_ref_path(&rel) {
                                     git_ref_changed = true;
                                     continue;
@@ -129,10 +194,14 @@ pub fn start_repo_watcher(state: Arc<AppState>) -> Result<RepoWatcherHandle, not
                                     continue;
                                 }
 
-                                if is_supported_source_file(&path) {
+                                if is_non_semantic_dir_or_metadata_event(ev.kind, &ev.path, &rel) {
+                                    continue;
+                                }
+
+                                if is_supported_source_file(&ev.path) {
                                     changed_sources.insert(rel.to_string_lossy().replace('\\', "/"));
                                 } else {
-                                    // Any other non-ignored filesystem change (e.g. README.md, styles.css, directory changes)
+                                    // Any other non-ignored filesystem change (e.g. README.md, styles.css, directory create/remove)
                                     // requires a full rescan to maintain truthful discovered file counts, coverage, and metadata.
                                     full_rescan_needed = true;
                                 }
@@ -605,5 +674,70 @@ mod tests {
             extract_relative_path(Path::new("/etc/passwd"), root, canonical_root),
             None
         );
+    }
+
+    #[test]
+    fn test_classify_and_filter_non_semantic_dir_and_metadata_events() {
+        use notify::event::{CreateKind, MetadataKind, ModifyKind, RemoveKind};
+
+        assert_eq!(
+            classify_notify_kind(&EventKind::Access(notify::event::AccessKind::Any)),
+            None
+        );
+        assert_eq!(
+            classify_notify_kind(&EventKind::Create(CreateKind::File)),
+            Some(WatcherEventKind::Create)
+        );
+        assert_eq!(
+            classify_notify_kind(&EventKind::Modify(ModifyKind::Metadata(
+                MetadataKind::WriteTime
+            ))),
+            Some(WatcherEventKind::ModifyMetadata)
+        );
+        assert_eq!(
+            classify_notify_kind(&EventKind::Modify(ModifyKind::Data(
+                notify::event::DataChange::Content
+            ))),
+            Some(WatcherEventKind::ModifyDataOrName)
+        );
+        assert_eq!(
+            classify_notify_kind(&EventKind::Remove(RemoveKind::File)),
+            Some(WatcherEventKind::Remove)
+        );
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir_path = temp.path().join("src");
+        let file_path = dir_path.join("notes.txt");
+        std::fs::create_dir_all(&dir_path).unwrap();
+        std::fs::write(&file_path, "hello").unwrap();
+
+        // Root directory notifications (empty relative path) are non-semantic churn
+        assert!(is_non_semantic_dir_or_metadata_event(
+            WatcherEventKind::ModifyDataOrName,
+            temp.path(),
+            Path::new("")
+        ));
+        // Metadata-only modifications on files or directories are non-semantic
+        assert!(is_non_semantic_dir_or_metadata_event(
+            WatcherEventKind::ModifyMetadata,
+            &file_path,
+            Path::new("src/notes.txt")
+        ));
+        // Directory modify (mtime/children) is non-semantic, whereas Create/Remove on a subdir is semantic
+        assert!(is_non_semantic_dir_or_metadata_event(
+            WatcherEventKind::ModifyDataOrName,
+            &dir_path,
+            Path::new("src")
+        ));
+        assert!(!is_non_semantic_dir_or_metadata_event(
+            WatcherEventKind::Create,
+            &dir_path,
+            Path::new("src")
+        ));
+        assert!(!is_non_semantic_dir_or_metadata_event(
+            WatcherEventKind::ModifyDataOrName,
+            &file_path,
+            Path::new("src/notes.txt")
+        ));
     }
 }

@@ -1,5 +1,11 @@
 import { DependencyEdge, FileNode, RelationshipKind } from '../../types/graph';
 import {
+  DENSE_CARD_FOCUS_H,
+  DENSE_CARD_FOCUS_W,
+  DENSE_CARD_NEIGHBOR_H,
+  DENSE_CARD_NEIGHBOR_W,
+} from './relationshipGeometry';
+import {
   RelationshipArrangement,
   RelationshipGraphData,
   RelationshipRole,
@@ -79,10 +85,10 @@ export interface RelationshipLayoutResult {
   isVertical: boolean;
 }
 
-const FOCUS_WIDTH = 250;
-const FOCUS_HEIGHT = 58;
-const NEIGHBOR_WIDTH = 220;
-const NEIGHBOR_HEIGHT = 48;
+const FOCUS_WIDTH = DENSE_CARD_FOCUS_W;
+const FOCUS_HEIGHT = DENSE_CARD_FOCUS_H;
+const NEIGHBOR_WIDTH = DENSE_CARD_NEIGHBOR_W;
+const NEIGHBOR_HEIGHT = DENSE_CARD_NEIGHBOR_H;
 const COL_SPACING = 300;
 const ROW_GAP = 14;
 const LANE_GAP = 24;

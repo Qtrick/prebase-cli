@@ -19,7 +19,6 @@ import {
   Check,
   Loader2,
   AlertCircle,
-  PanelRightClose,
   ChevronDown,
   ChevronRight,
 } from 'lucide-react';
@@ -29,8 +28,6 @@ interface CommitInspectorProps {
   snapshot: GraphSnapshot | null;
   onClose: () => void;
   onNavigateToNetwork: (node: FileNode) => void;
-  isCollapsed?: boolean;
-  onToggleCollapse?: () => void;
   gitStatus?: GitStatus | null;
   totalCommits?: number | null;
   loadedCommitsCount?: number;
@@ -55,8 +52,6 @@ export const CommitInspector: React.FC<CommitInspectorProps> = ({
   snapshot,
   onClose,
   onNavigateToNetwork,
-  isCollapsed = false,
-  onToggleCollapse,
   gitStatus,
   totalCommits,
   loadedCommitsCount,
@@ -176,23 +171,11 @@ export const CommitInspector: React.FC<CommitInspectorProps> = ({
 
   if (!selectedCommit) {
     return (
-      <aside className={`inspector-panel ${isCollapsed ? 'collapsed' : ''}`}>
+      <aside className="inspector-panel">
         <div className="inspector-header">
           <div className="inspector-title" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
             <Clock size={16} color="#38bdf8" />
             <span>Git History Overview</span>
-          </div>
-          <div className="header-action-group">
-            {onToggleCollapse && (
-              <button
-                className="icon-action-btn"
-                onClick={onToggleCollapse}
-                title="Collapse inspector"
-                aria-label="Collapse inspector"
-              >
-                <PanelRightClose size={15} />
-              </button>
-            )}
           </div>
         </div>
 
@@ -308,7 +291,7 @@ export const CommitInspector: React.FC<CommitInspectorProps> = ({
   }
 
   return (
-    <aside className={`inspector-panel commit-inspector ${isCollapsed ? 'collapsed' : ''}`}>
+    <aside className="inspector-panel commit-inspector">
       {/* Header */}
       <div className="inspector-header">
         <div className="inspector-title" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
@@ -316,16 +299,6 @@ export const CommitInspector: React.FC<CommitInspectorProps> = ({
           <span className="mono">{selectedCommit.short_hash}</span>
         </div>
         <div className="header-action-group">
-          {onToggleCollapse && (
-            <button
-              className="icon-action-btn"
-              onClick={onToggleCollapse}
-              title="Collapse inspector"
-              aria-label="Collapse inspector"
-            >
-              <PanelRightClose size={15} />
-            </button>
-          )}
           <button className="close-btn" onClick={onClose} title="Close inspector" aria-label="Close inspector">
             <X size={16} />
           </button>

@@ -37,6 +37,29 @@ export function isDocumentMotionEnabled(): boolean {
   return !readSystemReducedMotion();
 }
 
+/**
+ * Read-only subscription to the document-level motion policy (`data-motion` + OS reduced motion).
+ * Does not mutate `document.documentElement.dataset.motion`.
+ */
+export function useDocumentMotionEnabled(): boolean {
+  const systemReducedMotion = useSystemReducedMotion();
+  const [docDisabled, setDocDisabled] = useState<boolean>(() =>
+    typeof document !== 'undefined' && document.documentElement.dataset.motion === 'disabled'
+  );
+
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof MutationObserver !== 'function') return;
+    const el = document.documentElement;
+    const sync = () => setDocDisabled(el.dataset.motion === 'disabled');
+    sync();
+    const mo = new MutationObserver(sync);
+    mo.observe(el, { attributes: true, attributeFilter: ['data-motion'] });
+    return () => mo.disconnect();
+  }, []);
+
+  return !docDisabled && !systemReducedMotion;
+}
+
 export function useSystemReducedMotion(): boolean {
   const [reduced, setReduced] = useState<boolean>(readSystemReducedMotion);
 

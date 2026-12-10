@@ -293,6 +293,21 @@ async fn test_watcher_live_sync_lifecycle() {
         "notes.txt must appear in snapshot nodes"
     );
 
+    // Allow any trailing OS-delivered events from writing notes.txt to settle past the 200ms debounce
+    // and 300ms cooldown before testing ignored files.
+    let settle_window = tokio::time::sleep(Duration::from_millis(350));
+    tokio::pin!(settle_window);
+    loop {
+        tokio::select! {
+            _ = &mut settle_window => break,
+            evt = event_rx.recv() => {
+                if let Ok(ServerEvent::NetworkUpdated { revision, .. }) = evt {
+                    panic!("Unexpected trailing NetworkUpdated revision {revision} after notes.txt settled");
+                }
+            }
+        }
+    }
+
     // 7b. Modify ignored files (.DS_Store, scratch.tmp), verify revision does NOT increment
     fs::write(repo_path.join(".DS_Store"), "mock macos ds store")
         .expect("failed to write .DS_Store");

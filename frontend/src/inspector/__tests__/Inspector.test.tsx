@@ -614,7 +614,7 @@ describe('Inspector Unit & Behavioral Tests', () => {
         expect(html).toContain('Failed');
       });
 
-      it('supports collapsed state via CSS class', () => {
+      it('always renders inspector content without nested collapse or selection-clearing close button', () => {
         const node = makeNode();
         const snapshot = makeSnapshot({ nodes: [node] });
         const html = renderToStaticMarkup(
@@ -624,11 +624,13 @@ describe('Inspector Unit & Behavioral Tests', () => {
             snapshot={snapshot}
             onSelectNode={vi.fn()}
             onClose={vi.fn()}
-            isCollapsed={true}
           />
         );
 
-        expect(html).toContain('inspector-panel collapsed');
+        expect(html).toContain('inspector-panel');
+        expect(html).not.toContain('inspector-panel collapsed');
+        expect(html).not.toContain('Collapse inspector');
+        expect(html).not.toContain('Close inspector');
       });
     });
 

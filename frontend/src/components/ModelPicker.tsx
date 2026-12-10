@@ -21,7 +21,7 @@ import {
   getSupportedEffortsForModel,
   resolveDraftEffortForModel,
 } from '../utils/modelSelection';
-import { isDocumentMotionEnabled, MOTION_TIMINGS } from '../utils/motionPolicy';
+import { MOTION_TIMINGS, useDocumentMotionEnabled } from '../utils/motionPolicy';
 import { usePresence } from '../utils/usePresence';
 
 export interface ModelPickerProps {
@@ -63,8 +63,17 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
 
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
-  const motionEnabled = isDocumentMotionEnabled();
+  const focusTimerRef = useRef<number | null>(null);
+  const motionEnabled = useDocumentMotionEnabled();
   const popoverPresence = usePresence(open, motionEnabled, MOTION_TIMINGS.menuMs, 140);
+
+  useEffect(() => {
+    return () => {
+      if (focusTimerRef.current !== null) {
+        window.clearTimeout(focusTimerRef.current);
+      }
+    };
+  }, []);
 
   const enabledModels = useMemo(() => getEnabledChatModels(aiSettings), [aiSettings]);
   const selectedModelMeta = useMemo(
@@ -173,7 +182,13 @@ export const ModelPicker: React.FC<ModelPickerProps> = ({
     setOpen(false);
     setSubmenuModelId(null);
     setDrillInModelId(null);
-    window.setTimeout(() => triggerRef.current?.focus(), 0);
+    if (focusTimerRef.current !== null) {
+      window.clearTimeout(focusTimerRef.current);
+    }
+    focusTimerRef.current = window.setTimeout(() => {
+      focusTimerRef.current = null;
+      triggerRef.current?.focus();
+    }, 0);
   };
 
   const activeEffortModelId = drillInModelId ?? submenuModelId;

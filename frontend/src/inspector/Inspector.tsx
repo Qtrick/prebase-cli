@@ -43,7 +43,6 @@ import {
   Compass,
   Copy,
   Check,
-  PanelRightClose,
   Folder,
   Info,
   ChevronRight,
@@ -78,7 +77,7 @@ interface InspectorProps {
   onOpenPathExplorer?: (node: FileNode) => void;
   snapshot: GraphSnapshot | null;
   onSelectNode: (node: FileNode) => void;
-  onClose: () => void;
+  onClose?: () => void;
   onViewFileHistory?: (filePath: string) => void;
   onRevealNode?: (nodeId: string) => void;
   networkViewMode?: '3d' | '2d';
@@ -86,8 +85,6 @@ interface InspectorProps {
   onExplore2D?: (node: FileNode) => void;
   onRefocus2D?: (nodeId: string) => void;
   onSwitchTo3D?: () => void;
-  isCollapsed?: boolean;
-  onToggleCollapse?: () => void;
   theme?: 'dark' | 'light';
   activeRev?: string | null;
   workingTreeRevision?: number;
@@ -166,7 +163,6 @@ export const Inspector: React.FC<InspectorProps> = ({
   onOpenPathExplorer,
   snapshot,
   onSelectNode,
-  onClose,
   onViewFileHistory,
   onRevealNode,
   networkViewMode = '3d',
@@ -174,8 +170,6 @@ export const Inspector: React.FC<InspectorProps> = ({
   onExplore2D,
   onRefocus2D,
   onSwitchTo3D,
-  isCollapsed = false,
-  onToggleCollapse,
   theme = 'dark',
   activeRev = null,
   workingTreeRevision,
@@ -350,7 +344,7 @@ export const Inspector: React.FC<InspectorProps> = ({
   // 0A. DEPENDENCY PATH EXPLORER
   if (isPathExplorerOpen) {
     return (
-      <aside className={`inspector-panel ${isCollapsed ? 'collapsed' : ''}`}>
+      <aside className="inspector-panel">
         <PathExplorer
           initialSourceNode={pathExplorerSourceNode || selectedNode}
           snapshot={snapshot}
@@ -375,7 +369,7 @@ export const Inspector: React.FC<InspectorProps> = ({
   // 0B. CIRCULAR DEPENDENCY GROUP INSPECTOR
   if (selectedCycleGroup) {
     return (
-      <aside className={`inspector-panel ${isCollapsed ? 'collapsed' : ''}`}>
+      <aside className="inspector-panel">
         <CycleGroupInspector
           cycleGroup={selectedCycleGroup}
           snapshot={snapshot}
@@ -394,23 +388,13 @@ export const Inspector: React.FC<InspectorProps> = ({
     const isOutgoing = selectedAreaId ? focusedAreaEdge.sourceAreaId === selectedAreaId : true;
 
     return (
-      <aside className={`inspector-panel ${isCollapsed ? 'collapsed' : ''}`}>
+      <aside className="inspector-panel">
         <div className="inspector-header">
           <div className="node-title-group">
             <Layers size={16} color="#38bdf8" />
             <h3 className="file-name">Area Connection</h3>
           </div>
           <div className="header-action-group">
-            {onToggleCollapse && (
-              <button
-                className="icon-action-btn"
-                onClick={onToggleCollapse}
-                title="Collapse inspector"
-                aria-label="Collapse inspector"
-              >
-                <PanelRightClose size={15} />
-              </button>
-            )}
             <button
               className="close-btn"
               onClick={() => {
@@ -559,23 +543,13 @@ export const Inspector: React.FC<InspectorProps> = ({
     const totalCrossEdges = crossAreaEdges.reduce((sum, e) => sum + e.edgeCount, 0);
 
     return (
-      <aside className={`inspector-panel ${isCollapsed ? 'collapsed' : ''}`}>
+      <aside className="inspector-panel">
         <div className="inspector-header">
           <div className="node-title-group">
             <Layers size={16} color="#38bdf8" />
             <h3 className="file-name">Area Comparison ({selectedAreaIds.length})</h3>
           </div>
           <div className="header-action-group">
-            {onToggleCollapse && (
-              <button
-                className="icon-action-btn"
-                onClick={onToggleCollapse}
-                title="Collapse inspector"
-                aria-label="Collapse inspector"
-              >
-                <PanelRightClose size={15} />
-              </button>
-            )}
             <button
               className="close-btn"
               onClick={() => onClearAreas?.()}
@@ -732,31 +706,11 @@ export const Inspector: React.FC<InspectorProps> = ({
   if (!selectedNode && !selectedEdge && selectedAreaId) {
     const currentArea = repoStructure?.areaMap.get(selectedAreaId);
     return (
-      <aside className={`inspector-panel ${isCollapsed ? 'collapsed' : ''}`}>
+      <aside className="inspector-panel">
         <div className="inspector-header">
           <div className="node-title-group">
             <Folder size={16} color="#38bdf8" />
             <h3 className="file-name">{currentArea?.name || selectedAreaId}</h3>
-          </div>
-          <div className="header-action-group">
-            {onToggleCollapse && (
-              <button
-                className="icon-action-btn"
-                onClick={onToggleCollapse}
-                title="Collapse inspector"
-                aria-label="Collapse inspector"
-              >
-                <PanelRightClose size={15} />
-              </button>
-            )}
-            <button
-              className="close-btn"
-              onClick={() => onSelectArea?.(null)}
-              title="Return to repository overview"
-              aria-label="Close area view"
-            >
-              <X size={16} />
-            </button>
           </div>
         </div>
 
@@ -964,19 +918,9 @@ export const Inspector: React.FC<InspectorProps> = ({
     const unsupportedCount = snapshot.nodes.filter((n) => n.analysis_status === 'Unsupported').length;
 
     return (
-      <aside className={`inspector-panel ${isCollapsed ? 'collapsed' : ''}`}>
+      <aside className="inspector-panel">
         <div className="inspector-header">
           <h3>Repository Overview</h3>
-          {onToggleCollapse && (
-            <button
-              className="icon-action-btn"
-              onClick={onToggleCollapse}
-              title="Collapse inspector"
-              aria-label="Collapse inspector"
-            >
-              <PanelRightClose size={15} />
-            </button>
-          )}
         </div>
         <div key="overview" className="inspector-content animate-reveal">
         {renderNetworkLayoutPresetSection()}
@@ -1306,26 +1250,11 @@ export const Inspector: React.FC<InspectorProps> = ({
   if (selectedEdge) {
     const summarySentence = getEdgeRelationshipSentence(selectedEdge);
     return (
-      <aside className={`inspector-panel ${isCollapsed ? 'collapsed' : ''}`}>
+      <aside className="inspector-panel">
         <div className="inspector-header">
           <div className="node-title-group">
             <Layers size={16} color="#2dd4bf" />
             <h3 className="file-name">Dependency Relationship</h3>
-          </div>
-          <div className="header-action-group">
-            {onToggleCollapse && (
-              <button
-                className="icon-action-btn"
-                onClick={onToggleCollapse}
-                title="Collapse inspector"
-                aria-label="Collapse inspector"
-              >
-                <PanelRightClose size={15} />
-              </button>
-            )}
-            <button className="close-btn" onClick={onClose} title="Close inspector" aria-label="Close inspector">
-              <X size={16} />
-            </button>
           </div>
         </div>
 
@@ -1481,7 +1410,7 @@ export const Inspector: React.FC<InspectorProps> = ({
   const dependentCount = selectedNode?.direct_dependent_count ?? 0;
 
   return (
-    <aside className={`inspector-panel ${isCollapsed ? 'collapsed' : ''}`}>
+    <aside className="inspector-panel">
       <div className="inspector-header">
         <div className="node-title-group">
           <div
@@ -1493,21 +1422,6 @@ export const Inspector: React.FC<InspectorProps> = ({
             }}
           />
           <h3 className="file-name">{selectedNode?.filename}</h3>
-        </div>
-        <div className="header-action-group">
-          {onToggleCollapse && (
-            <button
-              className="icon-action-btn"
-              onClick={onToggleCollapse}
-              title="Collapse inspector"
-              aria-label="Collapse inspector"
-            >
-              <PanelRightClose size={15} />
-            </button>
-          )}
-          <button className="close-btn" onClick={onClose} title="Close inspector" aria-label="Close inspector">
-            <X size={16} />
-          </button>
         </div>
       </div>
 

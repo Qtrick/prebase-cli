@@ -1,4 +1,13 @@
 import { DependencyEdge, FileNode } from '../../types/graph';
+import {
+  COMPACT_DIRECT_RADIUS,
+  COMPACT_ROOT_RADIUS,
+  COMPACT_SECOND_HOP_RADIUS,
+  DETAILED_CLEARANCE_GAP,
+  getReservedHalfExtents,
+  ReservedNodeBody,
+  resolveRectangularOverlaps,
+} from './relationshipGeometry';
 import { RelationshipGraphData, RelationshipRole } from './relationshipTypes';
 
 export type FocusedNetworkLayoutPreset = 'balanced' | 'directional' | 'spread';
@@ -33,6 +42,7 @@ export interface SimState {
   nodesById: Map<string, SimNode>;
   edges: SimEdge[];
   focusId: string | null;
+  hasAreaAnchor: boolean;
   rootX: number;
   rootY: number;
   preset: FocusedNetworkLayoutPreset;
@@ -40,9 +50,9 @@ export interface SimState {
   settled: boolean;
 }
 
-const ROOT_RADIUS = 22;
-const DIRECT_RADIUS = 12;
-const SECOND_HOP_RADIUS = 10;
+const ROOT_RADIUS = COMPACT_ROOT_RADIUS;
+const DIRECT_RADIUS = COMPACT_DIRECT_RADIUS;
+const SECOND_HOP_RADIUS = COMPACT_SECOND_HOP_RADIUS;
 
 function roleSortOrder(role: RelationshipRole): number {
   switch (role) {
@@ -69,12 +79,12 @@ function getPresetSpacing(preset: FocusedNetworkLayoutPreset): {
 } {
   switch (preset) {
     case 'directional':
-      return { baseRing1: 204, ringStep: 112, collisionPad: 14, linkScale: 1.1 };
+      return { baseRing1: 216, ringStep: 120, collisionPad: DETAILED_CLEARANCE_GAP, linkScale: 1.15 };
     case 'spread':
-      return { baseRing1: 245, ringStep: 135, collisionPad: 20, linkScale: 1.4 };
+      return { baseRing1: 260, ringStep: 145, collisionPad: 20, linkScale: 1.4 };
     case 'balanced':
     default:
-      return { baseRing1: 196, ringStep: 108, collisionPad: 14, linkScale: 1.1 };
+      return { baseRing1: 208, ringStep: 116, collisionPad: DETAILED_CLEARANCE_GAP, linkScale: 1.15 };
   }
 }
 
@@ -106,6 +116,10 @@ function computeTargetOffsets(
   const hop1 = nonFocus.filter((n) => n.role === 'dependent-1' || n.role === 'dependency-1');
   const hop2 = nonFocus.filter((n) => n.role === 'dependent-2' || n.role === 'dependency-2');
 
+  const focusExt = getReservedHalfExtents(true, 'network');
+  const neighborExt = getReservedHalfExtents(false, 'network');
+  const minRootCenterDist = focusExt.halfW + neighborExt.halfW + collisionPad + 8;
+
   const placeRingBand = (
     items: typeof nonFocus,
     startRadius: number,
@@ -113,7 +127,7 @@ function computeTargetOffsets(
     directional: boolean
   ): number => {
     if (items.length === 0) return startRadius;
-    const minArc = nodeRadius * 2 + collisionPad + 14;
+    const minArc = Math.max(nodeRadius * 2 + collisionPad + 14, neighborExt.halfW * 1.45);
 
     if (!directional) {
       let remaining = items.slice();
@@ -173,14 +187,58 @@ function computeTargetOffsets(
   };
 
   const isDir = preset === 'directional';
-  let nextRingStart = baseRing1;
+  let nextRingStart = Math.max(baseRing1, minRootCenterDist);
   if (members.length > 0) {
-    const maxMemberR = placeRingBand(members, baseRing1 * 0.78, DIRECT_RADIUS, false);
+    const memberStart = Math.max(baseRing1 * 0.94, minRootCenterDist);
+    const maxMemberR = placeRingBand(members, memberStart, DIRECT_RADIUS, false);
     nextRingStart = maxMemberR + ringStep * 0.85;
   }
   const maxR1 = placeRingBand(hop1, nextRingStart, DIRECT_RADIUS, isDir);
   if (hop2.length > 0) {
     placeRingBand(hop2, maxR1 + ringStep, SECOND_HOP_RADIUS, isDir);
+  }
+
+  // Deterministically resolve any residual rectangular AABB overlaps for Detailed cards
+  // so both Compact and Detailed appearances share collision-free seed coordinates.
+  const bodies: ReservedNodeBody[] = [];
+  if (graphData.focusArea && !graphData.focusNode) {
+    bodies.push({
+      id: focusId,
+      kind: 'area-anchor',
+      role: 'area-anchor',
+      isFocus: true,
+      x: 0,
+      y: 0,
+      halfW: focusExt.halfW,
+      halfH: focusExt.halfH,
+      pinned: true,
+    });
+  }
+  for (const relNode of graphData.nodes) {
+    const id = relNode.node.id;
+    const t = targets.get(id);
+    if (!t) continue;
+    const isFocus = id === focusId;
+    const ext = isFocus ? focusExt : neighborExt;
+    bodies.push({
+      id,
+      kind: 'file',
+      role: relNode.role,
+      isFocus,
+      x: t.dx,
+      y: t.dy,
+      halfW: ext.halfW,
+      halfH: ext.halfH,
+      pinned: isFocus,
+    });
+  }
+  resolveRectangularOverlaps(bodies, collisionPad, 128);
+  for (const b of bodies) {
+    const existing = targets.get(b.id);
+    if (existing) {
+      existing.dx = b.x;
+      existing.dy = b.y;
+    }
   }
 
   return targets;
@@ -225,11 +283,18 @@ export function computeFocusedNetworkSeed(
   }
 
   const edges: SimEdge[] = [];
+  const focusExt = getReservedHalfExtents(true, 'network');
+  const neighborExt = getReservedHalfExtents(false, 'network');
+  const { collisionPad } = getPresetSpacing(preset);
   for (const relEdge of graphData.edges) {
     const s = nodesById.get(relEdge.edge.source_file_id);
     const t = nodesById.get(relEdge.edge.target_file_id);
     if (!s || !t) continue;
     const dist = Math.hypot(t.targetDx - s.targetDx, t.targetDy - s.targetDy);
+    const minClearance =
+      s.isFocus || t.isFocus
+        ? focusExt.halfW + neighborExt.halfW + collisionPad
+        : neighborExt.halfW * 2 + collisionPad;
     edges.push({
       id: relEdge.edge.id,
       sourceId: s.id,
@@ -237,7 +302,7 @@ export function computeFocusedNetworkSeed(
       edge: relEdge.edge,
       isMutual: relEdge.isMutual,
       isSelfLoop: relEdge.isSelfLoop,
-      restLength: Math.max(70, Math.min(260 * linkScale, dist || 140 * linkScale)),
+      restLength: Math.max(minClearance, Math.min(260 * linkScale, dist || minClearance)),
     });
   }
 
@@ -246,6 +311,7 @@ export function computeFocusedNetworkSeed(
     nodesById,
     edges,
     focusId,
+    hasAreaAnchor: Boolean(graphData.focusArea && !graphData.focusNode),
     rootX: 0,
     rootY: 0,
     preset,
@@ -330,12 +396,19 @@ export function applyFocusedNetworkPreset(
     }
   }
 
+  const focusExt = getReservedHalfExtents(true, 'network');
+  const neighborExt = getReservedHalfExtents(false, 'network');
+  const { collisionPad: presetPad } = getPresetSpacing(nextPreset);
   for (const edge of sim.edges) {
     const s = sim.nodesById.get(edge.sourceId);
     const t = sim.nodesById.get(edge.targetId);
     if (s && t) {
       const dist = Math.hypot(t.targetDx - s.targetDx, t.targetDy - s.targetDy);
-      edge.restLength = Math.max(70, Math.min(260 * linkScale, dist || 140 * linkScale));
+      const minClearance =
+        s.isFocus || t.isFocus
+          ? focusExt.halfW + neighborExt.halfW + presetPad
+          : neighborExt.halfW * 2 + presetPad;
+      edge.restLength = Math.max(minClearance, Math.min(260 * linkScale, dist || minClearance));
     }
   }
 
@@ -465,34 +538,56 @@ export function stepFocusedNetworkSimulation(
       }
     }
 
-    // 3. Pairwise collision avoidance (bounded O(N^2) for N <= 120)
-    const kCollide = 28.0;
+    // 3. Pairwise rectangular collision avoidance (bounded O(N^2) for N <= 120), including area anchor
+    const kCollide = 32.0;
+    const focusExt = getReservedHalfExtents(true, 'network');
+    const neighborExt = getReservedHalfExtents(false, 'network');
     for (let i = 0; i < sim.nodes.length; i++) {
       const a = sim.nodes[i];
+      const aExt = a.isFocus ? focusExt : neighborExt;
+      if (sim.hasAreaAnchor) {
+        const dx = a.x - sim.rootX;
+        const dy = a.y - sim.rootY;
+        const ox = aExt.halfW + focusExt.halfW + collisionPad - Math.abs(dx);
+        const oy = aExt.halfH + focusExt.halfH + collisionPad - Math.abs(dy);
+        if (ox > 0 && oy > 0 && !a.pinned) {
+          if (Math.abs(dx) < 0.001 && Math.abs(dy) < 0.001) {
+            const angle = ((i * 7 + 13) % 360) * (Math.PI / 180);
+            fx[i] += Math.cos(angle) * kCollide;
+            fy[i] += Math.sin(angle) * kCollide;
+          } else if (ox <= oy) {
+            fx[i] += (dx >= 0 ? 1 : -1) * (ox / (aExt.halfW + focusExt.halfW)) * kCollide;
+          } else {
+            fy[i] += (dy >= 0 ? 1 : -1) * (oy / (aExt.halfH + focusExt.halfH)) * kCollide;
+          }
+        }
+      }
       for (let j = i + 1; j < sim.nodes.length; j++) {
         const b = sim.nodes[j];
-        let dx = b.x - a.x;
-        let dy = b.y - a.y;
-        let dist = Math.hypot(dx, dy);
-        const minDist = a.radius + b.radius + collisionPad;
-        if (dist < minDist) {
-          if (dist < 0.001) {
-            // Deterministic separation vector for coincident nodes
+        const bExt = b.isFocus ? focusExt : neighborExt;
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const ox = aExt.halfW + bExt.halfW + collisionPad - Math.abs(dx);
+        const oy = aExt.halfH + bExt.halfH + collisionPad - Math.abs(dy);
+        if (ox > 0 && oy > 0) {
+          let px = 0;
+          let py = 0;
+          if (Math.abs(dx) < 0.001 && Math.abs(dy) < 0.001) {
             const angle = ((i * 7 + j * 13) % 360) * (Math.PI / 180);
-            dx = Math.cos(angle);
-            dy = Math.sin(angle);
-            dist = 1;
+            px = Math.cos(angle) * kCollide;
+            py = Math.sin(angle) * kCollide;
+          } else if (ox <= oy) {
+            px = (dx >= 0 ? 1 : -1) * (ox / (aExt.halfW + bExt.halfW)) * kCollide;
+          } else {
+            py = (dy >= 0 ? 1 : -1) * (oy / (aExt.halfH + bExt.halfH)) * kCollide;
           }
-          const push = ((minDist - dist) / minDist) * kCollide;
-          const ux = dx / dist;
-          const uy = dy / dist;
           if (!a.pinned) {
-            fx[i] -= ux * push;
-            fy[i] -= uy * push;
+            fx[i] -= px;
+            fy[i] -= py;
           }
           if (!b.pinned) {
-            fx[j] += ux * push;
-            fy[j] += uy * push;
+            fx[j] += px;
+            fy[j] += py;
           }
         }
       }
@@ -532,11 +627,88 @@ export function stepFocusedNetworkSimulation(
         Math.hypot(n.x - (sim.rootX + n.targetDx), n.y - (sim.rootY + n.targetDy))
       );
     }
+    // 5. Hard rectangular AABB projection so springs can never pull cards into overlap
+    const bodies: ReservedNodeBody[] = [];
+    if (sim.hasAreaAnchor && sim.focusId) {
+      bodies.push({
+        id: sim.focusId,
+        kind: 'area-anchor',
+        role: 'area-anchor',
+        isFocus: true,
+        x: sim.rootX,
+        y: sim.rootY,
+        halfW: focusExt.halfW,
+        halfH: focusExt.halfH,
+        pinned: true,
+      });
+    }
+    for (let i = 0; i < sim.nodes.length; i++) {
+      const n = sim.nodes[i];
+      const ext = n.isFocus ? focusExt : neighborExt;
+      bodies.push({
+        id: n.id,
+        kind: 'file',
+        role: n.role,
+        isFocus: n.isFocus,
+        x: n.x,
+        y: n.y,
+        halfW: ext.halfW,
+        halfH: ext.halfH,
+        pinned: n.pinned,
+      });
+    }
+    resolveRectangularOverlaps(bodies, collisionPad, 12);
+    const offset = sim.hasAreaAnchor && sim.focusId ? 1 : 0;
+    for (let i = 0; i < sim.nodes.length; i++) {
+      const n = sim.nodes[i];
+      if (!n.pinned) {
+        n.x = bodies[i + offset].x;
+        n.y = bodies[i + offset].y;
+      }
+    }
   }
 
   sim.alpha = Math.max(0, sim.alpha * Math.exp(-4.0 * clampedDt));
-  if (maxSpeed < 2.0 && sim.alpha < 0.05) {
+  if ((maxSpeed < 2.0 && sim.alpha < 0.05) || sim.alpha < 0.0005) {
+    // Final deterministic projection before marking settled
+    const focusExt = getReservedHalfExtents(true, 'network');
+    const neighborExt = getReservedHalfExtents(false, 'network');
+    const bodies: ReservedNodeBody[] = [];
+    if (sim.hasAreaAnchor && sim.focusId) {
+      bodies.push({
+        id: sim.focusId,
+        kind: 'area-anchor',
+        role: 'area-anchor',
+        isFocus: true,
+        x: sim.rootX,
+        y: sim.rootY,
+        halfW: focusExt.halfW,
+        halfH: focusExt.halfH,
+        pinned: true,
+      });
+    }
     for (const n of sim.nodes) {
+      const ext = n.isFocus ? focusExt : neighborExt;
+      bodies.push({
+        id: n.id,
+        kind: 'file',
+        role: n.role,
+        isFocus: n.isFocus,
+        x: n.x,
+        y: n.y,
+        halfW: ext.halfW,
+        halfH: ext.halfH,
+        pinned: n.pinned,
+      });
+    }
+    resolveRectangularOverlaps(bodies, collisionPad, 128);
+    const offset = sim.hasAreaAnchor && sim.focusId ? 1 : 0;
+    for (let i = 0; i < sim.nodes.length; i++) {
+      const n = sim.nodes[i];
+      if (!n.pinned) {
+        n.x = bodies[i + offset].x;
+        n.y = bodies[i + offset].y;
+      }
       n.vx = 0;
       n.vy = 0;
     }

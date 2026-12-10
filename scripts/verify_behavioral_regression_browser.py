@@ -337,13 +337,51 @@ def main():
             node_screen_x = canvas_box["x"] + target_node["screenX"]
             node_screen_y = canvas_box["y"] + target_node["screenY"]
 
-            # 2b. Fast pointer sweep (simulate fast traverse across nodes in <60ms)
-            log("Executing fast pointer traverse across node positions...")
+            # 2b. Ensure prior hover is cleared, then test rapid pointer sweep
+            page.mouse.move(10, 10)
+            page.wait_for_timeout(120)
+            assert page.evaluate("() => window.__prebaseNetworkDebug.getHoveredNodeId()") is None
+
+            log("Executing deterministic rapid pointer traverse (<60ms) across node positions...")
+            sweep_result = page.evaluate(f"""() => {{
+                const canvas = document.querySelector('.network-canvas');
+                const rect = canvas.getBoundingClientRect();
+                const t0 = performance.now();
+                const steps = 6;
+                for (let i = 0; i <= steps; i++) {{
+                    const x = rect.left + ({target_node['screenX']} - 120) + (240 * i) / steps;
+                    const y = rect.top + {target_node['screenY']};
+                    canvas.dispatchEvent(new PointerEvent('pointermove', {{
+                        bubbles: true,
+                        clientX: x,
+                        clientY: y,
+                        pointerId: 1,
+                        pointerType: 'mouse',
+                    }}));
+                }}
+                const elapsedMs = performance.now() - t0;
+                return {{
+                    elapsedMs,
+                    hovered: window.__prebaseNetworkDebug.getHoveredNodeId(),
+                }};
+            }}""")
+            assert sweep_result["elapsedMs"] < 60, f"Deterministic sweep unexpectedly took {sweep_result['elapsedMs']}ms"
+            assert sweep_result["hovered"] is None, f"Fast sweep (<60ms) should not settle hover! Got {sweep_result['hovered']}"
+
+            # Also run real Playwright pointer sweep and record actual host timing
+            page.mouse.move(10, 10)
+            page.wait_for_timeout(120)
+            t_sweep_start = time.monotonic()
             page.mouse.move(node_screen_x - 120, node_screen_y, steps=1)
             page.mouse.move(node_screen_x + 120, node_screen_y, steps=6)
-
-            hovered_after_fast = page.evaluate("() => window.__prebaseNetworkDebug.getHoveredNodeId()")
-            assert hovered_after_fast is None, f"Fast sweep should not settle hover! Got {hovered_after_fast}"
+            sweep_elapsed_ms = (time.monotonic() - t_sweep_start) * 1000.0
+            hovered_after_native = page.evaluate("() => window.__prebaseNetworkDebug.getHoveredNodeId()")
+            if sweep_elapsed_ms < 60.0:
+                assert hovered_after_native is None, (
+                    f"Fast native sweep ({sweep_elapsed_ms:.1f}ms) should not settle hover! Got {hovered_after_native}"
+                )
+            else:
+                log(f"Native Playwright sweep took {sweep_elapsed_ms:.1f}ms on host (>=60ms); skipping fast-sweep assertion for slow IPC.")
             success("Fast sweep across nodes completed without triggering premature hover hysteresis.")
 
             # 2c. Lingering on a real node commits hover

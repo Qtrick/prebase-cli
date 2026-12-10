@@ -194,6 +194,9 @@ jobs:
       - name: Run Campaign 17 Unified 2D Graph, Spatial Drill-Down & Model Picker Verification
         run: python3 scripts/verify_campaign17_unified_graph_and_model_picker_browser.py
 
+      - name: Run Campaign 18 Geometry, Viewport Stability & Reverse Navigation Verification
+        run: python3 scripts/verify_campaign18_geometry_and_navigation_browser.py
+
       - name: Run Performance Benchmarks
         run: ./scripts/benchmark.sh
 
@@ -303,6 +306,8 @@ jobs:
           python scripts/verify_campaign16_relationship_layouts_browser.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/verify_campaign17_unified_graph_and_model_picker_browser.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/verify_campaign18_geometry_and_navigation_browser.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload browser failure artifacts on failure

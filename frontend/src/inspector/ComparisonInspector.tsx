@@ -23,7 +23,6 @@ import {
   Filter,
   GitCommit,
   Loader2,
-  PanelRightClose,
   Search,
   X,
 } from 'lucide-react';
@@ -55,8 +54,6 @@ interface ComparisonInspectorProps {
     repoId?: string;
   } | null;
   onOpenAiSettings?: () => void;
-  isCollapsed?: boolean;
-  onToggleCollapse?: () => void;
   onExit: () => void;
 }
 
@@ -84,8 +81,6 @@ export const ComparisonInspector: React.FC<ComparisonInspectorProps> = ({
   onSelectHotspotFilter,
   aiReady = null,
   onOpenAiSettings = () => {},
-  isCollapsed = false,
-  onToggleCollapse,
   onExit,
 }) => {
   const [sourceTab, setSourceTab] = useState<'diff' | 'base' | 'target'>('diff');
@@ -316,16 +311,6 @@ export const ComparisonInspector: React.FC<ComparisonInspectorProps> = ({
         </h3>
       </div>
       <div className="header-action-group">
-        {onToggleCollapse && (
-          <button
-            className="icon-action-btn"
-            onClick={onToggleCollapse}
-            title="Collapse inspector"
-            aria-label="Collapse inspector"
-          >
-            <PanelRightClose size={15} />
-          </button>
-        )}
         <button className="close-btn" onClick={onExit} title="Exit comparison" aria-label="Exit comparison">
           <X size={15} />
         </button>
@@ -341,7 +326,7 @@ export const ComparisonInspector: React.FC<ComparisonInspectorProps> = ({
     const targetAvailable = selectedEntry.status !== 'Removed';
 
     return (
-      <aside className={`inspector-panel ${isCollapsed ? 'collapsed' : ''}`}>
+      <aside className="inspector-panel">
         {headerNode}
         <div className="inspector-content animate-reveal">
           <button
@@ -517,7 +502,7 @@ export const ComparisonInspector: React.FC<ComparisonInspectorProps> = ({
   const totalBar = Math.max(metrics.totalFiles, 1);
 
   return (
-    <aside className={`inspector-panel ${isCollapsed ? 'collapsed' : ''}`}>
+    <aside className="inspector-panel">
       {headerNode}
       <div className="inspector-content animate-reveal comp-unified-overview">
         {isCommitMode && (

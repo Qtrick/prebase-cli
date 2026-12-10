@@ -6,6 +6,19 @@ import {
   deriveFocusedRelationshipGraph,
 } from './deriveRelationshipGraph';
 import {
+  CanvasFrameMetrics,
+  measureCanvasFrameMetrics,
+  subscribeDprChange,
+  syncCanvasBackingStore,
+} from '../../utils/canvasFrameMetrics';
+import {
+  getReservedHalfExtents,
+  NETWORK_CARD_FOCUS_H as NET_CARD_FOCUS_H,
+  NETWORK_CARD_FOCUS_W as NET_CARD_FOCUS_W,
+  NETWORK_CARD_NEIGHBOR_H as NET_CARD_NEIGHBOR_H,
+  NETWORK_CARD_NEIGHBOR_W as NET_CARD_NEIGHBOR_W,
+} from './relationshipGeometry';
+import {
   computeRelationshipLayout,
   LayoutBounds,
   LayoutEdge,
@@ -53,7 +66,9 @@ import {
   Layers,
   Maximize2,
   RotateCcw,
+  X,
 } from 'lucide-react';
+import type { SpatialSourceFrame, SpatialSourceMark } from './spatialTransition';
 import { fitTextEnd, fitTextPrefix, fitTextMiddle } from '../../utils/textFitting';
 import './RelationshipCanvas.css';
 
@@ -138,12 +153,9 @@ interface RelationshipCanvasProps {
   networkPreset?: FocusedNetworkLayoutPreset;
   layoutResetCounter?: number;
   onResetNetworkLayout?: () => void;
+  onExit2D?: () => void;
+  captureFrameRef?: React.MutableRefObject<(() => SpatialSourceFrame | null) | null>;
 }
-
-const NET_CARD_FOCUS_W = 168;
-const NET_CARD_FOCUS_H = 44;
-const NET_CARD_NEIGHBOR_W = 148;
-const NET_CARD_NEIGHBOR_H = 38;
 
 function intersectCardBoundary(
   cx: number,
@@ -197,6 +209,8 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
   networkPreset = 'balanced',
   layoutResetCounter = 0,
   onResetNetworkLayout,
+  onExit2D,
+  captureFrameRef,
 }) => {
   const effectiveFocus: RelationshipFocus = useMemo(
     () => focus ?? (focusNodeId ? { kind: 'file', nodeId: focusNodeId } : null),
@@ -267,25 +281,76 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
     });
   }, [snapshot, effectiveFocus, repoStructure, depth, direction]);
 
-  // Dimensions
+  // Dimensions & live frame metrics
   const [dimensions, setDimensions] = useState({ width: 800, height: 600 });
+  const liveMetricsRef = useRef<CanvasFrameMetrics>({
+    cssWidth: 800,
+    cssHeight: 600,
+    backingWidth: 800,
+    backingHeight: 600,
+    dpr: 1,
+    valid: false,
+  });
+  const isVisibleRef = useRef(isVisible);
+  isVisibleRef.current = isVisible;
+  const rafIdRef = useRef<number | null>(null);
+  const renderFrameRef = useRef<() => void>(() => {});
+
+  const requestRender = useCallback(() => {
+    if (!isVisibleRef.current || rafIdRef.current !== null) return;
+    rafIdRef.current = requestAnimationFrame(() => {
+      rafIdRef.current = null;
+      renderFrameRef.current();
+    });
+  }, []);
+
+  const hasActiveCanvas = Boolean(focusKey && (graphData.focusNode || graphData.focusArea));
 
   useEffect(() => {
     const el = containerRef.current;
-    if (!el) return;
+    if (!el || !hasActiveCanvas) return;
+
+    const handleMetrics = (metrics: CanvasFrameMetrics) => {
+      if (!metrics.valid) return;
+      const prev = liveMetricsRef.current;
+      liveMetricsRef.current = metrics;
+      const intW = Math.round(metrics.cssWidth);
+      const intH = Math.round(metrics.cssHeight);
+      if (prev.valid && (prev.cssWidth !== metrics.cssWidth || prev.cssHeight !== metrics.cssHeight)) {
+        // Synchronously paint the updated backing store before browser composite to prevent 1-frame stretch
+        if (isVisibleRef.current) {
+          renderFrameRef.current();
+        }
+      } else if (prev.backingWidth !== metrics.backingWidth || prev.backingHeight !== metrics.backingHeight) {
+        requestRender();
+      }
+      setDimensions((cur) => (cur.width === intW && cur.height === intH ? cur : { width: intW, height: intH }));
+    };
 
     const ro = new ResizeObserver((entries) => {
       for (const entry of entries) {
-        const { width, height } = entry.contentRect;
-        if (width > 0 && height > 0) {
-          setDimensions({ width, height });
-        }
+        handleMetrics(measureCanvasFrameMetrics(el, entry));
       }
     });
 
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
+    try {
+      ro.observe(el, { box: 'device-pixel-content-box' } as ResizeObserverOptions);
+    } catch {
+      ro.observe(el);
+    }
+
+    const unsubDpr = subscribeDprChange(() => {
+      handleMetrics(measureCanvasFrameMetrics(el));
+    });
+
+    // Initial measurement
+    handleMetrics(measureCanvasFrameMetrics(el));
+
+    return () => {
+      ro.disconnect();
+      unsubDpr();
+    };
+  }, [requestRender, hasActiveCanvas]);
 
   // 2. Effective arrangement ('network' vs 'dense') with hysteresis, independent of appearance
   const prevArrangementRef = useRef<RelationshipArrangement | undefined>(undefined);
@@ -311,19 +376,30 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
   layoutRef.current = layout;
 
   const computeSimBounds = useCallback((sim: SimState | null): LayoutBounds => {
-    if (!sim || sim.nodes.length === 0) {
+    if (!sim || (sim.nodes.length === 0 && !sim.hasAreaAnchor)) {
       return { minX: -200, maxX: 200, minY: -150, maxY: 150, width: 400, height: 300, centerX: 0, centerY: 0 };
     }
     let minX = Infinity;
     let maxX = -Infinity;
     let minY = Infinity;
     let maxY = -Infinity;
+    const focusExt = getReservedHalfExtents(true, 'network');
+    const neighborExt = getReservedHalfExtents(false, 'network');
+    const margin = 24;
+    if (sim.hasAreaAnchor) {
+      minX = Math.min(minX, sim.rootX - focusExt.halfW - margin);
+      maxX = Math.max(maxX, sim.rootX + focusExt.halfW + margin);
+      minY = Math.min(minY, sim.rootY - focusExt.halfH - margin);
+      maxY = Math.max(maxY, sim.rootY + focusExt.halfH + margin + 16);
+    }
     for (const n of sim.nodes) {
-      const pad = n.radius + 40;
-      minX = Math.min(minX, n.x - pad);
-      maxX = Math.max(maxX, n.x + pad);
-      minY = Math.min(minY, n.y - pad);
-      maxY = Math.max(maxY, n.y + pad);
+      const ext = n.isFocus ? focusExt : neighborExt;
+      const padX = Math.max(n.radius + 40, ext.halfW + margin);
+      const padY = Math.max(n.radius + 40, ext.halfH + margin + 12);
+      minX = Math.min(minX, n.x - padX);
+      maxX = Math.max(maxX, n.x + padX);
+      minY = Math.min(minY, n.y - padY);
+      maxY = Math.max(maxY, n.y + padY);
     }
     return {
       minX,
@@ -350,8 +426,9 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
     if (simRef.current) {
       applyFocusedNetworkPreset(simRef.current, graphData, networkPreset, prefersReducedMotion);
       simLastTimeRef.current = null;
+      requestRender();
     }
-  }, [networkPreset, graphData, prefersReducedMotion]);
+  }, [networkPreset, graphData, prefersReducedMotion, requestRender]);
 
   // Reset layout when layoutResetCounter increments
   const prevResetCounterRef = useRef(layoutResetCounter);
@@ -364,6 +441,7 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
     if (simRef.current) {
       resetFocusedNetworkSimulation(simRef.current, prefersReducedMotion);
       simLastTimeRef.current = null;
+      requestRender();
     }
     if (effectiveArrangementRef.current === 'network' && containerRef.current) {
       const w = containerRef.current.clientWidth || dimensions.width;
@@ -472,11 +550,9 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
       hasUserAdjustedViewRef.current = false;
       const fNode = layout.nodes.find((n) => n.isFocus);
       fitToReadableFocus(layout.bounds, fNode, dimensions.width, dimensions.height);
-    } else if (hasUserAdjustedViewRef.current && previous) {
-      if (sizeChanged) {
-        applyViewport(recenterViewportForResize(viewportRef.current, previous, dimensions));
-      }
-    } else {
+    } else if (sizeChanged && previous) {
+      applyViewport(recenterViewportForResize(viewportRef.current, previous, dimensions));
+    } else if (layoutChanged) {
       const fNode = layout.nodes.find((n) => n.isFocus);
       fitToReadableFocus(layout.bounds, fNode, dimensions.width, dimensions.height);
     }
@@ -565,26 +641,23 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
   // ---------------------------------------------------------------------------
   // CANVAS RENDERING (ON-DEMAND RAF SCHEDULER)
   // ---------------------------------------------------------------------------
-  const rafIdRef = useRef<number | null>(null);
-
   const renderFrame = useCallback(() => {
-    if (!isVisible) return;
+    if (!isVisibleRef.current) return;
     const canvas = canvasRef.current;
-    if (!canvas) return;
+    const container = containerRef.current;
+    if (!canvas || !container) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const dpr = window.devicePixelRatio || 1;
-    const { width, height } = dimensions;
+    const liveMetrics = measureCanvasFrameMetrics(container);
+    if (!liveMetrics.valid) return;
+    liveMetricsRef.current = liveMetrics;
 
-    if (canvas.width !== width * dpr || canvas.height !== height * dpr) {
-      canvas.width = width * dpr;
-      canvas.height = height * dpr;
-    }
+    if (!syncCanvasBackingStore(canvas, ctx, liveMetrics)) return;
+    const width = liveMetrics.cssWidth;
+    const height = liveMetrics.cssHeight;
 
     ctx.save();
-    ctx.scale(dpr, dpr);
-    ctx.clearRect(0, 0, width, height);
 
     // Apply viewport camera transform
     const { panX, panY, zoom } = viewportRef.current;
@@ -895,7 +968,11 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
             );
             ctx.font = '500 10.5px system-ui, -apple-system, sans-serif';
             ctx.fillStyle = palette.textMuted;
-            ctx.fillText(`${area.fileCount} files · Area`, sim.rootX, sim.rootY + 10);
+            ctx.fillText(
+              `${area.fileCount} ${area.fileCount === 1 ? 'file' : 'files'} · Area`,
+              sim.rootX,
+              sim.rootY + 10
+            );
           } else {
             ctx.beginPath();
             ctx.arc(sim.rootX, sim.rootY, 27, 0, Math.PI * 2);
@@ -976,15 +1053,15 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
           simNodeCount: sim ? sim.nodes.length : 0,
           simNodes: sim
             ? sim.nodes.map((n) => ({
-                id: n.id,
-                role: n.role,
-                x: n.x,
-                y: n.y,
-                vx: n.vx,
-                vy: n.vy,
-                isFocus: n.isFocus,
-                pinned: n.pinned,
-              }))
+              id: n.id,
+              role: n.role,
+              x: n.x,
+              y: n.y,
+              vx: n.vx,
+              vy: n.vy,
+              isFocus: n.isFocus,
+              pinned: n.pinned,
+            }))
             : [],
           layout: {
             focusNodeId,
@@ -997,26 +1074,40 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
           canvas: { width: canvas.width, height: canvas.height },
           renderedNodeCount: sim ? sim.nodes.length : 0,
           renderedEdgeCount: sim ? sim.edges.length : 0,
-          nodes: sim
-            ? sim.nodes.map((n) => ({
-                id: n.id,
-                role: n.role,
-                x: n.x,
-                y: n.y,
-                width: isDetailed ? (n.isFocus ? NET_CARD_FOCUS_W : NET_CARD_NEIGHBOR_W) : n.radius * 2,
-                height: isDetailed ? (n.isFocus ? NET_CARD_FOCUS_H : NET_CARD_NEIGHBOR_H) : n.radius * 2,
-                screenX: viewportRef.current.panX + n.x * viewportRef.current.zoom,
-                screenY: viewportRef.current.panY + n.y * viewportRef.current.zoom,
-              }))
-            : [],
+          nodes: (() => {
+            const list = sim
+              ? sim.nodes.map((n) => ({
+                  id: n.id,
+                  kind: 'file' as const,
+                  role: n.role,
+                  x: n.x,
+                  y: n.y,
+                  width: isDetailed ? (n.isFocus ? NET_CARD_FOCUS_W : NET_CARD_NEIGHBOR_W) : n.radius * 2,
+                  height: isDetailed ? (n.isFocus ? NET_CARD_FOCUS_H : NET_CARD_NEIGHBOR_H) : n.radius * 2,
+                  screenX: viewportRef.current.panX + n.x * viewportRef.current.zoom,
+                  screenY: viewportRef.current.panY + n.y * viewportRef.current.zoom,
+                }))
+              : [];
+            if (sim && sim.hasAreaAnchor && sim.focusId) {
+              list.unshift({
+                id: sim.focusId,
+                kind: 'area-anchor' as unknown as 'file',
+                role: 'focus' as typeof list[number]['role'],
+                x: sim.rootX,
+                y: sim.rootY,
+                width: isDetailed ? NET_CARD_FOCUS_W : 44,
+                height: isDetailed ? NET_CARD_FOCUS_H : 44,
+                screenX: viewportRef.current.panX + sim.rootX * viewportRef.current.zoom,
+                screenY: viewportRef.current.panY + sim.rootY * viewportRef.current.zoom,
+              });
+            }
+            return list;
+          })(),
         };
       }
       ctx.restore();
-      if (simNeedsMoreFrames && isVisible && rafIdRef.current === null) {
-        rafIdRef.current = requestAnimationFrame(() => {
-          rafIdRef.current = null;
-          renderFrame();
-        });
+      if (simNeedsMoreFrames && isVisibleRef.current) {
+        requestRender();
       }
       return;
     }
@@ -1433,15 +1524,9 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
     }
 
     ctx.restore();
-  }, [dimensions, selectedNodeId, selectedAreaId, selectedEdgeId, keyboardNodeId, palette, isLight, isVisible, nodeAppearance, effectiveArrangement, networkPreset, layoutResetCounter, prefersReducedMotion, computeSimBounds, focusNodeId, languageFilter, graphData.focusKind, graphData.focusArea]);
+  }, [dimensions, selectedNodeId, selectedAreaId, selectedEdgeId, keyboardNodeId, palette, isLight, isVisible, nodeAppearance, effectiveArrangement, networkPreset, layoutResetCounter, prefersReducedMotion, computeSimBounds, focusNodeId, languageFilter, graphData.focusKind, graphData.focusArea, requestRender]);
 
-  const requestRender = useCallback(() => {
-    if (!isVisible || rafIdRef.current !== null) return;
-    rafIdRef.current = requestAnimationFrame(() => {
-      rafIdRef.current = null;
-      renderFrame();
-    });
-  }, [isVisible, renderFrame]);
+  renderFrameRef.current = renderFrame;
 
   // Hover hysteresis controller to eliminate visual hover strobing on fast cursor traversal
   const hoverControllerRef = useRef<HoverHysteresisController | null>(null);
@@ -1463,10 +1548,14 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
 
   useEffect(() => {
     if (isVisible && containerRef.current) {
-      const w = containerRef.current.clientWidth;
-      const h = containerRef.current.clientHeight;
-      if (w > 0 && h > 0 && (w !== dimensions.width || h !== dimensions.height)) {
-        setDimensions({ width: w, height: h });
+      const metrics = measureCanvasFrameMetrics(containerRef.current);
+      if (metrics.valid) {
+        liveMetricsRef.current = metrics;
+        const intW = Math.round(metrics.cssWidth);
+        const intH = Math.round(metrics.cssHeight);
+        if (intW !== dimensions.width || intH !== dimensions.height) {
+          setDimensions({ width: intW, height: intH });
+        }
       }
     }
     requestRender();
@@ -1486,9 +1575,97 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
     hoveredEdgeId,
     keyboardNodeId,
     palette,
+    renderFrame,
   ]);
 
+  // Populate imperative 2D frame capture for reverse spatial transition
   useEffect(() => {
+    if (!captureFrameRef) return;
+    captureFrameRef.current = () => {
+      const metrics = containerRef.current
+        ? measureCanvasFrameMetrics(containerRef.current)
+        : liveMetricsRef.current;
+      const stageWidth = metrics.valid ? metrics.cssWidth : dimensions.width;
+      const stageHeight = metrics.valid ? metrics.cssHeight : dimensions.height;
+      const vp = viewportRef.current;
+      const marksById = new Map<string, SpatialSourceMark>();
+      const isDet = nodeAppearanceRef.current === 'detailed';
+
+      if (effectiveArrangementRef.current === 'network') {
+        const sim = simRef.current;
+        if (sim) {
+          if (sim.hasAreaAnchor && graphData.focusArea) {
+            const area = graphData.focusArea;
+            marksById.set(area.id, {
+              id: area.id,
+              kind: 'area',
+              screenX: vp.panX + sim.rootX * vp.zoom,
+              screenY: vp.panY + sim.rootY * vp.zoom,
+              radius: 22 * vp.zoom,
+              alpha: 1,
+              color: '#2dd4bf',
+              label: area.name,
+              isFocus: true,
+              cardWidth: isDet ? NET_CARD_FOCUS_W * vp.zoom : undefined,
+              cardHeight: isDet ? NET_CARD_FOCUS_H * vp.zoom : undefined,
+            });
+          }
+          for (const n of sim.nodes) {
+            const screenX = vp.panX + n.x * vp.zoom;
+            const screenY = vp.panY + n.y * vp.zoom;
+            marksById.set(n.id, {
+              id: n.id,
+              kind: 'file',
+              screenX,
+              screenY,
+              radius: Math.max(4, n.radius * vp.zoom),
+              alpha: 1,
+              color: n.isFocus ? '#2dd4bf' : n.role.startsWith('dependent') ? '#38bdf8' : '#2dd4bf',
+              label: n.node.filename,
+              isFocus: n.isFocus,
+              cardWidth: isDet ? (n.isFocus ? NET_CARD_FOCUS_W : NET_CARD_NEIGHBOR_W) * vp.zoom : undefined,
+              cardHeight: isDet ? (n.isFocus ? NET_CARD_FOCUS_H : NET_CARD_NEIGHBOR_H) * vp.zoom : undefined,
+            });
+          }
+        }
+      } else {
+        const curLayout = layoutRef.current;
+        for (const n of curLayout.nodes) {
+          marksById.set(n.node.id, {
+            id: n.node.id,
+            kind: 'file',
+            screenX: vp.panX + n.x * vp.zoom,
+            screenY: vp.panY + n.y * vp.zoom,
+            radius: Math.max(6, (n.isFocus ? 20 : 10) * vp.zoom),
+            alpha: 1,
+            color: n.isFocus ? '#2dd4bf' : n.role.startsWith('dependent') ? '#38bdf8' : '#2dd4bf',
+            label: n.node.filename,
+            isFocus: n.isFocus,
+            cardWidth: n.width * vp.zoom,
+            cardHeight: n.height * vp.zoom,
+          });
+        }
+      }
+
+      return {
+        revisionKey: `${snapshot?.repository_id ?? ''}:${snapshot?.revision ?? 0}`,
+        frameGeneration: frameGenerationRef.current,
+        stageWidth,
+        stageHeight,
+        marksById,
+      };
+    };
+    return () => {
+      captureFrameRef.current = null;
+    };
+  }, [captureFrameRef, dimensions.width, dimensions.height, graphData.focusArea, snapshot?.repository_id, snapshot?.revision]);
+
+  useEffect(() => {
+    if (!isVisible || !hasActiveCanvas) {
+      if (typeof window !== 'undefined') {
+        window.__prebaseRelationshipDebug = undefined;
+      }
+    }
     if (!isVisible && rafIdRef.current !== null) {
       cancelAnimationFrame(rafIdRef.current);
       rafIdRef.current = null;
@@ -2092,6 +2269,19 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
   if (!focusKey || (!graphData.focusNode && !graphData.focusArea)) {
     return (
       <div className="relationship-empty-state" tabIndex={0} onKeyDown={handleKeyDown}>
+        {onExit2D && (
+          <div className="relationship-empty-exit-bar">
+            <button
+              type="button"
+              className="hud-icon-btn hud-exit-btn"
+              onClick={onExit2D}
+              title="Return to 3D overview"
+              aria-label="Exit 2D relationships"
+            >
+              <X size={14} />
+            </button>
+          </div>
+        )}
         <div className="empty-card">
           {missingFocusPath ? (
             <>
@@ -2318,6 +2508,17 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
           >
             <RotateCcw size={14} />
           </button>
+          {onExit2D && (
+            <button
+              type="button"
+              className="hud-icon-btn hud-exit-btn"
+              onClick={onExit2D}
+              title="Return to 3D overview"
+              aria-label="Exit 2D relationships"
+            >
+              <X size={14} />
+            </button>
+          )}
         </div>
       </div>
 

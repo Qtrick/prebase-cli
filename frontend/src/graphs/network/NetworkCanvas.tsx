@@ -9,6 +9,11 @@ import {
 } from '../../types/graph';
 import { processSnapshotRevision } from './layout/snapshotRevision';
 import {
+  measureCanvasFrameMetrics,
+  subscribeDprChange,
+  syncCanvasBackingStore,
+} from '../../utils/canvasFrameMetrics';
+import {
   DEFAULT_YAW,
   DEFAULT_PITCH,
   DEFAULT_ORIENTATION,
@@ -163,6 +168,7 @@ interface NetworkCanvasProps {
   comparisonMatchingIds?: ReadonlySet<string> | null;
   persistedCameraRef?: React.MutableRefObject<{ repoId: string; camera: NetworkCamera } | null>;
   onDrillDownIntent?: (intent: SpatialActivationIntent) => void;
+  captureOverviewRef?: React.MutableRefObject<(() => SpatialSourceFrame) | null>;
 }
 
 interface CameraAnimation {
@@ -209,6 +215,7 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
   comparisonFilterActive = false,
   comparisonMatchingIds = null,
   onDrillDownIntent,
+  captureOverviewRef,
 }): React.ReactElement => {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -862,25 +869,36 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
 
     const observer = new ResizeObserver((entries) => {
       for (const entry of entries) {
-        const { width, height } = entry.contentRect;
-        if (width > 0 && height > 0 && (width !== prevWidth || height !== prevHeight)) {
+        const metrics = measureCanvasFrameMetrics(container, entry);
+        if (metrics.valid && (metrics.cssWidth !== prevWidth || metrics.cssHeight !== prevHeight)) {
           if (keepGraphCentered) {
             applyCenterLock(true);
+            requestRender();
           } else {
-            const dx = (width - prevWidth) / 2;
-            const dy = (height - prevHeight) / 2;
+            const dx = (metrics.cssWidth - prevWidth) / 2;
+            const dy = (metrics.cssHeight - prevHeight) / 2;
             cameraRef.current.panX += dx;
             cameraRef.current.panY += dy;
             requestRender();
           }
-          prevWidth = width;
-          prevHeight = height;
+          prevWidth = metrics.cssWidth;
+          prevHeight = metrics.cssHeight;
         }
       }
     });
 
-    observer.observe(container);
-    return () => observer.disconnect();
+    try {
+      observer.observe(container, { box: 'device-pixel-content-box' } as ResizeObserverOptions);
+    } catch {
+      observer.observe(container);
+    }
+    const unsubDpr = subscribeDprChange(() => {
+      requestRender();
+    });
+    return () => {
+      observer.disconnect();
+      unsubDpr();
+    };
   }, [keepGraphCentered, applyCenterLock, requestRender]);
 
   // Main RAF Render Loop
@@ -922,22 +940,17 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
       isDirtyRef.current = false;
 
       const canvas = canvasRef.current;
-      if (!canvas) return;
+      const container = containerRef.current;
+      if (!canvas || !container) return;
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
 
-      const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
-      const width = canvas.clientWidth || 800;
-      const height = canvas.clientHeight || 600;
-
-      if (canvas.width !== width * dpr || canvas.height !== height * dpr) {
-        canvas.width = width * dpr;
-        canvas.height = height * dpr;
-      }
+      const metrics = measureCanvasFrameMetrics(container);
+      if (!syncCanvasBackingStore(canvas, ctx, metrics)) return;
+      const width = metrics.cssWidth;
+      const height = metrics.cssHeight;
 
       ctx.save();
-      ctx.scale(dpr, dpr);
-      ctx.clearRect(0, 0, width, height);
 
       let isAnyLabelTransitionActive = false;
 
@@ -2451,6 +2464,14 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
       marksById,
     };
   }, [snapshot.repository_id, snapshot.revision]);
+
+  useEffect(() => {
+    if (!captureOverviewRef) return;
+    captureOverviewRef.current = captureSpatialSourceFrame;
+    return () => {
+      captureOverviewRef.current = null;
+    };
+  }, [captureOverviewRef, captureSpatialSourceFrame]);
 
   const handlePointerUp = (e: React.PointerEvent) => {
     const gesture = gestureRef.current;

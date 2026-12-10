@@ -17,8 +17,6 @@ import {
   Folder,
   Layers,
   MessageSquare,
-  PanelRightClose,
-  X,
 } from 'lucide-react';
 
 interface FolderInspectorProps {
@@ -27,8 +25,6 @@ interface FolderInspectorProps {
   edges: readonly DependencyEdge[];
   fileToAreaId: ReadonlyMap<string, string>;
   areaMap: ReadonlyMap<string, RepositoryArea>;
-  isCollapsed?: boolean;
-  onToggleCollapse?: () => void;
   onClose: () => void;
   onSelectFolder: (folderPath: string) => void;
   onSelectNode: (node: FileNode) => void;
@@ -44,8 +40,6 @@ export const FolderInspector: React.FC<FolderInspectorProps> = ({
   edges,
   fileToAreaId,
   areaMap,
-  isCollapsed = false,
-  onToggleCollapse,
   onClose,
   onSelectFolder,
   onSelectNode,
@@ -76,33 +70,11 @@ export const FolderInspector: React.FC<FolderInspectorProps> = ({
     .filter((n): n is FileNode => Boolean(n));
 
   return (
-    <aside className={`inspector-panel ${isCollapsed ? 'collapsed' : ''}`}>
+    <aside className="inspector-panel">
       <div className="inspector-header">
         <div className="node-title-group">
           <Folder size={16} className="folder-inspector-icon" aria-hidden="true" />
           <h3 className="file-name">{folder.name}</h3>
-        </div>
-        <div className="header-action-group">
-          {onToggleCollapse && (
-            <button
-              type="button"
-              className="icon-action-btn"
-              onClick={onToggleCollapse}
-              title="Collapse inspector"
-              aria-label="Collapse inspector"
-            >
-              <PanelRightClose size={15} />
-            </button>
-          )}
-          <button
-            type="button"
-            className="close-btn"
-            onClick={onClose}
-            title="Return to repository overview"
-            aria-label="Close folder view"
-          >
-            <X size={16} />
-          </button>
         </div>
       </div>
 

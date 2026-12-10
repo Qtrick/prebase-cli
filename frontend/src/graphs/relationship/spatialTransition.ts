@@ -5,6 +5,7 @@ import {
   computeFocusedNetworkSeed,
   FocusedNetworkLayoutPreset,
 } from './focusedNetworkPhysics';
+import { getReservedHalfExtents } from './relationshipGeometry';
 import {
   computeRelationshipLayout,
   selectEffectiveArrangement,
@@ -16,6 +17,8 @@ import type {
 } from './relationshipTypes';
 import { frameFocusReadable, type Viewport2D } from './relationshipViewport';
 
+export type SpatialMorphDirection = '3d-to-2d' | '2d-to-3d';
+
 export interface SpatialSourceMark {
   id: string;
   kind: 'file' | 'area';
@@ -24,6 +27,10 @@ export interface SpatialSourceMark {
   radius: number;
   alpha: number;
   color?: string;
+  label?: string;
+  isFocus?: boolean;
+  cardWidth?: number;
+  cardHeight?: number;
 }
 
 export interface SpatialSourceFrame {
@@ -123,15 +130,26 @@ export function buildSpatialMorphPlan(
     let maxX = -Infinity;
     let minY = Infinity;
     let maxY = -Infinity;
+    const focusExt = getReservedHalfExtents(true, 'network');
+    const neighborExt = getReservedHalfExtents(false, 'network');
+    const margin = 24;
+    if (sim.hasAreaAnchor) {
+      minX = Math.min(minX, sim.rootX - focusExt.halfW - margin);
+      maxX = Math.max(maxX, sim.rootX + focusExt.halfW + margin);
+      minY = Math.min(minY, sim.rootY - focusExt.halfH - margin);
+      maxY = Math.max(maxY, sim.rootY + focusExt.halfH + margin + 16);
+    }
     for (const n of sim.nodes) {
-      const pad = n.radius + 40;
-      minX = Math.min(minX, n.x - pad);
-      maxX = Math.max(maxX, n.x + pad);
-      minY = Math.min(minY, n.y - pad);
-      maxY = Math.max(maxY, n.y + pad);
+      const ext = n.isFocus ? focusExt : neighborExt;
+      const padX = Math.max(n.radius + 40, ext.halfW + margin);
+      const padY = Math.max(n.radius + 40, ext.halfH + margin + 12);
+      minX = Math.min(minX, n.x - padX);
+      maxX = Math.max(maxX, n.x + padX);
+      minY = Math.min(minY, n.y - padY);
+      maxY = Math.max(maxY, n.y + padY);
     }
     const bounds =
-      sim.nodes.length > 0
+      sim.nodes.length > 0 || sim.hasAreaAnchor
         ? {
             minX,
             maxX,
