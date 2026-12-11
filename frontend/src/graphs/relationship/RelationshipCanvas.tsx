@@ -38,6 +38,7 @@ import type { DerivedRepositoryStructure } from '../../utils/repositoryAreas';
 import {
   fitViewportToBounds,
   frameFocusReadable,
+  HUD_SAFE_TOP_INSET,
   recenterViewportForResize,
   type Viewport2D,
 } from './relationshipViewport';
@@ -294,7 +295,7 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
   const isVisibleRef = useRef(isVisible);
   isVisibleRef.current = isVisible;
   const rafIdRef = useRef<number | null>(null);
-  const renderFrameRef = useRef<() => void>(() => {});
+  const renderFrameRef = useRef<() => void>(() => { });
 
   const requestRender = useCallback(() => {
     if (!isVisibleRef.current || rafIdRef.current !== null) return;
@@ -450,7 +451,7 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
       const focusPos = rootNode
         ? { x: rootNode.x, y: rootNode.y }
         : { x: simRef.current?.rootX ?? 0, y: simRef.current?.rootY ?? 0 };
-      const nextVp = frameFocusReadable(computeSimBounds(simRef.current), focusPos, w, h);
+      const nextVp = frameFocusReadable(computeSimBounds(simRef.current), focusPos, w, h, HUD_SAFE_TOP_INSET);
       setViewport(nextVp);
       onViewportChange?.(nextVp);
     }
@@ -471,7 +472,7 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
 
   const fitToGraph = useCallback(
     (bounds: LayoutBounds, width: number, height: number) => {
-      applyViewport(fitViewportToBounds(bounds, width, height));
+      applyViewport(fitViewportToBounds(bounds, width, height, HUD_SAFE_TOP_INSET));
     },
     [applyViewport]
   );
@@ -479,7 +480,7 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
   const fitToReadableFocus = useCallback(
     (bounds: LayoutBounds, focusNode: LayoutNode | undefined, width: number, height: number) => {
       const focusPos = focusNode ? { x: focusNode.x, y: focusNode.y } : { x: 0, y: 0 };
-      applyViewport(frameFocusReadable(bounds, focusPos, width, height));
+      applyViewport(frameFocusReadable(bounds, focusPos, width, height, HUD_SAFE_TOP_INSET));
     },
     [applyViewport]
   );
@@ -537,7 +538,8 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
             simBounds,
             { x: simRef.current.rootX, y: simRef.current.rootY },
             dimensions.width,
-            dimensions.height
+            dimensions.height,
+            HUD_SAFE_TOP_INSET
           )
         );
       } else if (sizeChanged && previous) {
@@ -1077,16 +1079,16 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
           nodes: (() => {
             const list = sim
               ? sim.nodes.map((n) => ({
-                  id: n.id,
-                  kind: 'file' as const,
-                  role: n.role,
-                  x: n.x,
-                  y: n.y,
-                  width: isDetailed ? (n.isFocus ? NET_CARD_FOCUS_W : NET_CARD_NEIGHBOR_W) : n.radius * 2,
-                  height: isDetailed ? (n.isFocus ? NET_CARD_FOCUS_H : NET_CARD_NEIGHBOR_H) : n.radius * 2,
-                  screenX: viewportRef.current.panX + n.x * viewportRef.current.zoom,
-                  screenY: viewportRef.current.panY + n.y * viewportRef.current.zoom,
-                }))
+                id: n.id,
+                kind: 'file' as const,
+                role: n.role,
+                x: n.x,
+                y: n.y,
+                width: isDetailed ? (n.isFocus ? NET_CARD_FOCUS_W : NET_CARD_NEIGHBOR_W) : n.radius * 2,
+                height: isDetailed ? (n.isFocus ? NET_CARD_FOCUS_H : NET_CARD_NEIGHBOR_H) : n.radius * 2,
+                screenX: viewportRef.current.panX + n.x * viewportRef.current.zoom,
+                screenY: viewportRef.current.panY + n.y * viewportRef.current.zoom,
+              }))
               : [];
             if (sim && sim.hasAreaAnchor && sim.focusId) {
               list.unshift({
@@ -2440,7 +2442,7 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
         <div className="hud-right-group">
           {effectiveArrangement === 'dense' && (
             <div
-              className="hud-omission-badge"
+              className="hud-info-badge"
               title="Dense neighborhood automatically arranged in balanced columns for readability"
             >
               <span>Dense layout</span>

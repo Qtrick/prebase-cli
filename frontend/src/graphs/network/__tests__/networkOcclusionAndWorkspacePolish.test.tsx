@@ -4,7 +4,7 @@ import fs from 'node:fs';
 // @ts-ignore
 import path from 'node:path';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { Lightbulb, PanelRightOpen } from 'lucide-react';
+import { Lightbulb } from 'lucide-react';
 import {
   computeAreaAnchors,
   layoutSphere,
@@ -418,65 +418,16 @@ describe('Network Occlusion Prevention, File Selection Precedence & Workspace Po
   // =========================================================================
   // 5. Priority P1: Inspector Reopen Button In-Flow Geometry
   // =========================================================================
-  describe('5. Priority P1: Inspector Reopen Button Geometry & In-Flow Layout', () => {
-    it('renders inspector-reopen-btn inside action-btn-group in normal document flow when collapsed', () => {
-      // Mock collapsed toolbar structure mirroring App.tsx lines 1511-1523
-      const isCollapsed = true;
-      const html = renderToStaticMarkup(
-        <div className="action-btn-group view-controls">
-          <button id="zoomIn" className="ctrl-btn icon-only">Zoom In</button>
-          <button id="zoomOut" className="ctrl-btn icon-only">Zoom Out</button>
-          <button id="fitView" className="ctrl-btn icon-only">Fit</button>
-          <button id="resetCam" className="ctrl-btn icon-only">Reset</button>
-          {isCollapsed && (
-            <button
-              id="toggleInspector"
-              className="ctrl-btn inspector-reopen-btn"
-              title="Open inspector"
-              aria-label="Open inspector"
-            >
-              <PanelRightOpen size={14} />
-              <span className="btn-label">Inspect</span>
-            </button>
-          )}
-        </div>
-      );
-
-      expect(html).toContain('action-btn-group view-controls');
-      expect(html).toContain('inspector-reopen-btn');
-      expect(html).toContain('Open inspector');
-      expect(html).toContain('Inspect');
-    });
-
-    it('omits inspector-reopen-btn when inspector is expanded', () => {
-      const isCollapsed = false;
-      const html = renderToStaticMarkup(
-        <div className="action-btn-group view-controls">
-          <button id="zoomIn" className="ctrl-btn icon-only">Zoom In</button>
-          {isCollapsed && (
-            <button id="toggleInspector" className="ctrl-btn inspector-reopen-btn">
-              Inspect
-            </button>
-          )}
-        </div>
-      );
-
-      expect(html).not.toContain('inspector-reopen-btn');
-    });
-
-    it('verifies App.css specifies display: inline-flex without position: absolute for inspector-reopen-btn', () => {
+  describe('5. Priority P1: Single Outer Sidebar Toggle (No Nested Inspector Collapse)', () => {
+    it('verifies obsolete nested .inspector-panel.collapsed and .inspector-reopen-btn CSS are removed', () => {
       const rootDir = process.cwd().endsWith('frontend') ? path.resolve(process.cwd(), '..') : process.cwd();
       const appCssPath = path.resolve(rootDir, 'frontend/src/app/App.css');
       const css = fs.readFileSync(appCssPath, 'utf8');
 
-      // Extract .inspector-reopen-btn CSS block
-      const btnBlockMatch = css.match(/\.inspector-reopen-btn\s*\{([^}]+)\}/);
-      expect(btnBlockMatch).not.toBeNull();
-
-      const block = btnBlockMatch![1];
-      expect(block).toContain('display: inline-flex');
-      expect(block).not.toContain('position: absolute');
-      expect(block).not.toContain('position: fixed');
+      expect(css).not.toMatch(/\.inspector-panel\.collapsed\s*\{/);
+      expect(css).not.toMatch(/\.inspector-reopen-btn\s*\{/);
+      expect(css).toMatch(/\.left-pane-collapse-btn\s*\{/);
+      expect(css).toContain('.bottom-utility-btn');
     });
   });
 

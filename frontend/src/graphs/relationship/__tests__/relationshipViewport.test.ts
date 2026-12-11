@@ -3,6 +3,8 @@ import type { LayoutBounds } from '../relationshipLayout';
 import {
   computeFitPadding,
   fitViewportToBounds,
+  frameFocusReadable,
+  HUD_SAFE_TOP_INSET,
   isBoundsVisible,
   MAX_FIT_ZOOM,
   MIN_FIT_ZOOM,
@@ -121,5 +123,15 @@ describe('relationship viewport fitting', () => {
     expect(isBoundsVisible(threeColumnBounds, viewport, 640, 600)).toBe(true);
     expect(isBoundsVisible(threeColumnBounds, viewport, 320, 300)).toBe(false);
     expect(isBoundsVisible(threeColumnBounds, viewport, 1200, 600)).toBe(true);
+  });
+
+  it('reserves safe top HUD inset when framing bounds and readable entry', () => {
+    const defaultFit = fitViewportToBounds(threeColumnBounds, 1000, 700);
+    const safeFit = fitViewportToBounds(threeColumnBounds, 1000, 700, HUD_SAFE_TOP_INSET);
+    expect(safeFit.panY).toBeGreaterThan(defaultFit.panY);
+    expect(safeFit.zoom).toBeLessThanOrEqual(defaultFit.zoom);
+
+    const safeReadable = frameFocusReadable(threeColumnBounds, { x: 0, y: 0 }, 1000, 700, HUD_SAFE_TOP_INSET);
+    expect(safeReadable.panY).toBeGreaterThanOrEqual(defaultFit.panY);
   });
 });

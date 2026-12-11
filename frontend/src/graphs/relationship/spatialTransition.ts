@@ -15,7 +15,7 @@ import type {
   RelationshipFocus,
   RelationshipNodeAppearance,
 } from './relationshipTypes';
-import { frameFocusReadable, type Viewport2D } from './relationshipViewport';
+import { frameFocusReadable, HUD_SAFE_TOP_INSET, type Viewport2D } from './relationshipViewport';
 
 export type SpatialMorphDirection = '3d-to-2d' | '2d-to-3d';
 
@@ -162,7 +162,7 @@ export function buildSpatialMorphPlan(
           }
         : { minX: -200, maxX: 200, minY: -150, maxY: 150, width: 400, height: 300, centerX: 0, centerY: 0 };
 
-    viewport = frameFocusReadable(bounds, { x: sim.rootX, y: sim.rootY }, stageWidth, stageHeight);
+    viewport = frameFocusReadable(bounds, { x: sim.rootX, y: sim.rootY }, stageWidth, stageHeight, HUD_SAFE_TOP_INSET);
 
     if (graphData.focusKind === 'area' && graphData.focusArea) {
       marks.push({
@@ -196,7 +196,8 @@ export function buildSpatialMorphPlan(
       layout.bounds,
       fNode ? { x: fNode.x, y: fNode.y } : { x: 0, y: 0 },
       stageWidth,
-      stageHeight
+      stageHeight,
+      HUD_SAFE_TOP_INSET
     );
 
     if (graphData.focusKind === 'area' && graphData.focusArea) {

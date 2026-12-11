@@ -357,20 +357,22 @@ def run_suite():
                 file_clear_btn.click()
                 time.sleep(0.2)
 
-                # State e: Inspector open vs inspector collapsed
-                log(f"[{vp_name}] Testing Inspector collapse toggle...")
-                collapse_btn = page.locator('button[aria-label="Collapse inspector"]').first
-                if collapse_btn.is_visible():
-                    collapse_btn.click()
-                    page.wait_for_selector(".inspector-panel.collapsed", timeout=5000)
-                    time.sleep(0.2)
-                    verify_geometry_invariants(page, vp_name, "State E: Inspector Collapsed", w, h)
+                # State e: Outer left sidebar open vs collapsed
+                log(f"[{vp_name}] Testing outer left sidebar collapse toggle...")
+                assert page.locator('button[aria-label="Collapse inspector"]').count() == 0
+                collapse_btn = page.get_by_role("button", name="Collapse repository inspector", exact=True)
+                assert collapse_btn.is_visible(), "Outer 'Collapse repository inspector' button must be visible"
+                collapse_btn.click()
+                page.wait_for_function("() => (document.querySelector('.left-inspector-slot')?.getBoundingClientRect().width ?? 0) === 0", timeout=5000)
+                time.sleep(0.15)
+                verify_geometry_invariants(page, vp_name, "State E: Left Sidebar Collapsed", w, h)
 
-                    expand_btn = page.locator('button.inspector-reopen-btn, button[aria-label="Open inspector"]').first
-                    if expand_btn.is_visible():
-                        expand_btn.click()
-                        time.sleep(0.2)
-                        verify_geometry_invariants(page, vp_name, "State E: Inspector Re-expanded", w, h)
+                expand_btn = page.get_by_role("button", name="Show repository inspector", exact=True)
+                assert expand_btn.is_visible(), "Outer 'Show repository inspector' button must be visible when collapsed"
+                expand_btn.click()
+                page.wait_for_selector(".left-inspector-slot .inspector-panel", timeout=5000)
+                time.sleep(0.2)
+                verify_geometry_invariants(page, vp_name, "State E: Left Sidebar Re-expanded", w, h)
 
                 # State f: 2D Relationships mode
                 log(f"[{vp_name}] Switching to 2D Relationships mode...")

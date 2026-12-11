@@ -133,19 +133,20 @@ def main():
             page.screenshot(path=os.path.join(SCREENSHOT_DIR, "chrome_02_narrow_workspace.png"))
             print("[PASS] Captured chrome_02_narrow_workspace.png", flush=True)
 
-            # 3. Inspector Collapsed
+            # 3. Outer Left Sidebar Collapsed
             page.set_viewport_size({"width": 1440, "height": 900})
-            collapse_btn = page.locator('button[aria-label="Collapse inspector"]')
-            if collapse_btn.is_visible():
-                collapse_btn.click()
-                page.wait_for_timeout(300)
+            collapse_btn = page.get_by_role("button", name="Collapse repository inspector", exact=True)
+            collapse_btn.click()
+            page.wait_for_timeout(350)
+            slot_w = page.evaluate("() => document.querySelector('.left-inspector-slot')?.getBoundingClientRect().width ?? 0")
+            assert slot_w == 0, f"Expected left sidebar collapsed (width 0), got {slot_w}"
             page.screenshot(path=os.path.join(SCREENSHOT_DIR, "chrome_03_inspector_collapsed.png"))
             print("[PASS] Captured chrome_03_inspector_collapsed.png", flush=True)
 
-            reopen_btn = page.locator('.inspector-reopen-btn')
-            if reopen_btn.is_visible():
-                reopen_btn.click()
-                page.wait_for_timeout(300)
+            reopen_btn = page.get_by_role("button", name="Show repository inspector", exact=True)
+            reopen_btn.click()
+            page.wait_for_timeout(350)
+            assert page.evaluate("() => Boolean(document.querySelector('.left-inspector-slot .inspector-panel'))")
 
             # 4. 3D Mode Active
             page.screenshot(path=os.path.join(SCREENSHOT_DIR, "chrome_04_3d_mode_active.png"))

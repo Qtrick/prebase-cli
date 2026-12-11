@@ -633,23 +633,40 @@ def main():
             data_theme = page.evaluate("() => document.documentElement.getAttribute('data-theme')")
             assert data_theme == "dark", f"Expected dark theme, got {data_theme}"
 
-            # --- TEST STEP 16: Collapsible Inspector ---
-            log("Testing Collapsible Inspector toggle...")
-            collapse_btn = page.locator("button[aria-label='Collapse inspector']")
-            collapse_btn.click()
-            time.sleep(0.35)
-            is_collapsed = page.evaluate("() => document.querySelector('.inspector-panel').classList.contains('collapsed')")
-            assert is_collapsed, "Inspector panel must have 'collapsed' class"
-            page.screenshot(path=os.path.join(SCREENSHOT_DIR, "12_inspector_collapsed_full_canvas.png"))
-            success("Saved collapsed inspector screenshot -> docs/screenshots/12_inspector_collapsed_full_canvas.png")
+            # --- TEST STEP 16: Outer Left Sidebar Collapse & Reopen ---
+            log("Testing outer repository inspector sidebar collapse and reopen...")
+            assert page.locator("button[aria-label='Collapse inspector']").count() == 0, "Nested Collapse inspector must not exist"
+            assert page.locator("#toggleInspector, button.inspector-reopen-btn").count() == 0, "Obsolete nested reopen button must not exist"
 
-            reopen_btn = page.locator("button.inspector-reopen-btn")
-            assert reopen_btn.is_visible(), "Inspector reopen button must be visible when collapsed"
+            initial_graph_w = page.evaluate("() => document.querySelector('.graph-container')?.getBoundingClientRect().width || 0")
+            collapse_btn = page.get_by_role("button", name="Collapse repository inspector", exact=True)
+            collapse_btn.click()
+
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                slot_w = page.evaluate("() => document.querySelector('.left-inspector-slot')?.getBoundingClientRect().width ?? 0")
+                if slot_w == 0:
+                    break
+                time.sleep(0.05)
+            collapsed_slot_w = page.evaluate("() => document.querySelector('.left-inspector-slot')?.getBoundingClientRect().width ?? 0")
+            assert collapsed_slot_w == 0, f"Left sidebar slot must collapse to 0px, got {collapsed_slot_w}"
+            expanded_graph_w = page.evaluate("() => document.querySelector('.graph-container')?.getBoundingClientRect().width || 0")
+            assert expanded_graph_w > initial_graph_w, f"Graph width must expand when left sidebar collapses ({expanded_graph_w} <= {initial_graph_w})"
+
+            page.screenshot(path=os.path.join(SCREENSHOT_DIR, "12_left_sidebar_collapsed_full_canvas.png"))
+            success("Saved collapsed left sidebar screenshot -> docs/screenshots/12_left_sidebar_collapsed_full_canvas.png")
+
+            reopen_btn = page.get_by_role("button", name="Show repository inspector", exact=True)
+            assert reopen_btn.is_visible(), "Outer 'Show repository inspector' button must be visible when collapsed"
             reopen_btn.click()
-            time.sleep(0.35)
-            is_collapsed_after = page.evaluate("() => document.querySelector('.inspector-panel').classList.contains('collapsed')")
-            assert not is_collapsed_after, "Inspector panel must no longer be collapsed"
-            success("Item 16 Confirmed: Inspector collapses and reopens fluidly, expanding usable graph space.")
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                has_panel = page.evaluate("() => Boolean(document.querySelector('.left-inspector-slot .inspector-panel'))")
+                if has_panel:
+                    break
+                time.sleep(0.05)
+            assert page.evaluate("() => Boolean(document.querySelector('.left-inspector-slot .inspector-panel'))"), "Inspector panel must be restored when reopened"
+            success("Item 16 Confirmed: Outer left sidebar collapses and reopens fluidly, expanding usable graph space.")
 
             # --- TEST STEP 17: Coordinated 3D <-> 2D Mode Switch ---
             log("Testing Coordinated 3D <-> 2D transition layers...")
