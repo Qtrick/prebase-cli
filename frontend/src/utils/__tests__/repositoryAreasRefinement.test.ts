@@ -102,4 +102,16 @@ describe('repositoryAreas refinement — truthful relationship wording', () => {
       /2 files in components have confirmed source relationships with 1 file in utils across 2 connections\./
     );
   });
+
+  it('uses singular dependent badge when count is 1 and plural when > 1', () => {
+    const edges = [createEdge('e1', nodeSrc.id, nodeTgt.id, 'Import')];
+    const singleStructure = deriveRepositoryStructure([nodeSrc, nodeTgt], edges);
+    const singleCore = singleStructure.suggestions.find((s) => s.kind === 'core-dependency');
+    expect(singleCore?.badge).toBe('1 dependent');
+
+    const pluralNodeTgt: FileNode = { ...nodeTgt, direct_dependent_count: 3 };
+    const pluralStructure = deriveRepositoryStructure([nodeSrc, pluralNodeTgt], edges);
+    const pluralCore = pluralStructure.suggestions.find((s) => s.kind === 'core-dependency');
+    expect(pluralCore?.badge).toBe('3 dependents');
+  });
 });

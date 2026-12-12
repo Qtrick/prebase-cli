@@ -15,6 +15,7 @@ import {
   BranchComparisonResult,
   CommitComparisonResult,
   CommitDetails,
+  ComparisonMembershipResult,
   ComparisonMode,
   FileDiffPatch,
   FileHistoryResult,
@@ -327,6 +328,17 @@ export const api = {
     }
     return request<CommitComparisonResult>(`/api/v1/git/compare/commit?${params.toString()}`, signal);
   },
+  getGitCompareMembership: (
+    base: string,
+    target: string,
+    commits: string[],
+    signal?: AbortSignal
+  ): Promise<ComparisonMembershipResult> =>
+    aiRequest<ComparisonMembershipResult>('/api/v1/git/compare/membership', {
+      method: 'POST',
+      body: { base, target, commits },
+      signal,
+    }),
   getGitCompareDiff: (
     base: string | null,
     target: string,
@@ -442,6 +454,7 @@ export const api = {
       cache_enabled?: boolean;
       disabled_models?: string[];
       toggle_model_availability?: import('../types/ai').ToggleModelAvailability;
+      commit_grouping_enabled?: boolean;
     },
     signal?: AbortSignal
   ): Promise<AiSettingsResponse> {
@@ -517,6 +530,10 @@ export const api = {
       attached_paths?: string[];
       context_references?: import('../types/ai').GraphContextReference[];
       history?: import('../types/ai').ChatHistoryTurn[];
+      grouping_scope_kind?: import('../types/ai').CommitGroupingScopeKind;
+      anchor_commit?: string;
+      file_filter?: string | null;
+      commit_ids?: string[];
       execution_options?: import('../types/ai').ExecutionOptions;
     },
     signal?: AbortSignal

@@ -6,6 +6,7 @@ import {
   AiTaskKind,
   AreaScopeInput,
   ClaimType,
+  CommitGroupingScopeKind,
   EvidenceItem,
   GraphContextReference,
   GroundedClaim,
@@ -43,6 +44,10 @@ export interface AiTaskPrepareArgs {
   reference_label?: string;
   candidates?: Array<{ branch_id: string; label: string; commit: string }>;
   semantics?: string;
+  grouping_scope_kind?: CommitGroupingScopeKind;
+  anchor_commit?: string;
+  file_filter?: string | null;
+  commit_ids?: string[];
 }
 
 interface AiTaskPanelProps {
@@ -72,6 +77,7 @@ const TASK_TITLES: Record<AiTaskKind, string> = {
   relationship_overview: 'Relationship summary',
   multi_branch_overview: 'Multi-branch summary',
   repository_chat: 'Ask PreBase',
+  commit_grouping: 'Commit theme grouping',
 };
 
 const CLAIM_BADGE: Record<ClaimType, { label: string; cls: string }> = {
@@ -214,6 +220,7 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
   const resultSummary = result ? (result.output.task_kind === 'file_overview' ? result.output.purpose.claim :
     result.output.task_kind === 'relationship_overview' || result.output.task_kind === 'multi_branch_overview' ? result.output.summary.claim :
     result.output.task_kind === 'repository_chat' ? result.output.summary :
+    result.output.task_kind === 'commit_grouping' ? `${result.output.groups.length} commit theme group${result.output.groups.length === 1 ? '' : 's'}` :
     result.output.task_kind === 'branch_comparison_summary' || result.output.task_kind === 'commit_comparison_summary' ? result.output.headline :
     result.output.task_kind === 'diagnostic' ? result.output.brief_observation : result.output.summary) : '';
 

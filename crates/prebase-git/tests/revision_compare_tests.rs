@@ -1,4 +1,7 @@
-use prebase_git::{ComparisonFileStatus, ComparisonMode, GitEngine, GitError, GitTreeEntryKind};
+use prebase_git::{
+    AncestryRelation, CommitMembershipStatus, ComparisonFileStatus, ComparisonMode, GitEngine,
+    GitError, GitTreeEntryKind,
+};
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
@@ -788,5 +791,135 @@ fn test_history_at_and_file_history_at_with_non_mutation_proof() {
     assert_eq!(
         fs::read(repo.join("untracked.txt")).unwrap(),
         untracked_bytes_before
+    );
+}
+
+#[test]
+fn test_classify_comparison_membership_all_topologies() {
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    git_cmd(repo, &["init", "-b", "main"]);
+    git_cmd(repo, &["config", "user.name", "Tester"]);
+    git_cmd(repo, &["config", "user.email", "tester@prebase.local"]);
+
+    fs::write(repo.join("a.txt"), "1\n").unwrap();
+    git_cmd(repo, &["add", "."]);
+    git_cmd(repo, &["commit", "-m", "root"]);
+    let c_root = git_cmd(repo, &["rev-parse", "HEAD"]).trim().to_string();
+
+    fs::write(repo.join("a.txt"), "2\n").unwrap();
+    git_cmd(repo, &["add", "."]);
+    git_cmd(repo, &["commit", "-m", "m1"]);
+    let c_m1 = git_cmd(repo, &["rev-parse", "HEAD"]).trim().to_string();
+
+    git_cmd(repo, &["checkout", "-b", "topic", &c_root]);
+    fs::write(repo.join("b.txt"), "t1\n").unwrap();
+    git_cmd(repo, &["add", "."]);
+    git_cmd(repo, &["commit", "-m", "t1"]);
+    let c_t1 = git_cmd(repo, &["rev-parse", "HEAD"]).trim().to_string();
+
+    git_cmd(repo, &["checkout", "--orphan", "orphan"]);
+    git_cmd(repo, &["rm", "-rf", "."]);
+    fs::write(repo.join("o.txt"), "orphan\n").unwrap();
+    git_cmd(repo, &["add", "."]);
+    git_cmd(repo, &["commit", "-m", "orphan root"]);
+    let c_orphan = git_cmd(repo, &["rev-parse", "HEAD"]).trim().to_string();
+
+    git_cmd(repo, &["checkout", "main"]);
+    let engine = GitEngine::new(repo.to_path_buf());
+
+    // Diverged pair (m1 vs t1)
+    let div = engine
+        .classify_comparison_membership(
+            &c_m1,
+            &c_t1,
+            &[c_m1.clone(), c_t1.clone(), c_root.clone(), c_orphan.clone()],
+        )
+        .unwrap();
+    assert_eq!(div.relation, AncestryRelation::Diverged);
+    assert_eq!(div.merge_bases, vec![c_root.clone()]);
+    assert!(!div.truncated);
+    assert_eq!(div.entries[0].status, CommitMembershipStatus::BaseOnly);
+    assert_eq!(div.entries[1].status, CommitMembershipStatus::TargetOnly);
+    assert_eq!(div.entries[2].status, CommitMembershipStatus::Shared);
+    assert_eq!(div.entries[3].status, CommitMembershipStatus::Outside);
+
+    // Ancestor -> descendant (root -> m1)
+    let anc = engine
+        .classify_comparison_membership(&c_root, &c_m1, &[c_root.clone(), c_m1.clone()])
+        .unwrap();
+    assert_eq!(anc.relation, AncestryRelation::BaseAncestorOfTarget);
+    assert_eq!(anc.entries[0].status, CommitMembershipStatus::Shared);
+    assert_eq!(anc.entries[1].status, CommitMembershipStatus::TargetOnly);
+
+    // Reversed (m1 -> root)
+    let rev = engine
+        .classify_comparison_membership(&c_m1, &c_root, &[c_root.clone(), c_m1.clone()])
+        .unwrap();
+    assert_eq!(rev.relation, AncestryRelation::TargetAncestorOfBase);
+    assert_eq!(rev.entries[0].status, CommitMembershipStatus::Shared);
+    assert_eq!(rev.entries[1].status, CommitMembershipStatus::BaseOnly);
+
+    // Same commit
+    let same = engine
+        .classify_comparison_membership(&c_m1, &c_m1, &[c_m1.clone(), c_t1.clone()])
+        .unwrap();
+    assert_eq!(same.relation, AncestryRelation::SameCommit);
+    assert_eq!(same.entries[0].status, CommitMembershipStatus::Shared);
+    assert_eq!(same.entries[1].status, CommitMembershipStatus::Outside);
+
+    // Unrelated roots (m1 vs orphan)
+    let unrel = engine
+        .classify_comparison_membership(&c_m1, &c_orphan, &[c_m1.clone(), c_orphan.clone()])
+        .unwrap();
+    assert_eq!(unrel.relation, AncestryRelation::Unrelated);
+    assert!(unrel.merge_bases.is_empty());
+
+    // Invalid merge_base rejected
+    let bad_mb = engine.compare_commits(
+        &c_m1,
+        &c_t1,
+        ComparisonMode::TipToTip,
+        Some(&c_orphan),
+        &is_sensitive,
+    );
+    assert!(bad_mb.is_err());
+
+    // Over-batch limit rejected (> 200)
+    let over_batch = vec![c_m1.clone(); 201];
+    assert!(engine
+        .classify_comparison_membership(&c_m1, &c_t1, &over_batch)
+        .is_err());
+
+    // Subject containing embedded 0x1e + fake record structure must not spoof neighboring commit metadata
+    git_cmd(dir.path(), &["checkout", "main"]);
+    fs::write(dir.path().join("trick.txt"), "x\n").unwrap();
+    git_cmd(dir.path(), &["add", "."]);
+    let trick_out = std::process::Command::new("git")
+        .current_dir(dir.path())
+        .args(["commit", "-m", &format!("chore\x1e{c_root}\t0\tspoof")])
+        .output()
+        .unwrap();
+    assert!(trick_out.status.success());
+    let c_trick = git_cmd(dir.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    let recs = engine
+        .extract_commit_grouping_records(
+            &prebase_git::CommitGroupingScope::LoadedHistory {
+                anchor_commit: c_trick.clone(),
+            },
+            &[c_trick.clone(), c_m1.clone(), c_root.clone()],
+            None,
+            60,
+            12,
+            &is_sensitive,
+        )
+        .unwrap();
+    assert_eq!(recs.len(), 3);
+    assert_eq!(recs[2].hash, c_root);
+    assert!(
+        !recs[2].subject.contains("spoof"),
+        "commit subject 0x1e must not spoof another commit record"
     );
 }

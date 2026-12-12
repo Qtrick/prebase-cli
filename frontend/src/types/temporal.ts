@@ -160,6 +160,34 @@ export interface CommitComparisonResult {
   files: ComparisonFileEntry[];
 }
 
+export type AncestryRelation =
+  | 'same_commit'
+  | 'base_ancestor_of_target'
+  | 'target_ancestor_of_base'
+  | 'diverged'
+  | 'unrelated';
+
+export type CommitMembershipStatus =
+  | 'base_only'
+  | 'target_only'
+  | 'shared'
+  | 'outside'
+  | 'unknown';
+
+export interface ComparisonMembershipEntry {
+  commit_id: string;
+  status: CommitMembershipStatus;
+}
+
+export interface ComparisonMembershipResult {
+  base_commit: string;
+  target_commit: string;
+  relation: AncestryRelation;
+  merge_bases: string[];
+  truncated: boolean;
+  entries: ComparisonMembershipEntry[];
+}
+
 export interface FileDiffPatch {
   base_commit?: string | null;
   target_commit: string;

@@ -948,33 +948,33 @@ export const Inspector: React.FC<InspectorProps> = ({
             {unsupportedCount > 0 ? `, ${unsupportedCount} unsupported files represented without dependency analysis` : ''}).
           </p>
 
-          <AiTaskPanel
-            taskKey={`repo:${snapshot.repository_id}:${activeRev ?? `wt:${workingTreeRevision ?? snapshot.revision}`}`}
-            buttonLabel="Understand repository"
-            prepareArgs={{
-              task_kind: 'repository_overview',
-              context: (activeRev
-                ? { kind: 'committed', commit_id: activeRev }
-                : { kind: 'working_tree', published_revision: workingTreeRevision ?? snapshot.revision }) as AiContextSelector,
-            }}
-            aiReady={aiReady}
-            onOpenAiSettings={onOpenAiSettings}
-            onInspectPath={(path) => {
-              const target = snapshot.nodes.find((n) => n.relative_path === path);
-              if (target) {
-                onSelectNode(target);
-              } else if (repoStructure) {
-                const area = repoStructure.areas.find((a) => a.id === path || a.name === path);
-                if (area) onSelectArea?.(area.id);
-              }
-            }}
-          />
+          <div className="overview-actions-stack">
+            <AiTaskPanel
+              taskKey={`repo:${snapshot.repository_id}:${activeRev ?? `wt:${workingTreeRevision ?? snapshot.revision}`}`}
+              buttonLabel="Understand repository"
+              prepareArgs={{
+                task_kind: 'repository_overview',
+                context: (activeRev
+                  ? { kind: 'committed', commit_id: activeRev }
+                  : { kind: 'working_tree', published_revision: workingTreeRevision ?? snapshot.revision }) as AiContextSelector,
+              }}
+              aiReady={aiReady}
+              onOpenAiSettings={onOpenAiSettings}
+              onInspectPath={(path) => {
+                const target = snapshot.nodes.find((n) => n.relative_path === path);
+                if (target) {
+                  onSelectNode(target);
+                } else if (repoStructure) {
+                  const area = repoStructure.areas.find((a) => a.id === path || a.name === path);
+                  if (area) onSelectArea?.(area.id);
+                }
+              }}
+            />
 
-          {/* Quick Action: Dependency Path Explorer */}
-          <div style={{ marginBottom: '14px' }}>
+            {/* Quick Action: Dependency Path Explorer */}
             <button
               type="button"
-              className="secondary-action full-width"
+              className="secondary-action full-width overview-path-action"
               onClick={() => onTogglePathExplorer?.(true)}
               title="Find verified dependency paths between two files"
             >

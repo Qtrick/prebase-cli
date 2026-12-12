@@ -16,7 +16,11 @@ export type ComparisonStatusFilter =
   | 'Modified'
   | 'Renamed';
 
+export type ComparisonScopeKind = 'branch_pair' | 'commit_pair' | 'commit_parent';
+
 export interface ActiveComparisonState {
+  scopeKind?: ComparisonScopeKind;
+  originContext?: 'network' | 'history';
   baseRef: string;
   baseName: string;
   baseCommitId: string;
@@ -30,8 +34,61 @@ export interface ActiveComparisonState {
   targetSnapshot: GraphSnapshot;
   selectedCommit: CommitComparisonResult | null;
   selectedCommitSummary: CommitSummary | null;
+  baseCommitSummary?: CommitSummary | null;
+  targetCommitSummary?: CommitSummary | null;
   commitBaseSnapshot?: GraphSnapshot | null;
   commitTargetSnapshot?: GraphSnapshot | null;
+}
+
+/**
+ * Builds a deterministic parent-relative `ActiveComparisonState` without issuing
+ * a redundant same-SHA `compareGitBranches` network request.
+ */
+export function buildCommitParentComparisonState(params: {
+  commit: CommitSummary;
+  commitComparison: CommitComparisonResult;
+  baseSnapshot: GraphSnapshot | null;
+  targetSnapshot: GraphSnapshot;
+  originContext?: 'network' | 'history';
+}): ActiveComparisonState {
+  const { commit, commitComparison, baseSnapshot, targetSnapshot, originContext = 'history' } = params;
+  const parentHash = commitComparison.selected_parent_hash ?? null;
+  const syntheticResult: BranchComparisonResult = {
+    base_commit: parentHash ?? commitComparison.commit_hash,
+    target_commit: commitComparison.commit_hash,
+    effective_base_commit: parentHash ?? commitComparison.commit_hash,
+    effective_target_commit: commitComparison.commit_hash,
+    mode: 'tip',
+    merge_bases: parentHash ? [parentHash] : [],
+    selected_merge_base: parentHash,
+    same_commit: false,
+    same_tree: commitComparison.files.length === 0,
+    unique_to_base_count: 0,
+    unique_to_target_count: 1,
+    summary: commitComparison.summary,
+    files: commitComparison.files,
+  };
+  return {
+    scopeKind: 'commit_parent',
+    originContext,
+    baseRef: parentHash ?? 'empty-tree',
+    baseName: commitComparison.is_root_commit
+      ? 'Empty tree'
+      : `Parent ${(parentHash ?? '').slice(0, 7)}`,
+    baseCommitId: parentHash ?? '',
+    targetRef: commitComparison.commit_hash,
+    targetName: commitComparison.short_hash,
+    targetCommitId: commitComparison.commit_hash,
+    mode: 'tip',
+    selectedMergeBase: parentHash,
+    result: syntheticResult,
+    baseSnapshot: baseSnapshot ?? targetSnapshot,
+    targetSnapshot,
+    selectedCommit: commitComparison,
+    selectedCommitSummary: commit,
+    commitBaseSnapshot: baseSnapshot,
+    commitTargetSnapshot: targetSnapshot,
+  };
 }
 
 export interface ComparisonGraphModel {

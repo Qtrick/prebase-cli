@@ -30,7 +30,7 @@ import socket
 import re
 import urllib.request
 import urllib.parse
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import sync_playwright, expect
 
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 BIN = os.path.join(ROOT_DIR, "target", "release", "prebase")
@@ -318,19 +318,41 @@ def run_verification():
             search_input.fill("api/index")
             page.wait_for_selector(".search-item", timeout=5000)
             page.locator(".search-item").first.click()
-            time.sleep(0.5)
+            expect(page.locator('.file-name:has-text("index.ts")')).to_be_visible(timeout=5000)
 
-            # Inspect the outgoing dependency
-            dep_btn = page.locator(".relation-item-btn:has-text('routes.ts')")
-            if dep_btn.is_visible():
-                dep_btn.click()
-                time.sleep(0.3)
-                success("Item 13 Confirmed: File dependencies list is keyboard/click accessible.")
+            # Inspect the outgoing dependency (mandatory assertion on deterministic fixture)
+            dep_btn = page.locator(".relation-item-btn:has-text('routes.ts')").first
+            expect(dep_btn).to_be_visible(timeout=5000)
+            dep_btn.click()
+            expect(page.locator('.file-name:has-text("routes.ts")')).to_be_visible(timeout=5000)
+            success("Item 13 Confirmed: File dependencies list is keyboard/click accessible.")
 
-            # Return to overview by clicking inspector close button
-            page.locator(".close-btn").click()
-            page.wait_for_selector(".overview-metric-strip, .beginner-overview-card", timeout=5000)
-            success("Item 14 Confirmed: Successfully returned to repository overview.")
+            # Item 14: Return to overview via accessible Overview navigation (no obsolete inspector .close-btn)
+            if page.locator(".inspector-header .close-btn").count() != 0:
+                fail("Obsolete .inspector-header .close-btn must not exist on file inspector!")
+            cam_before_overview = page.evaluate(
+                "() => window.__prebaseNetworkDebug ? window.__prebaseNetworkDebug.getCamera() : null"
+            )
+            overview_nav_btn = page.locator(
+                'nav[aria-label="Graph Level Navigation"] button[title="Return to Repository Overview"]'
+            )
+            expect(overview_nav_btn).to_be_visible(timeout=5000)
+            overview_nav_btn.click()
+            expect(page.locator(".overview-metric-strip, .beginner-overview-card").first).to_be_visible(timeout=5000)
+            expect(overview_nav_btn).to_have_class(re.compile(r"\bactive\b"), timeout=5000)
+            if page.locator(".context-nav-bar .crumb-current").count() != 0:
+                fail("Selection breadcrumb was not cleared after returning to Overview!")
+            if not page.locator(".canvas-view-layer.active canvas.network-canvas").is_visible():
+                fail("3D graph canvas is not active after returning to Overview from 3D!")
+            cam_after_overview = page.evaluate(
+                "() => window.__prebaseNetworkDebug ? window.__prebaseNetworkDebug.getCamera() : null"
+            )
+            if cam_before_overview and cam_after_overview:
+                for axis in ("yaw", "pitch", "panX", "panY", "zoom"):
+                    if abs(cam_before_overview[axis] - cam_after_overview[axis]) > 1e-3:
+                        fail(f"3D camera {axis} unexpectedly jumped on Overview return: {cam_before_overview} -> {cam_after_overview}")
+            page.screenshot(path=os.path.join(SCREENSHOT_DIR, "18_area_returned_to_overview.png"))
+            success("Item 14 Confirmed: Returned to repository overview via accessible Overview nav with selections cleared and 3D camera preserved.")
 
             context.close()
             browser.close()

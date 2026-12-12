@@ -86,7 +86,18 @@ export type AiContextSelector =
       reference_commit: string;
       candidate_commits: string[];
       semantics: string;
+    }
+  | {
+      kind: 'commit_history_scope';
+      scope_kind: CommitGroupingScopeKind;
+      anchor_commit?: string | null;
+      base_commit?: string | null;
+      target_commit?: string | null;
+      file_filter?: string | null;
+      commit_ids: string[];
     };
+
+export type CommitGroupingScopeKind = 'loaded_history' | 'comparison_unique';
 
 export type AiTaskKind =
   | 'diagnostic'
@@ -97,7 +108,8 @@ export type AiTaskKind =
   | 'file_overview'
   | 'relationship_overview'
   | 'multi_branch_overview'
-  | 'repository_chat';
+  | 'repository_chat'
+  | 'commit_grouping';
 
 export interface AreaScopeInput {
   area_id: string;
@@ -387,6 +399,27 @@ export interface RepositoryChatResponse {
   limitations: string[];
 }
 
+export interface CommitGroupMember {
+  commit_id: string;
+  evidence_ids: string[];
+}
+
+export interface CommitThemeGroup {
+  id: string;
+  label: string;
+  summary: string;
+  members: CommitGroupMember[];
+  evidence_ids: string[];
+  limitations: string[];
+}
+
+export interface CommitGroupingResponse {
+  schema_version: string;
+  groups: CommitThemeGroup[];
+  ungrouped: string[];
+  limitations: string[];
+}
+
 export type AiTaskOutput =
   | ({ task_kind: 'diagnostic' } & DiagnosticResponse)
   | ({ task_kind: 'repository_overview' } & RepositoryOverviewResponse)
@@ -396,7 +429,8 @@ export type AiTaskOutput =
   | ({ task_kind: 'file_overview' } & FileOverviewResponse)
   | ({ task_kind: 'relationship_overview' } & RelationshipOverviewResponse)
   | ({ task_kind: 'multi_branch_overview' } & MultiBranchOverviewResponse)
-  | ({ task_kind: 'repository_chat' } & RepositoryChatResponse);
+  | ({ task_kind: 'repository_chat' } & RepositoryChatResponse)
+  | ({ task_kind: 'commit_grouping' } & CommitGroupingResponse);
 
 export interface AiUsageMetadata {
   prompt_token_count?: number | null;
@@ -490,6 +524,7 @@ export interface AiSettingsResponse {
   transmission_policy?: TransmissionPolicy;
   approved_auto_send_repos?: string[];
   disabled_models?: string[];
+  commit_grouping_enabled?: boolean;
   policy_generation?: number;
   effective_model_id?: string | null;
   effective_model_reason?: string | null;

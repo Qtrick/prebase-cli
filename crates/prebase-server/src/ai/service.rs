@@ -15,9 +15,9 @@ use crate::ai::credentials::{
 };
 use crate::ai::evidence::{
     prepare_area_overview_bundle, prepare_branch_comparison_bundle,
-    prepare_commit_comparison_bundle, prepare_file_overview_bundle, prepare_multi_branch_bundle,
-    prepare_relationship_overview_bundle, prepare_repository_chat_bundle,
-    prepare_repository_overview_bundle, resolve_single_context,
+    prepare_commit_comparison_bundle, prepare_commit_grouping_bundle, prepare_file_overview_bundle,
+    prepare_multi_branch_bundle, prepare_relationship_overview_bundle,
+    prepare_repository_chat_bundle, prepare_repository_overview_bundle, resolve_single_context,
 };
 use crate::ai::gemini::{
     build_generate_request_body, build_repository_chat_step_body,
@@ -34,11 +34,11 @@ use crate::ai::types::{
     AiCacheStats, AiContextSelector, AiError, AiErrorCode, AiExecutionPlanSummary,
     AiOperationEvent, AiOperationEventKind, AiPreferences, AiProvenance, AiProviderId,
     AiRequestResult, AiSessionUsageSummary, AiSettingsResponse, AiTaskKind, AiTaskOutput,
-    AiUsageMetadata, AreaScopeInput, BudgetSelection, ChatHistoryTurn, ConnectionStatus,
-    CredentialPersistenceMode, CredentialSourceKind, CredentialState, DiagnosticMode,
-    ExecutionOptions, GraphContextReference, ModelMetadata, ModelSelection, PreparedRequestPreview,
-    ReasoningEffort, RepositoryChatResponse, ToggleModelAvailability, TransmissionPolicy,
-    HARD_MAX_INPUT_TOKENS,
+    AiUsageMetadata, AreaScopeInput, BudgetSelection, ChatHistoryTurn, CommitGroupingScopeKind,
+    ConnectionStatus, CredentialPersistenceMode, CredentialSourceKind, CredentialState,
+    DiagnosticMode, ExecutionOptions, GraphContextReference, ModelMetadata, ModelSelection,
+    PreparedRequestPreview, ReasoningEffort, RepositoryChatResponse, ToggleModelAvailability,
+    TransmissionPolicy, HARD_MAX_INPUT_TOKENS,
 };
 use crate::state::AppState;
 
@@ -113,6 +113,14 @@ pub enum AiPrepareTaskRequest {
         context_references: Vec<GraphContextReference>,
         history: Vec<ChatHistoryTurn>,
     },
+    CommitGrouping {
+        scope_kind: CommitGroupingScopeKind,
+        anchor_commit: Option<String>,
+        base_commit: Option<String>,
+        target_commit: Option<String>,
+        file_filter: Option<String>,
+        commit_ids: Vec<String>,
+    },
 }
 
 impl AiPrepareTaskRequest {
@@ -127,6 +135,7 @@ impl AiPrepareTaskRequest {
             Self::RelationshipOverview { .. } => AiTaskKind::RelationshipOverview,
             Self::MultiBranchOverview { .. } => AiTaskKind::MultiBranchOverview,
             Self::RepositoryChat { .. } => AiTaskKind::RepositoryChat,
+            Self::CommitGrouping { .. } => AiTaskKind::CommitGrouping,
         }
     }
 
@@ -150,6 +159,7 @@ struct StoredPreparation {
     task_kind: AiTaskKind,
     config_generation: u64,
     policy_generation: u64,
+    commit_grouping_generation: u64,
     key_fingerprint: Option<[u8; 32]>,
     model_id: String,
     model_version: Option<String>,
@@ -169,6 +179,7 @@ struct AiCacheKey {
     repo_id: String,
     config_generation: u64,
     policy_generation: u64,
+    commit_grouping_generation: u64,
     key_fingerprint: Option<[u8; 32]>,
     model_id: String,
     model_version: Option<String>,
@@ -195,6 +206,7 @@ struct CachedAiEntry {
 
 struct ActiveRequestEntry {
     client_id: String,
+    task_kind: AiTaskKind,
     cancel_tx: watch::Sender<bool>,
 }
 
@@ -207,6 +219,7 @@ struct AiServiceInner {
     last_connection_message: Option<String>,
     config_generation: u64,
     policy_generation: u64,
+    commit_grouping_generation: u64,
     cache_epoch: u64,
     catalog_epoch: u64,
     models: Vec<ModelMetadata>,
@@ -381,6 +394,7 @@ impl AiService {
                 last_connection_message: load_warning,
                 config_generation: 1,
                 policy_generation: 1,
+                commit_grouping_generation: 1,
                 cache_epoch: 1,
                 catalog_epoch: 1,
                 models: Vec::new(),
@@ -428,6 +442,22 @@ impl AiService {
                     let _ = active.cancel_tx.send(true);
                 }
             }
+            if disk_prefs.commit_grouping_enabled != inner.prefs.commit_grouping_enabled {
+                inner.commit_grouping_generation = inner.commit_grouping_generation.wrapping_add(1);
+                inner
+                    .preparations
+                    .retain(|_, p| p.task_kind != AiTaskKind::CommitGrouping);
+                inner
+                    .cache
+                    .retain(|c| c.key.task_kind != AiTaskKind::CommitGrouping);
+                if !disk_prefs.commit_grouping_enabled {
+                    for active in inner.active_requests.values() {
+                        if active.task_kind == AiTaskKind::CommitGrouping {
+                            let _ = active.cancel_tx.send(true);
+                        }
+                    }
+                }
+            }
             inner.prefs = disk_prefs;
         }
     }
@@ -440,6 +470,23 @@ impl AiService {
                 "AI is currently disabled.",
                 false,
                 "Enable AI in Settings > AI to use AI features.",
+            ));
+        }
+        Ok(())
+    }
+
+    fn sync_and_require_task_enabled(
+        &self,
+        inner: &mut AiServiceInner,
+        task_kind: AiTaskKind,
+    ) -> Result<(), AiError> {
+        self.sync_and_require_enabled(inner)?;
+        if task_kind == AiTaskKind::CommitGrouping && !inner.prefs.commit_grouping_enabled {
+            return Err(AiError::new(
+                AiErrorCode::Disabled,
+                "Optional AI commit grouping is disabled.",
+                false,
+                "Enable AI commit grouping in Settings > AI to analyze commit themes.",
             ));
         }
         Ok(())
@@ -517,6 +564,38 @@ impl AiService {
         disabled_models: Option<Vec<String>>,
         toggle_model_availability: Option<ToggleModelAvailability>,
     ) -> Result<AiSettingsResponse, AiError> {
+        self.update_settings_with_grouping(
+            enabled,
+            selected_model,
+            model_selection,
+            input_token_budget,
+            output_token_budget,
+            budget_selection,
+            transmission_policy,
+            max_requests_per_session,
+            cache_enabled,
+            disabled_models,
+            toggle_model_availability,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_settings_with_grouping(
+        &self,
+        enabled: Option<bool>,
+        selected_model: Option<Option<String>>,
+        model_selection: Option<ModelSelection>,
+        input_token_budget: Option<u32>,
+        output_token_budget: Option<u32>,
+        budget_selection: Option<BudgetSelection>,
+        transmission_policy: Option<TransmissionPolicy>,
+        max_requests_per_session: Option<u32>,
+        cache_enabled: Option<bool>,
+        disabled_models: Option<Vec<String>>,
+        toggle_model_availability: Option<ToggleModelAvailability>,
+        commit_grouping_enabled: Option<bool>,
+    ) -> Result<AiSettingsResponse, AiError> {
         let mut inner = self.inner.lock().unwrap();
         self.sync_preferences_from_disk(&mut inner);
         prune_expired(&mut inner);
@@ -526,6 +605,9 @@ impl AiService {
         let next_prefs = self.prefs_store.update(&mut inner.prefs, |next_prefs| {
             if let Some(en) = enabled {
                 next_prefs.enabled = en;
+            }
+            if let Some(cg) = commit_grouping_enabled {
+                next_prefs.commit_grouping_enabled = cg;
             }
             if let Some(ref dm) = disabled_models {
                 if dm.len() > 200 {
@@ -776,6 +858,22 @@ impl AiService {
             inner.cache.clear();
             for active in inner.active_requests.values() {
                 let _ = active.cancel_tx.send(true);
+            }
+        }
+        if next_prefs.commit_grouping_enabled != prev_prefs.commit_grouping_enabled {
+            inner.commit_grouping_generation = inner.commit_grouping_generation.wrapping_add(1);
+            inner
+                .preparations
+                .retain(|_, p| p.task_kind != AiTaskKind::CommitGrouping);
+            inner
+                .cache
+                .retain(|c| c.key.task_kind != AiTaskKind::CommitGrouping);
+            if !next_prefs.commit_grouping_enabled {
+                for active in inner.active_requests.values() {
+                    if active.task_kind == AiTaskKind::CommitGrouping {
+                        let _ = active.cancel_tx.send(true);
+                    }
+                }
             }
         }
 
@@ -1166,7 +1264,7 @@ impl AiService {
         };
         {
             let mut inner = self.inner.lock().unwrap();
-            self.sync_and_require_enabled(&mut inner)?;
+            self.sync_and_require_task_enabled(&mut inner, task_kind)?;
         }
         if !req.is_synthetic() {
             {
@@ -1198,10 +1296,11 @@ impl AiService {
             output_budget,
             config_gen,
             policy_gen,
+            grouping_gen,
         ) = {
             let mut inner = self.inner.lock().unwrap();
             prune_expired(&mut inner);
-            self.sync_and_require_enabled(&mut inner)?;
+            self.sync_and_require_task_enabled(&mut inner, task_kind)?;
             if inner.credential_state == CredentialState::Unconfigured {
                 return Err(AiError::new(
                     AiErrorCode::Unconfigured,
@@ -1250,6 +1349,7 @@ impl AiService {
                 output_budget,
                 inner.config_generation,
                 inner.policy_generation,
+                inner.commit_grouping_generation,
             )
         };
 
@@ -1415,6 +1515,28 @@ impl AiService {
                 )
                 .await?
             }
+            AiPrepareTaskRequest::CommitGrouping {
+                scope_kind,
+                anchor_commit,
+                base_commit,
+                target_commit,
+                file_filter,
+                commit_ids,
+            } => {
+                prepare_commit_grouping_bundle(
+                    app_state,
+                    scope_kind,
+                    anchor_commit,
+                    base_commit,
+                    target_commit,
+                    file_filter,
+                    commit_ids,
+                    input_budget,
+                    output_budget,
+                    canary,
+                )
+                .await?
+            }
         };
 
         let planned = plan_execution_for_model_with_effort(
@@ -1498,7 +1620,12 @@ impl AiService {
         };
 
         let mut inner = self.inner.lock().unwrap();
-        if inner.config_generation != config_gen || inner.policy_generation != policy_gen {
+        self.sync_and_require_task_enabled(&mut inner, task_kind)?;
+        if inner.config_generation != config_gen
+            || inner.policy_generation != policy_gen
+            || (task_kind == AiTaskKind::CommitGrouping
+                && inner.commit_grouping_generation != grouping_gen)
+        {
             return Err(AiError::new(
                 AiErrorCode::ConfigurationChanged,
                 "AI settings changed during preparation.",
@@ -1524,6 +1651,7 @@ impl AiService {
                 task_kind,
                 config_generation: config_gen,
                 policy_generation: policy_gen,
+                commit_grouping_generation: grouping_gen,
                 key_fingerprint,
                 model_id,
                 model_version,
@@ -1738,6 +1866,17 @@ impl AiService {
                     )
                 })?;
 
+                if peek.task_kind == AiTaskKind::CommitGrouping
+                    && !inner.prefs.commit_grouping_enabled
+                {
+                    return Err(AiError::new(
+                        AiErrorCode::Disabled,
+                        "Optional AI commit grouping is disabled.",
+                        false,
+                        "Enable AI commit grouping in Settings > AI to analyze commit themes.",
+                    ));
+                }
+
                 if peek.client_id != client_id || peek.repo_id != app_state.repo_id {
                     return Err(AiError::new(
                         AiErrorCode::InvalidPreparation,
@@ -1748,6 +1887,8 @@ impl AiService {
                 }
                 if peek.config_generation != inner.config_generation
                     || peek.policy_generation != inner.policy_generation
+                    || (peek.task_kind == AiTaskKind::CommitGrouping
+                        && peek.commit_grouping_generation != inner.commit_grouping_generation)
                 {
                     return Err(AiError::new(
                         AiErrorCode::ConfigurationChanged,
@@ -1833,11 +1974,13 @@ impl AiService {
                 }
             }
             let prep = inner.preparations.remove(preparation_id).unwrap();
+            let prep_task_kind = prep.task_kind;
             // Register cancellation atomically with consuming the preparation, before key/vault awaits.
             inner.active_requests.insert(
                 request_id.clone(),
                 ActiveRequestEntry {
                     client_id: client_id.to_string(),
+                    task_kind: prep_task_kind,
                     cancel_tx: cancel_tx.clone(),
                 },
             );
@@ -1845,6 +1988,7 @@ impl AiService {
                 prep_cancel_id.clone(),
                 ActiveRequestEntry {
                     client_id: client_id.to_string(),
+                    task_kind: prep_task_kind,
                     cancel_tx,
                 },
             );
@@ -1858,6 +2002,7 @@ impl AiService {
                 repo_id: prep.repo_id.clone(),
                 config_generation: prep.config_generation,
                 policy_generation: prep.policy_generation,
+                commit_grouping_generation: prep.commit_grouping_generation,
                 key_fingerprint: prep.key_fingerprint,
                 model_id: prep.model_id.clone(),
                 model_version: prep.model_version.clone(),
@@ -1946,7 +2091,7 @@ impl AiService {
 
         if let Some(mut cached_res) = maybe_cached {
             let mut inner = self.inner.lock().unwrap();
-            self.sync_and_require_enabled(&mut inner)?;
+            self.sync_and_require_task_enabled(&mut inner, prep.task_kind)?;
             if inner.prefs.cache_enabled
                 && inner.config_generation == prep.config_generation
                 && inner.cache_epoch == cache_epoch_at_start
@@ -1980,7 +2125,7 @@ impl AiService {
 
         {
             let mut inner = self.inner.lock().unwrap();
-            self.sync_and_require_enabled(&mut inner)?;
+            self.sync_and_require_task_enabled(&mut inner, prep.task_kind)?;
             if inner.config_generation != prep.config_generation {
                 return Err(AiError::new(
                     AiErrorCode::ConfigurationChanged,
@@ -2115,7 +2260,7 @@ impl AiService {
                 };
                 {
                     let mut inner = self.inner.lock().unwrap();
-                    self.sync_and_require_enabled(&mut inner)?;
+                    self.sync_and_require_task_enabled(&mut inner, prep.task_kind)?;
                     if inner.config_generation != prep.config_generation
                         || inner.policy_generation != prep.policy_generation
                         || is_model_disabled(
@@ -2229,7 +2374,11 @@ impl AiService {
         };
 
         let mut inner = self.inner.lock().unwrap();
-        if inner.config_generation != prep.config_generation {
+        self.sync_and_require_task_enabled(&mut inner, prep.task_kind)?;
+        if inner.config_generation != prep.config_generation
+            || (prep.task_kind == AiTaskKind::CommitGrouping
+                && inner.commit_grouping_generation != prep.commit_grouping_generation)
+        {
             return Err(AiError::new(
                 AiErrorCode::ConfigurationChanged,
                 "AI configuration changed while awaiting response; discarded stale result.",
@@ -2250,6 +2399,7 @@ impl AiService {
                 repo_id: prep.repo_id,
                 config_generation: prep.config_generation,
                 policy_generation: prep.policy_generation,
+                commit_grouping_generation: prep.commit_grouping_generation,
                 key_fingerprint: prep.key_fingerprint,
                 model_id: prep.model_id,
                 model_version: prep.model_version,
@@ -2453,6 +2603,7 @@ impl AiService {
             transmission_policy: inner.prefs.transmission_policy.clone(),
             approved_auto_send_repos: inner.prefs.approved_auto_send_repos.clone(),
             disabled_models: inner.prefs.disabled_models.clone(),
+            commit_grouping_enabled: inner.prefs.commit_grouping_enabled,
             policy_generation: inner.policy_generation,
             effective_model_id,
             effective_model_reason,
@@ -2635,6 +2786,14 @@ fn collect_cited_ids(output: &AiTaskOutput) -> HashSet<String> {
             }
             for sp in &c.suggested_paths {
                 ids.extend(sp.evidence_ids.iter().cloned());
+            }
+        }
+        AiTaskOutput::CommitGrouping(g) => {
+            for group in &g.groups {
+                ids.extend(group.evidence_ids.iter().cloned());
+                for member in &group.members {
+                    ids.extend(member.evidence_ids.iter().cloned());
+                }
             }
         }
     }

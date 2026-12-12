@@ -278,6 +278,18 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
     }
   }
 
+  async function handleToggleCommitGrouping(commitGroupingEnabled: boolean) {
+    setErrorInfo(null);
+    try {
+      const next = await api.updateAiSettings({
+        commit_grouping_enabled: commitGroupingEnabled,
+      });
+      applySettings(next);
+    } catch (err) {
+      handleError(err);
+    }
+  }
+
   async function handleTestModels() {
     setTestingModels(true);
     setErrorInfo(null);
@@ -570,6 +582,23 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
                   available. Disabling AI keeps your stored key in the vault (use Remove Key to
                   delete it) and cannot recall requests already sent to Google.
                 </p>
+                <div className="ai-optional-feature-row">
+                  <label className="ai-toggle-label">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(settings.commit_grouping_enabled)}
+                      disabled={!settings.enabled}
+                      onChange={(e) => void handleToggleCommitGrouping(e.target.checked)}
+                    />
+                    <span>AI commit grouping</span>
+                  </label>
+                  <p className="ai-micro-note">
+                    Optional History enhancement (default off). When enabled and explicitly
+                    triggered, sends bounded commit subjects and non-excluded file paths (up to 60
+                    commits) to Gemini to propose theme groups; History graph and commit comparisons
+                    remain 100% deterministic.
+                  </p>
+                </div>
               </section>
 
               {/* 2. Credential Management */}

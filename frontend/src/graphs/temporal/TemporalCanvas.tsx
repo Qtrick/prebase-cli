@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react';
-import { CommitSummary } from '../../types/temporal';
+import { CommitMembershipStatus, CommitSummary } from '../../types/temporal';
 import { Transform, Point2D } from '../../types/graph';
 import {
   computeTemporalLayout,
@@ -21,6 +21,15 @@ interface TemporalCanvasProps {
   fitViewTrigger?: number;
   resetViewTrigger?: number;
   theme?: 'dark' | 'light';
+  comparisonBaseHash?: string | null;
+  comparisonTargetHash?: string | null;
+  pendingBaseHash?: string | null;
+  isPairSelecting?: boolean;
+  membershipByHash?: Record<string, CommitMembershipStatus> | null;
+  mergeBaseHashes?: Set<string> | null;
+  activeThemeMemberHashes?: Set<string> | null;
+  initialScrollTop?: number;
+  onScrollTopChange?: (scrollTop: number) => void;
 }
 
 export const TemporalCanvas: React.FC<TemporalCanvasProps> = ({
@@ -31,6 +40,15 @@ export const TemporalCanvas: React.FC<TemporalCanvasProps> = ({
   fitViewTrigger,
   resetViewTrigger,
   theme = 'dark',
+  comparisonBaseHash = null,
+  comparisonTargetHash = null,
+  pendingBaseHash = null,
+  isPairSelecting = false,
+  membershipByHash = null,
+  mergeBaseHashes = null,
+  activeThemeMemberHashes = null,
+  initialScrollTop,
+  onScrollTopChange,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
@@ -38,6 +56,11 @@ export const TemporalCanvas: React.FC<TemporalCanvasProps> = ({
 
   const [transform, setTransform] = useState<Transform>({ x: 0, y: 0, k: 1 });
   const [hoveredHash, setHoveredHash] = useState<string | null>(null);
+  const [viewportSize, setViewportSize] = useState<{ width: number; height: number }>({
+    width: 800,
+    height: 600,
+  });
+  const frameGenRef = useRef(0);
 
   const isDraggingRef = useRef(false);
   const dragStartRef = useRef<Point2D>({ x: 0, y: 0 });
@@ -58,14 +81,38 @@ export const TemporalCanvas: React.FC<TemporalCanvasProps> = ({
     setTransform({ x: 0, y: 0, k: 1.0 });
   }, []);
 
-  // Initial fit view ONLY on first commits load (preserve scroll position during pagination!)
+  // Track container dimensions & DPR changes cleanly without continuous rAF
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const syncSize = () => {
+      const w = el.clientWidth || 800;
+      const h = el.clientHeight || 600;
+      setViewportSize((prev) => (prev.width === w && prev.height === h ? prev : { width: w, height: h }));
+    };
+    syncSize();
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(syncSize);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    window.addEventListener('resize', syncSize);
+    return () => window.removeEventListener('resize', syncSize);
+  }, []);
+
+  // Initial fit view ONLY on first commits load (preserve scroll position during pagination or restoration!)
   const hasInitializedViewRef = useRef(false);
   useEffect(() => {
     if (commits.length > 0 && !hasInitializedViewRef.current) {
       hasInitializedViewRef.current = true;
-      fitView();
+      if (initialScrollTop && initialScrollTop > 0 && scrollContainerRef.current) {
+        scrollContainerRef.current.scrollTop = initialScrollTop;
+        setTransform({ x: 0, y: -initialScrollTop, k: 1.0 });
+      } else {
+        fitView();
+      }
     }
-  }, [commits, fitView]);
+  }, [commits, fitView, initialScrollTop]);
 
   // External trigger for fit view
   useEffect(() => {
@@ -85,12 +132,13 @@ export const TemporalCanvas: React.FC<TemporalCanvasProps> = ({
   const handleNativeScroll = useCallback(() => {
     if (!scrollContainerRef.current) return;
     const scrollTop = scrollContainerRef.current.scrollTop;
+    onScrollTopChange?.(scrollTop);
     setTransform((prev) => ({
       x: prev.x,
       y: -scrollTop,
       k: 1.0, // Strict scale invariance (zero wheel-based zoom scaling)
     }));
-  }, []);
+  }, [onScrollTopChange]);
 
   // Expose deterministic debug API for automated browser verification (parity with NetworkCanvas)
   useEffect(() => {
@@ -98,6 +146,14 @@ export const TemporalCanvas: React.FC<TemporalCanvasProps> = ({
       (window as any).__prebaseTemporalDebug = {
         getLayout: () => layout,
         getTransform: () => ({ ...transform }),
+        getFrameGeneration: () => frameGenRef.current,
+        getComparisonState: () => ({
+          baseHash: comparisonBaseHash,
+          targetHash: comparisonTargetHash,
+          pendingBaseHash,
+          membershipCount: membershipByHash ? Object.keys(membershipByHash).length : 0,
+          activeThemeCount: activeThemeMemberHashes ? activeThemeMemberHashes.size : 0,
+        }),
         getScreenPosition: (commitIndex: number) => {
           if (commitIndex < 0 || commitIndex >= layout.nodes.length) return null;
           const node = layout.nodes[commitIndex];
@@ -114,7 +170,7 @@ export const TemporalCanvas: React.FC<TemporalCanvasProps> = ({
         delete (window as any).__prebaseTemporalDebug;
       }
     };
-  }, [layout, transform]);
+  }, [layout, transform, comparisonBaseHash, comparisonTargetHash, pendingBaseHash, membershipByHash, activeThemeMemberHashes]);
 
   // Demand-driven canvas rendering (zero idle CPU usage)
   useEffect(() => {
@@ -124,12 +180,12 @@ export const TemporalCanvas: React.FC<TemporalCanvasProps> = ({
     if (!ctx) return;
 
     const dpr = window.devicePixelRatio || 1;
-    const width = canvas.clientWidth || 800;
-    const height = canvas.clientHeight || 600;
+    const width = canvas.clientWidth || viewportSize.width || 800;
+    const height = canvas.clientHeight || viewportSize.height || 600;
 
-    if (canvas.width !== width * dpr || canvas.height !== height * dpr) {
-      canvas.width = width * dpr;
-      canvas.height = height * dpr;
+    if (canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) {
+      canvas.width = Math.round(width * dpr);
+      canvas.height = Math.round(height * dpr);
     }
 
     ctx.save();
@@ -192,6 +248,11 @@ export const TemporalCanvas: React.FC<TemporalCanvasProps> = ({
     ctx.globalAlpha = 1.0;
 
     const isLight = theme === 'light';
+    const hasComparisonOverlay = Boolean(
+      comparisonBaseHash || comparisonTargetHash || pendingBaseHash
+    );
+    const hasThemeOverlay = Boolean(activeThemeMemberHashes && activeThemeMemberHashes.size > 0);
+    const roleSlotWidth = hasComparisonOverlay ? 56 : 0;
 
     // 2. Draw commit nodes & labels
     const maxLane = layout.nodes.reduce((max, n) => Math.max(max, n.lane), 0);
@@ -200,21 +261,84 @@ export const TemporalCanvas: React.FC<TemporalCanvasProps> = ({
 
     for (let i = 0; i < layout.nodes.length; i++) {
       const item = layout.nodes[i];
-      const isSelected = item.commit.hash === selectedCommitHash;
-      const isHovered = item.commit.hash === hoveredHash;
+      const hash = item.commit.hash;
+      const isSelected = hash === selectedCommitHash;
+      const isHovered = hash === hoveredHash;
+      const isBase = hash === comparisonBaseHash;
+      const isTarget = hash === comparisonTargetHash;
+      const isPendingBase = hash === pendingBaseHash && !isBase;
+      const isMergeBase = Boolean(mergeBaseHashes?.has(hash));
+      const membership = membershipByHash?.[hash];
+      const isThemeMember = activeThemeMemberHashes?.has(hash) ?? false;
       const color = getLaneColor(item.lane);
+
+      const isDimmedByOverlay =
+        (hasThemeOverlay && !isThemeMember && !isSelected) ||
+        (membership === 'outside' && !isBase && !isTarget && !isSelected);
+
+      // Subtle membership / theme row backdrop & left gutter indicator (distinct from lane colors)
+      if (membership === 'base_only' || isBase || isPendingBase) {
+        ctx.fillStyle = isLight ? 'rgba(2, 132, 199, 0.06)' : 'rgba(56, 189, 248, 0.065)';
+        ctx.fillRect(0, item.y - ROW_HEIGHT / 2, width, ROW_HEIGHT);
+        ctx.fillStyle = isLight ? '#0284c7' : '#38bdf8';
+        ctx.fillRect(0, item.y - ROW_HEIGHT / 2 + 4, 3, ROW_HEIGHT - 8);
+      } else if (membership === 'target_only' || isTarget) {
+        ctx.fillStyle = isLight ? 'rgba(109, 40, 217, 0.06)' : 'rgba(167, 139, 250, 0.075)';
+        ctx.fillRect(0, item.y - ROW_HEIGHT / 2, width, ROW_HEIGHT);
+        ctx.fillStyle = isLight ? '#6d28d9' : '#a78bfa';
+        ctx.fillRect(0, item.y - ROW_HEIGHT / 2 + 4, 3, ROW_HEIGHT - 8);
+      } else if (membership === 'shared') {
+        ctx.fillStyle = isLight ? 'rgba(100, 116, 139, 0.25)' : 'rgba(148, 163, 184, 0.25)';
+        ctx.fillRect(0, item.y - ROW_HEIGHT / 2 + 8, 2, ROW_HEIGHT - 16);
+      } else if (membership === 'unknown') {
+        ctx.save();
+        ctx.strokeStyle = isLight ? '#94a3b8' : '#64748b';
+        ctx.setLineDash([3, 3]);
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(2, item.y - ROW_HEIGHT / 2 + 6);
+        ctx.lineTo(2, item.y + ROW_HEIGHT / 2 - 6);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      if (hasThemeOverlay && isThemeMember) {
+        ctx.fillStyle = isLight ? 'rgba(69, 84, 177, 0.08)' : 'rgba(124, 138, 255, 0.11)';
+        ctx.fillRect(0, item.y - ROW_HEIGHT / 2, width, ROW_HEIGHT);
+        ctx.fillStyle = isLight ? '#4554b1' : '#7c8aff';
+        ctx.fillRect(hasComparisonOverlay ? 4 : 0, item.y - ROW_HEIGHT / 2 + 4, 3, ROW_HEIGHT - 8);
+      }
 
       // Selected row subtle background highlight
       if (isSelected) {
-        ctx.fillStyle = isLight ? 'rgba(0, 0, 0, 0.04)' : 'rgba(255, 255, 255, 0.04)';
+        ctx.fillStyle = isLight ? 'rgba(0, 0, 0, 0.04)' : 'rgba(255, 255, 255, 0.05)';
         ctx.fillRect(0, item.y - ROW_HEIGHT / 2, width, ROW_HEIGHT);
       }
 
-      // Node circle
-      const radius = isSelected ? 7 : isHovered ? 6.5 : 5;
+      ctx.save();
+      if (isDimmedByOverlay) {
+        ctx.globalAlpha = 0.48;
+      }
 
-      // Outer ring on select/hover
-      if (isSelected || isHovered) {
+      // Node circle
+      const radius = isBase || isTarget || isSelected ? 7 : isHovered ? 6.5 : 5;
+
+      // Endpoint / selection / hover rings
+      if (isBase || isTarget || isPendingBase) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(item.x, item.y, radius + 4.5, 0, Math.PI * 2);
+        if (isPendingBase) ctx.setLineDash([3, 2]);
+        ctx.strokeStyle =
+          isBase && isTarget
+            ? (isLight ? '#4f46e5' : '#818cf8')
+            : isBase || isPendingBase
+              ? (isLight ? '#0284c7' : '#38bdf8')
+              : (isLight ? '#6d28d9' : '#a78bfa');
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        ctx.restore();
+      } else if (isSelected || isHovered) {
         ctx.beginPath();
         ctx.arc(item.x, item.y, radius + 4, 0, Math.PI * 2);
         ctx.strokeStyle = isSelected
@@ -227,23 +351,75 @@ export const TemporalCanvas: React.FC<TemporalCanvasProps> = ({
       // Inner circle
       ctx.beginPath();
       ctx.arc(item.x, item.y, radius, 0, Math.PI * 2);
-      ctx.fillStyle = isSelected ? (isLight ? '#4f46e5' : '#818cf8') : color;
+      ctx.fillStyle = isBase && isTarget
+        ? (isLight ? '#4f46e5' : '#818cf8')
+        : isBase || isPendingBase
+          ? (isLight ? '#0284c7' : '#38bdf8')
+          : isTarget
+            ? (isLight ? '#6d28d9' : '#a78bfa')
+            : isSelected
+              ? (isLight ? '#4f46e5' : '#818cf8')
+              : color;
       ctx.fill();
       ctx.lineWidth = 1.5;
       ctx.strokeStyle = isLight ? '#ffffff' : '#0e1526';
       ctx.stroke();
 
-      // 3. Draw text and badges on the right side of the lanes
+      // 3. Role pill (Base / Target / A=B / Anc) when comparison active
+      if (hasComparisonOverlay) {
+        const roleLabel =
+          isBase && isTarget
+            ? 'A=B'
+            : isBase
+              ? 'Base A'
+              : isPendingBase
+                ? 'Base?'
+                : isTarget
+                  ? 'Tgt B'
+                  : isMergeBase
+                    ? 'Anc'
+                    : null;
+        if (roleLabel) {
+          const roleBg =
+            isBase && isTarget
+              ? (isLight ? 'rgba(79, 70, 229, 0.14)' : 'rgba(129, 140, 248, 0.22)')
+              : isBase || isPendingBase
+                ? (isLight ? 'rgba(2, 132, 199, 0.14)' : 'rgba(56, 189, 248, 0.20)')
+                : isTarget
+                  ? (isLight ? 'rgba(109, 40, 217, 0.14)' : 'rgba(167, 139, 250, 0.22)')
+                  : (isLight ? 'rgba(100, 116, 139, 0.14)' : 'rgba(148, 163, 184, 0.18)');
+          const roleFg =
+            isBase && isTarget
+              ? (isLight ? '#4338ca' : '#a5b4fc')
+              : isBase || isPendingBase
+                ? (isLight ? '#0369a1' : '#7dd3fc')
+                : isTarget
+                  ? (isLight ? '#5b21b6' : '#c4b5fd')
+                  : (isLight ? '#475569' : '#cbd5e1');
+          ctx.fillStyle = roleBg;
+          ctx.strokeStyle = roleFg;
+          ctx.lineWidth = 1;
+          roundRect(ctx, textStartX, item.y - 9.5, 48, 19, 4);
+          ctx.fill();
+          ctx.stroke();
+          ctx.font = '600 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+          ctx.fillStyle = roleFg;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(roleLabel, textStartX + 24, item.y);
+        }
+      }
+
       // Hash Badge
       const badgeWidth = 60;
       const badgeHeight = 19;
-      const badgeX = textStartX;
+      const badgeX = textStartX + roleSlotWidth;
       const badgeY = item.y - badgeHeight / 2;
 
-      ctx.fillStyle = isSelected
+      ctx.fillStyle = isSelected || isBase || isTarget
         ? (isLight ? 'rgba(79, 70, 229, 0.12)' : 'rgba(99, 102, 241, 0.20)')
         : (isLight ? '#f1f5f9' : '#141d33');
-      ctx.strokeStyle = isSelected
+      ctx.strokeStyle = isSelected || isBase || isTarget
         ? (isLight ? 'rgba(79, 70, 229, 0.5)' : 'rgba(99, 102, 241, 0.55)')
         : (isLight ? '#e2e8f0' : '#232f48');
       ctx.lineWidth = 1;
@@ -252,7 +428,7 @@ export const TemporalCanvas: React.FC<TemporalCanvasProps> = ({
       ctx.stroke();
 
       ctx.font = '11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
-      ctx.fillStyle = isSelected
+      ctx.fillStyle = isSelected || isBase || isTarget
         ? (isLight ? '#4f46e5' : '#818cf8')
         : (isLight ? '#334155' : '#94a3b8');
       ctx.textBaseline = 'middle';
@@ -262,15 +438,15 @@ export const TemporalCanvas: React.FC<TemporalCanvasProps> = ({
       // Commit summary title
       const summaryX = badgeX + badgeWidth + 12;
       ctx.textAlign = 'left';
-      ctx.font = isSelected
+      ctx.font = isSelected || isBase || isTarget
         ? '600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif'
         : '500 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
-      ctx.fillStyle = isSelected
+      ctx.fillStyle = isSelected || isBase || isTarget
         ? (isLight ? '#202023' : '#ededef')
         : (isLight ? '#38383e' : '#d4d4d8');
 
       // Responsive commit summary and author placement
-      const containerWidth = containerRef.current?.clientWidth || 900;
+      const containerWidth = containerRef.current?.clientWidth || viewportSize.width || 900;
       const relTime = formatRelativeTime(item.commit.author_timestamp);
       const metaText = `${item.commit.author_name} • ${relTime}`;
       const textLayout = computeTemporalTextLayout({
@@ -289,10 +465,26 @@ export const TemporalCanvas: React.FC<TemporalCanvasProps> = ({
         ctx.fillStyle = isLight ? '#85858e' : '#71717a';
         ctx.fillText(textLayout.displayMeta, textLayout.metaX, item.y);
       }
+
+      ctx.restore();
     }
 
+    frameGenRef.current += 1;
     ctx.restore();
-  }, [layout, transform, selectedCommitHash, hoveredHash, theme]);
+  }, [
+    layout,
+    transform,
+    selectedCommitHash,
+    hoveredHash,
+    theme,
+    viewportSize,
+    comparisonBaseHash,
+    comparisonTargetHash,
+    pendingBaseHash,
+    membershipByHash,
+    mergeBaseHashes,
+    activeThemeMemberHashes,
+  ]);
 
   // Coordinate projection from screen to world
   const toWorld = useCallback(
@@ -387,7 +579,7 @@ export const TemporalCanvas: React.FC<TemporalCanvasProps> = ({
 
       if (hit) {
         onSelectCommit(hit.commit);
-      } else {
+      } else if (!isPairSelecting && !comparisonBaseHash && !comparisonTargetHash) {
         onSelectCommit(null);
       }
     }

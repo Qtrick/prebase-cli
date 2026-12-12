@@ -64,6 +64,24 @@ export function validateAiResult(value: unknown): AiRequestResult {
           (Array.isArray(item.items) ? strings(item.items) : true)
         ) &&
         list(output.suggested_paths, start); break;
+    case 'commit_grouping':
+      valid = list(
+        output.groups,
+        (group) =>
+          record(group) &&
+          nonempty(group.id) &&
+          nonempty(group.label) &&
+          nonempty(group.summary) &&
+          list(
+            group.members,
+            (member) =>
+              record(member) &&
+              nonempty(member.commit_id) &&
+              citations(member.evidence_ids)
+          ) &&
+          citations(group.evidence_ids) &&
+          strings(group.limitations)
+      ) && strings(output.ungrouped); break;
   }
   if (!valid) return bad();
   return value as unknown as AiRequestResult;

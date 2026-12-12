@@ -505,14 +505,18 @@ export const ComparisonInspector: React.FC<ComparisonInspectorProps> = ({
     <aside className="inspector-panel">
       {headerNode}
       <div className="inspector-content animate-reveal comp-unified-overview">
-        {isCommitMode && (
+        {(isCommitMode || comparison.originContext === 'history') && (
           <button
             type="button"
             className="folder-back-btn"
             onClick={onBackToBranchTips}
           >
             <ArrowLeft size={13} />
-            <span>{standalone ? 'Back to History' : 'Back to branch comparison'}</span>
+            <span>
+              {standalone || comparison.originContext === 'history'
+                ? 'Back to History'
+                : 'Back to branch comparison'}
+            </span>
           </button>
         )}
 
@@ -535,10 +539,10 @@ export const ComparisonInspector: React.FC<ComparisonInspectorProps> = ({
             </>
           ) : (
             <>
-              <div className="comp-endpoints-line">
-                <span className="mono">{comparison.baseRef}</span>{' '}
+              <div className="comp-endpoints-line" title={`${comparison.baseRef} -> ${comparison.targetRef}`}>
+                <span className="mono">{comparison.baseName || comparison.baseRef}</span>{' '}
                 <span className="mono ai-dim">({shortBaseOrig})</span> -&gt;{' '}
-                <span className="mono">{comparison.targetRef}</span>{' '}
+                <span className="mono">{comparison.targetName || comparison.targetRef}</span>{' '}
                 <span className="mono ai-dim">({shortTargetOrig})</span>
               </div>
               <div className="comp-mode-sub">
@@ -645,6 +649,8 @@ export const ComparisonInspector: React.FC<ComparisonInspectorProps> = ({
             <div className="comp-ancestry-note">
               {isCommitMode
                 ? 'No file changes in this commit relative to selected parent.'
+                : comparison.result.same_commit
+                ? 'Both endpoints reference the exact same commit.'
                 : comparison.result.same_tree
                 ? 'Code trees are identical; commit histories differ.'
                 : 'No file changes between these endpoints.'}

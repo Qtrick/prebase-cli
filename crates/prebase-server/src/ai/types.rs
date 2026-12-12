@@ -23,6 +23,11 @@ pub const AI_MULTI_BRANCH_OVERVIEW_SCHEMA_VERSION: &str = "prebase.multi_branch_
 pub const AI_MULTI_BRANCH_OVERVIEW_PROMPT_VERSION: &str = "multi_branch_overview.v1";
 pub const AI_REPO_CHAT_SCHEMA_VERSION: &str = "prebase.repo_chat.v1";
 pub const AI_REPO_CHAT_PROMPT_VERSION: &str = "repo_chat.v2";
+pub const AI_COMMIT_GROUPING_SCHEMA_VERSION: &str = "prebase.commit_grouping.v1";
+pub const AI_COMMIT_GROUPING_PROMPT_VERSION: &str = "commit_grouping.v1";
+pub const MAX_GROUPING_COMMITS: usize = 60;
+pub const MAX_GROUPING_GROUPS: usize = 8;
+pub const MAX_GROUPING_FILES_PER_COMMIT: usize = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -272,6 +277,8 @@ pub struct AiPreferences {
     pub has_stored_credential_hint: bool,
     #[serde(default)]
     pub disabled_models: Vec<String>,
+    #[serde(default)]
+    pub commit_grouping_enabled: bool,
 }
 
 fn default_input_tokens() -> u32 {
@@ -293,7 +300,7 @@ fn default_true() -> bool {
 impl Default for AiPreferences {
     fn default() -> Self {
         Self {
-            schema_version: 4,
+            schema_version: 5,
             enabled: false,
             provider: AiProviderId::Gemini,
             selected_model: None,
@@ -307,6 +314,7 @@ impl Default for AiPreferences {
             cache_enabled: true,
             has_stored_credential_hint: false,
             disabled_models: Vec::new(),
+            commit_grouping_enabled: false,
         }
     }
 }
@@ -351,6 +359,25 @@ pub enum AiContextSelector {
         candidate_commits: Vec<String>,
         semantics: String,
     },
+    CommitHistoryScope {
+        scope_kind: CommitGroupingScopeKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anchor_commit: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_commit: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_commit: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_filter: Option<String>,
+        commit_ids: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommitGroupingScopeKind {
+    LoadedHistory,
+    ComparisonUnique,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -366,6 +393,7 @@ pub enum AiTaskKind {
     RelationshipOverview,
     MultiBranchOverview,
     RepositoryChat,
+    CommitGrouping,
 }
 
 impl AiTaskKind {
@@ -381,6 +409,7 @@ impl AiTaskKind {
             AiTaskKind::RelationshipOverview => AI_RELATIONSHIP_OVERVIEW_SCHEMA_VERSION,
             AiTaskKind::MultiBranchOverview => AI_MULTI_BRANCH_OVERVIEW_SCHEMA_VERSION,
             AiTaskKind::RepositoryChat => AI_REPO_CHAT_SCHEMA_VERSION,
+            AiTaskKind::CommitGrouping => AI_COMMIT_GROUPING_SCHEMA_VERSION,
         }
     }
 
@@ -396,6 +425,7 @@ impl AiTaskKind {
             AiTaskKind::RelationshipOverview => AI_RELATIONSHIP_OVERVIEW_PROMPT_VERSION,
             AiTaskKind::MultiBranchOverview => AI_MULTI_BRANCH_OVERVIEW_PROMPT_VERSION,
             AiTaskKind::RepositoryChat => AI_REPO_CHAT_PROMPT_VERSION,
+            AiTaskKind::CommitGrouping => AI_COMMIT_GROUPING_PROMPT_VERSION,
         }
     }
 }
@@ -765,6 +795,37 @@ pub struct RepositoryChatResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CommitGroupMember {
+    pub commit_id: String,
+    #[serde(default)]
+    pub evidence_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CommitThemeGroup {
+    pub id: String,
+    pub label: String,
+    pub summary: String,
+    #[serde(default)]
+    pub members: Vec<CommitGroupMember>,
+    #[serde(default)]
+    pub evidence_ids: Vec<String>,
+    #[serde(default)]
+    pub limitations: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CommitGroupingResponse {
+    pub schema_version: String,
+    #[serde(default)]
+    pub groups: Vec<CommitThemeGroup>,
+    #[serde(default)]
+    pub ungrouped: Vec<String>,
+    #[serde(default)]
+    pub limitations: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "task_kind", rename_all = "snake_case")]
 pub enum AiTaskOutput {
     Diagnostic(DiagnosticResponse),
@@ -776,6 +837,7 @@ pub enum AiTaskOutput {
     RelationshipOverview(RelationshipOverviewResponse),
     MultiBranchOverview(MultiBranchOverviewResponse),
     RepositoryChat(RepositoryChatResponse),
+    CommitGrouping(CommitGroupingResponse),
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -907,6 +969,8 @@ pub struct AiSettingsResponse {
     pub approved_auto_send_repos: Vec<String>,
     #[serde(default)]
     pub disabled_models: Vec<String>,
+    #[serde(default)]
+    pub commit_grouping_enabled: bool,
     #[serde(default)]
     pub policy_generation: u64,
     pub effective_model_id: Option<String>,

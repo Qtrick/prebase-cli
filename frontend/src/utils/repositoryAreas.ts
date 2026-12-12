@@ -328,7 +328,7 @@ export function deriveRepositoryStructure(
       filename: topNode.filename,
       title: 'Frequently imported file',
       reason: `Imported by ${topNode.direct_dependent_count} indexed file${topNode.direct_dependent_count === 1 ? '' : 's'}`,
-      badge: `${topNode.direct_dependent_count} dependents`,
+      badge: `${topNode.direct_dependent_count} dependent${topNode.direct_dependent_count === 1 ? '' : 's'}`,
       kind: 'core-dependency',
     });
   }

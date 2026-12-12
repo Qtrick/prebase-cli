@@ -14,6 +14,22 @@ const outputs = [
   { ...base, task_kind: 'commit_comparison_summary', headline: 'Commit fixture.', notable_changes: [], functional_significance: [], inspect_next: [] },
   { ...base, task_kind: 'file_overview', purpose: claim, product_contribution: claim, responsibilities: [], key_symbols: [], relationship_notes: [], potential_impact: [], verify_next: [] },
   { ...base, task_kind: 'relationship_overview', summary: claim, product_significance: claim, symbol_and_import_usage: [], data_and_control_influence: [], verify_next: [] },
+  {
+    ...base,
+    schema_version: 'prebase.commit_grouping.v1',
+    task_kind: 'commit_grouping',
+    groups: [
+      {
+        id: 'g1',
+        label: 'Theme fixture',
+        summary: 'Grouped changes.',
+        members: [{ commit_id: 'a'.repeat(40), evidence_ids: ['e1'] }],
+        evidence_ids: ['e1'],
+        limitations: [],
+      },
+    ],
+    ungrouped: [],
+  },
 ];
 describe('structured AI response boundary', () => {
   it.each(outputs)('accepts the supported $task_kind envelope before rendering', output => {
@@ -33,5 +49,22 @@ describe('structured AI response boundary', () => {
     expect(() => validateAiResult(envelope({ ...outputs[1], capabilities: [{ ...claim, evidence_ids: ['missing'] }] }))).toThrow();
     const duplicate = envelope(outputs[1]); duplicate.cited_items.push(duplicate.cited_items[0]);
     expect(() => validateAiResult(duplicate)).toThrow();
+    expect(() =>
+      validateAiResult(
+        envelope({
+          ...outputs[7],
+          groups: [
+            {
+              id: 'g1',
+              label: '   ',
+              summary: 'Summary',
+              members: [{ commit_id: 'a'.repeat(40), evidence_ids: ['e1'] }],
+              evidence_ids: ['e1'],
+              limitations: [],
+            },
+          ],
+        })
+      )
+    ).toThrow();
   });
 });

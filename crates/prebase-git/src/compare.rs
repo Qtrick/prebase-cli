@@ -1,12 +1,14 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::engine::{
     is_safe_git_tree_path, is_valid_commit_hash, parse_commits_from_bytes, GitEngine,
 };
 use crate::error::GitError;
 use crate::model::{
-    BranchComparisonResult, CommitComparisonResult, ComparisonFileEntry, ComparisonFileStatus,
-    ComparisonMode, ComparisonSummary, FileDiffPatch, HistoryPage,
+    AncestryRelation, BranchComparisonResult, CommitComparisonResult, CommitGroupingRecord,
+    CommitGroupingScope, CommitMembershipStatus, ComparisonFileEntry, ComparisonFileStatus,
+    ComparisonMembershipEntry, ComparisonMembershipResult, ComparisonMode, ComparisonSummary,
+    FileDiffPatch, HistoryPage,
 };
 use crate::topology::assign_topological_lanes;
 
@@ -53,7 +55,12 @@ impl GitEngine {
             Some(mb) if is_valid_commit_hash(mb) && merge_bases.iter().any(|m| m == mb) => {
                 Some(mb.to_string())
             }
-            _ => {
+            Some(_) => {
+                return Err(GitError::InvalidRevision(
+                    "Requested merge_base is not a valid common ancestor for this pair".to_string(),
+                ));
+            }
+            None => {
                 if merge_bases.len() == 1 {
                     Some(merge_bases[0].clone())
                 } else {
@@ -149,6 +156,148 @@ impl GitEngine {
             .map(|l| l.trim().to_string())
             .filter(|l| is_valid_commit_hash(l))
             .collect())
+    }
+
+    fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool, GitError> {
+        let (code, _) =
+            self.run_git_cmd_allow_exit_1(&["merge-base", "--is-ancestor", ancestor, descendant])?;
+        Ok(code == 0)
+    }
+
+    /// Classifies up to 200 validated commit SHAs relative to `(base_commit, target_commit)`
+    /// using bounded `git rev-list` walks. Commits beyond the traversal cap are marked
+    /// `Unknown` rather than falsely claiming `Shared` or `Outside`.
+    pub fn classify_comparison_membership(
+        &self,
+        base_commit: &str,
+        target_commit: &str,
+        commit_ids: &[String],
+    ) -> Result<ComparisonMembershipResult, GitError> {
+        const MAX_BATCH: usize = 200;
+        const WALK_CAP: usize = 4000;
+
+        if !self.is_git_repository() {
+            return Err(GitError::NotAGitRepository(self.root_path.clone()));
+        }
+        if !is_valid_commit_hash(base_commit) || !is_valid_commit_hash(target_commit) {
+            return Err(GitError::InvalidRevision(
+                "Comparison endpoints must be valid commit SHAs".to_string(),
+            ));
+        }
+        if commit_ids.len() > MAX_BATCH {
+            return Err(GitError::InvalidRevision(format!(
+                "Membership query exceeds maximum batch size of {MAX_BATCH}"
+            )));
+        }
+        let mut unique_ids = Vec::with_capacity(commit_ids.len());
+        let mut seen = HashSet::with_capacity(commit_ids.len());
+        for cid in commit_ids {
+            if !is_valid_commit_hash(cid) {
+                return Err(GitError::InvalidRevision(cid.clone()));
+            }
+            if seen.insert(cid.clone()) {
+                unique_ids.push(cid.clone());
+            }
+        }
+
+        let same_commit = base_commit == target_commit;
+        let merge_bases = if same_commit {
+            vec![base_commit.to_string()]
+        } else {
+            self.compute_merge_bases(base_commit, target_commit)?
+        };
+
+        let relation = if same_commit {
+            AncestryRelation::SameCommit
+        } else if self.is_ancestor(base_commit, target_commit)? {
+            AncestryRelation::BaseAncestorOfTarget
+        } else if self.is_ancestor(target_commit, base_commit)? {
+            AncestryRelation::TargetAncestorOfBase
+        } else if merge_bases.is_empty() {
+            AncestryRelation::Unrelated
+        } else {
+            AncestryRelation::Diverged
+        };
+
+        let mut base_only_set = HashSet::new();
+        let mut target_only_set = HashSet::new();
+        let mut sym_truncated = false;
+
+        if !same_commit {
+            let cap_arg = (WALK_CAP + 1).to_string();
+            let range = format!("{base_commit}...{target_commit}");
+            let out = self.run_git_str(&["rev-list", "--left-right", "-n", &cap_arg, &range])?;
+            let mut count = 0usize;
+            for line in out.lines() {
+                let trimmed = line.trim();
+                if let Some(sha) = trimmed.strip_prefix('<') {
+                    count += 1;
+                    if count <= WALK_CAP {
+                        base_only_set.insert(sha.to_string());
+                    }
+                } else if let Some(sha) = trimmed.strip_prefix('>') {
+                    count += 1;
+                    if count <= WALK_CAP {
+                        target_only_set.insert(sha.to_string());
+                    }
+                }
+            }
+            if count > WALK_CAP {
+                sym_truncated = true;
+            }
+        }
+
+        let mut shared_set = HashSet::new();
+        let mut shared_truncated = false;
+        if !merge_bases.is_empty() {
+            let cap_arg = (WALK_CAP + 1).to_string();
+            let mut args: Vec<&str> = vec!["rev-list", "-n", &cap_arg];
+            for mb in &merge_bases {
+                args.push(mb.as_str());
+            }
+            let out = self.run_git_str(&args)?;
+            let mut count = 0usize;
+            for line in out.lines() {
+                let sha = line.trim();
+                if is_valid_commit_hash(sha) {
+                    count += 1;
+                    if count <= WALK_CAP {
+                        shared_set.insert(sha.to_string());
+                    }
+                }
+            }
+            if count > WALK_CAP {
+                shared_truncated = true;
+            }
+        }
+
+        let truncated = sym_truncated || shared_truncated;
+        let entries = unique_ids
+            .into_iter()
+            .map(|commit_id| {
+                let status = if base_only_set.contains(&commit_id) {
+                    CommitMembershipStatus::BaseOnly
+                } else if target_only_set.contains(&commit_id) {
+                    CommitMembershipStatus::TargetOnly
+                } else if shared_set.contains(&commit_id) {
+                    CommitMembershipStatus::Shared
+                } else if truncated {
+                    CommitMembershipStatus::Unknown
+                } else {
+                    CommitMembershipStatus::Outside
+                };
+                ComparisonMembershipEntry { commit_id, status }
+            })
+            .collect();
+
+        Ok(ComparisonMembershipResult {
+            base_commit: base_commit.to_string(),
+            target_commit: target_commit.to_string(),
+            relation,
+            merge_bases,
+            truncated,
+            entries,
+        })
     }
 
     fn count_unique_commits(
@@ -749,4 +898,322 @@ fn parse_raw_modes_z(bytes: &[u8]) -> HashMap<String, (String, String, String, S
         }
     }
     map
+}
+
+#[derive(Debug, Clone)]
+struct ParsedGroupingCommit {
+    hash: String,
+    timestamp: i64,
+    subject: String,
+    changed_files: Vec<(String, String)>,
+    total_changed_files: usize,
+    excluded_files_count: usize,
+}
+
+fn parse_commit_grouping_z(
+    bytes: &[u8],
+    sentinel: &[u8],
+    max_files_per_commit: usize,
+    is_excluded: &dyn Fn(&str) -> bool,
+) -> HashMap<String, ParsedGroupingCommit> {
+    let mut records = HashMap::new();
+    // Split on the unique per-invocation NUL-framed sentinel so untrusted commit subjects
+    // cannot inject synthetic boundaries even with control bytes like 0x1e.
+    let mut starts = Vec::new();
+    let mut scan = 0usize;
+    while scan + sentinel.len() <= bytes.len() {
+        if let Some(rel) = bytes[scan..]
+            .windows(sentinel.len())
+            .position(|w| w == sentinel)
+        {
+            let pos = scan + rel;
+            starts.push(pos);
+            scan = pos + sentinel.len();
+        } else {
+            break;
+        }
+    }
+    for (idx_s, &start) in starts.iter().enumerate() {
+        let body_start = start + sentinel.len();
+        let body_end = starts.get(idx_s + 1).copied().unwrap_or(bytes.len());
+        let chunk = &bytes[body_start..body_end];
+        if chunk.is_empty() {
+            continue;
+        }
+        let tokens: Vec<&[u8]> = chunk.split(|&b| b == 0).collect();
+        if tokens.len() < 3 {
+            continue;
+        }
+        let hash = String::from_utf8_lossy(tokens[0]).trim().to_string();
+        if !is_valid_commit_hash(&hash) || records.contains_key(&hash) {
+            continue;
+        }
+        let timestamp = String::from_utf8_lossy(tokens[1])
+            .trim()
+            .parse::<i64>()
+            .unwrap_or(0);
+        let subject = String::from_utf8_lossy(tokens[2]).trim().to_string();
+
+        let mut changed_files = Vec::new();
+        let mut total_changed_files = 0usize;
+        let mut excluded_files_count = 0usize;
+        let mut idx = 3usize;
+        while idx < tokens.len() {
+            let status_raw = String::from_utf8_lossy(tokens[idx]);
+            let status = status_raw.trim_start_matches('\n').trim();
+            if status.is_empty() {
+                idx += 1;
+                continue;
+            }
+            let is_rename_or_copy = status.starts_with('R') || status.starts_with('C');
+            if is_rename_or_copy {
+                if idx + 2 >= tokens.len() {
+                    break;
+                }
+                let old_path = String::from_utf8_lossy(tokens[idx + 1]).to_string();
+                let new_path = String::from_utf8_lossy(tokens[idx + 2]).to_string();
+                idx += 3;
+                if !is_safe_git_tree_path(&new_path)
+                    || is_excluded(&new_path)
+                    || (!old_path.is_empty() && is_excluded(&old_path))
+                {
+                    excluded_files_count += 1;
+                    continue;
+                }
+                total_changed_files += 1;
+                if changed_files.len() < max_files_per_commit {
+                    let code = status.chars().next().unwrap_or('R').to_string();
+                    changed_files.push((code, new_path));
+                }
+            } else {
+                if idx + 1 >= tokens.len() {
+                    break;
+                }
+                let path = String::from_utf8_lossy(tokens[idx + 1]).to_string();
+                idx += 2;
+                if !is_safe_git_tree_path(&path) || is_excluded(&path) {
+                    excluded_files_count += 1;
+                    continue;
+                }
+                total_changed_files += 1;
+                if changed_files.len() < max_files_per_commit {
+                    let code = status.chars().next().unwrap_or('M').to_string();
+                    changed_files.push((code, path));
+                }
+            }
+        }
+
+        records.insert(
+            hash.clone(),
+            ParsedGroupingCommit {
+                hash,
+                timestamp,
+                subject,
+                changed_files,
+                total_changed_files,
+                excluded_files_count,
+            },
+        );
+    }
+    records
+}
+
+impl GitEngine {
+    /// Verifies that every commit in `commit_ids` belongs to `scope` and fetches bounded
+    /// commit metadata and non-excluded changed paths in input order.
+    pub fn extract_commit_grouping_records(
+        &self,
+        scope: &CommitGroupingScope,
+        commit_ids: &[String],
+        file_filter: Option<&str>,
+        max_commits: usize,
+        max_files_per_commit: usize,
+        is_excluded: &dyn Fn(&str) -> bool,
+    ) -> Result<Vec<CommitGroupingRecord>, GitError> {
+        if !self.is_git_repository() {
+            return Err(GitError::NotAGitRepository(self.root_path.clone()));
+        }
+        if commit_ids.len() < 2 || commit_ids.len() > max_commits {
+            return Err(GitError::InvalidRevision(format!(
+                "Commit grouping requires between 2 and {max_commits} commits"
+            )));
+        }
+        let mut seen = HashSet::with_capacity(commit_ids.len());
+        for cid in commit_ids {
+            if !is_valid_commit_hash(cid) {
+                return Err(GitError::InvalidRevision(format!(
+                    "Invalid commit hash in grouping scope: {cid}"
+                )));
+            }
+            if !seen.insert(cid.as_str()) {
+                return Err(GitError::InvalidRevision(format!(
+                    "Duplicate commit hash in grouping scope: {cid}"
+                )));
+            }
+        }
+        if let Some(filter_path) = file_filter {
+            if !is_safe_git_tree_path(filter_path) || is_excluded(filter_path) {
+                return Err(GitError::InvalidRevision(
+                    "Invalid or excluded file filter for commit grouping".to_string(),
+                ));
+            }
+        }
+
+        let mut side_by_hash: HashMap<String, String> = HashMap::new();
+        match scope {
+            CommitGroupingScope::LoadedHistory { anchor_commit } => {
+                if !is_valid_commit_hash(anchor_commit) {
+                    return Err(GitError::InvalidRevision(format!(
+                        "Invalid anchor commit: {anchor_commit}"
+                    )));
+                }
+                let anchor_spec = format!("{anchor_commit}^{{commit}}");
+                self.run_git_cmd(&["rev-parse", "--verify", "--end-of-options", &anchor_spec])?;
+                let walk_bytes =
+                    self.run_git_cmd(&["rev-list", "--max-count=4000", anchor_commit])?;
+                let walk_str = String::from_utf8_lossy(&walk_bytes);
+                let mut reachable = HashSet::new();
+                for line in walk_str.lines() {
+                    let h = line.trim();
+                    if is_valid_commit_hash(h) {
+                        reachable.insert(h.to_string());
+                    }
+                }
+                let is_exhaustive = reachable.len() < 4000;
+                for cid in commit_ids {
+                    if !reachable.contains(cid)
+                        && (is_exhaustive || !self.is_ancestor(cid, anchor_commit)?)
+                    {
+                        return Err(GitError::InvalidRevision(format!(
+                            "Commit {cid} does not belong to the loaded history scope of {anchor_commit}"
+                        )));
+                    }
+                }
+            }
+            CommitGroupingScope::ComparisonUnique {
+                base_commit,
+                target_commit,
+            } => {
+                if !is_valid_commit_hash(base_commit) || !is_valid_commit_hash(target_commit) {
+                    return Err(GitError::InvalidRevision(
+                        "Invalid comparison commit in grouping scope".to_string(),
+                    ));
+                }
+                let base_spec = format!("{base_commit}^{{commit}}");
+                let target_spec = format!("{target_commit}^{{commit}}");
+                self.run_git_cmd(&["rev-parse", "--verify", "--end-of-options", &base_spec])?;
+                self.run_git_cmd(&["rev-parse", "--verify", "--end-of-options", &target_spec])?;
+                if base_commit == target_commit {
+                    return Err(GitError::InvalidRevision(
+                        "Comparison unique commit scope requires distinct base and target commits"
+                            .to_string(),
+                    ));
+                }
+                let range = format!("{base_commit}...{target_commit}");
+                let walk_bytes =
+                    self.run_git_cmd(&["rev-list", "--left-right", "--max-count=4000", &range])?;
+                let walk_str = String::from_utf8_lossy(&walk_bytes);
+                let mut walked_count = 0usize;
+                for line in walk_str.lines() {
+                    let trimmed = line.trim();
+                    if let Some(h) = trimmed.strip_prefix('<') {
+                        walked_count += 1;
+                        if is_valid_commit_hash(h) {
+                            side_by_hash.insert(h.to_string(), "base_only".to_string());
+                        }
+                    } else if let Some(h) = trimmed.strip_prefix('>') {
+                        walked_count += 1;
+                        if is_valid_commit_hash(h) {
+                            side_by_hash.insert(h.to_string(), "target_only".to_string());
+                        }
+                    }
+                }
+                let is_exhaustive = walked_count < 4000;
+                for cid in commit_ids {
+                    if !side_by_hash.contains_key(cid) {
+                        if is_exhaustive {
+                            return Err(GitError::InvalidRevision(format!(
+                                "Commit {cid} is not unique to base or target in comparison scope"
+                            )));
+                        }
+                        let in_base = self.is_ancestor(cid, base_commit)?;
+                        let in_target = self.is_ancestor(cid, target_commit)?;
+                        if in_base == in_target {
+                            return Err(GitError::InvalidRevision(format!(
+                                "Commit {cid} is not unique to base or target in comparison scope"
+                            )));
+                        }
+                        side_by_hash.insert(
+                            cid.clone(),
+                            if in_target {
+                                "target_only".to_string()
+                            } else {
+                                "base_only".to_string()
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut stdin_payload = String::with_capacity(commit_ids.len() * 42);
+        for cid in commit_ids {
+            stdin_payload.push_str(cid);
+            stdin_payload.push('\n');
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let nonce_tok = format!(
+            "__PREBASE_CG_{}_{}_{:x}__",
+            std::process::id(),
+            nanos,
+            stdin_payload.as_ptr() as usize
+        );
+        let format_flag = format!("--format=%x00{nonce_tok}%x00%H%x00%at%x00%s%x00");
+        let sentinel_bytes = format!("\x00{nonce_tok}\x00").into_bytes();
+        let log_bytes = self.run_git_cmd_with_stdin(
+            &[
+                "-c",
+                "core.quotePath=false",
+                "log",
+                "--no-walk=unsorted",
+                "--stdin",
+                "--first-parent",
+                "-m",
+                "--root",
+                "-z",
+                &format_flag,
+                "--name-status",
+            ],
+            stdin_payload.as_bytes(),
+        )?;
+        let mut parsed = parse_commit_grouping_z(
+            &log_bytes,
+            &sentinel_bytes,
+            max_files_per_commit,
+            is_excluded,
+        );
+
+        let mut out = Vec::with_capacity(commit_ids.len());
+        for cid in commit_ids {
+            let rec = parsed.remove(cid).ok_or_else(|| {
+                GitError::InvalidRevision(format!("Commit not found in repository: {cid}"))
+            })?;
+            let short_hash = rec.hash[..rec.hash.len().min(7)].to_string();
+            let side = side_by_hash.get(&rec.hash).cloned();
+            out.push(CommitGroupingRecord {
+                hash: rec.hash,
+                short_hash,
+                timestamp: rec.timestamp,
+                subject: rec.subject,
+                side,
+                changed_files: rec.changed_files,
+                total_changed_files: rec.total_changed_files,
+                excluded_files_count: rec.excluded_files_count,
+            });
+        }
+        Ok(out)
+    }
 }

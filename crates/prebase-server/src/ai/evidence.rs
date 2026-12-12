@@ -6,7 +6,8 @@ use prebase_core::is_safe_relative_path;
 use prebase_core::model::{FileKind, GraphSnapshot, NodeAnalysisStatus, PathDirection};
 use prebase_core::scanner::RepositoryScanner;
 use prebase_git::{
-    is_valid_commit_hash, ComparisonFileEntry, ComparisonFileStatus, ComparisonMode, GitTreeEntry,
+    is_valid_commit_hash, CommitGroupingScope, ComparisonFileEntry, ComparisonFileStatus,
+    ComparisonMode, GitTreeEntry,
 };
 use prebase_parser::ast::{ExtractedSymbol, SourceParser};
 
@@ -18,8 +19,8 @@ use crate::ai::context::{
 };
 use crate::ai::types::{
     AiContextSelector, AiError, AiErrorCode, AiTaskKind, AreaScopeInput, ChatHistoryTurn,
-    DiagnosticMode, EvidenceItem, EvidenceItemKind, EvidenceManifest, EvidenceOmission,
-    GraphContextReference,
+    CommitGroupingScopeKind, DiagnosticMode, EvidenceItem, EvidenceItemKind, EvidenceManifest,
+    EvidenceOmission, GraphContextReference, MAX_GROUPING_COMMITS, MAX_GROUPING_FILES_PER_COMMIT,
 };
 use crate::state::AppState;
 
@@ -3484,5 +3485,311 @@ pub async fn prepare_repository_chat_bundle(
         input_token_budget,
         output_token_budget,
         working_tree_file_digests,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn prepare_commit_grouping_bundle(
+    state: &Arc<AppState>,
+    scope_kind: CommitGroupingScopeKind,
+    anchor_commit: Option<String>,
+    base_commit: Option<String>,
+    target_commit: Option<String>,
+    file_filter: Option<String>,
+    commit_ids: Vec<String>,
+    input_token_budget: u32,
+    output_token_budget: u32,
+    active_key_canary: Option<&str>,
+) -> Result<BuiltEvidenceBundle, AiError> {
+    if commit_ids.len() < 2 || commit_ids.len() > MAX_GROUPING_COMMITS {
+        return Err(AiError::new(
+            AiErrorCode::ContextUnavailable,
+            format!("Commit grouping requires between 2 and {MAX_GROUPING_COMMITS} commits."),
+            false,
+            "Adjust the loaded commit window before requesting AI commit grouping.",
+        ));
+    }
+
+    let git_scope = match scope_kind {
+        CommitGroupingScopeKind::LoadedHistory => {
+            let anchor = anchor_commit
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| is_valid_commit_hash(s))
+                .ok_or_else(|| {
+                    AiError::new(
+                        AiErrorCode::ContextUnavailable,
+                        "Loaded history grouping requires a valid anchor commit SHA.",
+                        false,
+                        "Refresh History and try again.",
+                    )
+                })?
+                .to_string();
+            CommitGroupingScope::LoadedHistory {
+                anchor_commit: anchor,
+            }
+        }
+        CommitGroupingScopeKind::ComparisonUnique => {
+            let base = base_commit
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| is_valid_commit_hash(s))
+                .ok_or_else(|| {
+                    AiError::new(
+                        AiErrorCode::ContextUnavailable,
+                        "Comparison commit grouping requires valid base and target commit SHAs.",
+                        false,
+                        "Select two commits to compare and try again.",
+                    )
+                })?
+                .to_string();
+            let target = target_commit
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| is_valid_commit_hash(s))
+                .ok_or_else(|| {
+                    AiError::new(
+                        AiErrorCode::ContextUnavailable,
+                        "Comparison commit grouping requires valid base and target commit SHAs.",
+                        false,
+                        "Select two commits to compare and try again.",
+                    )
+                })?
+                .to_string();
+            CommitGroupingScope::ComparisonUnique {
+                base_commit: base,
+                target_commit: target,
+            }
+        }
+    };
+
+    let normalized_ids: Vec<String> = commit_ids
+        .into_iter()
+        .map(|id| id.trim().to_ascii_lowercase())
+        .collect();
+    let clean_filter = file_filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref f) = clean_filter {
+        if !is_safe_relative_path(f) || RepositoryScanner::is_excluded_relative_path(f) {
+            return Err(AiError::new(
+                AiErrorCode::NoEligibleEvidence,
+                "Requested file filter is excluded or invalid for AI commit grouping.",
+                false,
+                "Clear sensitive file filters and retry.",
+            ));
+        }
+        if contains_suspected_secret(f, active_key_canary) {
+            return Err(AiError::new(
+                AiErrorCode::NoEligibleEvidence,
+                "Requested file filter withheld by secret screening.",
+                false,
+                "Clear sensitive file filters and retry.",
+            ));
+        }
+    }
+
+    let git = state.git_engine.clone();
+    let ids_for_git = normalized_ids.clone();
+    let scope_for_git = git_scope.clone();
+    let filter_for_git = clean_filter.clone();
+    let records = tokio::task::spawn_blocking(move || {
+        git.extract_commit_grouping_records(
+            &scope_for_git,
+            &ids_for_git,
+            filter_for_git.as_deref(),
+            MAX_GROUPING_COMMITS,
+            MAX_GROUPING_FILES_PER_COMMIT,
+            &RepositoryScanner::is_excluded_relative_path,
+        )
+    })
+    .await
+    .map_err(|_| {
+        AiError::new(
+            AiErrorCode::InternalError,
+            "Commit grouping metadata worker failed.",
+            false,
+            "Retry explicitly.",
+        )
+    })?
+    .map_err(|err| {
+        AiError::new(
+            AiErrorCode::ContextUnavailable,
+            format!("Commit grouping scope unavailable: {err}"),
+            false,
+            "Refresh History and retry.",
+        )
+    })?;
+
+    let context = AiContextSelector::CommitHistoryScope {
+        scope_kind,
+        anchor_commit: match &git_scope {
+            CommitGroupingScope::LoadedHistory { anchor_commit } => Some(anchor_commit.clone()),
+            CommitGroupingScope::ComparisonUnique { .. } => None,
+        },
+        base_commit: match &git_scope {
+            CommitGroupingScope::ComparisonUnique { base_commit, .. } => Some(base_commit.clone()),
+            CommitGroupingScope::LoadedHistory { .. } => None,
+        },
+        target_commit: match &git_scope {
+            CommitGroupingScope::ComparisonUnique { target_commit, .. } => {
+                Some(target_commit.clone())
+            }
+            CommitGroupingScope::LoadedHistory { .. } => None,
+        },
+        file_filter: clean_filter.clone(),
+        commit_ids: normalized_ids.clone(),
+    };
+
+    let context_label = match (&git_scope, &clean_filter) {
+        (CommitGroupingScope::LoadedHistory { anchor_commit }, Some(f)) => format!(
+            "History themes ({} commits from {} · {})",
+            records.len(),
+            &anchor_commit[..anchor_commit.len().min(7)],
+            sanitize_ref_label(f)
+        ),
+        (CommitGroupingScope::LoadedHistory { anchor_commit }, None) => format!(
+            "History themes ({} commits from {})",
+            records.len(),
+            &anchor_commit[..anchor_commit.len().min(7)]
+        ),
+        (
+            CommitGroupingScope::ComparisonUnique {
+                base_commit,
+                target_commit,
+            },
+            _,
+        ) => format!(
+            "Compared commit themes ({} unique commits · {} ↔ {})",
+            records.len(),
+            &base_commit[..base_commit.len().min(7)],
+            &target_commit[..target_commit.len().min(7)],
+        ),
+    };
+
+    let max_budget_bytes =
+        ((input_token_budget as usize).saturating_mul(3)).min(MAX_AI_TOTAL_EVIDENCE_BYTES);
+    let mut items = Vec::new();
+    let mut omissions = Vec::new();
+    let mut total_bytes = 0usize;
+    let total_requested = records.len();
+
+    for rec in records {
+        let mut safe_subject = sanitize_ref_label(&rec.subject);
+        if safe_subject.chars().count() > 200 {
+            safe_subject = safe_subject.chars().take(200).collect();
+        }
+        if contains_suspected_secret(&safe_subject, active_key_canary) {
+            omissions.push(EvidenceOmission {
+                label: Some(rec.short_hash.clone()),
+                reason: "Omitted commit with suspected secret or credential material in subject."
+                    .to_string(),
+            });
+            continue;
+        }
+
+        if rec.excluded_files_count > 0 {
+            omissions.push(EvidenceOmission {
+                label: Some(rec.short_hash.clone()),
+                reason: format!(
+                    "Excluded {} sensitive or blocked path(s) from commit record.",
+                    rec.excluded_files_count
+                ),
+            });
+        }
+        let mut safe_files = Vec::new();
+        for (status, path) in &rec.changed_files {
+            if RepositoryScanner::is_excluded_relative_path(path)
+                || contains_suspected_secret(path, active_key_canary)
+            {
+                omissions.push(EvidenceOmission {
+                    label: Some(format!("{}: {}", rec.short_hash, sanitize_ref_label(path))),
+                    reason: "Omitted sensitive or excluded path from commit record.".to_string(),
+                });
+                continue;
+            }
+            safe_files.push(format!("{status}:{}", sanitize_ref_label(path)));
+        }
+
+        let side_part = rec
+            .side
+            .as_deref()
+            .map(|s| format!(" side={s}"))
+            .unwrap_or_default();
+        let files_part = if safe_files.is_empty() {
+            "none".to_string()
+        } else {
+            let truncated_note = if rec.total_changed_files > safe_files.len() {
+                format!(" (+{} more)", rec.total_changed_files - safe_files.len())
+            } else {
+                String::new()
+            };
+            format!("{}{}", safe_files.join(", "), truncated_note)
+        };
+        let text = format!(
+            "commit_id={} short={} ts={}{} subject=\"{}\" files=[{}]",
+            rec.hash, rec.short_hash, rec.timestamp, side_part, safe_subject, files_part
+        );
+        if contains_suspected_secret(&text, active_key_canary) {
+            omissions.push(EvidenceOmission {
+                label: Some(rec.short_hash),
+                reason: "Omitted commit record matching secret screening.".to_string(),
+            });
+            continue;
+        }
+        if total_bytes + text.len() > max_budget_bytes {
+            omissions.push(EvidenceOmission {
+                label: Some(rec.short_hash),
+                reason: "Omitted commit due to input token budget ceiling.".to_string(),
+            });
+            continue;
+        }
+        total_bytes += text.len();
+        items.push(EvidenceItem {
+            id: format!("e{}", items.len() + 1),
+            kind: EvidenceItemKind::CommitMetadata,
+            path: None,
+            start_line: None,
+            end_line: None,
+            side: rec.side,
+            commit_id: Some(rec.hash),
+            content_digest: None,
+            text,
+            reason: "Sanitized Git commit metadata and non-excluded changed paths".to_string(),
+        });
+    }
+
+    if items.len() < 2 {
+        return Err(AiError::new(
+            AiErrorCode::NoEligibleEvidence,
+            "Fewer than 2 eligible commits remained after secret screening and budget checks.",
+            false,
+            "Select a larger commit window or increase the AI input token budget.",
+        ));
+    }
+
+    let transmitted_count = items.len();
+    let coverage_summary = format!(
+        "Prepared {transmitted_count} of {total_requested} scoped commits (subjects + up to {MAX_GROUPING_FILES_PER_COMMIT} non-excluded paths per commit; author emails omitted)."
+    );
+
+    finalize_bundle(
+        AiTaskKind::CommitGrouping,
+        DiagnosticMode::MetadataOnly,
+        context,
+        context_label,
+        clean_filter,
+        None,
+        items,
+        omissions,
+        transmitted_count,
+        total_bytes,
+        total_bytes,
+        coverage_summary,
+        input_token_budget,
+        output_token_budget,
+        Vec::new(),
     )
 }

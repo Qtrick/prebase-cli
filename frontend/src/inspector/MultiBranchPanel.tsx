@@ -8,6 +8,7 @@ import {
 } from '../transport/api';
 import { BranchSimilarityMap } from './BranchSimilarityMap';
 import { BranchInfo, ComparisonMode } from '../types/temporal';
+import { deriveComparisonBranchChoices } from '../utils/branchChoices';
 
 interface MultiBranchPanelProps {
   referenceCommit: string;
@@ -68,9 +69,12 @@ export const MultiBranchPanel: React.FC<MultiBranchPanelProps> = ({
       .getGitBranches(controller.signal)
       .then((catalog) => {
         if (!active) return;
-        const candidates = catalog.branches.filter(
-          (b) => b.full_ref !== referenceRef && b.commit_id !== referenceCommit
-        );
+        const derived = deriveComparisonBranchChoices(catalog.branches, catalog.current_ref);
+        const rawByRef = new Map(catalog.branches.map((b) => [b.full_ref, b]));
+        const candidates = derived.primaryChoices
+          .filter((c) => c.fullRef !== referenceRef && c.commitId !== referenceCommit)
+          .map((c) => rawByRef.get(c.fullRef))
+          .filter((b): b is BranchInfo => Boolean(b));
         setBranches(candidates);
         setSelectedRefs(candidates.slice(0, 4).map((b) => b.full_ref));
       })

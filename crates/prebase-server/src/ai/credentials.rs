@@ -327,7 +327,7 @@ impl AiPreferencesStore {
 
         match serde_json::from_slice::<AiPreferences>(&buf) {
             Ok(mut prefs) => {
-                if !matches!(prefs.schema_version, 1..=4) {
+                if !matches!(prefs.schema_version, 1..=5) {
                     return (
                         AiPreferences::default(),
                         Some("Unsupported AI preferences version; using defaults.".to_string()),
@@ -601,7 +601,7 @@ pub fn sanitize_preferences(prefs: &mut AiPreferences) {
         prefs.approved_auto_send_repos.clear();
     }
 
-    prefs.schema_version = 4;
+    prefs.schema_version = 5;
     prefs.input_token_budget = prefs.input_token_budget.clamp(512, HARD_MAX_INPUT_TOKENS);
     prefs.output_token_budget = prefs.output_token_budget.clamp(128, HARD_MAX_OUTPUT_TOKENS);
     prefs.max_requests_per_session = prefs

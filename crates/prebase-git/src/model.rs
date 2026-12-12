@@ -247,3 +247,62 @@ pub struct FileHistoryResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_commits: Option<usize>,
 }
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AncestryRelation {
+    SameCommit,
+    BaseAncestorOfTarget,
+    TargetAncestorOfBase,
+    Diverged,
+    Unrelated,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CommitMembershipStatus {
+    BaseOnly,
+    TargetOnly,
+    Shared,
+    Outside,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ComparisonMembershipEntry {
+    pub commit_id: String,
+    pub status: CommitMembershipStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ComparisonMembershipResult {
+    pub base_commit: String,
+    pub target_commit: String,
+    pub relation: AncestryRelation,
+    pub merge_bases: Vec<String>,
+    pub truncated: bool,
+    pub entries: Vec<ComparisonMembershipEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommitGroupingScope {
+    LoadedHistory {
+        anchor_commit: String,
+    },
+    ComparisonUnique {
+        base_commit: String,
+        target_commit: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitGroupingRecord {
+    pub hash: String,
+    pub short_hash: String,
+    pub timestamp: i64,
+    pub subject: String,
+    pub side: Option<String>,
+    pub changed_files: Vec<(String, String)>,
+    pub total_changed_files: usize,
+    pub excluded_files_count: usize,
+}

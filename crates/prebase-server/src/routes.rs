@@ -22,8 +22,9 @@ use prebase_core::model::{
 };
 use prebase_core::scanner::RepositoryScanner;
 use prebase_git::{
-    BranchCatalog, BranchComparisonResult, CommitComparisonResult, CommitDetails, ComparisonMode,
-    FileDiffPatch, FileHistoryResult, GitStatus, GitTreeEntryKind, HistoryPage, ResolvedRevision,
+    BranchCatalog, BranchComparisonResult, CommitComparisonResult, CommitDetails,
+    ComparisonMembershipResult, ComparisonMode, FileDiffPatch, FileHistoryResult, GitStatus,
+    GitTreeEntryKind, HistoryPage, ResolvedRevision,
 };
 
 use crate::ai::{
@@ -683,9 +684,16 @@ pub async fn handle_git_compare(
     Query(query): Query<CompareQuery>,
 ) -> Result<Json<BranchComparisonResult>, (StatusCode, String)> {
     let mode = match query.mode.as_deref() {
+        None | Some("tip") => ComparisonMode::TipToTip,
         Some("base_divergence") => ComparisonMode::BaseSinceDivergence,
         Some("target_divergence") => ComparisonMode::CompareSinceDivergence,
-        _ => ComparisonMode::TipToTip,
+        Some(_) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Invalid comparison mode; expected tip, base_divergence, or target_divergence"
+                    .to_string(),
+            ));
+        }
     };
 
     let git = state.git_engine.clone();
@@ -831,6 +839,51 @@ pub async fn handle_git_compare_commit(
         _ => (
             StatusCode::INTERNAL_SERVER_ERROR,
             "Failed to inspect commit changes".to_string(),
+        ),
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompareMembershipRequest {
+    pub base: String,
+    pub target: String,
+    pub commits: Vec<String>,
+}
+
+pub async fn handle_git_compare_membership(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CompareMembershipRequest>,
+) -> Result<Json<ComparisonMembershipResult>, (StatusCode, String)> {
+    if req.commits.len() > 200 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Membership request exceeds 200 commit limit".to_string(),
+        ));
+    }
+    let git = state.git_engine.clone();
+    tokio::task::spawn_blocking(move || {
+        let base_id = git.resolve_revision(&req.base)?.commit_id;
+        let target_id = git.resolve_revision(&req.target)?.commit_id;
+        git.classify_comparison_membership(&base_id, &target_id, &req.commits)
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Worker thread failed".to_string(),
+        )
+    })?
+    .map(Json)
+    .map_err(|e| match e {
+        prebase_git::GitError::InvalidRevision(m) => (StatusCode::BAD_REQUEST, m),
+        prebase_git::GitError::NotAGitRepository(p) => (
+            StatusCode::BAD_REQUEST,
+            format!("Not a git repository: {}", p.display()),
+        ),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to classify commit comparison membership".to_string(),
         ),
     })
 }
@@ -1296,6 +1349,7 @@ pub struct UpdateAiSettingsRequest {
     pub transmission_policy: Option<TransmissionPolicy>,
     pub disabled_models: Option<Vec<String>>,
     pub toggle_model_availability: Option<crate::ai::ToggleModelAvailability>,
+    pub commit_grouping_enabled: Option<bool>,
 }
 
 pub async fn handle_ai_update_settings(
@@ -1316,7 +1370,7 @@ pub async fn handle_ai_update_settings(
             );
         }
     }
-    let res = state.ai.update_settings_with_policy(
+    let res = state.ai.update_settings_with_grouping(
         req.enabled,
         req.selected_model,
         req.model_selection,
@@ -1328,6 +1382,7 @@ pub async fn handle_ai_update_settings(
         req.cache_enabled,
         req.disabled_models,
         req.toggle_model_availability,
+        req.commit_grouping_enabled,
     );
     if res.is_ok() {
         if let Some(TransmissionPolicy::ReviewEachRequest) = req.transmission_policy {
@@ -1390,6 +1445,10 @@ pub struct PrepareAiRequest {
     #[serde(default)]
     pub context_references: Vec<crate::ai::GraphContextReference>,
     pub history: Option<Vec<crate::ai::ChatHistoryTurn>>,
+    pub grouping_scope_kind: Option<crate::ai::CommitGroupingScopeKind>,
+    pub anchor_commit: Option<String>,
+    pub file_filter: Option<String>,
+    pub commit_ids: Option<Vec<String>>,
     pub execution_options: Option<crate::ai::ExecutionOptions>,
 }
 
@@ -1573,6 +1632,28 @@ pub async fn handle_ai_prepare(
                 attached_paths: req.attached_paths.unwrap_or_default(),
                 context_references: req.context_references,
                 history: req.history.unwrap_or_default(),
+            }
+        }
+        AiTaskKind::CommitGrouping => {
+            let (Some(scope_kind), Some(commit_ids)) = (req.grouping_scope_kind, req.commit_ids)
+            else {
+                return ai_no_store_json(
+                    StatusCode::BAD_REQUEST,
+                    &AiError::new(
+                        AiErrorCode::ContextUnavailable,
+                        "Commit grouping requires grouping_scope_kind and commit_ids.",
+                        false,
+                        "Open History with at least 2 commits and retry.",
+                    ),
+                );
+            };
+            AiPrepareTaskRequest::CommitGrouping {
+                scope_kind,
+                anchor_commit: req.anchor_commit,
+                base_commit: req.base_commit,
+                target_commit: req.target_commit,
+                file_filter: req.file_filter,
+                commit_ids,
             }
         }
     };

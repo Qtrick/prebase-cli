@@ -1,9 +1,14 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import { BranchInfo, ComparisonMode } from '../types/temporal';
 import {
   ActiveComparisonState,
   ComparisonStatusFilter,
 } from '../utils/comparisonGraph';
+import {
+  deriveComparisonBranchChoices,
+  formatAliasBadge,
+} from '../utils/branchChoices';
+import { RevisionSelect, RevisionSelectOption } from './RevisionSelect';
 import {
   ArrowLeft,
   ArrowLeftRight,
@@ -17,6 +22,7 @@ import {
 interface ComparisonBarProps {
   standalone?: boolean;
   branches: BranchInfo[];
+  currentRef?: string | null;
   comparison: ActiveComparisonState | null;
   pendingBaseRef: string;
   pendingTargetRef: string;
@@ -30,7 +36,9 @@ interface ComparisonBarProps {
   onChangeMode: (mode: ComparisonMode) => void;
   onChangeFilter: (filter: ComparisonStatusFilter) => void;
   onSelectMergeParent: (parentIdx: number) => void;
+  onSelectMergeBase?: (mergeBase: string) => void;
   onBackToBranchTips: () => void;
+  onBackToHistory?: () => void;
   onRefresh: () => void;
   onExit: () => void;
 }
@@ -38,6 +46,7 @@ interface ComparisonBarProps {
 export const ComparisonBar: React.FC<ComparisonBarProps> = ({
   standalone = false,
   branches,
+  currentRef = null,
   comparison,
   pendingBaseRef,
   pendingTargetRef,
@@ -51,7 +60,9 @@ export const ComparisonBar: React.FC<ComparisonBarProps> = ({
   onChangeMode,
   onChangeFilter,
   onSelectMergeParent,
+  onSelectMergeBase,
   onBackToBranchTips,
+  onBackToHistory,
   onRefresh,
   onExit,
 }) => {
@@ -60,85 +71,204 @@ export const ComparisonBar: React.FC<ComparisonBarProps> = ({
     : comparison?.result.summary;
 
   const isCommitMode = comparison?.selectedCommit !== null && comparison?.selectedCommit !== undefined;
-  const hasMultipleMergeBases = (comparison?.result.merge_bases.length ?? 0) > 1;
-  const hasNoMergeBase = (comparison?.result.merge_bases.length ?? 0) === 0;
+  const isHistoryDrillOut = comparison?.originContext === 'history';
+  const mergeBases = comparison?.result.merge_bases ?? [];
+  const hasMultipleMergeBases = mergeBases.length > 1;
+  const hasNoMergeBase = Boolean(comparison) && mergeBases.length === 0;
+  const selectedMergeBase = comparison?.result.selected_merge_base ?? null;
+  const divergenceDisabledNoBase = hasNoMergeBase;
+  const divergenceDisabledMultiBase = hasMultipleMergeBases && !selectedMergeBase;
+
+  const derivedChoices = useMemo(
+    () => deriveComparisonBranchChoices(branches, currentRef),
+    [branches, currentRef]
+  );
+
+  const mapChoiceToOption = (c: (typeof derivedChoices.primaryChoices)[number]): RevisionSelectOption => {
+    const aliasNames = c.aliases.map((a) => `${a.name} (${a.full_ref})`).join(' ');
+    return {
+      value: c.fullRef,
+      label: c.label,
+      shortHash: c.shortCommitId,
+      badge: formatAliasBadge(c),
+      secondaryLabel: c.commitSummary,
+      kind: c.kind === 'RemoteTracking' ? 'remote' : 'local',
+      isCurrent: c.isCurrent,
+      searchTokens: `${c.fullRef} ${c.commitId} ${aliasNames}`,
+      title: `${c.fullRef} · ${c.commitId}${c.aliases.length ? ` · Aliases: ${c.aliases.map((a) => a.name).join(', ')}` : ''}`,
+    };
+  };
+
+  const primaryOptions = useMemo(
+    () => derivedChoices.primaryChoices.map(mapChoiceToOption),
+    [derivedChoices]
+  );
+  const secondaryOptions = useMemo(
+    () => derivedChoices.groupedRemoteChoices.map(mapChoiceToOption),
+    [derivedChoices]
+  );
+
+  const modeOptions: RevisionSelectOption[] = useMemo(
+    () => [
+      {
+        value: 'tip',
+        label: 'Branch tips',
+        secondaryLabel: 'Compare endpoint snapshots directly',
+        kind: 'mode',
+      },
+      {
+        value: 'base_divergence',
+        label: 'Base since divergence',
+        secondaryLabel: 'Changes on Base since common ancestor',
+        disabled: divergenceDisabledNoBase || divergenceDisabledMultiBase,
+        disabledReason: divergenceDisabledNoBase
+          ? 'Unavailable: no common ancestor'
+          : divergenceDisabledMultiBase
+            ? 'Select a merge base first'
+            : undefined,
+        kind: 'mode',
+      },
+      {
+        value: 'target_divergence',
+        label: 'Compare since divergence',
+        secondaryLabel: 'Changes on Target since common ancestor',
+        disabled: divergenceDisabledNoBase || divergenceDisabledMultiBase,
+        disabledReason: divergenceDisabledNoBase
+          ? 'Unavailable: no common ancestor'
+          : divergenceDisabledMultiBase
+            ? 'Select a merge base first'
+            : undefined,
+        kind: 'mode',
+      },
+    ],
+    [divergenceDisabledNoBase, divergenceDisabledMultiBase]
+  );
+
+  const mergeBaseOptions: RevisionSelectOption[] = useMemo(
+    () =>
+      mergeBases.map((mb, idx) => ({
+        value: mb,
+        label: `Ancestor #${idx + 1}`,
+        shortHash: mb.slice(0, 7),
+        kind: 'commit' as const,
+        title: mb,
+      })),
+    [mergeBases]
+  );
+
+  const mergeParentOptions: RevisionSelectOption[] = useMemo(
+    () =>
+      (comparison?.selectedCommit?.parents ?? []).map((p, idx) => ({
+        value: String(idx),
+        label: `Parent #${idx + 1}`,
+        shortHash: p.slice(0, 7),
+        kind: 'commit' as const,
+        title: p,
+      })),
+    [comparison?.selectedCommit?.parents]
+  );
+
+  // Detect whether pinned comparison refs moved or disappeared since last branch refresh
+  const refSyncNotice = useMemo(() => {
+    if (!comparison || standalone || isCommitMode || isHistoryDrillOut || branches.length === 0) {
+      return null;
+    }
+    const baseBranch = branches.find((b) => b.full_ref === comparison.baseRef);
+    const targetBranch = branches.find((b) => b.full_ref === comparison.targetRef);
+    if (!baseBranch || !targetBranch) {
+      return 'One or more compared branches changed or were removed. Refresh to update.';
+    }
+    if (
+      baseBranch.commit_id !== comparison.baseCommitId ||
+      targetBranch.commit_id !== comparison.targetCommitId
+    ) {
+      return 'Branch tips moved since this snapshot was pinned. Refresh to update.';
+    }
+    return null;
+  }, [comparison, standalone, isCommitMode, isHistoryDrillOut, branches]);
 
   return (
     <div className="comparison-bar" role="region" aria-label="Branch comparison controls">
       <div className="comparison-bar-top">
         <div className="comparison-endpoints">
           <GitCompare size={14} className="comparison-icon" aria-hidden="true" />
-          {standalone ? <span>Commit → selected parent comparison</span> : <>
-          <label className="sr-only" htmlFor="compare-base-select">
-            Base branch
-          </label>
-          <select
-            id="compare-base-select"
-            className="comparison-select mono"
-            value={pendingBaseRef}
-            onChange={(e) => onChangeBase(e.target.value)}
-            disabled={loading || isCommitMode}
-          >
-            {branches.map((b) => (
-              <option key={`base:${b.full_ref}`} value={b.full_ref}>
-                {b.name} ({b.short_commit_id})
-              </option>
-            ))}
-          </select>
+          {standalone ? (
+            <span className="comparison-standalone-title">Commit vs. parent comparison</span>
+          ) : isHistoryDrillOut && comparison ? (
+            <div className="comparison-endpoints">
+              {onBackToHistory && (
+                <button
+                  type="button"
+                  className="comparison-back-tips-btn"
+                  onClick={onBackToHistory}
+                >
+                  <ArrowLeft size={12} aria-hidden="true" />
+                  <span>Back to History</span>
+                </button>
+              )}
+              <span className="comparison-standalone-title mono">
+                A {comparison.baseCommitId.slice(0, 7)} → B {comparison.targetCommitId.slice(0, 7)}
+              </span>
+            </div>
+          ) : (
+            <>
+              <RevisionSelect
+                id="compare-base-select"
+                ariaLabel="Base branch"
+                prefixLabel="Base"
+                value={pendingBaseRef}
+                options={primaryOptions}
+                secondaryOptions={secondaryOptions}
+                searchable
+                disabled={loading || isCommitMode}
+                onChange={onChangeBase}
+              />
 
-          <button
-            type="button"
-            className="comparison-swap-btn"
-            onClick={onSwap}
-            disabled={loading || isCommitMode}
-            title="Swap Base and Compare"
-            aria-label="Swap Base and Compare branches"
-          >
-            <ArrowLeftRight size={13} aria-hidden="true" />
-          </button>
+              <button
+                type="button"
+                className="comparison-swap-btn"
+                onClick={onSwap}
+                disabled={loading || isCommitMode}
+                title="Swap Base and Target"
+                aria-label="Swap Base and Target branches"
+              >
+                <ArrowLeftRight size={13} aria-hidden="true" />
+              </button>
 
-          <label className="sr-only" htmlFor="compare-target-select">
-            Compare branch
-          </label>
-          <select
-            id="compare-target-select"
-            className="comparison-select mono"
-            value={pendingTargetRef}
-            onChange={(e) => onChangeTarget(e.target.value)}
-            disabled={loading || isCommitMode}
-          >
-            {branches.map((b) => (
-              <option key={`target:${b.full_ref}`} value={b.full_ref}>
-                {b.name} ({b.short_commit_id})
-              </option>
-            ))}
-          </select>
+              <RevisionSelect
+                id="compare-target-select"
+                ariaLabel="Target branch"
+                prefixLabel="Target"
+                value={pendingTargetRef}
+                options={primaryOptions}
+                secondaryOptions={secondaryOptions}
+                searchable
+                disabled={loading || isCommitMode}
+                onChange={onChangeTarget}
+              />
 
-          <label className="sr-only" htmlFor="compare-mode-select">
-            Comparison mode
-          </label>
-          <select
-            id="compare-mode-select"
-            className="comparison-select"
-            value={pendingMode}
-            onChange={(e) => onChangeMode(e.target.value as ComparisonMode)}
-            disabled={loading || isCommitMode}
-          >
-            <option value="tip">Branch tips</option>
-            <option
-              value="base_divergence"
-              disabled={hasNoMergeBase || hasMultipleMergeBases}
-            >
-              Base since divergence
-            </option>
-            <option
-              value="target_divergence"
-              disabled={hasNoMergeBase || hasMultipleMergeBases}
-            >
-              Compare since divergence
-            </option>
-          </select>
-          </>}
+              <RevisionSelect
+                id="compare-mode-select"
+                ariaLabel="Comparison mode"
+                value={pendingMode}
+                options={modeOptions}
+                disabled={loading || isCommitMode}
+                onChange={(v) => onChangeMode(v as ComparisonMode)}
+              />
+
+              {hasMultipleMergeBases && !isCommitMode && onSelectMergeBase && (
+                <RevisionSelect
+                  id="compare-merge-base-select"
+                  ariaLabel="Merge base commit"
+                  prefixLabel="Base ancestor"
+                  value={selectedMergeBase ?? ''}
+                  options={mergeBaseOptions}
+                  disabled={loading}
+                  onChange={onSelectMergeBase}
+                />
+              )}
+            </>
+          )}
         </div>
 
         <div className="comparison-actions">
@@ -151,7 +281,7 @@ export const ComparisonBar: React.FC<ComparisonBarProps> = ({
             title="Refresh comparison"
             aria-label="Refresh comparison"
           >
-            <RefreshCw size={12} aria-hidden="true" />
+            <RefreshCw size={13} aria-hidden="true" />
           </button>
           <button
             type="button"
@@ -164,6 +294,18 @@ export const ComparisonBar: React.FC<ComparisonBarProps> = ({
           </button>
         </div>
       </div>
+
+      {!standalone && !isCommitMode && !isHistoryDrillOut && branches.length > 0 && !derivedChoices.hasDistinctRevisionChoice && (
+        <div className="comparison-info-banner" role="status">
+          Only one unique branch revision is present. Remote aliases pointing to the same commit are grouped; use History to compare individual commits.
+        </div>
+      )}
+
+      {refSyncNotice && (
+        <div className="comparison-info-banner" role="status">
+          {refSyncNotice}
+        </div>
+      )}
 
       {isCommitMode && comparison?.selectedCommit && (
         <div className="comparison-commit-banner">
@@ -183,20 +325,17 @@ export const ComparisonBar: React.FC<ComparisonBarProps> = ({
             {comparison.selectedCommitSummary?.summary || 'Commit diff'}
           </span>
           {comparison.selectedCommit.parents.length > 1 && (
-            <label className="comparison-parent-select-wrap">
-              <span>Parent:</span>
-              <select
-                className="comparison-select mono"
-                value={comparison.selectedCommit.selected_parent_index ?? 0}
-                onChange={(e) => onSelectMergeParent(Number(e.target.value))}
-              >
-                {comparison.selectedCommit.parents.map((p, idx) => (
-                  <option key={p} value={idx}>
-                    #{idx + 1} ({p.slice(0, 7)})
-                  </option>
-                ))}
-              </select>
-            </label>
+            <div className="comparison-parent-select-wrap">
+              <RevisionSelect
+                id="compare-merge-parent-select"
+                ariaLabel="Merge commit parent"
+                prefixLabel="Parent"
+                value={String(comparison.selectedCommit.selected_parent_index ?? 0)}
+                options={mergeParentOptions}
+                disabled={loading}
+                onChange={(val) => onSelectMergeParent(Number(val))}
+              />
+            </div>
           )}
         </div>
       )}

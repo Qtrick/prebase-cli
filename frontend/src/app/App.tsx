@@ -9,7 +9,7 @@ import {
   CycleGroup,
   DependencyPathResult,
 } from '../types/graph';
-import { CommitSummary, GitStatus, ServerEvent } from '../types/temporal';
+import { CommitMembershipStatus, CommitSummary, ComparisonMembershipResult, GitStatus, ServerEvent } from '../types/temporal';
 import { api, initSession, defaultNetworkCoordinator } from '../transport/api';
 import { registerWorkspaceNavigateHandler } from '../transport/workspaceNavigation';
 import { NetworkCanvas, RevealRequest } from '../graphs/network/NetworkCanvas';
@@ -55,6 +55,7 @@ const CommitInspector = lazy(() =>
 );
 import { BranchSelector, RepositoryViewContext } from '../components/BranchSelector';
 import { ComparisonBar } from '../components/ComparisonBar';
+import { HistoryComparisonDetail } from '../components/HistoryComparisonDetail';
 const AiSettingsModal = lazy(() =>
   import('../components/AiSettingsModal').then((m) => ({ default: m.AiSettingsModal }))
 );
@@ -62,9 +63,14 @@ import { AreaEdge, deriveRepositoryStructure } from '../utils/repositoryAreas';
 import { deriveRepositoryFolders, reconcileFolderPath } from '../utils/repositoryFolders';
 import {
   ActiveComparisonState,
+  buildCommitParentComparisonState,
   buildComparisonGraphModel,
   ComparisonStatusFilter,
 } from '../utils/comparisonGraph';
+import {
+  deriveComparisonBranchChoices,
+  pickDefaultComparisonPair,
+} from '../utils/branchChoices';
 import {
   BranchInfo,
   ComparisonFileEntry,
@@ -99,6 +105,7 @@ import {
   MessageSquare,
   PanelLeftClose,
   PanelLeftOpen,
+  GitCompare,
 } from 'lucide-react';
 import {
   MAX_LEFT_PANE_WIDTH,
@@ -122,6 +129,7 @@ import {
 } from '../utils/graphPreferences';
 import { SettingsPage, readWorkspacePreferences, writeWorkspacePreferences, WorkspacePreferences, SettingsCategory } from '../components/SettingsPage';
 import { AiTaskSessionProvider, AiTaskSessionStatus } from '../components/AiTaskSession';
+import { HistoryGroupingPanel } from '../components/HistoryGroupingPanel';
 import { ArchitectureComparison, ArchitectureLens, ArchitectureSelection } from '../types/architecture';
 import { architectureMatchesPair, architectureQuery, buildArchitecturePresentation, canonicalComparisonSnapshots } from '../utils/architectureComparison';
 import { AnalysisPage } from '../components/AnalysisPage';
@@ -407,6 +415,7 @@ export const App: React.FC = () => {
   const isCompareOpenRef = useRef(isCompareOpen);
   isCompareOpenRef.current = isCompareOpen;
   const [compareBranches, setCompareBranches] = useState<BranchInfo[]>([]);
+  const [compareCurrentRef, setCompareCurrentRef] = useState<string | null>(null);
   const [comparison, setComparison] = useState<ActiveComparisonState | null>(null);
   const [compareBaseRef, setCompareBaseRef] = useState<string>('');
   const [compareTargetRef, setCompareTargetRef] = useState<string>('');
@@ -437,6 +446,37 @@ export const App: React.FC = () => {
   const [totalCommits, setTotalCommits] = useState<number | null>(null);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [temporalError, setTemporalError] = useState<string | null>(null);
+
+  // Campaign 20: History direct two-commit & parent comparison state
+  const [historyPairSelection, setHistoryPairSelection] = useState<{
+    active: boolean;
+    baseHash: string | null;
+  }>({ active: false, baseHash: null });
+  const [historyComparison, setHistoryComparison] = useState<ActiveComparisonState | null>(null);
+  const [historyComparisonMembership, setHistoryComparisonMembership] =
+    useState<ComparisonMembershipResult | null>(null);
+  const [historyMembershipMap, setHistoryMembershipMap] = useState<
+    Record<string, CommitMembershipStatus>
+  >({});
+  const [historyComparisonLoading, setHistoryComparisonLoading] = useState(false);
+  const [historyComparisonError, setHistoryComparisonError] = useState<string | null>(null);
+  const [historyCompareBaseCommit, setHistoryCompareBaseCommit] = useState<string>('');
+  const [historyCompareTargetCommit, setHistoryCompareTargetCommit] = useState<string>('');
+  const [historyCompareMode, setHistoryCompareMode] = useState<ComparisonMode>('tip');
+  const [historyCompareFilter, setHistoryCompareFilter] = useState<ComparisonStatusFilter>('all');
+  const [historySelectedEntry, setHistorySelectedEntry] = useState<ComparisonFileEntry | null>(null);
+  const [historyMobilePane, setHistoryMobilePane] = useState<'timeline' | 'details'>('details');
+  const historyScrollTopRef = useRef(0);
+  const historyCompareGenRef = useRef(0);
+  const historyCompareAbortRef = useRef<AbortController | null>(null);
+  const historyMembershipAbortRef = useRef<AbortController | null>(null);
+  const [activeThemeGroupId, setActiveThemeGroupId] = useState<string | null>(null);
+  const [activeThemeMemberHashes, setActiveThemeMemberHashes] = useState<Set<string> | null>(null);
+
+  const historyMembershipStatusMap = useMemo(() => {
+    const entries = Object.entries(historyMembershipMap);
+    return entries.length > 0 ? new Map<string, CommitMembershipStatus>(entries) : null;
+  }, [historyMembershipMap]);
 
   // Live SSE sync & watcher state
   const [sessionInitialized, setSessionInitialized] = useState(false);
@@ -660,6 +700,8 @@ export const App: React.FC = () => {
       if (reconciliationTimerRef.current) clearTimeout(reconciliationTimerRef.current);
       contextAbortRef.current?.abort();
       compareAbortRef.current?.abort();
+      historyCompareAbortRef.current?.abort();
+      historyMembershipAbortRef.current?.abort();
       coordinator.reset();
     };
   }, [coordinator]);
@@ -1201,9 +1243,9 @@ export const App: React.FC = () => {
         const configured = s.credential_state === 'stored' || s.credential_state === 'session_only';
         const autoSendForRepo = Boolean(
           s.repo_id &&
-            (s.approved_auto_send_repos?.includes(s.repo_id) ||
-              (s.transmission_policy?.mode === 'send_on_requested_action' &&
-                s.transmission_policy.repo_id === s.repo_id))
+          (s.approved_auto_send_repos?.includes(s.repo_id) ||
+            (s.transmission_policy?.mode === 'send_on_requested_action' &&
+              s.transmission_policy.repo_id === s.repo_id))
         );
         setAiReady({
           enabled: s.enabled,
@@ -1387,6 +1429,18 @@ export const App: React.FC = () => {
         setCommits([]);
         setNextCursor(null);
         setHasMoreCommits(false);
+        historyCompareAbortRef.current?.abort();
+        historyMembershipAbortRef.current?.abort();
+        historyCompareGenRef.current += 1;
+        setHistoryPairSelection({ active: false, baseHash: null });
+        setHistoryComparison(null);
+        setHistoryComparisonMembership(null);
+        setHistoryMembershipMap({});
+        setHistoryComparisonLoading(false);
+        setHistoryComparisonError(null);
+        setHistorySelectedEntry(null);
+        setActiveThemeGroupId(null);
+        setActiveThemeMemberHashes(null);
         setAnnouncement(`Switched to committed branch ${displayLabel} (${resolved.short_commit_id})`);
         if (activeTabRef.current === 'temporal') {
           activeRevRef.current = resolved.commit_id;
@@ -1426,6 +1480,18 @@ export const App: React.FC = () => {
     setCommits([]);
     setNextCursor(null);
     setHasMoreCommits(false);
+    historyCompareAbortRef.current?.abort();
+    historyMembershipAbortRef.current?.abort();
+    historyCompareGenRef.current += 1;
+    setHistoryPairSelection({ active: false, baseHash: null });
+    setHistoryComparison(null);
+    setHistoryComparisonMembership(null);
+    setHistoryMembershipMap({});
+    setHistoryComparisonLoading(false);
+    setHistoryComparisonError(null);
+    setHistorySelectedEntry(null);
+    setActiveThemeGroupId(null);
+    setActiveThemeMemberHashes(null);
     setAnnouncement('Returned to live working tree');
     if (activeTabRef.current === 'temporal') {
       activeRevRef.current = null;
@@ -1520,18 +1586,22 @@ export const App: React.FC = () => {
       if (reqGen !== compareReqGenRef.current || !isCompareOpenRef.current) return;
       const branches = cat.branches;
       setCompareBranches(branches);
+      setCompareCurrentRef(cat.current_ref ?? null);
       if (branches.length === 0) {
         setCompareLoading(false);
         setCompareError('No committed branches available to compare.');
         return;
       }
 
-      const defaultBase =
-        (viewContextRef.current.kind === 'committed'
+      const derived = deriveComparisonBranchChoices(branches, cat.current_ref);
+      const preferredBaseRef =
+        viewContextRef.current.kind === 'committed'
           ? viewContextRef.current.fullRef
-          : cat.current_ref) || branches[0].full_ref;
-      const other = branches.find((b) => b.full_ref !== defaultBase) || branches[0];
-      const defaultTarget = other.full_ref;
+          : cat.current_ref;
+      const { baseRef: defaultBase, targetRef: defaultTarget } = pickDefaultComparisonPair(
+        derived,
+        preferredBaseRef
+      );
 
       setCompareBaseRef(defaultBase);
       setCompareTargetRef(defaultTarget);
@@ -1557,6 +1627,22 @@ export const App: React.FC = () => {
     setCompareError(null);
     setSelectedNode(null);
   }, []);
+
+  // Refresh branch catalog metadata on live git updates without silently mutating pinned comparison results.
+  useEffect(() => {
+    if (!isCompareOpen || standaloneCommitComparison || gitEventVersion === 0) return;
+    const ctrl = new AbortController();
+    api
+      .getGitBranches(ctrl.signal)
+      .then((cat) => {
+        if (!ctrl.signal.aborted && isCompareOpenRef.current) {
+          setCompareBranches(cat.branches);
+          setCompareCurrentRef(cat.current_ref ?? null);
+        }
+      })
+      .catch(() => {});
+    return () => ctrl.abort();
+  }, [isCompareOpen, standaloneCommitComparison, gitEventVersion]);
 
   const handleSelectComparisonCommit = useCallback(
     async (commit: CommitSummary, parentIndex = 0) => {
@@ -1608,37 +1694,289 @@ export const App: React.FC = () => {
     [comparison]
   );
 
-  const handleCompareHistoryCommit = useCallback(async (commit: CommitSummary) => {
-    compareAbortRef.current?.abort();
-    const controller = new AbortController();
-    compareAbortRef.current = controller;
-    const generation = ++compareReqGenRef.current;
-    setActiveTab('network'); setIsCompareOpen(true); setCompareLoading(true); setCompareError(null);
-    setSelectedComparisonEntry(null); setSelectedNode(null); setSelectedEdge(null); setSelectedAreaIds([]); setSelectedFolderPath(null);
-    try {
-      const [commitResult, pair] = await Promise.all([
-        api.getGitCommitComparison(commit.hash, 0, controller.signal),
-        api.compareGitBranches(commit.hash, commit.hash, 'tip', undefined, controller.signal),
-      ]);
-      const [target, base] = await Promise.all([
-        api.getNetwork(controller.signal, commitResult.commit_hash),
-        commitResult.selected_parent_hash ? api.getNetwork(controller.signal, commitResult.selected_parent_hash) : Promise.resolve(null),
-      ]);
-      if (generation !== compareReqGenRef.current) return;
-      setStandaloneCommitComparison(true); setCompareFilter('all');
-      setComparison({ baseRef: commit.hash, baseName: 'Commit parent', baseCommitId: commit.hash,
-        targetRef: commit.hash, targetName: commit.hash.slice(0, 8), targetCommitId: commit.hash,
-        mode: 'tip', selectedMergeBase: null, result: pair, baseSnapshot: target, targetSnapshot: target,
-        selectedCommit: commitResult, selectedCommitSummary: commit, commitBaseSnapshot: base, commitTargetSnapshot: target });
-      setCompareLoading(false);
-    } catch (error) {
-      if (controller.signal.aborted || generation !== compareReqGenRef.current) return;
-      setCompareLoading(false); setCompareError(error instanceof Error ? error.message : 'Commit comparison failed.');
-    }
+  const runHistoryCommitPairComparison = useCallback(
+    async (
+      baseHash: string,
+      targetHash: string,
+      mode: ComparisonMode = 'tip',
+      mergeBase?: string | null
+    ) => {
+      historyCompareAbortRef.current?.abort();
+      const controller = new AbortController();
+      historyCompareAbortRef.current = controller;
+      const gen = ++historyCompareGenRef.current;
+
+      setHistoryCompareBaseCommit(baseHash);
+      setHistoryCompareTargetCommit(targetHash);
+      setHistoryCompareMode(mode);
+      setHistorySelectedEntry(null);
+      setHistoryCompareFilter('all');
+      setHistoryComparisonLoading(true);
+      setHistoryComparisonError(null);
+      setHistoryMobilePane('details');
+
+      try {
+        const result = await api.compareGitBranches(
+          baseHash,
+          targetHash,
+          mode,
+          mergeBase,
+          controller.signal
+        );
+        if (gen !== historyCompareGenRef.current) return;
+
+        const batchIds = commits.slice(0, 200).map((c) => c.hash);
+        const [baseSnap, targetSnap, membership] = await Promise.all([
+          api.getNetwork(controller.signal, result.effective_base_commit),
+          result.effective_target_commit === result.effective_base_commit
+            ? Promise.resolve<GraphSnapshot | null>(null)
+            : api.getNetwork(controller.signal, result.effective_target_commit),
+          batchIds.length > 0
+            ? api
+                .getGitCompareMembership(baseHash, targetHash, batchIds, controller.signal)
+                .catch(() => null)
+            : Promise.resolve(null),
+        ]);
+        if (gen !== historyCompareGenRef.current) return;
+
+        const baseSummary = commits.find((c) => c.hash === baseHash) ?? null;
+        const targetSummary = commits.find((c) => c.hash === targetHash) ?? null;
+        const resolvedTargetSnap = targetSnap ?? baseSnap;
+
+        setHistoryComparison({
+          scopeKind: 'commit_pair',
+          originContext: 'history',
+          baseRef: baseHash,
+          baseName: baseSummary ? `${baseSummary.short_hash}` : baseHash.slice(0, 7),
+          baseCommitId: result.base_commit,
+          targetRef: targetHash,
+          targetName: targetSummary ? `${targetSummary.short_hash}` : targetHash.slice(0, 7),
+          targetCommitId: result.target_commit,
+          mode,
+          selectedMergeBase: result.selected_merge_base ?? null,
+          result,
+          baseSnapshot: baseSnap,
+          targetSnapshot: resolvedTargetSnap,
+          selectedCommit: null,
+          selectedCommitSummary: null,
+          baseCommitSummary: baseSummary,
+          targetCommitSummary: targetSummary,
+        });
+        setHistoryComparisonMembership(membership);
+        if (membership) {
+          const map: Record<string, CommitMembershipStatus> = {};
+          for (const e of membership.entries) {
+            map[e.commit_id] = e.status;
+          }
+          setHistoryMembershipMap(map);
+        } else {
+          setHistoryMembershipMap({});
+        }
+        setHistoryComparisonLoading(false);
+        setAnnouncement(
+          `Compared ${baseHash.slice(0, 7)} and ${targetHash.slice(0, 7)}: ${result.files.length} changed files.`
+        );
+      } catch (err: unknown) {
+        if (err instanceof Error && err.name === 'AbortError') return;
+        if (gen !== historyCompareGenRef.current) return;
+        setHistoryComparisonLoading(false);
+        setHistoryComparisonError(
+          err instanceof Error ? err.message : 'Commit comparison failed.'
+        );
+      }
+    },
+    [commits]
+  );
+
+  const handleCompareHistoryCommit = useCallback(
+    async (commit: CommitSummary, parentIndex = 0) => {
+      historyCompareAbortRef.current?.abort();
+      const controller = new AbortController();
+      historyCompareAbortRef.current = controller;
+      const generation = ++historyCompareGenRef.current;
+
+      setHistoryPairSelection({ active: false, baseHash: null });
+      setActiveTab('temporal');
+      setHistoryCompareBaseCommit(commit.parent_hashes[parentIndex] ?? '');
+      setHistoryCompareTargetCommit(commit.hash);
+      setHistoryCompareMode('tip');
+      setHistorySelectedEntry(null);
+      setHistoryCompareFilter('all');
+      setHistoryComparisonLoading(true);
+      setHistoryComparisonError(null);
+      setHistoryMobilePane('details');
+
+      try {
+        const commitResult = await api.getGitCommitComparison(
+          commit.hash,
+          parentIndex,
+          controller.signal
+        );
+        if (generation !== historyCompareGenRef.current) return;
+
+        const [targetSnap, baseSnap] = await Promise.all([
+          api.getNetwork(controller.signal, commitResult.commit_hash),
+          commitResult.selected_parent_hash
+            ? api.getNetwork(controller.signal, commitResult.selected_parent_hash)
+            : Promise.resolve(null),
+        ]);
+        if (generation !== historyCompareGenRef.current) return;
+
+        const state = buildCommitParentComparisonState({
+          commit,
+          commitComparison: commitResult,
+          baseSnapshot: baseSnap,
+          targetSnapshot: targetSnap,
+          originContext: 'history',
+        });
+        setHistoryComparison(state);
+        setHistoryComparisonMembership(null);
+        const parentMap: Record<string, CommitMembershipStatus> = {};
+        parentMap[commitResult.commit_hash] = 'target_only';
+        if (commitResult.selected_parent_hash) {
+          parentMap[commitResult.selected_parent_hash] = 'shared';
+        }
+        setHistoryMembershipMap(parentMap);
+        setHistoryComparisonLoading(false);
+        setAnnouncement(
+          `Comparing ${commitResult.short_hash} with ${commitResult.is_root_commit ? 'empty tree' : 'parent'}.`
+        );
+      } catch (err: unknown) {
+        if (err instanceof Error && err.name === 'AbortError') return;
+        if (generation !== historyCompareGenRef.current) return;
+        setHistoryComparisonLoading(false);
+        setHistoryComparisonError(
+          err instanceof Error ? err.message : 'Commit comparison failed.'
+        );
+      }
+    },
+    []
+  );
+
+  // Classify newly loaded/paginated commits against active commit_pair comparison
+  useEffect(() => {
+    if (!historyComparison || historyComparison.scopeKind !== 'commit_pair') return;
+    const missing = commits
+      .filter((c) => historyMembershipMap[c.hash] === undefined)
+      .slice(0, 200)
+      .map((c) => c.hash);
+    if (missing.length === 0) return;
+
+    historyMembershipAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    historyMembershipAbortRef.current = ctrl;
+    api
+      .getGitCompareMembership(
+        historyComparison.baseCommitId,
+        historyComparison.targetCommitId,
+        missing,
+        ctrl.signal
+      )
+      .then((res) => {
+        if (ctrl.signal.aborted) return;
+        setHistoryComparisonMembership((prev) =>
+          prev ? { ...prev, truncated: prev.truncated || res.truncated } : res
+        );
+        setHistoryMembershipMap((prev) => {
+          const next = { ...prev };
+          for (const e of res.entries) {
+            next[e.commit_id] = e.status;
+          }
+          return next;
+        });
+      })
+      .catch(() => {});
+    return () => ctrl.abort();
+  }, [commits, historyComparison, historyMembershipMap]);
+
+  const handleExitHistoryCompare = useCallback(() => {
+    historyCompareAbortRef.current?.abort();
+    historyMembershipAbortRef.current?.abort();
+    historyCompareGenRef.current += 1;
+    setHistoryPairSelection({ active: false, baseHash: null });
+    setHistoryComparison(null);
+    setHistoryComparisonMembership(null);
+    setHistoryMembershipMap({});
+    setHistoryComparisonLoading(false);
+    setHistoryComparisonError(null);
+    setHistorySelectedEntry(null);
+    setAnnouncement('Exited History commit comparison');
   }, []);
 
+  const handleSelectThemeGroup = useCallback((groupId: string | null, memberHashes: string[]) => {
+    setActiveThemeGroupId(groupId);
+    setActiveThemeMemberHashes(
+      groupId && memberHashes.length > 0
+        ? new Set(memberHashes.map((h) => h.toLowerCase()))
+        : null
+    );
+  }, []);
+
+  const handleStartHistoryPairCompare = useCallback((initialBase?: CommitSummary | null) => {
+    const base = initialBase ?? selectedCommit ?? null;
+    if (base) {
+      setHistoryPairSelection({ active: true, baseHash: base.hash });
+      setSelectedCommit(base);
+      setAnnouncement(
+        `Base commit ${base.short_hash} selected. Click another commit in History to compare.`
+      );
+    } else {
+      setHistoryPairSelection({ active: true, baseHash: null });
+      setAnnouncement('Select a Base commit in History to start comparison.');
+    }
+  }, [selectedCommit]);
+
+  const handleSelectHistoryTemporalCommit = useCallback(
+    (commit: CommitSummary | null) => {
+      if (!commit) {
+        if (!historyPairSelection.active && !historyComparison) {
+          setSelectedCommit(null);
+        }
+        return;
+      }
+      if (historyPairSelection.active) {
+        if (!historyPairSelection.baseHash) {
+          setHistoryPairSelection({ active: true, baseHash: commit.hash });
+          setSelectedCommit(commit);
+          setAnnouncement(
+            `Base commit ${commit.short_hash} selected. Select a Target commit.`
+          );
+          return;
+        }
+        const baseHash = historyPairSelection.baseHash;
+        setHistoryPairSelection({ active: false, baseHash: null });
+        setSelectedCommit(commit);
+        void runHistoryCommitPairComparison(baseHash, commit.hash, 'tip');
+        return;
+      }
+      setSelectedCommit(commit);
+    },
+    [historyPairSelection, historyComparison, runHistoryCommitPairComparison]
+  );
+
+  const handleDrillOutHistoryComparisonToNetwork = useCallback(() => {
+    if (!historyComparison) return;
+    const isParent = historyComparison.scopeKind === 'commit_parent';
+    setSuspendedComparison(null);
+    setStandaloneCommitComparison(isParent);
+    setComparison({ ...historyComparison, originContext: 'history' });
+    setCompareBaseRef(historyComparison.baseCommitId);
+    setCompareTargetRef(historyComparison.targetCommitId);
+    setCompareMode(historyComparison.mode);
+    setCompareFilter(historyCompareFilter);
+    setSelectedComparisonEntry(historySelectedEntry);
+    setIsCompareOpen(true);
+    setActiveTab('network');
+  }, [historyComparison, historyCompareFilter, historySelectedEntry]);
+
   const handleBackToBranchTips = useCallback(() => {
-    if (standaloneCommitComparison) { setIsCompareOpen(false); setComparison(null); setActiveTab('temporal'); return; }
+    if (standaloneCommitComparison || comparison?.originContext === 'history') {
+      setIsCompareOpen(false);
+      setComparison(null);
+      setStandaloneCommitComparison(false);
+      setActiveTab('temporal');
+      return;
+    }
     compareAbortRef.current?.abort();
     compareReqGenRef.current += 1;
     setCompareLoading(false);
@@ -1654,7 +1992,7 @@ export const App: React.FC = () => {
         }
         : null
     );
-  }, [standaloneCommitComparison]);
+  }, [standaloneCommitComparison, comparison?.originContext]);
 
   // Selection handlers (Decoupled from camera focus!)
   const handleSelectFolder = useCallback((folderPath: string | null) => {
@@ -2255,9 +2593,9 @@ export const App: React.FC = () => {
       const configured = s.credential_state === 'stored' || s.credential_state === 'session_only';
       const autoSendForRepo = Boolean(
         s.repo_id &&
-          (s.approved_auto_send_repos?.includes(s.repo_id) ||
-            (s.transmission_policy?.mode === 'send_on_requested_action' &&
-              s.transmission_policy.repo_id === s.repo_id))
+        (s.approved_auto_send_repos?.includes(s.repo_id) ||
+          (s.transmission_policy?.mode === 'send_on_requested_action' &&
+            s.transmission_policy.repo_id === s.repo_id))
       );
       setAiReady({
         enabled: s.enabled,
@@ -2510,8 +2848,8 @@ export const App: React.FC = () => {
       layoutPrefs.leftPaneOpen || leftPresence.mounted ? layoutPrefs.leftPaneWidth + 6 : 0;
     const rightWorst =
       aiEnabled &&
-      (layoutPrefs.agentPaneMode === 'docked' ||
-        (agentPresence.mounted && effectiveAgentMode === 'docked'))
+        (layoutPrefs.agentPaneMode === 'docked' ||
+          (agentPresence.mounted && effectiveAgentMode === 'docked'))
         ? layoutPrefs.rightPaneWidth + 6
         : 0;
     const minCenter = vw - leftWorst - rightWorst;
@@ -2577,1373 +2915,1719 @@ export const App: React.FC = () => {
       onOpenInChat={handleOpenInChat}
       onAskAbout={handleAskAbout}
     ><div className="app-shell">
-      <div className="workspace-row">
-      {/* 1. Left Contextual Pane */}
-      <aside
-        ref={leftSlotRef}
-        className={`left-inspector-slot presence-${leftPresence.phase}`}
-        style={{ width: leftPresence.phase === 'open' ? layoutPrefs.leftPaneWidth : 0 }}
-        aria-hidden={!leftPresence.mounted || isLeftClosing ? true : undefined}
-        onTransitionEnd={(e) => {
-          if (e.target !== e.currentTarget || e.propertyName !== 'width') return;
-          if (leftPresence.phase === 'closing') {
-            leftPresence.finishExit();
-          } else if (leftPresence.phase === 'open') {
-            leftPresence.finishEnter();
-          }
-        }}
-      >
-        {leftPresence.mounted && (
-        <div
-          className="sidebar left-inspector-pane left-inspector-surface"
-          style={{ width: layoutPrefs.leftPaneWidth }}
-        >
-        <div className="brand-header">
-          <div className="brand-logo">
-            <PreBaseMark size={18} />
-            <span className="brand-name">PreBase</span>
-          </div>
-          <div className="header-actions">
-            <button
-              className="theme-toggle-btn"
-              onClick={toggleTheme}
-              title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}
-              aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}
-            >
-              {theme === 'dark' ? <Sun size={14} /> : <Moon size={14} />}
-            </button>
-            <button
-              type="button"
-              className="left-pane-collapse-btn"
-              onClick={() => updateLayoutPrefs((prev) => ({ ...prev, leftPaneOpen: false }))}
-              title="Collapse repository inspector"
-              aria-label="Collapse repository inspector"
-            >
-              <PanelLeftClose size={14} />
-            </button>
-          </div>
-        </div>
-
-        {/* Unified Repository & Branch Context Card */}
-        <div className="repo-badge repo-identity-card">
-          <div className="repo-identity-main">
-            <FolderGit2 size={15} className="repo-icon" />
-            <div className="repo-meta">
-              <span className="repo-title">{repoInfo?.repository_name || 'Loading...'}</span>
-              <span className="repo-path mono">{repoInfo?.repository_root_display || ''}</span>
-            </div>
-          </div>
-          <BranchSelector
-            gitStatus={gitStatus}
-            repoRootKey={repoInfo?.repository_root_display || ''}
-            gitEventVersion={gitEventVersion}
-            viewContext={viewContext}
-            pendingBranchLabel={pendingBranchLabel}
-            branchSwitchError={branchSwitchError}
-            onSelectWorkingTree={handleReturnToWorkingTree}
-            onSelectBranch={handleSelectCommittedBranch}
-            onOpenCompare={() => void handleOpenCompare()}
-          />
-        </div>
-
-        <div className="left-inspector-body" data-testid="left-contextual-inspector">
-                {activeTab === 'temporal' ? (
-        <Suspense fallback={null}>
-          <CommitInspector
-            selectedCommit={selectedCommit}
-            snapshot={activeSnapshot}
-            onClose={() => setSelectedCommit(null)}
-            onNavigateToNetwork={handleNavigateToNetwork}
-            onCompareCommit={commit => void handleCompareHistoryCommit(commit)}
-            gitStatus={gitStatus}
-            totalCommits={totalCommits}
-            loadedCommitsCount={commits.length}
-            temporalFilterPath={temporalFilterPath}
-            onClearFilter={() => setTemporalFilterPath(null)}
-            hasMoreCommits={hasMoreCommits}
-            isLoadingMore={isLoadingMore}
-            onLoadMore={handleLoadMoreCommits}
-            viewContext={viewContext}
-            aiReady={aiReady}
-            onOpenAiSettings={openAiSettings}
-          />
-        </Suspense>
-      ) : isCompareOpen && comparison ? (
-        <Suspense fallback={null}>
-          <ComparisonInspector
-            standalone={standaloneCommitComparison}
-            comparison={comparison}
-            architectureLens={architectureLens}
-            architectureSelection={architectureSelection}
-            architectureShowUnchanged={architectureShowUnchanged}
-            onArchitectureLoaded={setArchitectureData}
-            onArchitectureLensChange={lens => { setArchitectureLens(lens); setArchitectureSelection(null); setSelectedComparisonEntry(null); setSelectedNode(null); setSelectedEdge(null); }}
-            onArchitectureSelectionChange={selection => { setArchitectureSelection(selection); if (selection) setArchitectureLens(selection.kind === 'relationship' ? 'relationships' : selection.kind === 'cycle' ? 'cycles' : 'areas'); setSelectedComparisonEntry(null); }}
-            onArchitectureShowUnchangedChange={setArchitectureShowUnchanged}
-            selectedEntry={selectedComparisonEntry}
-            onSelectEntry={(entry) => {
-              setSelectedComparisonEntry(entry);
-              if (entry && activeSnapshot) {
-                const matched = activeSnapshot.nodes.find((n) => n.relative_path === entry.path) ?? null;
-                setSelectedNode(matched);
-              } else {
-                setSelectedNode(null);
+        <div className="workspace-row">
+          {/* 1. Left Contextual Pane */}
+          <aside
+            ref={leftSlotRef}
+            className={`left-inspector-slot presence-${leftPresence.phase}`}
+            style={{ width: leftPresence.phase === 'open' ? layoutPrefs.leftPaneWidth : 0 }}
+            aria-hidden={!leftPresence.mounted || isLeftClosing ? true : undefined}
+            onTransitionEnd={(e) => {
+              if (e.target !== e.currentTarget || e.propertyName !== 'width') return;
+              if (leftPresence.phase === 'closing') {
+                leftPresence.finishExit();
+              } else if (leftPresence.phase === 'open') {
+                leftPresence.finishEnter();
               }
             }}
-            onSelectCommit={(c) => void handleSelectComparisonCommit(c, 0)}
-            onBackToBranchTips={handleBackToBranchTips}
-            onOpenRevision={(commitId, label) => { setSuspendedComparison(comparison); void openCommittedRevision(commitId, label); }}
-            statusFilter={compareFilter}
-            onChangeStatusFilter={setCompareFilter}
-            graphVisibleCount={graphVisibleCount}
-            activeHotspotId={activeHotspotId}
-            onSelectHotspotFilter={(id, paths) => {
-              setActiveHotspotId(id);
-              setHotspotPaths(paths);
-            }}
-            aiReady={aiReady}
-            onOpenAiSettings={openAiSettings}
-            onExit={handleExitCompare}
-          />
-        </Suspense>
-      ) : !selectedNode &&
-        !selectedEdge &&
-        !selectedAreaEdge &&
-        selectedAreaIds.length === 0 &&
-        selectedFolderPath &&
-        folderIndex &&
-        repoStructure ? (
-        <FolderInspector
-          folderPath={selectedFolderPath}
-          folderIndex={folderIndex}
-          edges={activeSnapshot?.edges || []}
-          fileToAreaId={repoStructure.fileToAreaId}
-          areaMap={repoStructure.areaMap}
-          onClose={() => setSelectedFolderPath(null)}
-          onSelectFolder={(path) => handleSelectFolder(path)}
-          onSelectNode={(node) => {
-            handleSelectNode(node, { preserveFolder: true });
-            if (networkViewMode === '2d') {
-              setFocusNodeId(node.id);
-              setMissingFocusPath(null);
-            }
-          }}
-          onSelectArea={(areaId) => handleSelectArea(areaId)}
-          networkViewMode={networkViewMode}
-          onSwitchTo3D={() => handleSwitchNetworkMode('3d')}
-          aiEnabled={Boolean(aiReady?.enabled)}
-        />
-      ) : (
-        <Inspector
-          selectedNode={selectedNode}
-          selectedEdge={selectedEdge}
-          selectedAreaId={selectedAreaId}
-          selectedAreaIds={selectedAreaIds}
-          selectedAreaEdge={selectedAreaEdge}
-          onSelectAreaEdge={handleSelectAreaEdge}
-          onSelectArea={handleSelectArea}
-          onToggleArea={handleToggleArea}
-          onClearAreas={() => {
-            if (networkViewMode === '2d') {
-              handleExit2DTo3DOverview();
-            } else {
-              handleClearAreas();
-            }
-          }}
-          snapshot={activeSnapshot}
-          activeRev={activeRev}
-          workingTreeRevision={snapshot?.revision ?? 0}
-          aiReady={aiReady}
-          onOpenAiSettings={() => setIsAiSettingsOpen(true)}
-          onSelectNode={handleSelectNode}
-          onClose={() => {
-            setSelectedNode(null);
-            setSelectedEdge(null);
-            setSelectedAreaIds([]);
-            setSelectedAreaEdge(null);
-            setSelectedCycleGroup(null);
-            setActiveDependencyPath(null);
-          }}
-          onViewFileHistory={handleViewFileHistory}
-          onRevealNode={handleExplicitRevealNode}
-          networkViewMode={networkViewMode}
-          relationshipArrangement={effective2DArrangement}
-          relationshipNetworkPreset={relationshipNetworkPreset}
-          onSelectRelationshipNetworkPreset={setRelationshipNetworkPreset}
-          onResetRelationshipNetworkLayout={() => setRelationshipLayoutResetCounter((c) => c + 1)}
-          focusNodeId={focusNodeId}
-          onExplore2D={(node) => {
-            handleSwitchNetworkMode('2d');
-            setFocusNodeId(node.id);
-            setSelectedNode(node);
-          }}
-          onRefocus2D={handleRefocusNode2D}
-          onSwitchTo3D={() => handleSwitchNetworkMode('3d')}
-          selectedCycleGroup={selectedCycleGroup}
-          onSelectCycleGroup={setSelectedCycleGroup}
-          isPathExplorerOpen={isPathExplorerOpen}
-          onTogglePathExplorer={setIsPathExplorerOpen}
-          pathExplorerSourceNode={pathExplorerSourceNode}
-          activeDependencyPath={activeDependencyPath}
-          onActivePathChange={setActiveDependencyPath}
-          onOpenPathExplorer={(node) => {
-            setPathExplorerSourceNode(node);
-            setIsPathExplorerOpen(true);
-          }}
-          theme={theme}
-        />
-      )}
-
-        </div>
-
-        <div className="sidebar-footer">
-          <AiTaskSessionStatus />
-          <div className="status-indicator">
-            {isCompareOpen && comparison ? (
-              <>
-                <CheckCircle2 size={15} color="#38bdf8" />
-                <span>Compare: {comparison.baseRef} → {comparison.targetRef}</span>
-              </>
-            ) : viewContext.kind === 'committed' ? (
-              <>
-                <CheckCircle2 size={15} color="#a78bfa" />
-                <span>Committed ({viewContext.displayRef})</span>
-              </>
-            ) : status === 'Ready' ? (
-              <>
-                <CheckCircle2 size={15} color="#2dd4bf" />
-                <span>Index Ready (r{liveRevision})</span>
-              </>
-            ) : status === 'Failed' ? (
-              <>
-                <AlertCircle size={15} color="#ef4444" />
-                <span>Index Failed</span>
-              </>
-            ) : (
-              <>
-                <Loader2 size={15} className="spinner" color="#38bdf8" />
-                <span>{status}…</span>
-              </>
-            )}
-          </div>
-
-          {/* Live Watcher & SSE Stream Status (Decoupled & Grace Period aware) */}
-          {(() => {
-            const statusInfo = resolveWatcherStatusInfo(
-              watcherHealth,
-              sseState,
-              liveRevision,
-              isDelayedReconnecting,
-              reconciliationFailed,
-              isUpdating || coordinator.hasPendingNewerRevision()
-            );
-            const displayWatcherText =
-              isCompareOpen || viewContext.kind === 'committed'
-                ? `Working tree: ${statusInfo.text}`
-                : statusInfo.text;
-
-            return (
+          >
+            {leftPresence.mounted && (
               <div
-                className={`live-watcher-badge ${reconciliationFailed ? 'interactive-retry' : ''}`}
-                title={reconciliationFailed ? 'Click to retry synchronization' : displayWatcherText}
-                role={reconciliationFailed ? 'button' : 'status'}
-                tabIndex={reconciliationFailed ? 0 : undefined}
-                onClick={reconciliationFailed ? handleManualReconcile : undefined}
-                onKeyDown={
-                  reconciliationFailed
-                    ? (e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        handleManualReconcile();
-                      }
-                    }
-                    : undefined
-                }
-                aria-label={displayWatcherText}
+                className="sidebar left-inspector-pane left-inspector-surface"
+                style={{ width: layoutPrefs.leftPaneWidth }}
               >
-                <Radio
-                  size={12}
-                  className={statusInfo.pulse ? 'pulse-icon' : ''}
-                  color={statusInfo.color}
-                />
-                <span>{displayWatcherText}</span>
-              </div>
-            );
-          })()}
+                <div className="brand-header">
+                  <div className="brand-logo">
+                    <PreBaseMark size={18} />
+                    <span className="brand-name">PreBase</span>
+                  </div>
+                  <div className="header-actions">
+                    <button
+                      className="theme-toggle-btn"
+                      onClick={toggleTheme}
+                      title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}
+                      aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}
+                    >
+                      {theme === 'dark' ? <Sun size={14} /> : <Moon size={14} />}
+                    </button>
+                    <button
+                      type="button"
+                      className="left-pane-collapse-btn"
+                      onClick={() => updateLayoutPrefs((prev) => ({ ...prev, leftPaneOpen: false }))}
+                      title="Collapse repository inspector"
+                      aria-label="Collapse repository inspector"
+                    >
+                      <PanelLeftClose size={14} />
+                    </button>
+                  </div>
+                </div>
 
-          {activeSnapshot && (
-            <div className="stats-summary">
-              <span className="stat-line">
-                <Layers size={13} /> {activeSnapshot.nodes.length} files
-              </span>
-              <span className="stat-line">
-                <Share2 size={13} /> {activeSnapshot.edges.length} relationships
-              </span>
-            </div>
-          )}
-        </div>
-        </div>
-        )}
-      </aside>
-      <div
-        className={`pane-splitter${layoutPrefs.leftPaneOpen && !isLeftClosing ? '' : ' collapsed'}`}
-        role="separator"
-        aria-orientation="vertical"
-        aria-label="Resize repository inspector"
-        aria-valuemin={MIN_LEFT_PANE_WIDTH}
-        aria-valuemax={MAX_LEFT_PANE_WIDTH}
-        aria-valuenow={layoutPrefs.leftPaneWidth}
-        aria-hidden={!layoutPrefs.leftPaneOpen || isLeftClosing ? true : undefined}
-        tabIndex={layoutPrefs.leftPaneOpen && !isLeftClosing ? 0 : -1}
-        onPointerDown={(e) => startSplitterResize('left', e)}
-        onKeyDown={(e) => handleSplitterKeyDown('left', e)}
-      />
+                {/* Unified Repository & Branch Context Card */}
+                <div className="repo-badge repo-identity-card">
+                  <div className="repo-identity-main">
+                    <FolderGit2 size={15} className="repo-icon" />
+                    <div className="repo-meta">
+                      <span className="repo-title">{repoInfo?.repository_name || 'Loading...'}</span>
+                      <span className="repo-path mono">{repoInfo?.repository_root_display || ''}</span>
+                    </div>
+                  </div>
+                  <BranchSelector
+                    gitStatus={gitStatus}
+                    repoRootKey={repoInfo?.repository_root_display || ''}
+                    gitEventVersion={gitEventVersion}
+                    viewContext={viewContext}
+                    pendingBranchLabel={pendingBranchLabel}
+                    branchSwitchError={branchSwitchError}
+                    onSelectWorkingTree={handleReturnToWorkingTree}
+                    onSelectBranch={handleSelectCommittedBranch}
+                    onOpenCompare={() => void handleOpenCompare()}
+                  />
+                </div>
 
-      {/* 2. Main Workspace */}
-      <main className="main-content" data-toolbar-lock={toolbarTierLock}>
-        {mainView === 'analysis' ? (
-          <AnalysisPage
-            snapshot={viewContext.kind === 'committed' ? committedSnapshot : snapshot}
-            contextLabel={viewContext.kind === 'committed' ? `Committed ${viewContext.commitId}` : `Working tree r${snapshot?.revision ?? 0}`}
-            onClose={() => setIsAnalysisOpen(false)}
-            onInspect={node => { setIsAnalysisOpen(false); setActiveTab('network'); handleSelectNode(node); }}
-            sides={comparison ? { base: (comparison.selectedCommit ? comparison.commitBaseSnapshot : comparison.baseSnapshot) ?? null, target: (comparison.selectedCommit ? comparison.commitTargetSnapshot : comparison.targetSnapshot) ?? comparison.targetSnapshot, baseLabel: `Base ${comparison.selectedCommit ? comparison.selectedCommit.selected_parent_hash ?? 'empty root tree' : comparison.result.effective_base_commit}`, targetLabel: `Target ${comparison.selectedCommit ? comparison.selectedCommit.commit_hash : comparison.result.effective_target_commit}` } : undefined}
-            onInspectSide={(node, side) => { const commit = comparison?.selectedCommit ? (side === 'base' ? comparison.selectedCommit.selected_parent_hash : comparison.selectedCommit.commit_hash) : (side === 'base' ? comparison?.result.effective_base_commit : comparison?.result.effective_target_commit); if (commit) { void openCommittedRevision(commit, commit.slice(0, 8)).then(() => { setIsAnalysisOpen(false); setActiveTab('network'); handleSelectNode(node); }); } }}
-          />
-        ) : mainView === 'settings' ? (
-          <Suspense fallback={null}>
-            <SettingsPage
-              visible={true}
-              onCategoryChange={() => setSettingsKeyResetToken(value => value + 1)}
-              initialCategory={settingsCategory}
-              onClose={() => setIsAiSettingsOpen(false)}
-              theme={theme}
-              toggleTheme={toggleTheme}
-              hideLabels={hideGroupLabelsOnMovement}
-              toggleHideLabels={toggleHideGroupLabelsOnMovement}
-              preferences={workspacePreferences}
-              persistenceError={preferencePersistenceError}
-              systemReducedMotion={motionPolicy.systemReducedMotion}
-              onPreferences={updateWorkspacePreferences}
-              onOpenAnalysis={() => { setIsAnalysisOpen(true); }}
-            >
-              <AiSettingsModal
-                embedded
-                visible={true}
-                keyResetToken={settingsKeyResetToken}
-                isOpen={true}
-                onClose={() => setIsAiSettingsOpen(false)}
-                viewContext={viewContext}
-                workingTreeRevision={snapshot?.revision ?? 0}
-                activeSnapshot={activeSnapshot}
-                selectedNodeId={selectedNode?.id ?? null}
-                isCompareMode={Boolean(comparison)}
-                onExitCompare={() => { void handleExitCompare(); }}
-                onSettingsUpdated={applyAiSettingsResponse}
-              />
-            </SettingsPage>
-          </Suspense>
-        ) : (
-        <>
-        {/* Unified Workspace Chrome (Normal in-flow layout) */}
-        <div className="workspace-chrome">
-          <header className="workspace-header primary-toolbar" role="toolbar" aria-label="Workspace controls">
-            <div className="primary-toolbar-left">
-              {activeTab === 'network' ? (
-                <SearchBox
-                  files={activeSnapshot?.nodes || []}
-                  folders={folderIndex?.folders || []}
-                  areas={repoStructure?.areas || []}
-                  onSelectNode={(node, options) => {
-                    if (isCompareOpen && comparisonModel) {
-                      setSelectedNode(node);
-                      setSelectedComparisonEntry(comparisonModel.entryByNodeId.get(node.id) ?? null);
-                      return;
-                    }
-                    handleSelectNode(node, options);
-                    if (networkViewMode === '2d' && node) {
-                      setFocusNodeId(node.id);
-                      setMissingFocusPath(null);
-                    }
-                  }}
-                  onSelectFolder={(folderPath) => {
-                    handleSelectFolder(folderPath);
-                  }}
-                  onSelectArea={(areaId) => {
-                    handleSelectArea(areaId);
-                  }}
-                />
-              ) : (
-                <div className="temporal-header-info">
-                  <Clock size={15} color="var(--accent-brand)" />
-                  <span>
-                    {viewContext.kind === 'committed'
-                      ? `Commit history (${viewContext.displayRef} @${viewContext.shortCommitId})`
-                      : 'Commit history'}
-                  </span>
-                  {commits.length > 0 && (
-                    <span className="dim">
-                      ({commits.length} {totalCommits ? `of ${totalCommits}` : ''} commits)
-                    </span>
+                <div className="left-inspector-body" data-testid="left-contextual-inspector">
+                  {activeTab === 'temporal' ? (
+                    <Suspense fallback={null}>
+                      <CommitInspector
+                        selectedCommit={selectedCommit}
+                        snapshot={activeSnapshot}
+                        onClose={() => setSelectedCommit(null)}
+                        onNavigateToNetwork={handleNavigateToNetwork}
+                        onCompareCommit={(commit) => void handleCompareHistoryCommit(commit)}
+                        onStartPairCompareWithBase={(commit) => handleStartHistoryPairCompare(commit)}
+                        onStartHistoryCompare={() => handleStartHistoryPairCompare(null)}
+                        gitStatus={gitStatus}
+                        totalCommits={totalCommits}
+                        loadedCommitsCount={commits.length}
+                        temporalFilterPath={temporalFilterPath}
+                        onClearFilter={() => setTemporalFilterPath(null)}
+                        hasMoreCommits={hasMoreCommits}
+                        isLoadingMore={isLoadingMore}
+                        onLoadMore={handleLoadMoreCommits}
+                        viewContext={viewContext}
+                        aiReady={aiReady}
+                        onOpenAiSettings={openAiSettings}
+                      />
+                    </Suspense>
+                  ) : isCompareOpen && comparison ? (
+                    <Suspense fallback={null}>
+                      <ComparisonInspector
+                        standalone={standaloneCommitComparison}
+                        comparison={comparison}
+                        architectureLens={architectureLens}
+                        architectureSelection={architectureSelection}
+                        architectureShowUnchanged={architectureShowUnchanged}
+                        onArchitectureLoaded={setArchitectureData}
+                        onArchitectureLensChange={lens => { setArchitectureLens(lens); setArchitectureSelection(null); setSelectedComparisonEntry(null); setSelectedNode(null); setSelectedEdge(null); }}
+                        onArchitectureSelectionChange={selection => { setArchitectureSelection(selection); if (selection) setArchitectureLens(selection.kind === 'relationship' ? 'relationships' : selection.kind === 'cycle' ? 'cycles' : 'areas'); setSelectedComparisonEntry(null); }}
+                        onArchitectureShowUnchangedChange={setArchitectureShowUnchanged}
+                        selectedEntry={selectedComparisonEntry}
+                        onSelectEntry={(entry) => {
+                          setSelectedComparisonEntry(entry);
+                          if (entry && activeSnapshot) {
+                            const matched = activeSnapshot.nodes.find((n) => n.relative_path === entry.path) ?? null;
+                            setSelectedNode(matched);
+                          } else {
+                            setSelectedNode(null);
+                          }
+                        }}
+                        onSelectCommit={(c) => void handleSelectComparisonCommit(c, 0)}
+                        onBackToBranchTips={handleBackToBranchTips}
+                        onOpenRevision={(commitId, label) => { setSuspendedComparison(comparison); void openCommittedRevision(commitId, label); }}
+                        statusFilter={compareFilter}
+                        onChangeStatusFilter={setCompareFilter}
+                        graphVisibleCount={graphVisibleCount}
+                        activeHotspotId={activeHotspotId}
+                        onSelectHotspotFilter={(id, paths) => {
+                          setActiveHotspotId(id);
+                          setHotspotPaths(paths);
+                        }}
+                        aiReady={aiReady}
+                        onOpenAiSettings={openAiSettings}
+                        onExit={handleExitCompare}
+                      />
+                    </Suspense>
+                  ) : !selectedNode &&
+                    !selectedEdge &&
+                    !selectedAreaEdge &&
+                    selectedAreaIds.length === 0 &&
+                    selectedFolderPath &&
+                    folderIndex &&
+                    repoStructure ? (
+                    <FolderInspector
+                      folderPath={selectedFolderPath}
+                      folderIndex={folderIndex}
+                      edges={activeSnapshot?.edges || []}
+                      fileToAreaId={repoStructure.fileToAreaId}
+                      areaMap={repoStructure.areaMap}
+                      onClose={() => setSelectedFolderPath(null)}
+                      onSelectFolder={(path) => handleSelectFolder(path)}
+                      onSelectNode={(node) => {
+                        handleSelectNode(node, { preserveFolder: true });
+                        if (networkViewMode === '2d') {
+                          setFocusNodeId(node.id);
+                          setMissingFocusPath(null);
+                        }
+                      }}
+                      onSelectArea={(areaId) => handleSelectArea(areaId)}
+                      networkViewMode={networkViewMode}
+                      onSwitchTo3D={() => handleSwitchNetworkMode('3d')}
+                      aiEnabled={Boolean(aiReady?.enabled)}
+                    />
+                  ) : (
+                    <Inspector
+                      selectedNode={selectedNode}
+                      selectedEdge={selectedEdge}
+                      selectedAreaId={selectedAreaId}
+                      selectedAreaIds={selectedAreaIds}
+                      selectedAreaEdge={selectedAreaEdge}
+                      onSelectAreaEdge={handleSelectAreaEdge}
+                      onSelectArea={handleSelectArea}
+                      onToggleArea={handleToggleArea}
+                      onClearAreas={() => {
+                        if (networkViewMode === '2d') {
+                          handleExit2DTo3DOverview();
+                        } else {
+                          handleClearAreas();
+                        }
+                      }}
+                      snapshot={activeSnapshot}
+                      activeRev={activeRev}
+                      workingTreeRevision={snapshot?.revision ?? 0}
+                      aiReady={aiReady}
+                      onOpenAiSettings={() => setIsAiSettingsOpen(true)}
+                      onSelectNode={handleSelectNode}
+                      onClose={() => {
+                        setSelectedNode(null);
+                        setSelectedEdge(null);
+                        setSelectedAreaIds([]);
+                        setSelectedAreaEdge(null);
+                        setSelectedCycleGroup(null);
+                        setActiveDependencyPath(null);
+                      }}
+                      onViewFileHistory={handleViewFileHistory}
+                      onRevealNode={handleExplicitRevealNode}
+                      networkViewMode={networkViewMode}
+                      relationshipArrangement={effective2DArrangement}
+                      relationshipNetworkPreset={relationshipNetworkPreset}
+                      onSelectRelationshipNetworkPreset={setRelationshipNetworkPreset}
+                      onResetRelationshipNetworkLayout={() => setRelationshipLayoutResetCounter((c) => c + 1)}
+                      focusNodeId={focusNodeId}
+                      onExplore2D={(node) => {
+                        handleSwitchNetworkMode('2d');
+                        setFocusNodeId(node.id);
+                        setSelectedNode(node);
+                      }}
+                      onRefocus2D={handleRefocusNode2D}
+                      onSwitchTo3D={() => handleSwitchNetworkMode('3d')}
+                      selectedCycleGroup={selectedCycleGroup}
+                      onSelectCycleGroup={setSelectedCycleGroup}
+                      isPathExplorerOpen={isPathExplorerOpen}
+                      onTogglePathExplorer={setIsPathExplorerOpen}
+                      pathExplorerSourceNode={pathExplorerSourceNode}
+                      activeDependencyPath={activeDependencyPath}
+                      onActivePathChange={setActiveDependencyPath}
+                      onOpenPathExplorer={(node) => {
+                        setPathExplorerSourceNode(node);
+                        setIsPathExplorerOpen(true);
+                      }}
+                      theme={theme}
+                    />
                   )}
-                </div>
-              )}
-            </div>
 
-            {activeTab === 'network' && (
-              <div className="workspace-header-actions primary-toolbar-right">
-                <div className="network-mode-switcher" role="radiogroup" aria-label="Network View Mode">
-                  <button
-                    className={`mode-btn ${networkViewMode === '3d' ? 'active' : ''}`}
-                    onClick={() => handleSwitchNetworkMode('3d')}
-                    title="3D Repository Overview (Shortcut: V)"
-                    role="radio"
-                    aria-checked={networkViewMode === '3d'}
-                  >
-                    <Layers size={13} />
-                    <span className="mode-full-label">3D Overview</span>
-                    <span className="mode-short-label">3D</span>
-                  </button>
-                  <button
-                    className={`mode-btn ${networkViewMode === '2d' ? 'active' : ''}`}
-                    onClick={() => handleSwitchNetworkMode('2d')}
-                    title="Contextual 2D Relationship Explorer (Shortcut: V)"
-                    role="radio"
-                    aria-checked={networkViewMode === '2d'}
-                  >
-                    <Compass size={13} />
-                    <span className="mode-full-label">2D Relationships</span>
-                    <span className="mode-short-label">2D</span>
-                  </button>
                 </div>
 
-                <div className="toolbar-menu-anchor" ref={filterMenuRef}>
-                  <button
-                    className={`toolbar-btn ${selectedLanguageFilter !== 'all' || sourceOnlyFilter ? 'active' : ''}`}
-                    onClick={() => setIsFilterMenuOpen((prev) => !prev)}
-                    title="Filter repository files by scope or language"
-                    aria-haspopup="menu"
-                    aria-expanded={isFilterMenuOpen}
-                  >
-                    <Filter size={13} />
-                    <span className="btn-label">Filters</span>
-                    {(selectedLanguageFilter !== 'all' || sourceOnlyFilter) && <span className="active-filter-dot" />}
-                    <ChevronDown size={11} className={`dropdown-chevron ${isFilterMenuOpen ? 'open' : ''}`} />
-                  </button>
-                  {isFilterMenuOpen && (
-                    <div className="toolbar-dropdown-menu" role="menu" aria-label="Filter graph files">
-                      <div className="menu-group-header">File Visibility</div>
-                      <button
-                        className={`menu-item ${!sourceOnlyFilter ? 'selected' : ''}`}
-                        role="menuitemradio"
-                        aria-checked={!sourceOnlyFilter}
-                        onClick={() => {
-                          setSourceOnlyFilter(false);
-                          setIsFilterMenuOpen(false);
-                        }}
+                <div className="sidebar-footer">
+                  <AiTaskSessionStatus />
+                  <div className="status-indicator">
+                    {activeTab === 'network' && isCompareOpen && comparison ? (
+                      <>
+                        <CheckCircle2 size={15} color="#38bdf8" />
+                        <span title={`${comparison.baseRef} → ${comparison.targetRef}`}>
+                          Compare: {comparison.baseName || comparison.baseRef} → {comparison.targetName || comparison.targetRef}
+                        </span>
+                      </>
+                    ) : viewContext.kind === 'committed' ? (
+                      <>
+                        <CheckCircle2 size={15} color="#a78bfa" />
+                        <span>Committed ({viewContext.displayRef})</span>
+                      </>
+                    ) : status === 'Ready' ? (
+                      <>
+                        <CheckCircle2 size={15} color="#2dd4bf" />
+                        <span>Index Ready (r{liveRevision})</span>
+                      </>
+                    ) : status === 'Failed' ? (
+                      <>
+                        <AlertCircle size={15} color="#ef4444" />
+                        <span>Index Failed</span>
+                      </>
+                    ) : (
+                      <>
+                        <Loader2 size={15} className="spinner" color="#38bdf8" />
+                        <span>{status}…</span>
+                      </>
+                    )}
+                  </div>
+
+                  {/* Live Watcher & SSE Stream Status (Decoupled & Grace Period aware) */}
+                  {(() => {
+                    const statusInfo = resolveWatcherStatusInfo(
+                      watcherHealth,
+                      sseState,
+                      liveRevision,
+                      isDelayedReconnecting,
+                      reconciliationFailed,
+                      isUpdating || coordinator.hasPendingNewerRevision()
+                    );
+                    const displayWatcherText =
+                      isCompareOpen || viewContext.kind === 'committed'
+                        ? `Working tree: ${statusInfo.text}`
+                        : statusInfo.text;
+
+                    return (
+                      <div
+                        className={`live-watcher-badge ${reconciliationFailed ? 'interactive-retry' : ''}`}
+                        title={reconciliationFailed ? 'Click to retry synchronization' : displayWatcherText}
+                        role={reconciliationFailed ? 'button' : 'status'}
+                        tabIndex={reconciliationFailed ? 0 : undefined}
+                        onClick={reconciliationFailed ? handleManualReconcile : undefined}
+                        onKeyDown={
+                          reconciliationFailed
+                            ? (e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                handleManualReconcile();
+                              }
+                            }
+                            : undefined
+                        }
+                        aria-label={displayWatcherText}
                       >
-                        <span>All Discovered Files ({snapshot?.coverage.total_discovered || 0})</span>
-                        {!sourceOnlyFilter && <Check size={13} />}
-                      </button>
-                      <button
-                        className={`menu-item ${sourceOnlyFilter ? 'selected' : ''}`}
-                        role="menuitemradio"
-                        aria-checked={sourceOnlyFilter}
-                        onClick={() => {
-                          setSourceOnlyFilter(true);
-                          setIsFilterMenuOpen(false);
-                        }}
-                      >
-                        <span>Analyzed Code Only ({snapshot?.coverage.total_analyzed || 0})</span>
-                        {sourceOnlyFilter && <Check size={13} />}
-                      </button>
-                      <div className="menu-divider" />
-                      <div className="menu-group-header">Filter Language</div>
-                      <button
-                        className={`menu-item ${selectedLanguageFilter === 'all' ? 'selected' : ''}`}
-                        role="menuitemradio"
-                        aria-checked={selectedLanguageFilter === 'all'}
-                        onClick={() => {
-                          setSelectedLanguageFilter('all');
-                          setIsFilterMenuOpen(false);
-                        }}
-                      >
-                        <span>All Languages</span>
-                        {selectedLanguageFilter === 'all' && <Check size={13} />}
-                      </button>
-                      <button
-                        className={`menu-item ${selectedLanguageFilter === 'typescript' ? 'selected' : ''}`}
-                        role="menuitemradio"
-                        aria-checked={selectedLanguageFilter === 'typescript'}
-                        onClick={() => {
-                          setSelectedLanguageFilter('typescript');
-                          setIsFilterMenuOpen(false);
-                        }}
-                      >
-                        <span>TypeScript / JavaScript</span>
-                        {selectedLanguageFilter === 'typescript' && <Check size={13} />}
-                      </button>
-                      <button
-                        className={`menu-item ${selectedLanguageFilter === 'rust' ? 'selected' : ''}`}
-                        role="menuitemradio"
-                        aria-checked={selectedLanguageFilter === 'rust'}
-                        onClick={() => {
-                          setSelectedLanguageFilter('rust');
-                          setIsFilterMenuOpen(false);
-                        }}
-                      >
-                        <span>Rust</span>
-                        {selectedLanguageFilter === 'rust' && <Check size={13} />}
-                      </button>
-                      <button
-                        className={`menu-item ${selectedLanguageFilter === 'python' ? 'selected' : ''}`}
-                        role="menuitemradio"
-                        aria-checked={selectedLanguageFilter === 'python'}
-                        onClick={() => {
-                          setSelectedLanguageFilter('python');
-                          setIsFilterMenuOpen(false);
-                        }}
-                      >
-                        <span>Python</span>
-                        {selectedLanguageFilter === 'python' && <Check size={13} />}
-                      </button>
+                        <Radio
+                          size={12}
+                          className={statusInfo.pulse ? 'pulse-icon' : ''}
+                          color={statusInfo.color}
+                        />
+                        <span>{displayWatcherText}</span>
+                      </div>
+                    );
+                  })()}
+
+                  {activeSnapshot && (
+                    <div className="stats-summary">
+                      <span className="stat-line">
+                        <Layers size={13} /> {activeSnapshot.nodes.length} files
+                      </span>
+                      <span className="stat-line">
+                        <Share2 size={13} /> {activeSnapshot.edges.length} relationships
+                      </span>
                     </div>
                   )}
                 </div>
-
-                <div className="action-btn-group view-controls">
-                  <button
-                    id="zoomIn"
-                    className="ctrl-btn icon-only btn-secondary"
-                    onClick={() => setZoomInCounter((c) => c + 1)}
-                    title="Zoom In (Shortcut: +)"
-                    aria-label="Zoom in"
-                  >
-                    <ZoomIn size={14} />
-                  </button>
-                  <button
-                    id="zoomOut"
-                    className="ctrl-btn icon-only btn-secondary"
-                    onClick={() => setZoomOutCounter((c) => c + 1)}
-                    title="Zoom Out (Shortcut: -)"
-                    aria-label="Zoom out"
-                  >
-                    <ZoomOut size={14} />
-                  </button>
-                  <button
-                    id="fitView"
-                    className="ctrl-btn icon-only"
-                    onClick={() => setFitViewCounter((c) => c + 1)}
-                    title={networkViewMode === '2d' ? 'Fit 2D Relationship View (Shortcut: F)' : 'Fit View to All Nodes (Shortcut: F)'}
-                    aria-label="Fit view"
-                  >
-                    <Maximize2 size={14} />
-                  </button>
-                  <button
-                    id="resetCam"
-                    className="ctrl-btn icon-only"
-                    onClick={() => setResetViewCounter((c) => c + 1)}
-                    title={networkViewMode === '2d' ? 'Reset 2D Camera (Shortcut: R)' : 'Reset Camera to Standard 3D View (Shortcut: R)'}
-                    aria-label="Reset camera"
-                  >
-                    <RotateCcw size={14} />
-                  </button>
-                  {networkViewMode === '3d' && (
-                    <button
-                      id="centerLock"
-                      className={`ctrl-btn icon-only ${keepGraphCentered ? 'active' : ''}`}
-                      onClick={() => {
-                        setKeepGraphCentered((prev) => {
-                          const next = !prev;
-                          setAnnouncement(next ? 'Keep centered on' : 'Keep centered off');
-                          return next;
-                        });
-                      }}
-                      title={keepGraphCentered ? 'Keep graph centered (Active) (Shortcut: C)' : 'Center lock off (Shortcut: C)'}
-                      role="checkbox"
-                      aria-checked={keepGraphCentered}
-                      aria-label="Keep graph centered"
-                    >
-                      <Target size={14} />
-                    </button>
-                  )}
-                  <div className="toolbar-menu-anchor" ref={viewMenuRef}>
-                    <button
-                      className="ctrl-btn icon-only"
-                      onClick={() => setIsViewMenuOpen((prev) => !prev)}
-                      title="Export & view utilities"
-                      aria-haspopup="menu"
-                      aria-expanded={isViewMenuOpen}
-                      aria-label="More view options"
-                    >
-                      <SlidersHorizontal size={14} />
-                    </button>
-                    {isViewMenuOpen && (
-                      <div className="toolbar-dropdown-menu right-aligned view-options-menu" role="menu" aria-label="View options">
-                        <button
-                          type="button"
-                          className="menu-item"
-                          role="menuitem"
-                          onClick={() => {
-                            setZoomInCounter((c) => c + 1);
-                            setIsViewMenuOpen(false);
-                          }}
-                        >
-                          <ZoomIn size={13} className="menu-item-icon" aria-hidden="true" />
-                          <span className="menu-item-label">Zoom In</span>
-                          <span className="menu-shortcut">+</span>
-                        </button>
-                        <button
-                          type="button"
-                          className="menu-item"
-                          role="menuitem"
-                          onClick={() => {
-                            setZoomOutCounter((c) => c + 1);
-                            setIsViewMenuOpen(false);
-                          }}
-                        >
-                          <ZoomOut size={13} className="menu-item-icon" aria-hidden="true" />
-                          <span className="menu-item-label">Zoom Out</span>
-                          <span className="menu-shortcut">-</span>
-                        </button>
-                        <button
-                          type="button"
-                          className="menu-item"
-                          role="menuitem"
-                          onClick={() => {
-                            setFitViewCounter((c) => c + 1);
-                            setIsViewMenuOpen(false);
-                          }}
-                        >
-                          <Maximize2 size={13} className="menu-item-icon" aria-hidden="true" />
-                          <span className="menu-item-label">Fit View</span>
-                          <span className="menu-shortcut">F</span>
-                        </button>
-                        <button
-                          type="button"
-                          className="menu-item"
-                          role="menuitem"
-                          onClick={() => {
-                            setResetViewCounter((c) => c + 1);
-                            setIsViewMenuOpen(false);
-                          }}
-                        >
-                          <RotateCcw size={13} className="menu-item-icon" aria-hidden="true" />
-                          <span className="menu-item-label">Reset Camera</span>
-                          <span className="menu-shortcut">R</span>
-                        </button>
-                        {networkViewMode === '3d' && (
-                          <>
-                            <div className="menu-divider" />
-                            <button
-                              type="button"
-                              className="menu-item menu-item-checkbox"
-                              role="menuitemcheckbox"
-                              aria-checked={hideGroupLabelsOnMovement}
-                              onClick={toggleHideGroupLabelsOnMovement}
-                            >
-                              <span
-                                className={`menu-checkbox-box ${hideGroupLabelsOnMovement ? 'checked' : ''}`}
-                                aria-hidden="true"
-                              >
-                                {hideGroupLabelsOnMovement && <Check size={10} strokeWidth={3} />}
-                              </span>
-                              <span className="menu-item-label">Hide group labels upon graph movement</span>
-                            </button>
-                          </>
-                        )}
-                        <div className="menu-divider" />
-                        <button
-                          type="button"
-                          id="exportPNG"
-                          className="menu-item"
-                          role="menuitem"
-                          onClick={() => {
-                            handleExportCanvasImage();
-                            setIsViewMenuOpen(false);
-                          }}
-                          title="Export active view as PNG image"
-                        >
-                          <Download size={13} className="menu-item-icon" aria-hidden="true" />
-                          <span className="menu-item-label">Export PNG</span>
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                </div>
               </div>
             )}
-          </header>
+          </aside>
+          <div
+            className={`pane-splitter${layoutPrefs.leftPaneOpen && !isLeftClosing ? '' : ' collapsed'}`}
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize repository inspector"
+            aria-valuemin={MIN_LEFT_PANE_WIDTH}
+            aria-valuemax={MAX_LEFT_PANE_WIDTH}
+            aria-valuenow={layoutPrefs.leftPaneWidth}
+            aria-hidden={!layoutPrefs.leftPaneOpen || isLeftClosing ? true : undefined}
+            tabIndex={layoutPrefs.leftPaneOpen && !isLeftClosing ? 0 : -1}
+            onPointerDown={(e) => startSplitterResize('left', e)}
+            onKeyDown={(e) => handleSplitterKeyDown('left', e)}
+          />
 
-          {/* Contextual Navigation Bar (Dedicated In-Flow Row) */}
-          {activeTab === 'network' && (
-            <nav className="context-nav-bar" role="navigation" aria-label="Graph Level Navigation">
-              <div className="network-breadcrumb-bar in-flow">
-                <button
-                  type="button"
-                  className={`crumb-btn ${!selectedAreaId && !selectedFolderPath && !selectedNode && !selectedAreaEdge ? 'active' : ''}`}
-                  onClick={() => {
-                    if (networkViewMode === '2d') {
-                      handleExit2DTo3DOverview();
-                      return;
-                    }
-                    handleSelectArea(null);
-                    handleSelectFolder(null);
-                    handleSelectNode(null);
-                    handleSelectAreaEdge(null);
-                  }}
-                  title="Return to Repository Overview"
+          {/* 2. Main Workspace */}
+          <main className="main-content" data-toolbar-lock={toolbarTierLock}>
+            {mainView === 'analysis' ? (
+              <AnalysisPage
+                snapshot={viewContext.kind === 'committed' ? committedSnapshot : snapshot}
+                contextLabel={viewContext.kind === 'committed' ? `Committed ${viewContext.commitId}` : `Working tree r${snapshot?.revision ?? 0}`}
+                onClose={() => setIsAnalysisOpen(false)}
+                onInspect={node => { setIsAnalysisOpen(false); setActiveTab('network'); handleSelectNode(node); }}
+                sides={comparison ? { base: (comparison.selectedCommit ? comparison.commitBaseSnapshot : comparison.baseSnapshot) ?? null, target: (comparison.selectedCommit ? comparison.commitTargetSnapshot : comparison.targetSnapshot) ?? comparison.targetSnapshot, baseLabel: `Base ${comparison.selectedCommit ? comparison.selectedCommit.selected_parent_hash ?? 'empty root tree' : comparison.result.effective_base_commit}`, targetLabel: `Target ${comparison.selectedCommit ? comparison.selectedCommit.commit_hash : comparison.result.effective_target_commit}` } : undefined}
+                onInspectSide={(node, side) => { const commit = comparison?.selectedCommit ? (side === 'base' ? comparison.selectedCommit.selected_parent_hash : comparison.selectedCommit.commit_hash) : (side === 'base' ? comparison?.result.effective_base_commit : comparison?.result.effective_target_commit); if (commit) { void openCommittedRevision(commit, commit.slice(0, 8)).then(() => { setIsAnalysisOpen(false); setActiveTab('network'); handleSelectNode(node); }); } }}
+              />
+            ) : mainView === 'settings' ? (
+              <Suspense fallback={null}>
+                <SettingsPage
+                  visible={true}
+                  onCategoryChange={() => setSettingsKeyResetToken(value => value + 1)}
+                  initialCategory={settingsCategory}
+                  onClose={() => setIsAiSettingsOpen(false)}
+                  theme={theme}
+                  toggleTheme={toggleTheme}
+                  hideLabels={hideGroupLabelsOnMovement}
+                  toggleHideLabels={toggleHideGroupLabelsOnMovement}
+                  preferences={workspacePreferences}
+                  persistenceError={preferencePersistenceError}
+                  systemReducedMotion={motionPolicy.systemReducedMotion}
+                  onPreferences={updateWorkspacePreferences}
+                  onOpenAnalysis={() => { setIsAnalysisOpen(true); }}
                 >
-                  <Layers size={12} className="crumb-icon" />
-                  <span>Overview</span>
-                </button>
-
-                {selectedFolderPath && (() => {
-                  const segments = selectedFolderPath.split('/').filter(Boolean);
-                  const visibleStart = segments.length > 3 ? segments.length - 3 : 0;
-                  return (
-                    <>
-                      {visibleStart > 0 && (
-                        <>
-                          <span className="crumb-sep" aria-hidden="true">/</span>
-                          <button
-                            type="button"
-                            className="crumb-btn"
-                            onClick={() => handleSelectFolder(segments.slice(0, visibleStart).join('/'))}
-                            title={segments.slice(0, visibleStart).join('/')}
-                          >
-                            <span className="crumb-text">…</span>
-                          </button>
-                        </>
+                  <AiSettingsModal
+                    embedded
+                    visible={true}
+                    keyResetToken={settingsKeyResetToken}
+                    isOpen={true}
+                    onClose={() => setIsAiSettingsOpen(false)}
+                    viewContext={viewContext}
+                    workingTreeRevision={snapshot?.revision ?? 0}
+                    activeSnapshot={activeSnapshot}
+                    selectedNodeId={selectedNode?.id ?? null}
+                    isCompareMode={Boolean(comparison)}
+                    onExitCompare={() => { void handleExitCompare(); }}
+                    onSettingsUpdated={applyAiSettingsResponse}
+                  />
+                </SettingsPage>
+              </Suspense>
+            ) : (
+              <>
+                {/* Unified Workspace Chrome (Normal in-flow layout) */}
+                <div className="workspace-chrome">
+                  <header className="workspace-header primary-toolbar" role="toolbar" aria-label="Workspace controls">
+                    <div className="primary-toolbar-left">
+                      {activeTab === 'network' ? (
+                        <SearchBox
+                          files={activeSnapshot?.nodes || []}
+                          folders={folderIndex?.folders || []}
+                          areas={repoStructure?.areas || []}
+                          onSelectNode={(node, options) => {
+                            if (isCompareOpen && comparisonModel) {
+                              setSelectedNode(node);
+                              setSelectedComparisonEntry(comparisonModel.entryByNodeId.get(node.id) ?? null);
+                              return;
+                            }
+                            handleSelectNode(node, options);
+                            if (networkViewMode === '2d' && node) {
+                              setFocusNodeId(node.id);
+                              setMissingFocusPath(null);
+                            }
+                          }}
+                          onSelectFolder={(folderPath) => {
+                            handleSelectFolder(folderPath);
+                          }}
+                          onSelectArea={(areaId) => {
+                            handleSelectArea(areaId);
+                          }}
+                        />
+                      ) : (
+                        <div className="temporal-header-info">
+                          <Clock size={15} color="var(--accent-brand)" />
+                          <span>
+                            {viewContext.kind === 'committed'
+                              ? `Commit history (${viewContext.displayRef} @${viewContext.shortCommitId})`
+                              : 'Commit history'}
+                          </span>
+                          {commits.length > 0 && (
+                            <span className="dim">
+                              ({commits.length} {totalCommits ? `of ${totalCommits}` : ''} commits)
+                            </span>
+                          )}
+                        </div>
                       )}
-                      {segments.slice(visibleStart).map((seg, idx) => {
-                        const fullSegPath = segments.slice(0, visibleStart + idx + 1).join('/');
-                        const isLast = fullSegPath === selectedFolderPath;
-                        return (
-                          <React.Fragment key={fullSegPath}>
+                    </div>
+
+                    {activeTab === 'network' && (
+                      <div className="workspace-header-actions primary-toolbar-right">
+                        <div className="network-mode-switcher" role="radiogroup" aria-label="Network View Mode">
+                          <button
+                            className={`mode-btn ${networkViewMode === '3d' ? 'active' : ''}`}
+                            onClick={() => handleSwitchNetworkMode('3d')}
+                            title="3D Repository Overview (Shortcut: V)"
+                            role="radio"
+                            aria-checked={networkViewMode === '3d'}
+                          >
+                            <Layers size={13} />
+                            <span className="mode-full-label">3D Overview</span>
+                            <span className="mode-short-label">3D</span>
+                          </button>
+                          <button
+                            className={`mode-btn ${networkViewMode === '2d' ? 'active' : ''}`}
+                            onClick={() => handleSwitchNetworkMode('2d')}
+                            title="Contextual 2D Relationship Explorer (Shortcut: V)"
+                            role="radio"
+                            aria-checked={networkViewMode === '2d'}
+                          >
+                            <Compass size={13} />
+                            <span className="mode-full-label">2D Relationships</span>
+                            <span className="mode-short-label">2D</span>
+                          </button>
+                        </div>
+
+                        <div className="toolbar-menu-anchor" ref={filterMenuRef}>
+                          <button
+                            className={`toolbar-btn ${selectedLanguageFilter !== 'all' || sourceOnlyFilter ? 'active' : ''}`}
+                            onClick={() => setIsFilterMenuOpen((prev) => !prev)}
+                            title="Filter repository files by scope or language"
+                            aria-haspopup="menu"
+                            aria-expanded={isFilterMenuOpen}
+                          >
+                            <Filter size={13} />
+                            <span className="btn-label">Filters</span>
+                            {(selectedLanguageFilter !== 'all' || sourceOnlyFilter) && <span className="active-filter-dot" />}
+                            <ChevronDown size={11} className={`dropdown-chevron ${isFilterMenuOpen ? 'open' : ''}`} />
+                          </button>
+                          {isFilterMenuOpen && (
+                            <div className="toolbar-dropdown-menu" role="menu" aria-label="Filter graph files">
+                              <div className="menu-group-header">File Visibility</div>
+                              <button
+                                className={`menu-item ${!sourceOnlyFilter ? 'selected' : ''}`}
+                                role="menuitemradio"
+                                aria-checked={!sourceOnlyFilter}
+                                onClick={() => {
+                                  setSourceOnlyFilter(false);
+                                  setIsFilterMenuOpen(false);
+                                }}
+                              >
+                                <span>All Discovered Files ({snapshot?.coverage.total_discovered || 0})</span>
+                                {!sourceOnlyFilter && <Check size={13} />}
+                              </button>
+                              <button
+                                className={`menu-item ${sourceOnlyFilter ? 'selected' : ''}`}
+                                role="menuitemradio"
+                                aria-checked={sourceOnlyFilter}
+                                onClick={() => {
+                                  setSourceOnlyFilter(true);
+                                  setIsFilterMenuOpen(false);
+                                }}
+                              >
+                                <span>Analyzed Code Only ({snapshot?.coverage.total_analyzed || 0})</span>
+                                {sourceOnlyFilter && <Check size={13} />}
+                              </button>
+                              <div className="menu-divider" />
+                              <div className="menu-group-header">Filter Language</div>
+                              <button
+                                className={`menu-item ${selectedLanguageFilter === 'all' ? 'selected' : ''}`}
+                                role="menuitemradio"
+                                aria-checked={selectedLanguageFilter === 'all'}
+                                onClick={() => {
+                                  setSelectedLanguageFilter('all');
+                                  setIsFilterMenuOpen(false);
+                                }}
+                              >
+                                <span>All Languages</span>
+                                {selectedLanguageFilter === 'all' && <Check size={13} />}
+                              </button>
+                              <button
+                                className={`menu-item ${selectedLanguageFilter === 'typescript' ? 'selected' : ''}`}
+                                role="menuitemradio"
+                                aria-checked={selectedLanguageFilter === 'typescript'}
+                                onClick={() => {
+                                  setSelectedLanguageFilter('typescript');
+                                  setIsFilterMenuOpen(false);
+                                }}
+                              >
+                                <span>TypeScript / JavaScript</span>
+                                {selectedLanguageFilter === 'typescript' && <Check size={13} />}
+                              </button>
+                              <button
+                                className={`menu-item ${selectedLanguageFilter === 'rust' ? 'selected' : ''}`}
+                                role="menuitemradio"
+                                aria-checked={selectedLanguageFilter === 'rust'}
+                                onClick={() => {
+                                  setSelectedLanguageFilter('rust');
+                                  setIsFilterMenuOpen(false);
+                                }}
+                              >
+                                <span>Rust</span>
+                                {selectedLanguageFilter === 'rust' && <Check size={13} />}
+                              </button>
+                              <button
+                                className={`menu-item ${selectedLanguageFilter === 'python' ? 'selected' : ''}`}
+                                role="menuitemradio"
+                                aria-checked={selectedLanguageFilter === 'python'}
+                                onClick={() => {
+                                  setSelectedLanguageFilter('python');
+                                  setIsFilterMenuOpen(false);
+                                }}
+                              >
+                                <span>Python</span>
+                                {selectedLanguageFilter === 'python' && <Check size={13} />}
+                              </button>
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="action-btn-group view-controls">
+                          <button
+                            id="zoomIn"
+                            className="ctrl-btn icon-only btn-secondary"
+                            onClick={() => setZoomInCounter((c) => c + 1)}
+                            title="Zoom In (Shortcut: +)"
+                            aria-label="Zoom in"
+                          >
+                            <ZoomIn size={14} />
+                          </button>
+                          <button
+                            id="zoomOut"
+                            className="ctrl-btn icon-only btn-secondary"
+                            onClick={() => setZoomOutCounter((c) => c + 1)}
+                            title="Zoom Out (Shortcut: -)"
+                            aria-label="Zoom out"
+                          >
+                            <ZoomOut size={14} />
+                          </button>
+                          <button
+                            id="fitView"
+                            className="ctrl-btn icon-only"
+                            onClick={() => setFitViewCounter((c) => c + 1)}
+                            title={networkViewMode === '2d' ? 'Fit 2D Relationship View (Shortcut: F)' : 'Fit View to All Nodes (Shortcut: F)'}
+                            aria-label="Fit view"
+                          >
+                            <Maximize2 size={14} />
+                          </button>
+                          <button
+                            id="resetCam"
+                            className="ctrl-btn icon-only"
+                            onClick={() => setResetViewCounter((c) => c + 1)}
+                            title={networkViewMode === '2d' ? 'Reset 2D Camera (Shortcut: R)' : 'Reset Camera to Standard 3D View (Shortcut: R)'}
+                            aria-label="Reset camera"
+                          >
+                            <RotateCcw size={14} />
+                          </button>
+                          {networkViewMode === '3d' && (
+                            <button
+                              id="centerLock"
+                              className={`ctrl-btn icon-only ${keepGraphCentered ? 'active' : ''}`}
+                              onClick={() => {
+                                setKeepGraphCentered((prev) => {
+                                  const next = !prev;
+                                  setAnnouncement(next ? 'Keep centered on' : 'Keep centered off');
+                                  return next;
+                                });
+                              }}
+                              title={keepGraphCentered ? 'Keep graph centered (Active) (Shortcut: C)' : 'Center lock off (Shortcut: C)'}
+                              role="checkbox"
+                              aria-checked={keepGraphCentered}
+                              aria-label="Keep graph centered"
+                            >
+                              <Target size={14} />
+                            </button>
+                          )}
+                          <div className="toolbar-menu-anchor" ref={viewMenuRef}>
+                            <button
+                              className="ctrl-btn icon-only"
+                              onClick={() => setIsViewMenuOpen((prev) => !prev)}
+                              title="Export & view utilities"
+                              aria-haspopup="menu"
+                              aria-expanded={isViewMenuOpen}
+                              aria-label="More view options"
+                            >
+                              <SlidersHorizontal size={14} />
+                            </button>
+                            {isViewMenuOpen && (
+                              <div className="toolbar-dropdown-menu right-aligned view-options-menu" role="menu" aria-label="View options">
+                                <button
+                                  type="button"
+                                  className="menu-item"
+                                  role="menuitem"
+                                  onClick={() => {
+                                    setZoomInCounter((c) => c + 1);
+                                    setIsViewMenuOpen(false);
+                                  }}
+                                >
+                                  <ZoomIn size={13} className="menu-item-icon" aria-hidden="true" />
+                                  <span className="menu-item-label">Zoom In</span>
+                                  <span className="menu-shortcut">+</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  className="menu-item"
+                                  role="menuitem"
+                                  onClick={() => {
+                                    setZoomOutCounter((c) => c + 1);
+                                    setIsViewMenuOpen(false);
+                                  }}
+                                >
+                                  <ZoomOut size={13} className="menu-item-icon" aria-hidden="true" />
+                                  <span className="menu-item-label">Zoom Out</span>
+                                  <span className="menu-shortcut">-</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  className="menu-item"
+                                  role="menuitem"
+                                  onClick={() => {
+                                    setFitViewCounter((c) => c + 1);
+                                    setIsViewMenuOpen(false);
+                                  }}
+                                >
+                                  <Maximize2 size={13} className="menu-item-icon" aria-hidden="true" />
+                                  <span className="menu-item-label">Fit View</span>
+                                  <span className="menu-shortcut">F</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  className="menu-item"
+                                  role="menuitem"
+                                  onClick={() => {
+                                    setResetViewCounter((c) => c + 1);
+                                    setIsViewMenuOpen(false);
+                                  }}
+                                >
+                                  <RotateCcw size={13} className="menu-item-icon" aria-hidden="true" />
+                                  <span className="menu-item-label">Reset Camera</span>
+                                  <span className="menu-shortcut">R</span>
+                                </button>
+                                {networkViewMode === '3d' && (
+                                  <>
+                                    <div className="menu-divider" />
+                                    <button
+                                      type="button"
+                                      className="menu-item menu-item-checkbox"
+                                      role="menuitemcheckbox"
+                                      aria-checked={hideGroupLabelsOnMovement}
+                                      onClick={toggleHideGroupLabelsOnMovement}
+                                    >
+                                      <span
+                                        className={`menu-checkbox-box ${hideGroupLabelsOnMovement ? 'checked' : ''}`}
+                                        aria-hidden="true"
+                                      >
+                                        {hideGroupLabelsOnMovement && <Check size={10} strokeWidth={3} />}
+                                      </span>
+                                      <span className="menu-item-label">Hide group labels upon graph movement</span>
+                                    </button>
+                                  </>
+                                )}
+                                <div className="menu-divider" />
+                                <button
+                                  type="button"
+                                  id="exportPNG"
+                                  className="menu-item"
+                                  role="menuitem"
+                                  onClick={() => {
+                                    handleExportCanvasImage();
+                                    setIsViewMenuOpen(false);
+                                  }}
+                                  title="Export active view as PNG image"
+                                >
+                                  <Download size={13} className="menu-item-icon" aria-hidden="true" />
+                                  <span className="menu-item-label">Export PNG</span>
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </header>
+
+                  {/* Contextual Navigation Bar (Dedicated In-Flow Row) */}
+                  {activeTab === 'network' && (
+                    <nav className="context-nav-bar" role="navigation" aria-label="Graph Level Navigation">
+                      <div className="network-breadcrumb-bar in-flow">
+                        <button
+                          type="button"
+                          className={`crumb-btn ${!selectedAreaId && !selectedFolderPath && !selectedNode && !selectedEdge && !selectedAreaEdge && !selectedCycleGroup ? 'active' : ''}`}
+                          onClick={() => {
+                            if (networkViewMode === '2d') {
+                              handleExit2DTo3DOverview();
+                              return;
+                            }
+                            handleSelectArea(null);
+                            handleSelectFolder(null);
+                            handleSelectNode(null);
+                            handleSelectEdge(null);
+                            handleSelectAreaEdge(null);
+                            setSelectedCycleGroup(null);
+                          }}
+                          title="Return to Repository Overview"
+                        >
+                          <Layers size={12} className="crumb-icon" />
+                          <span>Overview</span>
+                        </button>
+
+                        {selectedFolderPath && (() => {
+                          const segments = selectedFolderPath.split('/').filter(Boolean);
+                          const visibleStart = segments.length > 3 ? segments.length - 3 : 0;
+                          return (
+                            <>
+                              {visibleStart > 0 && (
+                                <>
+                                  <span className="crumb-sep" aria-hidden="true">/</span>
+                                  <button
+                                    type="button"
+                                    className="crumb-btn"
+                                    onClick={() => handleSelectFolder(segments.slice(0, visibleStart).join('/'))}
+                                    title={segments.slice(0, visibleStart).join('/')}
+                                  >
+                                    <span className="crumb-text">…</span>
+                                  </button>
+                                </>
+                              )}
+                              {segments.slice(visibleStart).map((seg, idx) => {
+                                const fullSegPath = segments.slice(0, visibleStart + idx + 1).join('/');
+                                const isLast = fullSegPath === selectedFolderPath;
+                                return (
+                                  <React.Fragment key={fullSegPath}>
+                                    <span className="crumb-sep" aria-hidden="true">/</span>
+                                    <button
+                                      type="button"
+                                      className={`crumb-btn ${isLast && !selectedNode ? 'active' : ''}`}
+                                      onClick={() => handleSelectFolder(fullSegPath)}
+                                      title={`Folder: ${fullSegPath}`}
+                                    >
+                                      <span className="crumb-target truncate">{seg}</span>
+                                    </button>
+                                  </React.Fragment>
+                                );
+                              })}
+                            </>
+                          );
+                        })()}
+
+                        {selectedAreaId && (
+                          <>
                             <span className="crumb-sep" aria-hidden="true">/</span>
                             <button
                               type="button"
-                              className={`crumb-btn ${isLast && !selectedNode ? 'active' : ''}`}
-                              onClick={() => handleSelectFolder(fullSegPath)}
-                              title={`Folder: ${fullSegPath}`}
+                              className={`crumb-btn ${!selectedNode && !selectedAreaEdge ? 'active' : ''}`}
+                              onClick={() => {
+                                handleSelectNode(null);
+                                handleSelectAreaEdge(null);
+                              }}
+                              title={`Area: ${selectedAreaId}`}
                             >
-                              <span className="crumb-target truncate">{seg}</span>
+                              <span className="crumb-label">Area:</span>
+                              <span className="crumb-target truncate">{selectedAreaId}</span>
                             </button>
-                          </React.Fragment>
-                        );
-                      })}
-                    </>
-                  );
-                })()}
+                          </>
+                        )}
 
-                {selectedAreaId && (
-                  <>
-                    <span className="crumb-sep" aria-hidden="true">/</span>
-                    <button
-                      type="button"
-                      className={`crumb-btn ${!selectedNode && !selectedAreaEdge ? 'active' : ''}`}
-                      onClick={() => {
-                        handleSelectNode(null);
-                        handleSelectAreaEdge(null);
-                      }}
-                      title={`Area: ${selectedAreaId}`}
-                    >
-                      <span className="crumb-label">Area:</span>
-                      <span className="crumb-target truncate">{selectedAreaId}</span>
-                    </button>
-                  </>
+                        {selectedNode && (
+                          <>
+                            <span className="crumb-sep" aria-hidden="true">/</span>
+                            <span
+                              className="crumb-current"
+                              title={selectedNode.relative_path || selectedNode.filename}
+                            >
+                              <span className="crumb-text truncate">{selectedNode.filename}</span>
+                            </span>
+                            {!(networkViewMode === '2d' && relationshipFocus?.kind === 'file') && (
+                              <button
+                                type="button"
+                                className="crumb-clear-btn"
+                                onClick={() => {
+                                  if (networkViewMode === '2d' && relationshipFocus?.kind === 'area') {
+                                    handleSelectArea(relationshipFocus.areaId);
+                                  } else {
+                                    handleSelectNode(null);
+                                  }
+                                }}
+                                title="Deselect file"
+                                aria-label="Deselect file"
+                              >
+                                <X size={12} />
+                              </button>
+                            )}
+                          </>
+                        )}
+
+                        {selectedAreaEdge && !selectedNode && (
+                          <>
+                            <span className="crumb-sep" aria-hidden="true">/</span>
+                            <span
+                              className="crumb-current relationship-crumb"
+                              title={`${selectedAreaEdge.sourceAreaId} → ${selectedAreaEdge.targetAreaId} (${selectedAreaEdge.edgeCount} links)`}
+                            >
+                              <span className="crumb-text truncate">
+                                {selectedAreaEdge.sourceAreaId} → {selectedAreaEdge.targetAreaId} ({selectedAreaEdge.edgeCount})
+                              </span>
+                            </span>
+                            <button
+                              type="button"
+                              className="crumb-clear-btn"
+                              onClick={() => handleSelectAreaEdge(null)}
+                              title="Deselect area relationship"
+                              aria-label="Deselect area relationship"
+                            >
+                              <X size={12} />
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </nav>
+                  )}
+                </div>
+
+                {/* Live sync toast notification */}
+                {liveNotice && workspacePreferences.showLiveNotices && (
+                  <div className="live-toast" role="status" aria-live="polite">
+                    <Radio size={14} color="#2dd4bf" />
+                    <span>{liveNotice}</span>
+                  </div>
                 )}
 
-                {selectedNode && (
-                  <>
-                    <span className="crumb-sep" aria-hidden="true">/</span>
-                    <span
-                      className="crumb-current"
-                      title={selectedNode.relative_path || selectedNode.filename}
-                    >
-                      <span className="crumb-text truncate">{selectedNode.filename}</span>
-                    </span>
-                    {!(networkViewMode === '2d' && relationshipFocus?.kind === 'file') && (
-                      <button
-                        type="button"
-                        className="crumb-clear-btn"
-                        onClick={() => {
-                          if (networkViewMode === '2d' && relationshipFocus?.kind === 'area') {
-                            handleSelectArea(relationshipFocus.areaId);
-                          } else {
-                            handleSelectNode(null);
-                          }
-                        }}
-                        title="Deselect file"
-                        aria-label="Deselect file"
-                      >
-                        <X size={12} />
-                      </button>
-                    )}
-                  </>
-                )}
-
-                {selectedAreaEdge && !selectedNode && (
-                  <>
-                    <span className="crumb-sep" aria-hidden="true">/</span>
-                    <span
-                      className="crumb-current relationship-crumb"
-                      title={`${selectedAreaEdge.sourceAreaId} → ${selectedAreaEdge.targetAreaId} (${selectedAreaEdge.edgeCount} links)`}
-                    >
-                      <span className="crumb-text truncate">
-                        {selectedAreaEdge.sourceAreaId} → {selectedAreaEdge.targetAreaId} ({selectedAreaEdge.edgeCount})
+                {/* Active Filter Banner in Temporal View */}
+                {activeTab === 'temporal' && temporalFilterPath && (
+                  <div className="temporal-filter-bar">
+                    <span>
+                      Showing history touching: <strong className="mono">{temporalFilterPath}</strong>
+                      <span className="dim" style={{ marginLeft: '8px' }}>
+                        (Dashed edges denote ancestry across omitted intermediate commits)
                       </span>
                     </span>
                     <button
-                      type="button"
-                      className="crumb-clear-btn"
-                      onClick={() => handleSelectAreaEdge(null)}
-                      title="Deselect area relationship"
-                      aria-label="Deselect area relationship"
+                      className="clear-filter-btn"
+                      onClick={() => setTemporalFilterPath(null)}
+                      title="Clear file filter"
                     >
-                      <X size={12} />
+                      <X size={13} />
+                      <span>Show All History</span>
                     </button>
-                  </>
+                  </div>
                 )}
-              </div>
-            </nav>
-          )}
-        </div>
 
-        {/* Live sync toast notification */}
-        {liveNotice && workspacePreferences.showLiveNotices && (
-          <div className="live-toast" role="status" aria-live="polite">
-            <Radio size={14} color="#2dd4bf" />
-            <span>{liveNotice}</span>
-          </div>
-        )}
-
-        {/* Active Filter Banner in Temporal View */}
-        {activeTab === 'temporal' && temporalFilterPath && (
-          <div className="temporal-filter-bar">
-            <span>
-              Showing history touching: <strong className="mono">{temporalFilterPath}</strong>
-              <span className="dim" style={{ marginLeft: '8px' }}>
-                (Dashed edges denote ancestry across omitted intermediate commits)
-              </span>
-            </span>
-            <button
-              className="clear-filter-btn"
-              onClick={() => setTemporalFilterPath(null)}
-              title="Clear file filter"
-            >
-              <X size={13} />
-              <span>Show All History</span>
-            </button>
-          </div>
-        )}
-
-        {/* View Content */}
-        {error ? (
-          <div className="graph-container">
-            <div className="error-overlay">
-              <AlertCircle size={32} color="#ef4444" />
-              <h3>{error.includes('Authentication') ? 'Authentication Required' : 'Unable to load graph'}</h3>
-              <p>{error}</p>
-              <button
-                className="primary-btn history-retry-btn"
-                onClick={() => window.location.reload()}
-                style={{ marginTop: '12px' }}
-              >
-                Retry Connection
-              </button>
-            </div>
-          </div>
-        ) : activeTab === 'network' ? (
-          <div className="graph-container">
-            {suspendedComparison && !isCompareOpen && <div className="comparison-return"><button type="button" className="workspace-button" onClick={() => { setComparison(suspendedComparison); setSuspendedComparison(null); setIsCompareOpen(true); setSelectedNode(null); setSelectedEdge(null); }}>Return to comparison</button></div>}
-            {isCompareOpen && (
-              <ComparisonBar
-                standalone={standaloneCommitComparison}
-                branches={compareBranches}
-                comparison={comparison}
-                pendingBaseRef={compareBaseRef}
-                pendingTargetRef={compareTargetRef}
-                pendingMode={compareMode}
-                loading={compareLoading}
-                error={compareError}
-                statusFilter={compareFilter}
-                onChangeBase={(newBase) => {
-                  setCompareBaseRef(newBase);
-                  void runComparison(newBase, compareTargetRef, compareMode, compareBranches);
-                }}
-                onChangeTarget={(newTarget) => {
-                  setCompareTargetRef(newTarget);
-                  void runComparison(compareBaseRef, newTarget, compareMode, compareBranches);
-                }}
-                onSwap={() => {
-                  const nextBase = compareTargetRef;
-                  const nextTarget = compareBaseRef;
-                  setCompareBaseRef(nextBase);
-                  setCompareTargetRef(nextTarget);
-                  void runComparison(nextBase, nextTarget, compareMode, compareBranches, undefined, comparison ? [comparison.result.target_commit, comparison.result.base_commit] : undefined);
-                }}
-                onChangeMode={(newMode) => {
-                  setCompareMode(newMode);
-                  void runComparison(compareBaseRef, compareTargetRef, newMode, compareBranches, undefined, comparison ? [comparison.result.base_commit, comparison.result.target_commit] : undefined);
-                }}
-                onChangeFilter={setCompareFilter}
-                onSelectMergeParent={(parentIdx) => {
-                  if (comparison?.selectedCommitSummary) {
-                    void handleSelectComparisonCommit(comparison.selectedCommitSummary, parentIdx);
-                  }
-                }}
-                onBackToBranchTips={handleBackToBranchTips}
-                onRefresh={() => {
-                  if (comparison?.selectedCommitSummary) void handleSelectComparisonCommit(comparison.selectedCommitSummary, comparison.selectedCommit?.selected_parent_index ?? 0);
-                  else void runComparison(compareBaseRef, compareTargetRef, compareMode, compareBranches);
-                }}
-                onExit={handleExitCompare}
-              />
-            )}
-            {!activeSnapshot ? (
-              <div className="loading-overlay">
-                <Loader2 size={36} className="spinner" color="#2dd4bf" />
-                <h3>Analyzing repository structure...</h3>
-                <p>Tree-sitter is extracting imports and resolving module dependencies.</p>
-              </div>
-            ) : activeSnapshot.nodes.length === 0 ? (
-              <div className="empty-overlay">
-                <h3>No supported source files found</h3>
-                <p>PreBase indexes JavaScript, TypeScript, Rust, and Python codebases. Place supported source files in this repository to explore their dependency graph.</p>
-              </div>
-            ) : (
-              <>
-                <div className="graph-mode-stage" style={{ position: 'relative', width: '100%', height: '100%' }}>
-                  <div
-                    className={`canvas-view-layer ${networkViewMode === '3d' ? 'active' : 'inactive'}`}
-                    aria-hidden={networkViewMode !== '3d'}
-                    ref={(el) => { if (el) el.inert = networkViewMode !== '3d'; }}
-                  >
-                    <NetworkCanvas
-                      snapshot={activeSnapshot}
-                      selectedNodeId={selectedNode?.id || null}
-                      selectedEdgeId={selectedEdge?.id || null}
-                      selectedAreaId={selectedAreaId}
-                      selectedAreaIds={selectedAreaIds}
-                      onSelectArea={id => { if (architecturePresentation && id) { setArchitectureLens('areas'); setArchitectureSelection({ kind: 'area', id }); setSelectedComparisonEntry(null); } else handleSelectArea(id); }}
-                      selectedAreaEdge={selectedAreaEdge}
-                      onSelectAreaEdge={handleSelectAreaEdge}
-                      languageFilter={selectedLanguageFilter}
-                      sourceOnlyFilter={sourceOnlyFilter}
-                      highlightedNodeIds={architecturePresentation && architecturePresentation.highlightedNodeIds.size ? architecturePresentation.highlightedNodeIds : highlightedNodeIds}
-                      highlightedEdgeIds={architecturePresentation && architecturePresentation.highlightedEdgeIds.size ? architecturePresentation.highlightedEdgeIds : highlightedEdgeIds}
-                      comparisonEdgeStatuses={architecturePresentation?.edgeStatus}
-                      comparisonUncertainEdges={architectureData ? new Set(architectureData.delta.relationships.filter(r => r.uncertain).map(r => `architecture:${r.id}`)) : undefined}
-                      onSelectNode={(node) => {
-                        if (isCompareOpen && comparisonModel) {
-                          setSelectedNode(node);
-                          setSelectedComparisonEntry(
-                            node ? (comparisonModel.entryByNodeId.get(node.id) ?? null) : null
-                          );
-                          return;
-                        }
-                        handleSelectNode(node);
-                      }}
-                      onSelectEdge={edge => {
-                        if (architecturePresentation && edge) {
-                          const id = architecturePresentation.deltaByEdgeId.get(edge.id);
-                          if (id !== undefined) { setArchitectureSelection({ kind: 'relationship', id }); setSelectedComparisonEntry(null); setSelectedNode(null); setSelectedEdge(edge); }
-                          return;
-                        }
-                        handleSelectEdge(edge);
-                      }}
-                      revealRequest={revealRequest}
-                      fitViewTrigger={fitViewCounter}
-                      resetViewTrigger={resetViewCounter}
-                      zoomInTrigger={zoomInCounter}
-                      zoomOutTrigger={zoomOutCounter}
-                      keepGraphCentered={keepGraphCentered}
-                      onToggleCenterLock={() => setKeepGraphCentered((prev) => !prev)}
-                      isVisible={networkViewMode === '3d' && !isAiSettingsOpen && !isAnalysisOpen}
-                      insets={networkInsets}
-                      onAnnounce={setAnnouncement}
-                      theme={theme}
-                      hideInternalBreadcrumb={true}
-                      hideGroupLabelsOnMovement={hideGroupLabelsOnMovement}
-                      showNavigationTips={workspacePreferences.showGraphTips}
-                      onDismissNavigationTips={() => updateWorkspacePreferences((prev) => ({ ...prev, showGraphTips: false }))}
-                      comparisonNodeStatuses={comparisonModel?.nodeStatusMap ?? null}
-                      comparisonFilterActive={effectiveComparisonFilterActive}
-                      comparisonMatchingIds={effectiveComparisonMatchingIds}
-                      persistedCameraRef={persistedNetworkCameraRef}
-                      onDrillDownIntent={handleDrillDownIntent}
-                      captureOverviewRef={networkOverviewCaptureRef}
-                    />
-                  </div>
-                  <div
-                    className={`canvas-view-layer ${networkViewMode === '2d' ? 'active' : 'inactive'}`}
-                    aria-hidden={networkViewMode !== '2d'}
-                    ref={(el) => { if (el) el.inert = networkViewMode !== '2d'; }}
-                    style={spatialMorphActive ? { opacity: 0, pointerEvents: 'none' } : undefined}
-                  >
-                    {comparison && <div className="comparison-side-picker"><span>Canonical relationships:</span><button type="button" className="workspace-button" disabled={!comparisonCanonical?.base} aria-pressed={comparisonSide === 'base'} onClick={() => setComparisonSide('base')}>Base</button><button type="button" className="workspace-button" aria-pressed={comparisonSide === 'target'} onClick={() => setComparisonSide('target')}>Target</button></div>}
-                    <RelationshipCanvas
-                      snapshot={comparison ? comparisonSideSnapshot ?? comparisonCanonical!.target : activeSnapshot}
-                      focus={relationshipFocus}
-                      focusNodeId={focusNodeId}
-                      repoStructure={repoStructure}
-                      selectedNodeId={selectedNode?.id || null}
-                      selectedAreaId={selectedAreaId}
-                      selectedEdgeId={selectedEdge?.id || null}
-                      languageFilter={selectedLanguageFilter}
-                      onSelectNode={handleSelectNode}
-                      onSelectArea={(areaId) => handleSelectArea(areaId)}
-                      onSelectEdge={edge => {
-                        if (comparison && edge && architectureData) {
-                          const delta = architectureData.delta.relationships.find(r => (comparisonSide === 'base' ? r.base_edge_id : r.target_edge_id) === edge.id);
-                          if (delta) { setArchitectureLens('relationships'); setArchitectureSelection({ kind: 'relationship', id: delta.id }); setSelectedComparisonEntry(null); }
-                        } else handleSelectEdge(edge);
-                      }}
-                      onRefocusNode={handleRefocusNode2D}
-                      onBackFocus={handleBackFocus2D}
-                      canGoBack={focusHistory.length > 0}
-                      backTargetName={resolveBackTargetName(focusHistory, activeSnapshot.nodes)}
-                      fitViewTrigger={fitViewCounter}
-                      resetViewTrigger={resetViewCounter}
-                      zoomInTrigger={zoomInCounter}
-                      zoomOutTrigger={zoomOutCounter}
-                      initialViewport={independent2DViewport}
-                      onViewportChange={setIndependent2DViewport}
-                      missingFocusPath={missingFocusPath}
-                      theme={theme}
-                      onAnnounce={setAnnouncement}
-                      isVisible={networkViewMode === '2d' && !isAiSettingsOpen && !isAnalysisOpen}
-                      nodeAppearance={nodeAppearance}
-                      onNodeAppearanceChange={setNodeAppearance}
-                      onEffectiveArrangementChange={setEffective2DArrangement}
-                      networkPreset={relationshipNetworkPreset}
-                      layoutResetCounter={relationshipLayoutResetCounter}
-                      onResetNetworkLayout={() => setRelationshipLayoutResetCounter((c) => c + 1)}
-                      onExit2D={handleExit2DTo3DOverview}
-                      captureFrameRef={relationshipCaptureRef}
-                    />
-                  </div>
-                  {spatialMorphActive && (
-                    <canvas
-                      ref={morphCanvasRef}
-                      className="spatial-morph-canvas"
-                      aria-hidden="true"
-                      style={{
-                        position: 'absolute',
-                        inset: 0,
-                        width: '100%',
-                        height: '100%',
-                        pointerEvents: 'none',
-                        zIndex: 25,
-                      }}
-                    />
-                  )}
-                </div>
-              </>
-            )}
-          </div>
-        ) : (
-          <div className="graph-container">
-            {temporalLoading ? (
-              <div className="loading-overlay">
-                <Loader2 size={36} className="spinner" color="#38bdf8" />
-                <h3>Loading commit history...</h3>
-                <p>Reading commit topology and lane allocations.</p>
-              </div>
-            ) : commits.length === 0 ? (
-              <div className="empty-overlay">
-                {temporalError && gitStatus?.is_git_repo !== false && !temporalError.toLowerCase().includes('not a git repository') ? (
-                  <>
-                    <AlertCircle size={36} color="#f59e0b" />
-                    <h3>Failed to load Git history</h3>
-                    <p>{temporalError}</p>
-                    <button className="primary-btn" onClick={() => loadCommits(temporalFilterPath)}>
-                      Retry Loading History
-                    </button>
-                  </>
-                ) : (
-                  <>
-                    <Clock size={36} color="#64748b" />
-                    <h3>No Git commit history available</h3>
-                    <p>
-                      {temporalFilterPath
-                        ? `No commits found touching "${temporalFilterPath}".`
-                        : 'The target directory is not a Git repository or has 0 commits.'}
-                    </p>
-                    {temporalFilterPath && (
-                      <button className="primary-btn" onClick={() => setTemporalFilterPath(null)}>
-                        Clear File Filter
+                {/* View Content */}
+                {error ? (
+                  <div className="graph-container">
+                    <div className="error-overlay">
+                      <AlertCircle size={32} color="#ef4444" />
+                      <h3>{error.includes('Authentication') ? 'Authentication Required' : 'Unable to load graph'}</h3>
+                      <p>{error}</p>
+                      <button
+                        className="primary-btn history-retry-btn"
+                        onClick={() => window.location.reload()}
+                        style={{ marginTop: '12px' }}
+                      >
+                        Retry Connection
                       </button>
-                    )}
-                  </>
-                )}
-              </div>
-            ) : (
-              <>
-                {temporalError && (
-                  <div className="temporal-error-banner" role="alert">
-                    <span>{temporalError}</span>
-                    <button className="inline-retry-btn" onClick={() => loadCommits(temporalFilterPath)}>
-                      Retry
-                    </button>
+                    </div>
                   </div>
-                )}
-                <Suspense fallback={null}>
-                  <TemporalCanvas
-                    commits={commits}
-                    selectedCommitHash={selectedCommit?.hash || null}
-                    onSelectCommit={setSelectedCommit}
-                    isFiltered={Boolean(temporalFilterPath)}
-                    fitViewTrigger={fitViewCounter}
-                    resetViewTrigger={resetViewCounter}
-                    theme={theme}
-                  />
-                </Suspense>
-
-                {/* Reserved Bottom Pagination Bar */}
-                {hasMoreCommits && (
-                  <div className="temporal-pagination-bar" role="region" aria-label="Commit pagination">
-                    <button
-                      className="pagination-btn"
-                      disabled={isLoadingMore}
-                      onClick={handleLoadMoreCommits}
-                      aria-label="Load older commits"
-                    >
-                      {isLoadingMore ? (
-                        <>
-                          <Loader2 size={14} className="spinner" color="#38bdf8" />
-                          <span>Loading older commits...</span>
-                        </>
-                      ) : (
-                        <>
-                          <ArrowDown size={14} color="#38bdf8" />
-                          <span>
-                            Load older commits ({commits.length} {totalCommits ? `of ${totalCommits}` : ''})
+                ) : activeTab === 'network' ? (
+                  <div className="graph-container">
+                    {suspendedComparison && !isCompareOpen && <div className="comparison-return"><button type="button" className="workspace-button" onClick={() => { setComparison(suspendedComparison); setSuspendedComparison(null); setIsCompareOpen(true); setSelectedNode(null); setSelectedEdge(null); }}>Return to comparison</button></div>}
+                    {isCompareOpen && (
+                      <ComparisonBar
+                        standalone={standaloneCommitComparison}
+                        branches={compareBranches}
+                        currentRef={compareCurrentRef}
+                        comparison={comparison}
+                        pendingBaseRef={compareBaseRef}
+                        pendingTargetRef={compareTargetRef}
+                        pendingMode={compareMode}
+                        loading={compareLoading}
+                        error={compareError}
+                        statusFilter={compareFilter}
+                        onChangeBase={(newBase) => {
+                          setCompareBaseRef(newBase);
+                          void runComparison(newBase, compareTargetRef, compareMode, compareBranches);
+                        }}
+                        onChangeTarget={(newTarget) => {
+                          setCompareTargetRef(newTarget);
+                          void runComparison(compareBaseRef, newTarget, compareMode, compareBranches);
+                        }}
+                        onSwap={() => {
+                          const nextBase = compareTargetRef;
+                          const nextTarget = compareBaseRef;
+                          setCompareBaseRef(nextBase);
+                          setCompareTargetRef(nextTarget);
+                          const matchesPending = Boolean(
+                            comparison &&
+                              comparison.baseRef === compareBaseRef &&
+                              comparison.targetRef === compareTargetRef
+                          );
+                          void runComparison(
+                            nextBase,
+                            nextTarget,
+                            compareMode,
+                            compareBranches,
+                            compareMode === 'tip' || !matchesPending ? undefined : comparison?.selectedMergeBase,
+                            matchesPending && comparison ? [comparison.result.target_commit, comparison.result.base_commit] : undefined
+                          );
+                        }}
+                        onChangeMode={(newMode) => {
+                          setCompareMode(newMode);
+                          const matchesPending = Boolean(
+                            comparison &&
+                              comparison.baseRef === compareBaseRef &&
+                              comparison.targetRef === compareTargetRef
+                          );
+                          void runComparison(
+                            compareBaseRef,
+                            compareTargetRef,
+                            newMode,
+                            compareBranches,
+                            newMode === 'tip' || !matchesPending ? undefined : comparison?.selectedMergeBase,
+                            matchesPending && comparison ? [comparison.result.base_commit, comparison.result.target_commit] : undefined
+                          );
+                        }}
+                        onSelectMergeBase={(mergeBase) => {
+                          const matchesPending = Boolean(
+                            comparison &&
+                              comparison.baseRef === compareBaseRef &&
+                              comparison.targetRef === compareTargetRef
+                          );
+                          void runComparison(
+                            compareBaseRef,
+                            compareTargetRef,
+                            compareMode,
+                            compareBranches,
+                            mergeBase,
+                            matchesPending && comparison ? [comparison.result.base_commit, comparison.result.target_commit] : undefined
+                          );
+                        }}
+                        onChangeFilter={setCompareFilter}
+                        onSelectMergeParent={(parentIdx) => {
+                          if (comparison?.selectedCommitSummary) {
+                            void handleSelectComparisonCommit(comparison.selectedCommitSummary, parentIdx);
+                          }
+                        }}
+                        onBackToBranchTips={handleBackToBranchTips}
+                        onBackToHistory={handleBackToBranchTips}
+                        onRefresh={() => {
+                          if (comparison?.selectedCommitSummary) {
+                            void handleSelectComparisonCommit(comparison.selectedCommitSummary, comparison.selectedCommit?.selected_parent_index ?? 0);
+                            return;
+                          }
+                          void api
+                            .getGitBranches()
+                            .then((cat) => {
+                              setCompareBranches(cat.branches);
+                              setCompareCurrentRef(cat.current_ref ?? null);
+                              void runComparison(compareBaseRef, compareTargetRef, compareMode, cat.branches, comparison?.selectedMergeBase);
+                            })
+                            .catch(() => {
+                              void runComparison(compareBaseRef, compareTargetRef, compareMode, compareBranches, comparison?.selectedMergeBase);
+                            });
+                        }}
+                        onExit={handleExitCompare}
+                      />
+                    )}
+                    {!activeSnapshot ? (
+                      <div className="loading-overlay">
+                        <Loader2 size={36} className="spinner" color="#2dd4bf" />
+                        <h3>Analyzing repository structure...</h3>
+                        <p>Tree-sitter is extracting imports and resolving module dependencies.</p>
+                      </div>
+                    ) : activeSnapshot.nodes.length === 0 ? (
+                      <div className="empty-overlay">
+                        <h3>No supported source files found</h3>
+                        <p>PreBase indexes JavaScript, TypeScript, Rust, and Python codebases. Place supported source files in this repository to explore their dependency graph.</p>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="graph-mode-stage" style={{ position: 'relative', width: '100%', height: '100%' }}>
+                          <div
+                            className={`canvas-view-layer ${networkViewMode === '3d' ? 'active' : 'inactive'}`}
+                            aria-hidden={networkViewMode !== '3d'}
+                            ref={(el) => { if (el) el.inert = networkViewMode !== '3d'; }}
+                          >
+                            <NetworkCanvas
+                              snapshot={activeSnapshot}
+                              selectedNodeId={selectedNode?.id || null}
+                              selectedEdgeId={selectedEdge?.id || null}
+                              selectedAreaId={selectedAreaId}
+                              selectedAreaIds={selectedAreaIds}
+                              onSelectArea={id => { if (architecturePresentation && id) { setArchitectureLens('areas'); setArchitectureSelection({ kind: 'area', id }); setSelectedComparisonEntry(null); } else handleSelectArea(id); }}
+                              selectedAreaEdge={selectedAreaEdge}
+                              onSelectAreaEdge={handleSelectAreaEdge}
+                              languageFilter={selectedLanguageFilter}
+                              sourceOnlyFilter={sourceOnlyFilter}
+                              highlightedNodeIds={architecturePresentation && architecturePresentation.highlightedNodeIds.size ? architecturePresentation.highlightedNodeIds : highlightedNodeIds}
+                              highlightedEdgeIds={architecturePresentation && architecturePresentation.highlightedEdgeIds.size ? architecturePresentation.highlightedEdgeIds : highlightedEdgeIds}
+                              comparisonEdgeStatuses={architecturePresentation?.edgeStatus}
+                              comparisonUncertainEdges={architectureData ? new Set(architectureData.delta.relationships.filter(r => r.uncertain).map(r => `architecture:${r.id}`)) : undefined}
+                              onSelectNode={(node) => {
+                                if (isCompareOpen && comparisonModel) {
+                                  setSelectedNode(node);
+                                  setSelectedComparisonEntry(
+                                    node ? (comparisonModel.entryByNodeId.get(node.id) ?? null) : null
+                                  );
+                                  return;
+                                }
+                                handleSelectNode(node);
+                              }}
+                              onSelectEdge={edge => {
+                                if (architecturePresentation && edge) {
+                                  const id = architecturePresentation.deltaByEdgeId.get(edge.id);
+                                  if (id !== undefined) { setArchitectureSelection({ kind: 'relationship', id }); setSelectedComparisonEntry(null); setSelectedNode(null); setSelectedEdge(edge); }
+                                  return;
+                                }
+                                handleSelectEdge(edge);
+                              }}
+                              revealRequest={revealRequest}
+                              fitViewTrigger={fitViewCounter}
+                              resetViewTrigger={resetViewCounter}
+                              zoomInTrigger={zoomInCounter}
+                              zoomOutTrigger={zoomOutCounter}
+                              keepGraphCentered={keepGraphCentered}
+                              onToggleCenterLock={() => setKeepGraphCentered((prev) => !prev)}
+                              isVisible={networkViewMode === '3d' && !isAiSettingsOpen && !isAnalysisOpen}
+                              insets={networkInsets}
+                              onAnnounce={setAnnouncement}
+                              theme={theme}
+                              hideInternalBreadcrumb={true}
+                              hideGroupLabelsOnMovement={hideGroupLabelsOnMovement}
+                              showNavigationTips={workspacePreferences.showGraphTips}
+                              onDismissNavigationTips={() => updateWorkspacePreferences((prev) => ({ ...prev, showGraphTips: false }))}
+                              comparisonNodeStatuses={comparisonModel?.nodeStatusMap ?? null}
+                              comparisonFilterActive={effectiveComparisonFilterActive}
+                              comparisonMatchingIds={effectiveComparisonMatchingIds}
+                              persistedCameraRef={persistedNetworkCameraRef}
+                              onDrillDownIntent={handleDrillDownIntent}
+                              captureOverviewRef={networkOverviewCaptureRef}
+                            />
+                          </div>
+                          <div
+                            className={`canvas-view-layer ${networkViewMode === '2d' ? 'active' : 'inactive'}`}
+                            aria-hidden={networkViewMode !== '2d'}
+                            ref={(el) => { if (el) el.inert = networkViewMode !== '2d'; }}
+                            style={spatialMorphActive ? { opacity: 0, pointerEvents: 'none' } : undefined}
+                          >
+                            {comparison && <div className="comparison-side-picker"><span>Canonical relationships:</span><button type="button" className="workspace-button" disabled={!comparisonCanonical?.base} aria-pressed={comparisonSide === 'base'} onClick={() => setComparisonSide('base')}>Base</button><button type="button" className="workspace-button" aria-pressed={comparisonSide === 'target'} onClick={() => setComparisonSide('target')}>Target</button></div>}
+                            <RelationshipCanvas
+                              snapshot={comparison ? comparisonSideSnapshot ?? comparisonCanonical!.target : activeSnapshot}
+                              focus={relationshipFocus}
+                              focusNodeId={focusNodeId}
+                              repoStructure={repoStructure}
+                              selectedNodeId={selectedNode?.id || null}
+                              selectedAreaId={selectedAreaId}
+                              selectedEdgeId={selectedEdge?.id || null}
+                              languageFilter={selectedLanguageFilter}
+                              onSelectNode={handleSelectNode}
+                              onSelectArea={(areaId) => handleSelectArea(areaId)}
+                              onSelectEdge={edge => {
+                                if (comparison && edge && architectureData) {
+                                  const delta = architectureData.delta.relationships.find(r => (comparisonSide === 'base' ? r.base_edge_id : r.target_edge_id) === edge.id);
+                                  if (delta) { setArchitectureLens('relationships'); setArchitectureSelection({ kind: 'relationship', id: delta.id }); setSelectedComparisonEntry(null); }
+                                } else handleSelectEdge(edge);
+                              }}
+                              onRefocusNode={handleRefocusNode2D}
+                              onBackFocus={handleBackFocus2D}
+                              canGoBack={focusHistory.length > 0}
+                              backTargetName={resolveBackTargetName(focusHistory, activeSnapshot.nodes)}
+                              fitViewTrigger={fitViewCounter}
+                              resetViewTrigger={resetViewCounter}
+                              zoomInTrigger={zoomInCounter}
+                              zoomOutTrigger={zoomOutCounter}
+                              initialViewport={independent2DViewport}
+                              onViewportChange={setIndependent2DViewport}
+                              missingFocusPath={missingFocusPath}
+                              theme={theme}
+                              onAnnounce={setAnnouncement}
+                              isVisible={networkViewMode === '2d' && !isAiSettingsOpen && !isAnalysisOpen}
+                              nodeAppearance={nodeAppearance}
+                              onNodeAppearanceChange={setNodeAppearance}
+                              onEffectiveArrangementChange={setEffective2DArrangement}
+                              networkPreset={relationshipNetworkPreset}
+                              layoutResetCounter={relationshipLayoutResetCounter}
+                              onResetNetworkLayout={() => setRelationshipLayoutResetCounter((c) => c + 1)}
+                              onExit2D={handleExit2DTo3DOverview}
+                              captureFrameRef={relationshipCaptureRef}
+                            />
+                          </div>
+                          {spatialMorphActive && (
+                            <canvas
+                              ref={morphCanvasRef}
+                              className="spatial-morph-canvas"
+                              aria-hidden="true"
+                              style={{
+                                position: 'absolute',
+                                inset: 0,
+                                width: '100%',
+                                height: '100%',
+                                pointerEvents: 'none',
+                                zIndex: 25,
+                              }}
+                            />
+                          )}
+                        </div>
+                      </>
+                    )}
+                  </div>
+                ) : (
+                  <div className="graph-container history-workspace-container">
+                    {commits.length > 0 && (
+                      <div className="history-workspace-bar" role="region" aria-label="History controls">
+                        <div className="history-workspace-context">
+                          <span className="history-context-pill">
+                            {viewContext.kind === 'committed'
+                              ? `Branch: ${viewContext.displayRef}`
+                              : gitStatus?.branch
+                                ? `Branch: ${gitStatus.branch}`
+                                : 'History'}
                           </span>
-                        </>
-                      )}
-                    </button>
+                          {temporalFilterPath && (
+                            <span className="history-filter-chip mono" title={temporalFilterPath}>
+                              File: {temporalFilterPath}
+                            </span>
+                          )}
+                        </div>
+
+                        {historyComparison && !historyComparisonLoading && (
+                          <div className="history-legend" aria-label="Comparison legend">
+                            <span className="history-legend-item base">A Base</span>
+                            <span className="history-legend-item target">B Target</span>
+                            {historyComparison.scopeKind === 'commit_pair' && (
+                              <>
+                                <span className="history-legend-item base-only">Base-only</span>
+                                <span className="history-legend-item target-only">Target-only</span>
+                                <span className="history-legend-item shared">Shared</span>
+                                {historyComparisonMembership?.truncated && (
+                                  <span className="history-legend-item unknown" title="History walk capped at 4000 commits">
+                                    Partial scope
+                                  </span>
+                                )}
+                              </>
+                            )}
+                          </div>
+                        )}
+
+                        <div className="history-workspace-actions">
+                          {historyPairSelection.active ? (
+                            <div className="history-pair-prompt" role="status">
+                              <span>
+                                {historyPairSelection.baseHash
+                                  ? `Base ${historyPairSelection.baseHash.slice(0, 7)} — click Target commit`
+                                  : 'Click Base commit in timeline'}
+                              </span>
+                              <button
+                                type="button"
+                                className="comparison-action-btn"
+                                onClick={() => setHistoryPairSelection({ active: false, baseHash: null })}
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : historyComparison ? (
+                            <>
+                              <div className="history-mobile-pane-switch">
+                                <button
+                                  type="button"
+                                  className={`comp-tab-btn ${historyMobilePane === 'timeline' ? 'active' : ''}`}
+                                  onClick={() => setHistoryMobilePane('timeline')}
+                                >
+                                  Timeline
+                                </button>
+                                <button
+                                  type="button"
+                                  className={`comp-tab-btn ${historyMobilePane === 'details' ? 'active' : ''}`}
+                                  onClick={() => setHistoryMobilePane('details')}
+                                >
+                                  Comparison
+                                </button>
+                              </div>
+                              {historyMobilePane === 'timeline' && (
+                                <button
+                                  type="button"
+                                  className="comparison-exit-btn history-workspace-exit-btn"
+                                  onClick={handleExitHistoryCompare}
+                                >
+                                  <X size={13} aria-hidden="true" />
+                                  <span>Exit compare</span>
+                                </button>
+                              )}
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              className="comparison-action-btn history-compare-trigger-btn"
+                              onClick={() => handleStartHistoryPairCompare(selectedCommit)}
+                              title="Compare two commits in History"
+                            >
+                              <GitCompare size={13} aria-hidden="true" />
+                              <span>Compare commits</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    {temporalLoading ? (
+                      <div className="loading-overlay">
+                        <Loader2 size={36} className="spinner" color="#38bdf8" />
+                        <h3>Loading commit history...</h3>
+                        <p>Reading commit topology and lane allocations.</p>
+                      </div>
+                    ) : commits.length === 0 ? (
+                      <div className="empty-overlay">
+                        {temporalError && gitStatus?.is_git_repo !== false && !temporalError.toLowerCase().includes('not a git repository') ? (
+                          <>
+                            <AlertCircle size={36} color="#f59e0b" />
+                            <h3>Failed to load Git history</h3>
+                            <p>{temporalError}</p>
+                            <button className="primary-btn" onClick={() => loadCommits(temporalFilterPath)}>
+                              Retry Loading History
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <Clock size={36} color="#64748b" />
+                            <h3>No Git commit history available</h3>
+                            <p>
+                              {temporalFilterPath
+                                ? `No commits found touching "${temporalFilterPath}".`
+                                : 'The target directory is not a Git repository or has 0 commits.'}
+                            </p>
+                            {temporalFilterPath && (
+                              <button className="primary-btn" onClick={() => setTemporalFilterPath(null)}>
+                                Clear File Filter
+                              </button>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    ) : (
+                      <div
+                        className={`history-stage ${
+                          historyComparison || historyComparisonLoading || historyComparisonError
+                            ? `split-active pane-${historyMobilePane}`
+                            : ''
+                        }`}
+                      >
+                        <div className="history-timeline-pane">
+                          <HistoryGroupingPanel
+                            commits={commits}
+                            totalCommits={totalCommits}
+                            anchorCommit={
+                              viewContext.kind === 'committed'
+                                ? viewContext.commitId
+                                : commits[0]?.hash ?? ''
+                            }
+                            temporalFilterPath={temporalFilterPath}
+                            historyComparison={
+                              historyComparison
+                                ? {
+                                    scopeKind: historyComparison.scopeKind,
+                                    baseCommitId: historyComparison.baseCommitId,
+                                    targetCommitId: historyComparison.targetCommitId,
+                                  }
+                                : null
+                            }
+                            membershipByHash={historyMembershipStatusMap}
+                            selectedCommitHash={selectedCommit?.hash ?? null}
+                            activeThemeGroupId={activeThemeGroupId}
+                            onSelectThemeGroup={handleSelectThemeGroup}
+                            onSelectCommitHash={(hash) => {
+                              const found = commits.find((c) => c.hash.toLowerCase() === hash.toLowerCase());
+                              if (found) {
+                                setSelectedCommit(found);
+                              }
+                            }}
+                            onSetComparisonBase={(hash) => {
+                              const currentTarget =
+                                historyCompareTargetCommit &&
+                                historyCompareTargetCommit.toLowerCase() !== hash.toLowerCase()
+                                  ? historyCompareTargetCommit
+                                  : commits.find((c) => c.hash.toLowerCase() !== hash.toLowerCase())?.hash ??
+                                    hash;
+                              void runHistoryCommitPairComparison(hash, currentTarget, 'tip');
+                            }}
+                            onSetComparisonTarget={(hash) => {
+                              const currentBase =
+                                historyCompareBaseCommit &&
+                                historyCompareBaseCommit.toLowerCase() !== hash.toLowerCase()
+                                  ? historyCompareBaseCommit
+                                  : commits.find((c) => c.hash.toLowerCase() !== hash.toLowerCase())?.hash ??
+                                    hash;
+                              void runHistoryCommitPairComparison(currentBase, hash, 'tip');
+                            }}
+                            onOpenAiSettings={openAiSettings}
+                            aiReady={aiReady}
+                            aiSettings={aiSettings}
+                          />
+                          {temporalError && (
+                            <div className="temporal-error-banner" role="alert">
+                              <span>{temporalError}</span>
+                              <button className="inline-retry-btn" onClick={() => loadCommits(temporalFilterPath)}>
+                                Retry
+                              </button>
+                            </div>
+                          )}
+                          <Suspense fallback={null}>
+                            <TemporalCanvas
+                              commits={commits}
+                              selectedCommitHash={selectedCommit?.hash || null}
+                              onSelectCommit={handleSelectHistoryTemporalCommit}
+                              isFiltered={Boolean(temporalFilterPath)}
+                              fitViewTrigger={fitViewCounter}
+                              resetViewTrigger={resetViewCounter}
+                              theme={theme}
+                              comparisonBaseHash={
+                                historyComparison
+                                  ? historyComparison.scopeKind === 'commit_parent'
+                                    ? historyComparison.selectedCommit?.selected_parent_hash ?? null
+                                    : historyComparison.baseCommitId
+                                  : null
+                              }
+                              comparisonTargetHash={
+                                historyComparison ? historyComparison.targetCommitId : null
+                              }
+                              pendingBaseHash={
+                                historyPairSelection.active ? historyPairSelection.baseHash : null
+                              }
+                              isPairSelecting={historyPairSelection.active}
+                              membershipByHash={
+                                historyComparison ? historyMembershipMap : null
+                              }
+                              mergeBaseHashes={
+                                historyComparison && historyComparison.result.merge_bases.length > 0
+                                  ? new Set(historyComparison.result.merge_bases)
+                                  : null
+                              }
+                              activeThemeMemberHashes={activeThemeMemberHashes}
+                              initialScrollTop={historyScrollTopRef.current}
+                              onScrollTopChange={(y) => {
+                                historyScrollTopRef.current = y;
+                              }}
+                            />
+                          </Suspense>
+
+                          {/* Reserved Bottom Pagination Bar */}
+                          {hasMoreCommits && (
+                            <div className="temporal-pagination-bar" role="region" aria-label="Commit pagination">
+                              <button
+                                className="pagination-btn"
+                                disabled={isLoadingMore}
+                                onClick={handleLoadMoreCommits}
+                                aria-label="Load older commits"
+                              >
+                                {isLoadingMore ? (
+                                  <>
+                                    <Loader2 size={14} className="spinner" color="#38bdf8" />
+                                    <span>Loading older commits...</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <ArrowDown size={14} color="#38bdf8" />
+                                    <span>
+                                      Load older commits ({commits.length} {totalCommits ? `of ${totalCommits}` : ''})
+                                    </span>
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                          )}
+                        </div>
+
+                        {(historyComparison || historyComparisonLoading || historyComparisonError) && (
+                          <HistoryComparisonDetail
+                            comparison={historyComparison}
+                            membership={historyComparisonMembership}
+                            loading={historyComparisonLoading}
+                            error={historyComparisonError}
+                            loadedCommits={commits}
+                            pendingBaseCommit={historyCompareBaseCommit}
+                            pendingTargetCommit={historyCompareTargetCommit}
+                            pendingMode={historyCompareMode}
+                            temporalFilterPath={temporalFilterPath}
+                            statusFilter={historyCompareFilter}
+                            selectedEntry={historySelectedEntry}
+                            onSelectEntry={setHistorySelectedEntry}
+                            onChangeStatusFilter={setHistoryCompareFilter}
+                            onChangeBaseCommit={(baseHash) => {
+                              void runHistoryCommitPairComparison(
+                                baseHash,
+                                historyCompareTargetCommit || baseHash,
+                                historyCompareMode
+                              );
+                            }}
+                            onChangeTargetCommit={(targetHash) => {
+                              void runHistoryCommitPairComparison(
+                                historyCompareBaseCommit || targetHash,
+                                targetHash,
+                                historyCompareMode
+                              );
+                            }}
+                            onSwapCommits={() => {
+                              if (!historyCompareBaseCommit || !historyCompareTargetCommit) return;
+                              void runHistoryCommitPairComparison(
+                                historyCompareTargetCommit,
+                                historyCompareBaseCommit,
+                                historyCompareMode
+                              );
+                            }}
+                            onChangeMode={(mode) => {
+                              const matchesPending = Boolean(
+                                historyComparison &&
+                                  historyComparison.baseCommitId === historyCompareBaseCommit &&
+                                  historyComparison.targetCommitId === historyCompareTargetCommit
+                              );
+                              void runHistoryCommitPairComparison(
+                                historyCompareBaseCommit,
+                                historyCompareTargetCommit,
+                                mode,
+                                mode === 'tip' || !matchesPending ? undefined : historyComparison?.selectedMergeBase
+                              );
+                            }}
+                            onSelectMergeBase={(mb) => {
+                              void runHistoryCommitPairComparison(
+                                historyCompareBaseCommit,
+                                historyCompareTargetCommit,
+                                historyCompareMode,
+                                mb
+                              );
+                            }}
+                            onSelectMergeParent={(parentIdx) => {
+                              if (historyComparison?.selectedCommitSummary) {
+                                void handleCompareHistoryCommit(
+                                  historyComparison.selectedCommitSummary,
+                                  parentIdx
+                                );
+                              }
+                            }}
+                            onRefresh={() => {
+                              if (historyComparison?.scopeKind === 'commit_parent' && historyComparison.selectedCommitSummary) {
+                                void handleCompareHistoryCommit(
+                                  historyComparison.selectedCommitSummary,
+                                  historyComparison.selectedCommit?.selected_parent_index ?? 0
+                                );
+                              } else if (historyCompareBaseCommit && historyCompareTargetCommit) {
+                                void runHistoryCommitPairComparison(
+                                  historyCompareBaseCommit,
+                                  historyCompareTargetCommit,
+                                  historyCompareMode,
+                                  historyComparison?.selectedMergeBase
+                                );
+                              }
+                            }}
+                            onExit={handleExitHistoryCompare}
+                            onDrillOutToNetwork={handleDrillOutHistoryComparisonToNetwork}
+                            onOpenRevision={(commitId, label) => {
+                              const short = commitId.slice(0, 7);
+                              setViewContext({
+                                kind: 'committed',
+                                commitId,
+                                shortCommitId: short,
+                                displayRef: label,
+                                fullRef: commitId,
+                              });
+                              setActiveTab('network');
+                            }}
+                            architectureLens={architectureLens}
+                            architectureSelection={architectureSelection}
+                            architectureShowUnchanged={architectureShowUnchanged}
+                            onArchitectureLensChange={setArchitectureLens}
+                            onArchitectureSelectionChange={setArchitectureSelection}
+                            onArchitectureShowUnchangedChange={setArchitectureShowUnchanged}
+                            onArchitectureLoaded={setArchitectureData}
+                            aiReady={aiReady}
+                            onOpenAiSettings={openAiSettings}
+                          />
+                        )}
+                      </div>
+                    )}
                   </div>
                 )}
               </>
             )}
+          </main>
+
+          {/* Screen Reader Live Region for Accessibility Announcements */}
+          <div className="sr-only" aria-live="polite" aria-atomic="true">
+            {announcement}
           </div>
-        )}
-        </>
-        )}
-      </main>
 
-      {/* Screen Reader Live Region for Accessibility Announcements */}
-      <div className="sr-only" aria-live="polite" aria-atomic="true">
-        {announcement}
-      </div>
-
-      {aiEnabled && (
-        <div
-          className={`pane-splitter${layoutPrefs.agentPaneMode === 'docked' && !isAgentClosing ? '' : ' collapsed'}`}
-          role="separator"
-          aria-orientation="vertical"
-          aria-label="Resize Ask PreBase pane"
-          aria-valuemin={MIN_RIGHT_PANE_WIDTH}
-          aria-valuemax={MAX_RIGHT_PANE_WIDTH}
-          aria-valuenow={layoutPrefs.rightPaneWidth}
-          aria-hidden={layoutPrefs.agentPaneMode !== 'docked' || isAgentClosing ? true : undefined}
-          tabIndex={layoutPrefs.agentPaneMode === 'docked' && !isAgentClosing ? 0 : -1}
-          onPointerDown={(e) => startSplitterResize('right', e)}
-          onKeyDown={(e) => handleSplitterKeyDown('right', e)}
-        />
-      )}
-
-      {aiEnabled && (
-        <aside
-          ref={agentSlotRef}
-          className={`agent-pane-slot ${effectiveAgentMode} presence-${agentPresence.phase}${agentModeSwitching ? ' mode-switching' : ''}`}
-          style={
-            effectiveAgentMode !== 'expanded'
-              ? {
-                  width: agentPresence.phase === 'open' ? layoutPrefs.rightPaneWidth : 0,
-                }
-              : undefined
-          }
-          aria-hidden={!agentPresence.mounted || isAgentClosing ? true : undefined}
-          onTransitionEnd={(e) => {
-            if (e.target !== e.currentTarget) return;
-            const expectedProp = effectiveAgentMode === 'expanded' ? 'transform' : 'width';
-            if (e.propertyName !== expectedProp) return;
-            if (agentPresence.phase === 'closing') {
-              agentPresence.finishExit();
-            } else if (agentPresence.phase === 'open') {
-              agentPresence.finishEnter();
-            }
-          }}
-          aria-label="Ask PreBase"
-        >
-          {agentPresence.mounted && (
-          <div
-            className={`agent-pane agent-pane-surface ${effectiveAgentMode}`}
-            style={effectiveAgentMode !== 'expanded' ? { width: layoutPrefs.rightPaneWidth } : undefined}
-          >
-          <Suspense fallback={null}>
-            <ChatPage
-              currentContext={currentAiContext}
-              currentContextLabel={currentAiContextLabel}
-              threads={chatController.threads}
-              activeThreadId={chatController.activeThreadId}
-              composerText={chatController.composerText}
-              draftAttachedPaths={chatController.draftAttachedPaths}
-              attachablePaths={attachablePaths}
-              aiSettings={aiSettings}
-              paneClosing={isAgentClosing || agentModeSwitching}
-              activeModelSelection={chatController.activeModelSelection}
-              activeReasoningEffort={chatController.activeReasoningEffort}
-              onSelectModelAndEffort={chatController.setActiveModelAndEffort}
-              onOpenModelSettings={() => {
-                setSettingsCategory('ai');
-                setMainView('settings');
-              }}
-              modelNotice={chatController.modelNotice}
-              isExpanded={layoutPrefs.agentPaneMode === 'expanded'}
-              onToggleExpand={() =>
-                updateLayoutPrefs((prev) => ({
-                  ...prev,
-                  agentPaneMode: prev.agentPaneMode === 'expanded' ? 'docked' : 'expanded',
-                }))
-              }
-              onClosePane={() =>
-                updateLayoutPrefs((prev) => ({ ...prev, agentPaneMode: 'closed' }))
-              }
-              onSelectThread={chatController.setActiveThreadId}
-              onNewThread={chatController.createNewThread}
-              onComposerTextChange={chatController.setComposerText}
-              draftContextRefs={chatController.draftContextRefs}
-              onRemoveDraftContextRef={chatController.removeDraftContextRef}
-              onRemoveThreadContextRef={chatController.removeThreadContextRef}
-              onAttachPath={(path) => {
-                chatController.seedDraft('', [path]);
-              }}
-              onRemoveDraftPath={(path) =>
-                chatController.removeDraftContextRef(`file:${path.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')}`)
-              }
-              onRemoveThreadPath={(threadId, path) =>
-                chatController.removeThreadContextRef(
-                  threadId,
-                  `file:${path.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')}`
-                )
-              }
-              onSendQuestion={() => void chatController.sendQuestion()}
-              onExecutePrepared={(tid, turnId, preview, consent, remember) =>
-                void chatController.executePreparedTurn(tid, turnId, preview, consent, remember)
-              }
-              onCancelPendingPreview={(tid, turnId) =>
-                chatController.updateTurn(tid, turnId, (t) => ({
-                  ...t,
-                  pendingPreview: null,
-                  error: { message: 'Transmission canceled before sending.' },
-                }))
-              }
-              onStopThread={chatController.stopThread}
-              onInspectFile={handleInspectChatCitation}
-            />
-          </Suspense>
-          </div>
-          )}
-        </aside>
-      )}
-      </div>
-
-      {/* 4. Compact Bottom Navigation Bar */}
-      <nav className="bottom-nav" aria-label="Main Navigation">
-        <div className="bottom-nav-left">
-          {!layoutPrefs.leftPaneOpen && (
-            <button
-              type="button"
-              className="bottom-utility-btn"
-              onClick={() => updateLayoutPrefs((prev) => ({ ...prev, leftPaneOpen: true }))}
-              aria-label="Show repository inspector"
-              title="Show repository inspector"
-            >
-              <PanelLeftOpen size={14} />
-              <span>Inspector</span>
-            </button>
-          )}
-        </div>
-        <div className="bottom-nav-destinations">
-          <button
-            type="button"
-            className={`bottom-nav-item ${mainView === 'network' ? 'active' : ''}`}
-            aria-current={mainView === 'network' ? 'page' : undefined}
-            onClick={() => { previousCenterViewRef.current = 'network'; setMainView('network'); }}
-            aria-label="Network"
-          >
-            <Share2 size={15} />
-            <span>Network</span>
-          </button>
-          <button
-            type="button"
-            className={`bottom-nav-item ${mainView === 'history' ? 'active' : ''}`}
-            aria-current={mainView === 'history' ? 'page' : undefined}
-            onClick={() => { previousCenterViewRef.current = 'history'; setMainView('history'); }}
-            aria-label="History"
-          >
-            <Clock size={15} />
-            <span>History</span>
-          </button>
-          <button
-            type="button"
-            className={`bottom-nav-item ${mainView === 'analysis' ? 'active' : ''}`}
-            aria-current={mainView === 'analysis' ? 'page' : undefined}
-            onClick={() => setMainView(mainView === 'analysis' ? previousCenterViewRef.current : 'analysis')}
-            aria-label="Analysis"
-          >
-            <FileWarning size={15} />
-            <span>Analysis</span>
-            {workspacePreferences.showAnalysisIndicators && (
-              <span className="nav-count">{activeSnapshot ? analysisIssueCount : '—'}</span>
-            )}
-          </button>
-          <button
-            type="button"
-            className={`bottom-nav-item ${mainView === 'settings' ? 'active' : ''}`}
-            aria-current={mainView === 'settings' ? 'page' : undefined}
-            onClick={() => {
-              setSettingsCategory('ai');
-              setMainView(mainView === 'settings' ? previousCenterViewRef.current : 'settings');
-            }}
-            aria-label="Settings"
-          >
-            <Settings size={15} />
-            <span>Settings</span>
-          </button>
-        </div>
-
-        <div className="bottom-nav-utilities">
-          <span className="bottom-status-pill" title={viewContext.kind === 'committed' ? `Committed ${viewContext.commitId}` : `Live revision ${liveRevision}`}>
-            {viewContext.kind === 'committed'
-              ? `Committed ${viewContext.shortCommitId}`
-              : `Live r${liveRevision}`}
-          </span>
           {aiEnabled && (
-            <button
-              type="button"
-              className={`bottom-agent-toggle ${layoutPrefs.agentPaneMode !== 'closed' ? 'active' : ''}`}
-              aria-expanded={layoutPrefs.agentPaneMode !== 'closed'}
-              onClick={() =>
-                updateLayoutPrefs((prev) => ({
-                  ...prev,
-                  agentPaneMode: prev.agentPaneMode === 'closed' ? 'docked' : 'closed',
-                }))
+            <div
+              className={`pane-splitter${layoutPrefs.agentPaneMode === 'docked' && !isAgentClosing ? '' : ' collapsed'}`}
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize Ask PreBase pane"
+              aria-valuemin={MIN_RIGHT_PANE_WIDTH}
+              aria-valuemax={MAX_RIGHT_PANE_WIDTH}
+              aria-valuenow={layoutPrefs.rightPaneWidth}
+              aria-hidden={layoutPrefs.agentPaneMode !== 'docked' || isAgentClosing ? true : undefined}
+              tabIndex={layoutPrefs.agentPaneMode === 'docked' && !isAgentClosing ? 0 : -1}
+              onPointerDown={(e) => startSplitterResize('right', e)}
+              onKeyDown={(e) => handleSplitterKeyDown('right', e)}
+            />
+          )}
+
+          {aiEnabled && (
+            <aside
+              ref={agentSlotRef}
+              className={`agent-pane-slot ${effectiveAgentMode} presence-${agentPresence.phase}${agentModeSwitching ? ' mode-switching' : ''}`}
+              style={
+                effectiveAgentMode !== 'expanded'
+                  ? {
+                    width: agentPresence.phase === 'open' ? layoutPrefs.rightPaneWidth : 0,
+                  }
+                  : undefined
               }
-              aria-label="Toggle Ask PreBase"
+              aria-hidden={!agentPresence.mounted || isAgentClosing ? true : undefined}
+              onTransitionEnd={(e) => {
+                if (e.target !== e.currentTarget) return;
+                const expectedProp = effectiveAgentMode === 'expanded' ? 'transform' : 'width';
+                if (e.propertyName !== expectedProp) return;
+                if (agentPresence.phase === 'closing') {
+                  agentPresence.finishExit();
+                } else if (agentPresence.phase === 'open') {
+                  agentPresence.finishEnter();
+                }
+              }}
+              aria-label="Ask PreBase"
             >
-              <MessageSquare size={14} />
-              <span>Ask PreBase</span>
-              {chatController.hasActiveRequest && <span className="ai-spinner" aria-hidden="true" />}
-            </button>
+              {agentPresence.mounted && (
+                <div
+                  className={`agent-pane agent-pane-surface ${effectiveAgentMode}`}
+                  style={effectiveAgentMode !== 'expanded' ? { width: layoutPrefs.rightPaneWidth } : undefined}
+                >
+                  <Suspense fallback={null}>
+                    <ChatPage
+                      currentContext={currentAiContext}
+                      currentContextLabel={currentAiContextLabel}
+                      threads={chatController.threads}
+                      activeThreadId={chatController.activeThreadId}
+                      composerText={chatController.composerText}
+                      draftAttachedPaths={chatController.draftAttachedPaths}
+                      attachablePaths={attachablePaths}
+                      aiSettings={aiSettings}
+                      paneClosing={isAgentClosing || agentModeSwitching}
+                      activeModelSelection={chatController.activeModelSelection}
+                      activeReasoningEffort={chatController.activeReasoningEffort}
+                      onSelectModelAndEffort={chatController.setActiveModelAndEffort}
+                      onOpenModelSettings={() => {
+                        setSettingsCategory('ai');
+                        setMainView('settings');
+                      }}
+                      modelNotice={chatController.modelNotice}
+                      isExpanded={layoutPrefs.agentPaneMode === 'expanded'}
+                      onToggleExpand={() =>
+                        updateLayoutPrefs((prev) => ({
+                          ...prev,
+                          agentPaneMode: prev.agentPaneMode === 'expanded' ? 'docked' : 'expanded',
+                        }))
+                      }
+                      onClosePane={() =>
+                        updateLayoutPrefs((prev) => ({ ...prev, agentPaneMode: 'closed' }))
+                      }
+                      onSelectThread={chatController.setActiveThreadId}
+                      onNewThread={chatController.createNewThread}
+                      onComposerTextChange={chatController.setComposerText}
+                      draftContextRefs={chatController.draftContextRefs}
+                      onRemoveDraftContextRef={chatController.removeDraftContextRef}
+                      onRemoveThreadContextRef={chatController.removeThreadContextRef}
+                      onAttachPath={(path) => {
+                        chatController.seedDraft('', [path]);
+                      }}
+                      onRemoveDraftPath={(path) =>
+                        chatController.removeDraftContextRef(`file:${path.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')}`)
+                      }
+                      onRemoveThreadPath={(threadId, path) =>
+                        chatController.removeThreadContextRef(
+                          threadId,
+                          `file:${path.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')}`
+                        )
+                      }
+                      onSendQuestion={() => void chatController.sendQuestion()}
+                      onExecutePrepared={(tid, turnId, preview, consent, remember) =>
+                        void chatController.executePreparedTurn(tid, turnId, preview, consent, remember)
+                      }
+                      onCancelPendingPreview={(tid, turnId) =>
+                        chatController.updateTurn(tid, turnId, (t) => ({
+                          ...t,
+                          pendingPreview: null,
+                          error: { message: 'Transmission canceled before sending.' },
+                        }))
+                      }
+                      onStopThread={chatController.stopThread}
+                      onInspectFile={handleInspectChatCitation}
+                    />
+                  </Suspense>
+                </div>
+              )}
+            </aside>
           )}
         </div>
-      </nav>
-    </div></AiTaskSessionProvider>
+
+        {/* 4. Compact Bottom Navigation Bar */}
+        <nav className="bottom-nav" aria-label="Main Navigation">
+          <div className="bottom-nav-left">
+            {!layoutPrefs.leftPaneOpen && (
+              <button
+                type="button"
+                className="bottom-utility-btn"
+                onClick={() => updateLayoutPrefs((prev) => ({ ...prev, leftPaneOpen: true }))}
+                aria-label="Show repository inspector"
+                title="Show repository inspector"
+              >
+                <PanelLeftOpen size={14} />
+                <span>Inspector</span>
+              </button>
+            )}
+          </div>
+          <div className="bottom-nav-destinations">
+            <button
+              type="button"
+              className={`bottom-nav-item ${mainView === 'network' ? 'active' : ''}`}
+              aria-current={mainView === 'network' ? 'page' : undefined}
+              onClick={() => { previousCenterViewRef.current = 'network'; setMainView('network'); }}
+              aria-label="Network"
+            >
+              <Share2 size={15} />
+              <span>Network</span>
+            </button>
+            <button
+              type="button"
+              className={`bottom-nav-item ${mainView === 'history' ? 'active' : ''}`}
+              aria-current={mainView === 'history' ? 'page' : undefined}
+              onClick={() => { previousCenterViewRef.current = 'history'; setMainView('history'); }}
+              aria-label="History"
+            >
+              <Clock size={15} />
+              <span>History</span>
+            </button>
+            <button
+              type="button"
+              className={`bottom-nav-item ${mainView === 'analysis' ? 'active' : ''}`}
+              aria-current={mainView === 'analysis' ? 'page' : undefined}
+              onClick={() => setMainView(mainView === 'analysis' ? previousCenterViewRef.current : 'analysis')}
+              aria-label="Analysis"
+            >
+              <FileWarning size={15} />
+              <span>Analysis</span>
+              {workspacePreferences.showAnalysisIndicators && (
+                <span className="nav-count">{activeSnapshot ? analysisIssueCount : '—'}</span>
+              )}
+            </button>
+            <button
+              type="button"
+              className={`bottom-nav-item ${mainView === 'settings' ? 'active' : ''}`}
+              aria-current={mainView === 'settings' ? 'page' : undefined}
+              onClick={() => {
+                setSettingsCategory('ai');
+                setMainView(mainView === 'settings' ? previousCenterViewRef.current : 'settings');
+              }}
+              aria-label="Settings"
+            >
+              <Settings size={15} />
+              <span>Settings</span>
+            </button>
+          </div>
+
+          <div className="bottom-nav-utilities">
+            <span className="bottom-status-pill" title={viewContext.kind === 'committed' ? `Committed ${viewContext.commitId}` : `Live revision ${liveRevision}`}>
+              {viewContext.kind === 'committed'
+                ? `Committed ${viewContext.shortCommitId}`
+                : `Live r${liveRevision}`}
+            </span>
+            {aiEnabled && (
+              <button
+                type="button"
+                className={`bottom-agent-toggle ${layoutPrefs.agentPaneMode !== 'closed' ? 'active' : ''}`}
+                aria-expanded={layoutPrefs.agentPaneMode !== 'closed'}
+                onClick={() =>
+                  updateLayoutPrefs((prev) => ({
+                    ...prev,
+                    agentPaneMode: prev.agentPaneMode === 'closed' ? 'docked' : 'closed',
+                  }))
+                }
+                aria-label="Toggle Ask PreBase"
+              >
+                <MessageSquare size={14} />
+                <span>Ask PreBase</span>
+                {chatController.hasActiveRequest && <span className="ai-spinner" aria-hidden="true" />}
+              </button>
+            )}
+          </div>
+        </nav>
+      </div></AiTaskSessionProvider>
   );
 };

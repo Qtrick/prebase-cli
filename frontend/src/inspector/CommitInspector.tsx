@@ -45,6 +45,8 @@ interface CommitInspectorProps {
   } | null;
   onOpenAiSettings?: () => void;
   onCompareCommit?: (commit: CommitSummary) => void;
+  onStartPairCompareWithBase?: (commit: CommitSummary) => void;
+  onStartHistoryCompare?: () => void;
 }
 
 export const CommitInspector: React.FC<CommitInspectorProps> = ({
@@ -64,6 +66,8 @@ export const CommitInspector: React.FC<CommitInspectorProps> = ({
   aiReady = null,
   onOpenAiSettings,
   onCompareCommit,
+  onStartPairCompareWithBase,
+  onStartHistoryCompare,
 }) => {
   const [details, setDetails] = useState<CommitDetails | null>(null);
   const [loading, setLoading] = useState(false);
@@ -242,6 +246,17 @@ export const CommitInspector: React.FC<CommitInspectorProps> = ({
             <div style={{ marginTop: '6px', fontSize: '13px', color: 'var(--text-primary)' }}>
               <strong>{loadedCommitsCount || 0}</strong> {totalCommits ? `of ${totalCommits}` : ''} commits loaded
             </div>
+            {onStartHistoryCompare && (loadedCommitsCount ?? 0) > 0 && (
+              <button
+                type="button"
+                className="secondary-action full-width"
+                style={{ marginTop: '10px' }}
+                onClick={onStartHistoryCompare}
+              >
+                <GitBranch size={13} />
+                <span>Compare two commits</span>
+              </button>
+            )}
             {hasMoreCommits && onLoadMore && (
               <button
                 type="button"
@@ -394,7 +409,30 @@ export const CommitInspector: React.FC<CommitInspectorProps> = ({
               </div>
             </div>
 
-            {onCompareCommit && selectedCommit && <button type="button" className="secondary-action full-width" onClick={() => onCompareCommit(selectedCommit)}><GitBranch size={14} /> Compare architecture with parent</button>}
+            {(onCompareCommit || onStartPairCompareWithBase) && selectedCommit && (
+              <div className="commit-compare-actions-row">
+                {onCompareCommit && (
+                  <button
+                    type="button"
+                    className="secondary-action"
+                    onClick={() => onCompareCommit(selectedCommit)}
+                  >
+                    <GitBranch size={13} />
+                    <span>Compare with parent</span>
+                  </button>
+                )}
+                {onStartPairCompareWithBase && (
+                  <button
+                    type="button"
+                    className="secondary-action"
+                    onClick={() => onStartPairCompareWithBase(selectedCommit)}
+                  >
+                    <ArrowRight size={13} />
+                    <span>Compare with commit…</span>
+                  </button>
+                )}
+              </div>
+            )}
             {onOpenAiSettings && selectedCommit && (
               <AiTaskPanel
                 taskKey={`commit:${selectedCommit.hash}`}
