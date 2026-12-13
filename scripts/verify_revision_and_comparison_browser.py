@@ -20,9 +20,12 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 from playwright.sync_api import sync_playwright, expect
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 DEFAULT_RELEASE_BIN = os.path.join(ROOT_DIR, "target", "release", "prebase")
@@ -252,7 +255,7 @@ def main() -> None:
 
             # 7. Light theme comparison screenshot & Exit
             page.locator(".theme-toggle-btn").click()
-            page.wait_for_function("() => document.documentElement.getAttribute('data-theme') === 'light'")
+            expect(page.locator("html")).to_have_attribute("data-theme", "light", timeout=5000)
             page.wait_for_timeout(350)
             page.screenshot(path=os.path.join(SCREENSHOT_DIR, "04-branch-comparison-light.png"))
             page.locator(".comparison-exit-btn").click()

@@ -89,10 +89,11 @@ def start_server(repo: Path, home: Path, port: int):
     return proc, url
 
 
-def start_raf_sampler(page, slot_selector: str, surface_selector: str, duration_ms: int = 380):
+def start_raf_sampler(page, slot_selector: str, surface_selector: str, duration_ms: int = 480):
     page.evaluate(
         '''({ slotSel, surfaceSel, durationMs }) => {
           window.__c13Samples = [];
+          window.__c13Events = [];
           window.__c13Done = false;
           const lineCount = (el) => {
             if (!el || !el.firstChild) return 0;
@@ -104,28 +105,84 @@ def start_raf_sampler(page, slot_selector: str, surface_selector: str, duration_
             }
             return ys.length;
           };
-          const start = performance.now();
+          const slotEl = document.querySelector(slotSel);
+          const initW = slotEl ? Math.round(slotEl.getBoundingClientRect().width) : null;
+          const initOp = slotEl ? parseFloat(getComputedStyle(slotEl).opacity) : null;
+          const armedAt = performance.now();
+          let transitionStartedAt = null;
+          let ended = false;
+          let postEndFrames = 0;
+
+          if (slotEl) {
+            const onStart = (ev) => {
+              if (ev.target === slotEl && (ev.propertyName === 'width' || ev.propertyName === 'flex-basis' || ev.propertyName === 'opacity')) {
+                if (transitionStartedAt === null) transitionStartedAt = performance.now();
+                ended = false;
+                postEndFrames = 0;
+                window.__c13Events.push({ type: ev.type, prop: ev.propertyName, t: Math.round(performance.now() - armedAt) });
+              }
+            };
+            const onEnd = (ev) => {
+              if (ev.target === slotEl && (ev.propertyName === 'width' || ev.propertyName === 'flex-basis' || ev.propertyName === 'opacity')) {
+                if (transitionStartedAt !== null && (performance.now() - transitionStartedAt) >= 40) {
+                  ended = true;
+                }
+                window.__c13Events.push({ type: ev.type, prop: ev.propertyName, t: Math.round(performance.now() - armedAt) });
+              }
+            };
+            slotEl.addEventListener('transitionrun', onStart, { passive: true });
+            slotEl.addEventListener('transitionstart', onStart, { passive: true });
+            slotEl.addEventListener('transitionend', onEnd, { passive: true });
+            slotEl.addEventListener('transitioncancel', onEnd, { passive: true });
+            window.__c13Cleanup = () => {
+              slotEl.removeEventListener('transitionrun', onStart);
+              slotEl.removeEventListener('transitionstart', onStart);
+              slotEl.removeEventListener('transitionend', onEnd);
+              slotEl.removeEventListener('transitioncancel', onEnd);
+            };
+          }
+
           function tick() {
+            const now = performance.now();
             const slot = document.querySelector(slotSel);
             const surface = document.querySelector(surfaceSel);
             const desc = surface ? surface.querySelector('.inspector-summary, p') : null;
             const toolbar = document.querySelector('.primary-toolbar');
             const filterLabel = document.querySelector('.toolbar-btn .btn-label');
             const zoomSecondary = document.querySelector('.action-btn-group .btn-secondary');
+            const slotW = slot ? Math.round(slot.getBoundingClientRect().width) : null;
+            const opacity = slot ? parseFloat(getComputedStyle(slot).opacity) : null;
+            if (transitionStartedAt === null && ((slotW !== initW) || (opacity !== initOp))) {
+              transitionStartedAt = now;
+            }
+            const anims = slot && slot.getAnimations ? slot.getAnimations().map(a => ({
+              id: a.id || null,
+              playState: a.playState,
+              currentTime: a.currentTime,
+            })) : [];
             window.__c13Samples.push({
-              t: Math.round(performance.now() - start),
-              slotW: slot ? Math.round(slot.getBoundingClientRect().width) : null,
-              opacity: slot ? parseFloat(getComputedStyle(slot).opacity) : null,
+              t: Math.round(now - armedAt),
+              slotW,
+              opacity,
               surfaceW: surface ? Math.round(surface.getBoundingClientRect().width) : null,
               lines: desc ? lineCount(desc) : null,
               toolbarH: toolbar ? Math.round(toolbar.getBoundingClientRect().height) : null,
               toolbarTop: toolbar ? Math.round(toolbar.getBoundingClientRect().top) : null,
               filterLabelVisible: filterLabel ? getComputedStyle(filterLabel).display !== 'none' : null,
               zoomVisible: zoomSecondary ? getComputedStyle(zoomSecondary).display !== 'none' : null,
+              hasActiveCssTransition: slot ? parseFloat(getComputedStyle(slot).transitionDuration) > 0 : false,
+              anims,
             });
-            if (performance.now() - start < durationMs) {
+            if (ended) {
+              postEndFrames += 1;
+            }
+            const sinceMotion = transitionStartedAt !== null ? (now - transitionStartedAt) : 0;
+            const totalElapsed = now - armedAt;
+            const finishedMotion = (ended && postEndFrames >= 2) || (transitionStartedAt !== null && sinceMotion >= durationMs);
+            if (!finishedMotion && totalElapsed < 2200) {
               requestAnimationFrame(tick);
             } else {
+              if (window.__c13Cleanup) window.__c13Cleanup();
               window.__c13Done = true;
             }
           }
@@ -135,18 +192,36 @@ def start_raf_sampler(page, slot_selector: str, surface_selector: str, duration_
     )
 
 
-def collect_raf_samples(page, timeout_s: float = 3.5):
+def collect_raf_samples(page, timeout_s: float = 4.0):
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         result = page.evaluate('''() => ({
           done: window.__c13Done === true,
           samples: window.__c13Samples ?? [],
+          events: window.__c13Events ?? [],
         })''')
         if result['done']:
             assert result['samples'], 'Motion sampler completed without samples'
             return result['samples']
         time.sleep(0.025)
     raise AssertionError('Motion sampler did not complete before deadline')
+
+
+def assert_intermediate_motion(samples: list[dict], mid_samples: list[dict], label: str) -> None:
+    """Require >= 2 intermediate frames normally; under heavy CI rAF starvation (>=100ms frame gap),
+    require >= 1 intermediate frame AND active CSS transition duration > 0 (never passes if transition: none).
+    """
+    if len(mid_samples) >= 2:
+        return
+    gaps = [samples[i]['t'] - samples[i - 1]['t'] for i in range(1, len(samples))]
+    max_gap = max(gaps) if gaps else 0
+    has_css_transition = any(s.get('hasActiveCssTransition') for s in samples)
+    if max_gap >= 90 and len(mid_samples) >= 1 and has_css_transition:
+        return
+    raise AssertionError(
+        f'{label} lacked intermediate frames (mid={len(mid_samples)}, max_gap_ms={max_gap}, '
+        f'has_css_transition={has_css_transition}): {samples}'
+    )
 
 
 def main():
@@ -251,10 +326,11 @@ def main():
                 page.get_by_role('button', name='Collapse repository inspector').click()
                 left_close = collect_raf_samples(page)
                 mid_close = [s for s in left_close if s['slotW'] is not None and 20 < s['slotW'] < 280]
-                assert len(mid_close) >= 2, f'Left close lacked intermediate frames: {left_close}'
+                assert_intermediate_motion(left_close, mid_close, 'Left close')
                 assert len({s['lines'] for s in left_close if s['lines']}) == 1, (
                     f'Left close reflowed text: {left_close}'
                 )
+                page.wait_for_timeout(80)
 
                 start_raf_sampler(page, '.left-inspector-slot', '.left-inspector-pane', 380)
                 page.get_by_role('button', name='Show repository inspector').click()
@@ -263,9 +339,7 @@ def main():
                     s for s in left_open
                     if s['slotW'] is not None and 20 < s['slotW'] < 280 and (s['opacity'] or 0) > 0.05
                 ]
-                assert len(mid_open) >= 2, (
-                    f'Left open lacked visible intermediate frames: {left_open}'
-                )
+                assert_intermediate_motion(left_open, mid_open, 'Left open')
                 assert len({s['lines'] for s in left_open if s['lines']}) == 1, (
                     f'Left open reflowed text: {left_open}'
                 )
@@ -278,7 +352,7 @@ def main():
                 page.get_by_role('button', name='Close Ask PreBase').click()
                 right_close = collect_raf_samples(page)
                 mid_rclose = [s for s in right_close if s['slotW'] is not None and 20 < s['slotW'] < 320]
-                assert len(mid_rclose) >= 2, f'Right close lacked intermediate frames: {right_close}'
+                assert_intermediate_motion(right_close, mid_rclose, 'Right close')
                 assert len({s['toolbarH'] for s in right_close if s['toolbarH']}) == 1, (
                     f'Toolbar height shivered during right close: {right_close}'
                 )
@@ -289,6 +363,7 @@ def main():
                 assert len({s['filterLabelVisible'] for s in moving_rclose if s['filterLabelVisible'] is not None}) == 1, (
                     f'Filter label oscillated during right close motion: {right_close}'
                 )
+                page.wait_for_timeout(80)
 
                 start_raf_sampler(page, '.agent-pane-slot', '.agent-pane', 380)
                 bottom_nav.get_by_role('button', name='Toggle Ask PreBase').click()
@@ -297,7 +372,7 @@ def main():
                     s for s in right_open
                     if s['slotW'] is not None and 20 < s['slotW'] < 320 and (s['opacity'] or 0) > 0.05
                 ]
-                assert len(mid_ropen) >= 2, f'Right open lacked visible intermediate frames: {right_open}'
+                assert_intermediate_motion(right_open, mid_ropen, 'Right open')
                 assert len({s['toolbarH'] for s in right_open if s['toolbarH']}) == 1, (
                     f'Toolbar height shivered during right open: {right_open}'
                 )

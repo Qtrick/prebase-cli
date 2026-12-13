@@ -152,15 +152,41 @@ describe('ChatPage', () => {
     expect(html).toContain('Static graph only.');
   });
 
-  it('derives deterministic titles and separates working-tree revision context keys', () => {
+  it('derives deterministic titles and separates canonical context keys', () => {
     expect(deriveThreadTitle('   How does   routing work?  ')).toBe('How does routing work?');
-    expect(formatContextKey({ kind: 'working_tree', published_revision: 5 })).toBe(
-      'working_tree:r5'
+    expect(formatContextKey({ kind: 'working_tree', published_revision: 5 })).not.toBe(
+      formatContextKey({ kind: 'working_tree', published_revision: 6 })
     );
-    expect(formatContextKey({ kind: 'working_tree', published_revision: 6 })).toBe(
-      'working_tree:r6'
+    expect(formatContextKey({ kind: 'committed', commit_id: 'deadbeef' })).toContain('deadbeef');
+    expect(
+      formatContextKey({
+        kind: 'branch_comparison',
+        base_commit: 'aaaa',
+        target_commit: 'bbbb',
+        effective_base_commit: 'cccc',
+        effective_target_commit: 'bbbb',
+        mode: 'base_divergence',
+        selected_merge_base: 'cccc',
+      })
+    ).not.toBe(
+      formatContextKey({
+        kind: 'branch_comparison',
+        base_commit: 'aaaa',
+        target_commit: 'bbbb',
+        effective_base_commit: 'dddd',
+        effective_target_commit: 'bbbb',
+        mode: 'base_divergence',
+        selected_merge_base: 'dddd',
+      })
     );
-    expect(formatContextKey({ kind: 'committed', commit_id: 'deadbeef' })).toBe('committed:deadbeef');
+    expect(
+      formatContextKey({
+        kind: 'commit_history_scope',
+        scope_kind: 'loaded_history',
+        anchor_commit: 'aaaa',
+        commit_ids: ['1111', '2222'],
+      })
+    ).not.toBe('synthetic');
   });
 
   it('renders typed graph context chips in composer and immutable snapshot chips on sent user turns', () => {

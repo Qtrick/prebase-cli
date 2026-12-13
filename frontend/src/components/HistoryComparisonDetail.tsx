@@ -22,8 +22,10 @@ import {
   GitCompare,
   Layers,
   Loader2,
+  MessageSquare,
   RefreshCw,
   Search,
+  Sparkles,
   X,
 } from 'lucide-react';
 
@@ -65,6 +67,7 @@ interface HistoryComparisonDetailProps {
     repoId?: string;
   } | null;
   onOpenAiSettings?: () => void;
+  onAskAboutComparison?: () => void;
 }
 
 function formatRelationLabel(relation: AncestryRelation | undefined, mergeBases: string[]): string {
@@ -121,8 +124,9 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
   onArchitectureLoaded,
   aiReady = null,
   onOpenAiSettings = () => {},
+  onAskAboutComparison,
 }) => {
-  const [detailTab, setDetailTab] = useState<'files' | 'architecture'>('files');
+  const [detailTab, setDetailTab] = useState<'files' | 'architecture' | 'summary'>('files');
   const [sourceTab, setSourceTab] = useState<'diff' | 'base' | 'target'>('diff');
   const [pathQuery, setPathQuery] = useState('');
   const [diffPatch, setDiffPatch] = useState<FileDiffPatch | null>(null);
@@ -346,120 +350,143 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
   return (
     <section className="history-compare-pane" aria-label="History commit comparison details">
       <div className="history-compare-header">
-        <div className="history-compare-endpoints">
-          <GitCompare size={14} className="comparison-icon" aria-hidden="true" />
-          {isParentMode && comparison?.selectedCommit ? (
-            <div className="history-parent-pair-summary">
-              <span className="history-endpoint-pill base mono">
-                {comparison.selectedCommit.is_root_commit
-                  ? 'Empty tree'
-                  : `Parent ${(comparison.selectedCommit.selected_parent_hash ?? '').slice(0, 7)}`}
-              </span>
-              <span className="history-arrow">→</span>
-              <span className="history-endpoint-pill target mono">
-                <GitCommit size={12} aria-hidden="true" />
-                {comparison.selectedCommit.short_hash}
-              </span>
-              {comparison.selectedCommit.parents.length > 1 && (
-                <RevisionSelect
-                  id="history-merge-parent-select"
-                  ariaLabel="Merge commit parent"
-                  prefixLabel="Parent"
-                  value={String(comparison.selectedCommit.selected_parent_index ?? 0)}
-                  options={mergeParentOptions}
-                  disabled={loading}
-                  onChange={(v) => onSelectMergeParent(Number(v))}
-                />
-              )}
-            </div>
-          ) : (
-            <>
+        <div className="history-compare-title-row">
+          <div className="history-compare-title">
+            <GitCompare size={14} className="comparison-icon" aria-hidden="true" />
+            <span>{isParentMode ? 'Commit vs. parent' : 'Compare commits'}</span>
+          </div>
+          <div className="history-compare-actions">
+            {comparison && (
+              <button
+                type="button"
+                className="comparison-action-btn history-drillout-btn"
+                onClick={onDrillOutToNetwork}
+                disabled={loading}
+                title="Open this comparison in the 3D/2D Network Graph"
+              >
+                <ExternalLink size={12} aria-hidden="true" />
+                <span>View in Network</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="comparison-action-btn"
+              onClick={onRefresh}
+              disabled={loading}
+              title="Refresh commit comparison"
+              aria-label="Refresh commit comparison"
+            >
+              <RefreshCw size={13} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="comparison-exit-btn"
+              onClick={onExit}
+              title="Exit commit comparison"
+            >
+              <X size={13} aria-hidden="true" />
+              <span>Exit</span>
+            </button>
+          </div>
+        </div>
+
+        {isParentMode && comparison?.selectedCommit ? (
+          <div className="history-parent-pair-summary">
+            <span className="history-endpoint-pill base mono">
+              {comparison.selectedCommit.is_root_commit
+                ? 'Empty tree'
+                : `Parent ${(comparison.selectedCommit.selected_parent_hash ?? '').slice(0, 7)}`}
+            </span>
+            <span className="history-arrow">→</span>
+            <span className="history-endpoint-pill target mono">
+              <GitCommit size={12} aria-hidden="true" />
+              {comparison.selectedCommit.short_hash}
+            </span>
+            {comparison.selectedCommit.parents.length > 1 && (
+              <RevisionSelect
+                id="history-merge-parent-select"
+                ariaLabel="Merge commit parent"
+                prefixLabel="Parent"
+                value={String(comparison.selectedCommit.selected_parent_index ?? 0)}
+                options={mergeParentOptions}
+                disabled={loading}
+                onChange={(v) => onSelectMergeParent(Number(v))}
+              />
+            )}
+          </div>
+        ) : (
+          <div className="history-compare-endpoint-grid">
+            <div className="history-endpoint-slot">
+              <span className="history-endpoint-label base">Base A</span>
               <RevisionSelect
                 id="history-compare-base-select"
                 ariaLabel="Base commit"
-                prefixLabel="A Base"
                 value={pendingBaseCommit}
                 options={commitOptions}
                 searchable
                 disabled={loading}
                 onChange={onChangeBaseCommit}
               />
-              <button
-                type="button"
-                className="comparison-swap-btn"
-                onClick={onSwapCommits}
-                disabled={loading}
-                title="Swap Base and Target commits"
-                aria-label="Swap Base and Target commits"
-              >
-                <ArrowLeftRight size={13} aria-hidden="true" />
-              </button>
+            </div>
+            <button
+              type="button"
+              className="comparison-swap-btn history-compare-swap-btn"
+              onClick={onSwapCommits}
+              disabled={loading}
+              title="Swap Base and Target commits"
+              aria-label="Swap Base and Target commits"
+            >
+              <ArrowLeftRight size={13} aria-hidden="true" />
+            </button>
+            <div className="history-endpoint-slot">
+              <span className="history-endpoint-label target">Target B</span>
               <RevisionSelect
                 id="history-compare-target-select"
                 ariaLabel="Target commit"
-                prefixLabel="B Target"
                 value={pendingTargetCommit}
                 options={commitOptions}
                 searchable
                 disabled={loading}
                 onChange={onChangeTargetCommit}
               />
-              <RevisionSelect
-                id="history-compare-mode-select"
-                ariaLabel="Commit comparison mode"
-                value={pendingMode}
-                options={modeOptions}
-                disabled={loading}
-                onChange={(v) => onChangeMode(v as ComparisonMode)}
-              />
-              {hasMultipleMergeBases && (
-                <RevisionSelect
-                  id="history-merge-base-select"
-                  ariaLabel="Common ancestor merge base"
-                  prefixLabel="Ancestor"
-                  value={selectedMergeBase ?? ''}
-                  options={mergeBaseOptions}
-                  disabled={loading}
-                  onChange={onSelectMergeBase}
-                />
-              )}
-            </>
-          )}
-        </div>
+            </div>
+          </div>
+        )}
 
-        <div className="history-compare-actions">
-          {comparison && (
-            <button
-              type="button"
-              className="comparison-action-btn history-drillout-btn"
-              onClick={onDrillOutToNetwork}
+        {!isParentMode && (
+          <div className="history-compare-mode-row">
+            <RevisionSelect
+              id="history-compare-mode-select"
+              ariaLabel="Commit comparison mode"
+              value={pendingMode}
+              options={modeOptions}
               disabled={loading}
-              title="Open this comparison in the 3D/2D Network Graph"
-            >
-              <ExternalLink size={12} aria-hidden="true" />
-              <span>View in Network</span>
-            </button>
-          )}
-          <button
-            type="button"
-            className="comparison-action-btn"
-            onClick={onRefresh}
-            disabled={loading}
-            title="Refresh commit comparison"
-            aria-label="Refresh commit comparison"
-          >
-            <RefreshCw size={13} aria-hidden="true" />
-          </button>
-          <button
-            type="button"
-            className="comparison-exit-btn"
-            onClick={onExit}
-            title="Exit commit comparison"
-          >
-            <X size={13} aria-hidden="true" />
-            <span>Exit</span>
-          </button>
-        </div>
+              onChange={(v) => onChangeMode(v as ComparisonMode)}
+            />
+            {hasMultipleMergeBases && (
+              <RevisionSelect
+                id="history-merge-base-select"
+                ariaLabel="Common ancestor merge base"
+                prefixLabel="Ancestor"
+                value={selectedMergeBase ?? ''}
+                options={mergeBaseOptions}
+                disabled={loading}
+                onChange={onSelectMergeBase}
+              />
+            )}
+            {onAskAboutComparison && aiReady?.enabled && (
+              <button
+                type="button"
+                className="comparison-action-btn history-ask-btn"
+                onClick={onAskAboutComparison}
+                disabled={loading}
+              >
+                <MessageSquare size={12} aria-hidden="true" />
+                <span>Ask about changes</span>
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {temporalFilterPath && (
@@ -547,9 +574,43 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
               <Layers size={13} aria-hidden="true" />
               <span>Architecture</span>
             </button>
+            {aiPrepareArgs && aiReady?.enabled && (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={detailTab === 'summary'}
+                className={`comp-tab-btn ${detailTab === 'summary' ? 'active' : ''}`}
+                onClick={() => setDetailTab('summary')}
+              >
+                <Sparkles size={13} aria-hidden="true" />
+                <span>Summary</span>
+              </button>
+            )}
           </div>
 
-          {detailTab === 'architecture' ? (
+          {aiPrepareArgs && aiReady?.enabled && (
+            <div
+              className="history-compare-scroll"
+              style={{ display: detailTab === 'summary' ? 'flex' : 'none' }}
+            >
+              <AiTaskPanel
+                taskKey={aiTaskKey}
+                buttonLabel={isParentMode ? 'Summarize this commit' : 'Summarize comparison'}
+                prepareArgs={aiPrepareArgs}
+                aiReady={aiReady}
+                onOpenAiSettings={onOpenAiSettings}
+                onInspectPath={(p) => {
+                  const found = activeFiles.find((f) => f.path === p || f.old_path === p);
+                  if (found) {
+                    setDetailTab('files');
+                    onSelectEntry(found);
+                  }
+                }}
+              />
+            </div>
+          )}
+
+          {detailTab === 'summary' ? null : detailTab === 'architecture' ? (
             <div className="history-compare-scroll">
               <ArchitectureComparison
                 comparison={comparison}
@@ -706,20 +767,6 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
                   />
                 </div>
               </div>
-
-              {aiPrepareArgs && (
-                <AiTaskPanel
-                  taskKey={aiTaskKey}
-                  buttonLabel={isParentMode ? 'Summarize this commit' : 'Summarize comparison'}
-                  prepareArgs={aiPrepareArgs}
-                  aiReady={aiReady}
-                  onOpenAiSettings={onOpenAiSettings}
-                  onInspectPath={(p) => {
-                    const found = activeFiles.find((f) => f.path === p || f.old_path === p);
-                    if (found) onSelectEntry(found);
-                  }}
-                />
-              )}
 
               {filteredFiles.length === 0 ? (
                 <div className="history-files-empty" role="status">

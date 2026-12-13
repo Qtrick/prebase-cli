@@ -148,6 +148,22 @@ export type GraphContextReference =
       kind: 'file_pair';
       first_path: string;
       second_path: string;
+    }
+  | {
+      kind: 'comparison_file';
+      path: string;
+      old_path?: string | null;
+      side?: string | null;
+      status?: string | null;
+    }
+  | {
+      kind: 'commit';
+      commit_id: string;
+    }
+  | {
+      kind: 'commit_set';
+      commit_ids: string[];
+      label?: string | null;
     };
 
 export type DiagnosticMode = 'synthetic' | 'evidence' | 'metadata_only';

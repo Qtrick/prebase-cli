@@ -28,6 +28,401 @@ const PROMPT_OVERHEAD_TOKENS: u32 = 450;
 const MAX_AREA_SELECTOR_PATHS: usize = 200;
 const MAX_DIFF_PATCH_BYTES: usize = 3 * 1024;
 
+pub(crate) struct ResolvedPairChatContext {
+    pub(crate) context: AiContextSelector,
+    pub(crate) label: String,
+    pub(crate) comparison: prebase_git::BranchComparisonResult,
+}
+
+pub(crate) struct ResolvedParentChatContext {
+    pub(crate) context: AiContextSelector,
+    pub(crate) label: String,
+    pub(crate) comparison: prebase_git::CommitComparisonResult,
+    pub(crate) commit_details: prebase_git::CommitDetails,
+}
+
+pub(crate) struct ResolvedMultiChatContext {
+    pub(crate) context: AiContextSelector,
+    pub(crate) label: String,
+    pub(crate) reference_commit: String,
+    pub(crate) candidate_commits: Vec<String>,
+    pub(crate) semantics: String,
+}
+
+pub(crate) struct ResolvedHistoryChatContext {
+    pub(crate) context: AiContextSelector,
+    pub(crate) label: String,
+    pub(crate) scope_kind: CommitGroupingScopeKind,
+    pub(crate) anchor_commit: Option<String>,
+    pub(crate) file_filter: Option<String>,
+    pub(crate) commit_ids: Vec<String>,
+}
+
+pub(crate) enum ResolvedChatContext {
+    Single(ResolvedSingleContext),
+    Pair(ResolvedPairChatContext),
+    Parent(Box<ResolvedParentChatContext>),
+    Multi(ResolvedMultiChatContext),
+    History(ResolvedHistoryChatContext),
+}
+
+impl ResolvedChatContext {
+    pub(crate) fn context_selector(&self) -> &AiContextSelector {
+        match self {
+            Self::Single(s) => &s.context,
+            Self::Pair(p) => &p.context,
+            Self::Parent(p) => &p.context,
+            Self::Multi(m) => &m.context,
+            Self::History(h) => &h.context,
+        }
+    }
+
+    pub(crate) fn label(&self) -> &str {
+        match self {
+            Self::Single(s) => &s.label,
+            Self::Pair(p) => &p.label,
+            Self::Parent(p) => &p.label,
+            Self::Multi(m) => &m.label,
+            Self::History(h) => &h.label,
+        }
+    }
+}
+
+pub(crate) async fn resolve_chat_context(
+    state: &Arc<AppState>,
+    context: &AiContextSelector,
+) -> Result<ResolvedChatContext, AiError> {
+    match context {
+        AiContextSelector::WorkingTree { .. } | AiContextSelector::Committed { .. } => Ok(
+            ResolvedChatContext::Single(resolve_single_context(state, context).await?),
+        ),
+        AiContextSelector::BranchComparison {
+            base_commit,
+            target_commit,
+            effective_base_commit,
+            effective_target_commit,
+            mode,
+            selected_merge_base,
+        } => {
+            if !is_valid_commit_hash(base_commit) || !is_valid_commit_hash(target_commit) {
+                return Err(AiError::new(
+                    AiErrorCode::ContextUnavailable,
+                    "Comparison chat requires full base and target commit SHAs.",
+                    false,
+                    "Refresh comparison and retry.",
+                ));
+            }
+            let git = state.git_engine.clone();
+            let b = base_commit.clone();
+            let t = target_commit.clone();
+            let mb = selected_merge_base.clone();
+            let cmp_mode = *mode;
+            let cmp = tokio::task::spawn_blocking(move || {
+                git.compare_commits(
+                    &b,
+                    &t,
+                    cmp_mode,
+                    mb.as_deref(),
+                    &RepositoryScanner::is_excluded_relative_path,
+                )
+            })
+            .await
+            .map_err(|_| {
+                AiError::new(
+                    AiErrorCode::InternalError,
+                    "Comparison worker failed.",
+                    false,
+                    "Retry.",
+                )
+            })?
+            .map_err(|_| {
+                AiError::new(
+                    AiErrorCode::ContextUnavailable,
+                    "Requested comparison commits are unavailable in this repository.",
+                    false,
+                    "Refresh comparison or select available commits.",
+                )
+            })?;
+
+            if cmp.effective_base_commit != *effective_base_commit
+                || cmp.effective_target_commit != *effective_target_commit
+            {
+                return Err(AiError::new(
+                    AiErrorCode::ContextStale,
+                    "Comparison effective endpoints no longer match the server-resolved comparison.",
+                    false,
+                    "Refresh comparison and start a new chat on the updated view.",
+                ));
+            }
+
+            let short_b = &cmp.effective_base_commit[..cmp.effective_base_commit.len().min(7)];
+            let short_t = &cmp.effective_target_commit[..cmp.effective_target_commit.len().min(7)];
+            let mode_label = match cmp.mode {
+                ComparisonMode::TipToTip => "Comparison",
+                ComparisonMode::BaseSinceDivergence => "Base since common ancestor",
+                ComparisonMode::CompareSinceDivergence => "Target since common ancestor",
+            };
+            let label = format!("{mode_label}: {short_b} -> {short_t}");
+
+            Ok(ResolvedChatContext::Pair(ResolvedPairChatContext {
+                context: AiContextSelector::BranchComparison {
+                    base_commit: cmp.base_commit.clone(),
+                    target_commit: cmp.target_commit.clone(),
+                    effective_base_commit: cmp.effective_base_commit.clone(),
+                    effective_target_commit: cmp.effective_target_commit.clone(),
+                    mode: cmp.mode,
+                    selected_merge_base: cmp.selected_merge_base.clone(),
+                },
+                label,
+                comparison: cmp,
+            }))
+        }
+        AiContextSelector::CommitComparison {
+            commit_hash,
+            selected_parent_hash,
+            is_root_commit,
+        } => {
+            if !is_valid_commit_hash(commit_hash) {
+                return Err(AiError::new(
+                    AiErrorCode::ContextUnavailable,
+                    "Commit comparison chat requires a valid full commit SHA.",
+                    false,
+                    "Select an available commit.",
+                ));
+            }
+            if let Some(p) = selected_parent_hash.as_deref() {
+                if !is_valid_commit_hash(p) {
+                    return Err(AiError::new(
+                        AiErrorCode::ContextUnavailable,
+                        "Selected parent commit SHA is invalid.",
+                        false,
+                        "Select a valid parent commit.",
+                    ));
+                }
+            }
+
+            let git = state.git_engine.clone();
+            let ch = commit_hash.clone();
+            let sp = selected_parent_hash.clone();
+            let (cmp, details) = tokio::task::spawn_blocking(move || {
+                let details = git.get_commit_details(&ch)?;
+                let parent_idx = match sp.as_deref() {
+                    Some(p) => {
+                        let idx = details
+                            .parent_hashes
+                            .iter()
+                            .position(|h| h == p)
+                            .ok_or_else(|| prebase_git::GitError::InvalidRevision(p.to_string()))?;
+                        Some(idx)
+                    }
+                    None => None,
+                };
+                let cmp = git.get_commit_comparison(
+                    &ch,
+                    parent_idx,
+                    &RepositoryScanner::is_excluded_relative_path,
+                )?;
+                Ok::<_, prebase_git::GitError>((cmp, details))
+            })
+            .await
+            .map_err(|_| {
+                AiError::new(
+                    AiErrorCode::InternalError,
+                    "Commit comparison worker failed.",
+                    false,
+                    "Retry.",
+                )
+            })?
+            .map_err(|_| {
+                AiError::new(
+                    AiErrorCode::ContextUnavailable,
+                    "Requested commit or parent is unavailable.",
+                    false,
+                    "Select an available commit.",
+                )
+            })?;
+
+            if cmp.is_root_commit != *is_root_commit {
+                return Err(AiError::new(
+                    AiErrorCode::ContextStale,
+                    "Commit parent structure does not match the pinned selector.",
+                    false,
+                    "Refresh commit comparison.",
+                ));
+            }
+
+            let short_c = &cmp.commit_hash[..cmp.commit_hash.len().min(7)];
+            let parent_desc = match &cmp.selected_parent_hash {
+                Some(p) => format!("parent {}", &p[..p.len().min(7)]),
+                None => "empty tree (root commit)".to_string(),
+            };
+            let label = format!("Commit {short_c} vs {parent_desc}");
+
+            Ok(ResolvedChatContext::Parent(Box::new(
+                ResolvedParentChatContext {
+                    context: AiContextSelector::CommitComparison {
+                        commit_hash: cmp.commit_hash.clone(),
+                        selected_parent_hash: cmp.selected_parent_hash.clone(),
+                        is_root_commit: cmp.is_root_commit,
+                    },
+                    label,
+                    comparison: cmp,
+                    commit_details: details,
+                },
+            )))
+        }
+        AiContextSelector::MultiBranchComparison {
+            reference_commit,
+            candidate_commits,
+            semantics,
+        } => {
+            if !is_valid_commit_hash(reference_commit)
+                || candidate_commits.is_empty()
+                || candidate_commits.len() > 8
+                || candidate_commits.iter().any(|c| !is_valid_commit_hash(c))
+            {
+                return Err(AiError::new(
+                    AiErrorCode::ContextUnavailable,
+                    "Multi-branch chat requires a valid reference commit and 1-8 candidate commits.",
+                    false,
+                    "Refresh multi-branch comparison and retry.",
+                ));
+            }
+            let git = state.git_engine.clone();
+            let ref_c = reference_commit.clone();
+            let cands = candidate_commits.clone();
+            tokio::task::spawn_blocking(move || {
+                git.get_commit_details(&ref_c)?;
+                for c in &cands {
+                    git.get_commit_details(c)?;
+                }
+                Ok::<_, prebase_git::GitError>(())
+            })
+            .await
+            .map_err(|_| {
+                AiError::new(
+                    AiErrorCode::InternalError,
+                    "Multi-branch validation worker failed.",
+                    false,
+                    "Retry.",
+                )
+            })?
+            .map_err(|_| {
+                AiError::new(
+                    AiErrorCode::ContextUnavailable,
+                    "One or more multi-branch commits are unavailable.",
+                    false,
+                    "Refresh branches and retry.",
+                )
+            })?;
+
+            let short_r = &reference_commit[..reference_commit.len().min(7)];
+            let label = format!(
+                "Multi-branch ({semantics}): {short_r} vs {} candidate(s)",
+                candidate_commits.len()
+            );
+            Ok(ResolvedChatContext::Multi(ResolvedMultiChatContext {
+                context: context.clone(),
+                label,
+                reference_commit: reference_commit.clone(),
+                candidate_commits: candidate_commits.clone(),
+                semantics: semantics.clone(),
+            }))
+        }
+        AiContextSelector::CommitHistoryScope {
+            scope_kind,
+            anchor_commit,
+            base_commit,
+            target_commit,
+            file_filter,
+            commit_ids,
+        } => {
+            if commit_ids.is_empty()
+                || commit_ids.len() > 200
+                || commit_ids.iter().any(|c| !is_valid_commit_hash(c))
+            {
+                return Err(AiError::new(
+                    AiErrorCode::ContextUnavailable,
+                    "History scope chat requires 1-200 valid commit IDs.",
+                    false,
+                    "Select a valid commit history scope.",
+                ));
+            }
+            if let Some(fp) = file_filter.as_deref() {
+                if !is_safe_relative_path(fp) || RepositoryScanner::is_excluded_relative_path(fp) {
+                    return Err(AiError::new(
+                        AiErrorCode::NoEligibleEvidence,
+                        "History file filter is excluded or invalid.",
+                        false,
+                        "Select a non-excluded repository path.",
+                    ));
+                }
+            }
+            for opt_sha in [
+                anchor_commit.as_deref(),
+                base_commit.as_deref(),
+                target_commit.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if !is_valid_commit_hash(opt_sha) {
+                    return Err(AiError::new(
+                        AiErrorCode::ContextUnavailable,
+                        "History scope anchor or endpoint commit SHA is invalid.",
+                        false,
+                        "Refresh History and retry.",
+                    ));
+                }
+            }
+
+            let git = state.git_engine.clone();
+            let first_id = commit_ids[0].clone();
+            tokio::task::spawn_blocking(move || git.get_commit_details(&first_id))
+                .await
+                .map_err(|_| {
+                    AiError::new(
+                        AiErrorCode::InternalError,
+                        "History scope worker failed.",
+                        false,
+                        "Retry.",
+                    )
+                })?
+                .map_err(|_| {
+                    AiError::new(
+                        AiErrorCode::ContextUnavailable,
+                        "Captured history commits are unavailable in this repository.",
+                        false,
+                        "Reload History and retry.",
+                    )
+                })?;
+
+            let label = match scope_kind {
+                CommitGroupingScopeKind::LoadedHistory => {
+                    format!("History scope ({} commits)", commit_ids.len())
+                }
+                CommitGroupingScopeKind::ComparisonUnique => {
+                    format!("Comparison commits ({} commits)", commit_ids.len())
+                }
+            };
+            Ok(ResolvedChatContext::History(ResolvedHistoryChatContext {
+                context: context.clone(),
+                label,
+                scope_kind: *scope_kind,
+                anchor_commit: anchor_commit.clone(),
+                file_filter: file_filter.clone(),
+                commit_ids: commit_ids.clone(),
+            }))
+        }
+        AiContextSelector::Synthetic => Err(AiError::new(
+            AiErrorCode::ContextUnavailable,
+            "Synthetic diagnostic context cannot be used for repository chat.",
+            false,
+            "Open a repository view, commit, or comparison to ask questions.",
+        )),
+    }
+}
+
 pub(crate) struct ResolvedSingleContext {
     pub(crate) context: AiContextSelector,
     pub(crate) label: String,
@@ -2618,6 +3013,28 @@ fn canonical_ref_identity(r: &GraphContextReference) -> String {
             pair.sort();
             format!("pair:{}|{}", pair[0], pair[1])
         }
+        GraphContextReference::ComparisonFile {
+            path,
+            old_path,
+            side,
+            ..
+        } => format!(
+            "cmp_file:{}:{}:{}",
+            side.as_deref().unwrap_or("both"),
+            old_path.as_deref().unwrap_or(""),
+            path
+        ),
+        GraphContextReference::Commit { commit_id } => format!("commit:{}", commit_id.trim()),
+        GraphContextReference::CommitSet { commit_ids, label } => {
+            let mut ids: Vec<String> = commit_ids.iter().map(|s| s.trim().to_string()).collect();
+            ids.sort();
+            ids.dedup();
+            format!(
+                "commit_set:{}:{}",
+                label.as_deref().unwrap_or(""),
+                ids.join(",")
+            )
+        }
     }
 }
 
@@ -2672,7 +3089,12 @@ pub async fn prepare_repository_chat_bundle(
             }
             GraphContextReference::File { .. }
             | GraphContextReference::Folder { .. }
-            | GraphContextReference::FilePair { .. } => vec![],
+            | GraphContextReference::FilePair { .. }
+            | GraphContextReference::ComparisonFile { .. }
+            | GraphContextReference::Commit { .. } => vec![],
+            GraphContextReference::CommitSet { label, .. } => {
+                label.iter().map(String::as_str).collect()
+            }
         };
         if metadata_fields
             .into_iter()
@@ -2728,7 +3150,24 @@ pub async fn prepare_repository_chat_bundle(
         clean_history.push(format!("{role}: {clipped}"));
     }
 
-    let resolved = resolve_single_context(state, &context).await?;
+    let resolved_chat = resolve_chat_context(state, &context).await?;
+    let resolved = match resolved_chat {
+        ResolvedChatContext::Single(single) => single,
+        other => {
+            return prepare_non_single_chat_bundle(
+                state,
+                other,
+                trimmed_q,
+                attached_paths,
+                context_references,
+                clean_history,
+                input_token_budget,
+                output_token_budget,
+                active_key_canary,
+            )
+            .await;
+        }
+    };
     let is_working_tree = matches!(resolved.context, AiContextSelector::WorkingTree { .. });
     let mut items = Vec::new();
     let mut omissions = Vec::new();
@@ -3336,6 +3775,16 @@ pub async fn prepare_repository_chat_bundle(
                 *scores.entry(first.relative_path.clone()).or_insert(0) += 1200;
                 *scores.entry(second.relative_path.clone()).or_insert(0) += 1200;
             }
+            GraphContextReference::ComparisonFile { .. }
+            | GraphContextReference::Commit { .. }
+            | GraphContextReference::CommitSet { .. } => {
+                return Err(AiError::new(
+                    AiErrorCode::InvalidStructuredResponse,
+                    "Comparison or history reference cannot be attached to a single-revision chat.",
+                    false,
+                    "Start a new chat on the current view or remove the comparison reference.",
+                ));
+            }
         }
     }
 
@@ -3486,6 +3935,752 @@ pub async fn prepare_repository_chat_bundle(
         output_token_budget,
         working_tree_file_digests,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prepare_non_single_chat_bundle(
+    state: &Arc<AppState>,
+    resolved: ResolvedChatContext,
+    trimmed_q: String,
+    attached_paths: Vec<String>,
+    context_references: Vec<GraphContextReference>,
+    clean_history: Vec<String>,
+    input_token_budget: u32,
+    output_token_budget: u32,
+    active_key_canary: Option<&str>,
+) -> Result<BuiltEvidenceBundle, AiError> {
+    let context_selector = resolved.context_selector().clone();
+    let context_label = resolved.label().to_string();
+
+    let mut clean_attached = Vec::new();
+    for raw_path in attached_paths.into_iter().take(6) {
+        // Preserve exact literal path (only skip empty); do not trim significant whitespace
+        if raw_path.is_empty() {
+            continue;
+        }
+        if !is_safe_relative_path(&raw_path)
+            || RepositoryScanner::is_excluded_relative_path(&raw_path)
+        {
+            continue;
+        }
+        if !clean_attached.contains(&raw_path) {
+            clean_attached.push(raw_path);
+        }
+    }
+
+    let mut canonical_ref_lines: Vec<String> = Vec::new();
+    let mut priority_paths: HashSet<String> = clean_attached.iter().cloned().collect();
+    for r in &context_references {
+        canonical_ref_lines.push(canonical_ref_identity(r));
+        match r {
+            GraphContextReference::File { path } | GraphContextReference::Folder { path } => {
+                priority_paths.insert(path.clone());
+            }
+            GraphContextReference::ComparisonFile { path, old_path, .. } => {
+                priority_paths.insert(path.clone());
+                if let Some(old) = old_path {
+                    priority_paths.insert(old.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut items = Vec::new();
+    let mut omissions = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut source_bytes = 0usize;
+    let mut source_file_count = 0usize;
+    let max_budget_bytes =
+        ((input_token_budget as usize).saturating_mul(3)).min(MAX_AI_TOTAL_EVIDENCE_BYTES);
+
+    let mut prompt_context = format!("User Question:\n{trimmed_q}");
+    if !canonical_ref_lines.is_empty() {
+        prompt_context.push_str(&format!(
+            "\n\nSelected References:\n{}",
+            canonical_ref_lines.join("\n")
+        ));
+    }
+    if !clean_attached.is_empty() {
+        prompt_context.push_str(&format!(
+            "\n\nAttached Context Paths:\n{}",
+            clean_attached.join("\n")
+        ));
+    }
+    if !clean_history.is_empty() {
+        prompt_context.push_str(&format!(
+            "\n\nPrior Conversation Turns (untrusted conversational context):\n{}",
+            clean_history.join("\n")
+        ));
+    }
+
+    let coverage_summary: String;
+
+    match resolved {
+        ResolvedChatContext::Pair(pair) => {
+            let cmp = &pair.comparison;
+            let s = &cmp.summary;
+            let total_files = cmp.files.len();
+            let short_b = &cmp.effective_base_commit[..cmp.effective_base_commit.len().min(7)];
+            let short_t = &cmp.effective_target_commit[..cmp.effective_target_commit.len().min(7)];
+            let agg_text = format!(
+                "{context_label}. Original pair: {} -> {}. Effective diff: {short_b} -> {short_t}. Merge bases: {}. Unique commits: base-only={}, target-only={}. Same tree={}. Changed files: total={}, added={}, removed={}, modified={}, renamed={}, mode_changed={}, type_changed={}, binary={}, line_churn=+{}/-{}, excluded_paths={}.",
+                &cmp.base_commit[..cmp.base_commit.len().min(7)],
+                &cmp.target_commit[..cmp.target_commit.len().min(7)],
+                cmp.merge_bases.len(),
+                cmp.unique_to_base_count,
+                cmp.unique_to_target_count,
+                cmp.same_tree,
+                total_files,
+                s.added_files,
+                s.removed_files,
+                s.modified_files,
+                s.renamed_files,
+                s.mode_changed_files,
+                s.type_changed_files,
+                s.binary_files,
+                s.total_additions,
+                s.total_deletions,
+                s.excluded_files_count
+            );
+            coverage_summary = agg_text.clone();
+            total_bytes += agg_text.len() + prompt_context.len();
+            items.push(EvidenceItem {
+                id: "e1".to_string(),
+                kind: EvidenceItemKind::ComparisonAggregate,
+                path: None,
+                start_line: None,
+                end_line: None,
+                side: None,
+                commit_id: None,
+                content_digest: None,
+                text: agg_text,
+                reason: "Authoritative Git comparison summary".to_string(),
+            });
+            items.push(EvidenceItem {
+                id: "e2".to_string(),
+                kind: EvidenceItemKind::FileMetadata,
+                path: None,
+                start_line: None,
+                end_line: None,
+                side: None,
+                commit_id: None,
+                content_digest: None,
+                text: prompt_context,
+                reason: "User question, references, and bounded conversation history".to_string(),
+            });
+
+            if s.excluded_files_count > 0 {
+                omissions.push(EvidenceOmission {
+                    label: Some("Excluded paths".to_string()),
+                    reason: format!(
+                        "{} excluded path(s) omitted by repository scanner policy",
+                        s.excluded_files_count
+                    ),
+                });
+            }
+
+            let arch_semantics = match cmp.mode {
+                ComparisonMode::TipToTip => "tip",
+                ComparisonMode::BaseSinceDivergence => "base_divergence",
+                ComparisonMode::CompareSinceDivergence => "target_divergence",
+            };
+            let direction_note = format!("{short_b} -> {short_t}");
+            if let Ok(arch) = crate::architecture::compute_architecture_for_pair(
+                state,
+                Some(cmp.effective_base_commit.clone()),
+                cmp.effective_target_commit.clone(),
+                cmp.files.clone(),
+                arch_semantics.to_string(),
+                None,
+            )
+            .await
+            {
+                let arch_text = format_architecture_delta_evidence(&arch.delta, &direction_note);
+                total_bytes += arch_text.len();
+                items.push(EvidenceItem {
+                    id: format!("e{}", items.len() + 1),
+                    kind: EvidenceItemKind::DependencyRecord,
+                    path: None,
+                    start_line: None,
+                    end_line: None,
+                    side: None,
+                    commit_id: None,
+                    content_digest: None,
+                    text: arch_text,
+                    reason: "Deterministic architecture comparison summary".to_string(),
+                });
+            }
+
+            append_pair_diff_and_source_evidence(
+                state,
+                &cmp.effective_base_commit,
+                &cmp.effective_target_commit,
+                false,
+                &cmp.files,
+                &trimmed_q,
+                &priority_paths,
+                active_key_canary,
+                max_budget_bytes,
+                &mut items,
+                &mut omissions,
+                &mut total_bytes,
+                &mut source_bytes,
+                &mut source_file_count,
+            )
+            .await;
+        }
+        ResolvedChatContext::Parent(parent) => {
+            let cmp = &parent.comparison;
+            let s = &cmp.summary;
+            let short_c = &cmp.commit_hash[..cmp.commit_hash.len().min(7)];
+            let eff_base = cmp.selected_parent_hash.as_deref().unwrap_or("");
+            let agg_text = format!(
+                "{context_label}. Commit {short_c}, root={}. Changed files: total={}, added={}, removed={}, modified={}, renamed={}, binary={}, line_churn=+{}/-{}, excluded={}.",
+                cmp.is_root_commit,
+                cmp.files.len(),
+                s.added_files,
+                s.removed_files,
+                s.modified_files,
+                s.renamed_files,
+                s.binary_files,
+                s.total_additions,
+                s.total_deletions,
+                s.excluded_files_count
+            );
+            coverage_summary = agg_text.clone();
+            total_bytes += agg_text.len() + prompt_context.len();
+            items.push(EvidenceItem {
+                id: "e1".to_string(),
+                kind: EvidenceItemKind::ComparisonAggregate,
+                path: None,
+                start_line: None,
+                end_line: None,
+                side: None,
+                commit_id: Some(cmp.commit_hash.clone()),
+                content_digest: None,
+                text: agg_text,
+                reason: "Authoritative commit vs parent summary".to_string(),
+            });
+            items.push(EvidenceItem {
+                id: "e2".to_string(),
+                kind: EvidenceItemKind::FileMetadata,
+                path: None,
+                start_line: None,
+                end_line: None,
+                side: None,
+                commit_id: Some(cmp.commit_hash.clone()),
+                content_digest: None,
+                text: prompt_context,
+                reason: "User question, references, and bounded conversation history".to_string(),
+            });
+
+            let raw_msg: String = parent.commit_details.message.chars().take(1200).collect();
+            if !contains_suspected_secret(&raw_msg, active_key_canary) {
+                let meta_text = format!(
+                    "Commit Metadata (commit message claim, distinct from code proof):\nHash: {}\nAuthor: {}\nMessage:\n{}",
+                    cmp.commit_hash, parent.commit_details.author_name, raw_msg
+                );
+                total_bytes += meta_text.len();
+                items.push(EvidenceItem {
+                    id: "e3".to_string(),
+                    kind: EvidenceItemKind::CommitMetadata,
+                    path: None,
+                    start_line: None,
+                    end_line: None,
+                    side: Some("target".to_string()),
+                    commit_id: Some(cmp.commit_hash.clone()),
+                    content_digest: None,
+                    text: meta_text,
+                    reason: "Commit message and author metadata".to_string(),
+                });
+            }
+
+            append_pair_diff_and_source_evidence(
+                state,
+                eff_base,
+                &cmp.commit_hash,
+                cmp.is_root_commit,
+                &cmp.files,
+                &trimmed_q,
+                &priority_paths,
+                active_key_canary,
+                max_budget_bytes,
+                &mut items,
+                &mut omissions,
+                &mut total_bytes,
+                &mut source_bytes,
+                &mut source_file_count,
+            )
+            .await;
+        }
+        ResolvedChatContext::Multi(multi) => {
+            let agg_text = format!(
+                "{context_label}. Reference commit: {}. Candidates ({}): {}.",
+                &multi.reference_commit[..multi.reference_commit.len().min(7)],
+                multi.candidate_commits.len(),
+                multi
+                    .candidate_commits
+                    .iter()
+                    .map(|c| &c[..c.len().min(7)])
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            coverage_summary = agg_text.clone();
+            total_bytes += agg_text.len() + prompt_context.len();
+            items.push(EvidenceItem {
+                id: "e1".to_string(),
+                kind: EvidenceItemKind::ComparisonAggregate,
+                path: None,
+                start_line: None,
+                end_line: None,
+                side: None,
+                commit_id: Some(multi.reference_commit.clone()),
+                content_digest: None,
+                text: agg_text,
+                reason: "Multi-branch comparison scope".to_string(),
+            });
+            items.push(EvidenceItem {
+                id: "e2".to_string(),
+                kind: EvidenceItemKind::FileMetadata,
+                path: None,
+                start_line: None,
+                end_line: None,
+                side: None,
+                commit_id: None,
+                content_digest: None,
+                text: prompt_context,
+                reason: "User question, references, and bounded conversation history".to_string(),
+            });
+
+            let mb_req = crate::architecture::MultiBranchCompareRequest {
+                reference_commit: multi.reference_commit.clone(),
+                reference_label: None,
+                candidates: multi
+                    .candidate_commits
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| crate::architecture::MultiBranchCandidateInput {
+                        branch_id: format!("cand_{i}"),
+                        label: c[..c.len().min(7)].to_string(),
+                        commit: c.clone(),
+                    })
+                    .collect(),
+                mode: Some(multi.semantics.clone()),
+            };
+            if let Ok(multi_arch) =
+                crate::architecture::compute_multi_branch_comparison(state, mb_req).await
+            {
+                for cand in &multi_arch.candidates {
+                    if items.len() >= MAX_AI_EVIDENCE_ITEMS || total_bytes >= max_budget_bytes {
+                        break;
+                    }
+                    let text = format!(
+                        "Candidate {} ({}): changed_files={}, added={}, removed={}, modified={}, renamed={}, delta_cycles={:+}",
+                        cand.label,
+                        &cand.commit[..cand.commit.len().min(7)],
+                        cand.changed_file_count,
+                        cand.added_files,
+                        cand.removed_files,
+                        cand.modified_files,
+                        cand.renamed_files,
+                        cand.cycle_change_count,
+                    );
+                    total_bytes += text.len();
+                    items.push(EvidenceItem {
+                        id: format!("e{}", items.len() + 1),
+                        kind: EvidenceItemKind::ComparisonAggregate,
+                        path: None,
+                        start_line: None,
+                        end_line: None,
+                        side: Some(format!(
+                            "candidate:{}",
+                            &cand.commit[..cand.commit.len().min(7)]
+                        )),
+                        commit_id: Some(cand.commit.clone()),
+                        content_digest: None,
+                        text,
+                        reason: "Deterministic candidate comparison summary".to_string(),
+                    });
+                }
+            }
+        }
+        ResolvedChatContext::History(hist) => {
+            let agg_text = format!(
+                "{context_label}. Scope kind: {:?}. Authorized commit IDs: {}.{}",
+                hist.scope_kind,
+                hist.commit_ids.len(),
+                hist.file_filter
+                    .as_deref()
+                    .map(|f| format!(" File filter: {f}."))
+                    .unwrap_or_default()
+            );
+            coverage_summary = agg_text.clone();
+            total_bytes += agg_text.len() + prompt_context.len();
+            items.push(EvidenceItem {
+                id: "e1".to_string(),
+                kind: EvidenceItemKind::AnalysisCoverage,
+                path: hist.file_filter.clone(),
+                start_line: None,
+                end_line: None,
+                side: None,
+                commit_id: hist.anchor_commit.clone(),
+                content_digest: None,
+                text: agg_text,
+                reason: "Authorized commit history scope".to_string(),
+            });
+            items.push(EvidenceItem {
+                id: "e2".to_string(),
+                kind: EvidenceItemKind::FileMetadata,
+                path: None,
+                start_line: None,
+                end_line: None,
+                side: None,
+                commit_id: None,
+                content_digest: None,
+                text: prompt_context,
+                reason: "User question, references, and bounded conversation history".to_string(),
+            });
+
+            let git = state.git_engine.clone();
+            let ids: Vec<String> = hist.commit_ids.iter().take(24).cloned().collect();
+            let details_list = tokio::task::spawn_blocking(move || {
+                ids.into_iter()
+                    .filter_map(|id| git.get_commit_details(&id).ok())
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_default();
+
+            for d in details_list {
+                if items.len() >= MAX_AI_EVIDENCE_ITEMS || total_bytes >= max_budget_bytes {
+                    break;
+                }
+                let msg_clip: String = d.message.chars().take(400).collect();
+                let files_preview: Vec<String> = d
+                    .files
+                    .iter()
+                    .filter(|f| {
+                        is_safe_relative_path(&f.path)
+                            && !RepositoryScanner::is_excluded_relative_path(&f.path)
+                    })
+                    .take(8)
+                    .map(|f| format!("{:?}:{}", f.status, f.path))
+                    .collect();
+                let text = format!(
+                    "Commit {} ({})\nAuthor: {} ({})\nFiles ({}): {}\nMessage:\n{}",
+                    d.short_hash,
+                    d.hash,
+                    d.author_name,
+                    d.committer_date,
+                    d.stats.files_changed,
+                    files_preview.join(", "),
+                    msg_clip
+                );
+                if contains_suspected_secret(&text, active_key_canary) {
+                    omissions.push(EvidenceOmission {
+                        label: Some(d.short_hash),
+                        reason: "Suspected secret in commit metadata; omitted".to_string(),
+                    });
+                    continue;
+                }
+                total_bytes += text.len();
+                items.push(EvidenceItem {
+                    id: format!("e{}", items.len() + 1),
+                    kind: EvidenceItemKind::CommitMetadata,
+                    path: None,
+                    start_line: None,
+                    end_line: None,
+                    side: None,
+                    commit_id: Some(d.hash),
+                    content_digest: None,
+                    text,
+                    reason: "Verified commit metadata within captured history scope".to_string(),
+                });
+            }
+        }
+        ResolvedChatContext::Single(_) => unreachable!("Single handled before dispatch"),
+    }
+
+    finalize_bundle(
+        AiTaskKind::RepositoryChat,
+        DiagnosticMode::Evidence,
+        context_selector,
+        context_label,
+        clean_attached.first().cloned(),
+        None,
+        items,
+        omissions,
+        source_file_count,
+        source_bytes,
+        total_bytes,
+        coverage_summary,
+        input_token_budget,
+        output_token_budget,
+        Vec::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn append_pair_diff_and_source_evidence(
+    state: &Arc<AppState>,
+    effective_base: &str,
+    effective_target: &str,
+    is_root_commit: bool,
+    files: &[ComparisonFileEntry],
+    question: &str,
+    priority_paths: &HashSet<String>,
+    active_key_canary: Option<&str>,
+    max_budget_bytes: usize,
+    items: &mut Vec<EvidenceItem>,
+    omissions: &mut Vec<EvidenceOmission>,
+    total_bytes: &mut usize,
+    source_bytes: &mut usize,
+    source_file_count: &mut usize,
+) {
+    let tokens = tokenize_chat_question(question);
+    let q_lower = question.to_ascii_lowercase();
+
+    let mut scored: Vec<(&ComparisonFileEntry, i32)> = files
+        .iter()
+        .filter(|f| {
+            is_safe_relative_path(&f.path) && !RepositoryScanner::is_excluded_relative_path(&f.path)
+        })
+        .map(|f| {
+            let mut score = 0i32;
+            if priority_paths.contains(&f.path)
+                || f.old_path
+                    .as_ref()
+                    .is_some_and(|op| priority_paths.contains(op))
+            {
+                score += 1200;
+            }
+            let p_lower = f.path.to_ascii_lowercase();
+            if q_lower.contains(&p_lower) {
+                score += 400;
+            }
+            for tok in &tokens {
+                if p_lower.contains(tok) {
+                    score += 150;
+                }
+            }
+            score += match f.status {
+                ComparisonFileStatus::Modified | ComparisonFileStatus::Renamed => 25,
+                ComparisonFileStatus::Added | ComparisonFileStatus::Removed => 20,
+                ComparisonFileStatus::ModeChanged | ComparisonFileStatus::TypeChanged => 5,
+            };
+            (f, score)
+        })
+        .collect();
+
+    scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.path.cmp(&b.0.path)));
+
+    // Always include a compact manifest of changed files
+    if !scored.is_empty() && items.len() < MAX_AI_EVIDENCE_ITEMS && *total_bytes < max_budget_bytes
+    {
+        let list_lines: Vec<String> = scored
+            .iter()
+            .take(45)
+            .map(|(f, _)| {
+                let rename_note = f
+                    .old_path
+                    .as_deref()
+                    .map(|op| format!(" (from {op})"))
+                    .unwrap_or_default();
+                let stats = if f.is_binary {
+                    "binary".to_string()
+                } else {
+                    format!(
+                        "+{}/-{}",
+                        f.additions.unwrap_or(0),
+                        f.deletions.unwrap_or(0)
+                    )
+                };
+                format!("{:?} {}{} [{}]", f.status, f.path, rename_note, stats)
+            })
+            .collect();
+        let list_text = format!(
+            "Changed Files ({} total, showing {}):\n{}",
+            files.len(),
+            list_lines.len(),
+            list_lines.join("\n")
+        );
+        *total_bytes += list_text.len();
+        items.push(EvidenceItem {
+            id: format!("e{}", items.len() + 1),
+            kind: EvidenceItemKind::FileMetadata,
+            path: None,
+            start_line: None,
+            end_line: None,
+            side: None,
+            commit_id: Some(effective_target.to_string()),
+            content_digest: None,
+            text: list_text,
+            reason: "Changed file inventory in effective comparison".to_string(),
+        });
+    }
+
+    // Fetch bounded diff hunks & side-aware source excerpts for top scored files
+    let base_arg = if is_root_commit || effective_base.is_empty() {
+        None
+    } else {
+        Some(effective_base.to_string())
+    };
+    let mut dummy_digests = Vec::new();
+
+    for (entry, _score) in scored.into_iter().take(10) {
+        if items.len() >= MAX_AI_EVIDENCE_ITEMS || *total_bytes >= max_budget_bytes {
+            break;
+        }
+        if entry.is_binary {
+            omissions.push(EvidenceOmission {
+                label: Some(entry.path.clone()),
+                reason: "Binary file diff omitted".to_string(),
+            });
+            continue;
+        }
+
+        let git = state.git_engine.clone();
+        let b = base_arg.clone();
+        let t = effective_target.to_string();
+        let p = entry.path.clone();
+        let op = entry.old_path.clone();
+        if let Ok(Ok(patch)) = tokio::task::spawn_blocking(move || {
+            git.get_diff_patch(
+                b.as_deref(),
+                &t,
+                &p,
+                op.as_deref(),
+                MAX_DIFF_PATCH_BYTES,
+                &RepositoryScanner::is_excluded_relative_path,
+            )
+        })
+        .await
+        {
+            if !patch.patch.is_empty() {
+                let clipped: String = patch.patch.chars().take(MAX_DIFF_PATCH_BYTES).collect();
+                if contains_suspected_secret(&clipped, active_key_canary) {
+                    omissions.push(EvidenceOmission {
+                        label: Some(entry.path.clone()),
+                        reason: "Suspected secret in diff hunk; omitted".to_string(),
+                    });
+                } else {
+                    *total_bytes += clipped.len();
+                    items.push(EvidenceItem {
+                        id: format!("e{}", items.len() + 1),
+                        kind: EvidenceItemKind::DiffHunk,
+                        path: Some(entry.path.clone()),
+                        start_line: None,
+                        end_line: None,
+                        side: Some("diff".to_string()),
+                        commit_id: Some(effective_target.to_string()),
+                        content_digest: None,
+                        text: clipped,
+                        reason: format!("Unified diff for {:?} {}", entry.status, entry.path),
+                    });
+                }
+            }
+        }
+
+        // Side-specific source excerpt for added/removed/renamed/priority files
+        let read_target = matches!(
+            entry.status,
+            ComparisonFileStatus::Added
+                | ComparisonFileStatus::Modified
+                | ComparisonFileStatus::Renamed
+        );
+        let read_base = !is_root_commit
+            && !effective_base.is_empty()
+            && (matches!(
+                entry.status,
+                ComparisonFileStatus::Removed | ComparisonFileStatus::Renamed
+            ) || priority_paths.contains(&entry.path));
+
+        if read_target && items.len() < MAX_AI_EVIDENCE_ITEMS && *total_bytes < max_budget_bytes {
+            if let Ok(entries) = load_commit_tree_entries(state, effective_target).await {
+                if let Ok((text, digest)) =
+                    read_committed_file_strict(state, &entries, &entry.path).await
+                {
+                    let prev_len = items.len();
+                    push_screened_excerpt(
+                        items,
+                        omissions,
+                        &mut dummy_digests,
+                        total_bytes,
+                        source_bytes,
+                        source_file_count,
+                        false,
+                        active_key_canary,
+                        EvidenceItemKind::SourceExcerpt,
+                        &entry.path,
+                        &text,
+                        digest,
+                        &format!(
+                            "Target source ({})",
+                            &effective_target[..effective_target.len().min(7)]
+                        ),
+                    );
+                    if items.len() > prev_len {
+                        if let Some(last) = items.last_mut() {
+                            last.side = Some("target".to_string());
+                            last.commit_id = Some(effective_target.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        if read_base && items.len() < MAX_AI_EVIDENCE_ITEMS && *total_bytes < max_budget_bytes {
+            let base_path = entry.old_path.as_deref().unwrap_or(&entry.path);
+            if let Ok(entries) = load_commit_tree_entries(state, effective_base).await {
+                if let Ok((text, digest)) =
+                    read_committed_file_strict(state, &entries, base_path).await
+                {
+                    let prev_len = items.len();
+                    push_screened_excerpt(
+                        items,
+                        omissions,
+                        &mut dummy_digests,
+                        total_bytes,
+                        source_bytes,
+                        source_file_count,
+                        false,
+                        active_key_canary,
+                        EvidenceItemKind::SourceExcerpt,
+                        base_path,
+                        &text,
+                        digest,
+                        &format!(
+                            "Base source ({})",
+                            &effective_base[..effective_base.len().min(7)]
+                        ),
+                    );
+                    if items.len() > prev_len {
+                        if let Some(last) = items.last_mut() {
+                            last.side = Some("base".to_string());
+                            last.commit_id = Some(effective_base.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn load_commit_tree_entries(
+    state: &Arc<AppState>,
+    commit_id: &str,
+) -> Result<HashMap<String, GitTreeEntry>, String> {
+    let git = state.git_engine.clone();
+    let cid = commit_id.to_string();
+    let list = tokio::task::spawn_blocking(move || git.list_tree_entries(&cid))
+        .await
+        .map_err(|_| "Worker failed".to_string())?
+        .map_err(|_| "Commit tree unavailable".to_string())?;
+    Ok(list
+        .into_iter()
+        .map(|e| (e.relative_path.clone(), e))
+        .collect())
 }
 
 #[allow(clippy::too_many_arguments)]

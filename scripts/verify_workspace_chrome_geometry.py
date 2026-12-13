@@ -33,6 +33,9 @@ import signal
 import shutil
 import tempfile
 import subprocess
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from browser_test_helpers import poll_until
 import socket
 import re
 import urllib.request
@@ -363,7 +366,12 @@ def run_suite():
                 collapse_btn = page.get_by_role("button", name="Collapse repository inspector", exact=True)
                 assert collapse_btn.is_visible(), "Outer 'Collapse repository inspector' button must be visible"
                 collapse_btn.click()
-                page.wait_for_function("() => (document.querySelector('.left-inspector-slot')?.getBoundingClientRect().width ?? 0) === 0", timeout=5000)
+                poll_until(
+                    page,
+                    "() => (document.querySelector('.left-inspector-slot')?.getBoundingClientRect().width ?? 0) === 0",
+                    timeout_s=5.0,
+                    description="left inspector slot collapsed to width 0",
+                )
                 time.sleep(0.15)
                 verify_geometry_invariants(page, vp_name, "State E: Left Sidebar Collapsed", w, h)
 

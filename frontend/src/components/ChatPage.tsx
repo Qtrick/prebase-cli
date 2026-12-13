@@ -2,8 +2,10 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
-  Bot,
+  Check,
   ChevronDown,
+  ChevronRight,
+  Copy,
   FileCode2,
   Folder,
   GitCommitHorizontal,
@@ -136,6 +138,7 @@ export const ChatPage: React.FC<ChatPageProps> = ({
   onStopThread,
   onInspectFile,
 }) => {
+  const [copiedTurnId, setCopiedTurnId] = useState<string | null>(null);
   const [threadMenuOpen, setThreadMenuOpen] = useState(false);
   const [attachMenuOpen, setAttachMenuOpen] = useState(false);
   const [attachFilter, setAttachFilter] = useState('');
@@ -444,10 +447,14 @@ export const ChatPage: React.FC<ChatPageProps> = ({
 
       {contextMismatch && activeThread && (
         <div className="chat-context-banner" role="status">
-          <span>
-            Pinned to <strong>{activeThread.contextLabel}</strong> · Current:{' '}
-            <strong>{currentContextLabel}</strong>
-          </span>
+          <div className="chat-context-banner-text">
+            <span className="chat-context-pinned">
+              Pinned to <strong>{activeThread.contextLabel}</strong>
+            </span>
+            <span className="chat-context-current">
+              Current view: {currentContextLabel}
+            </span>
+          </div>
           <button
             type="button"
             className="chat-context-switch-btn"
@@ -477,7 +484,15 @@ export const ChatPage: React.FC<ChatPageProps> = ({
               under your own API key. Threads are ephemeral in session memory.
             </p>
             <div className="chat-example-grid">
-              {EXAMPLE_PROMPTS.map((prompt) => (
+              {(currentContext.kind === 'branch_comparison' ||
+              currentContext.kind === 'commit_comparison'
+                ? [
+                    'What user-facing features or behavior changed?',
+                    'Which architectural areas are affected?',
+                    'What are the key risks and limitations in this diff?',
+                  ]
+                : EXAMPLE_PROMPTS
+              ).map((prompt) => (
                 <button
                   key={prompt}
                   type="button"
@@ -495,13 +510,17 @@ export const ChatPage: React.FC<ChatPageProps> = ({
         ) : (
           <div className="chat-turns-list">
             {activeThread.turns.map((turn) => (
-              <div key={turn.id} className={`chat-turn chat-turn-${turn.role}`}>
-                <div className="chat-turn-avatar">
-                  {turn.role === 'assistant' ? <Bot size={14} /> : <span>You</span>}
-                </div>
+              <article
+                key={turn.id}
+                className={`chat-turn chat-turn-${turn.role}`}
+                aria-label={turn.role === 'user' ? 'Your message' : 'Assistant response'}
+              >
+                <span className="sr-only">
+                  {turn.role === 'user' ? 'You:' : 'Ask PreBase:'}
+                </span>
                 <div className="chat-turn-body">
                   {turn.role === 'user' && (
-                    <>
+                    <div className="chat-user-bubble">
                       {turn.contextReferences && turn.contextReferences.length > 0 && (
                         <div className="chat-turn-context-chips">
                           {turn.contextReferences.map((ref) => {
@@ -521,39 +540,54 @@ export const ChatPage: React.FC<ChatPageProps> = ({
                         </div>
                       )}
                       <p className="chat-user-text">{turn.text}</p>
-                    </>
-                  )}
-
-                  {turn.role === 'assistant' && turn.isStreaming && (
-                    <div className="chat-streaming-state" role="status">
-                      <span className="ai-spinner" aria-hidden="true" />
-                      <span>{turn.stageLabel || 'Thinking...'}</span>
-                      {turn.events && turn.events.length > 0 && (
-                        <button
-                          type="button"
-                          className="ai-activity-toggle"
-                          aria-expanded={expandedActivityTurnId === turn.id}
-                          onClick={() =>
-                            setExpandedActivityTurnId(
-                              expandedActivityTurnId === turn.id ? null : turn.id
-                            )
-                          }
-                        >
-                          Activity ({turn.events.length})
-                        </button>
-                      )}
                     </div>
                   )}
 
-                  {expandedActivityTurnId === turn.id && turn.events && (
-                    <ul className="ai-activity-list">
-                      {turn.events.map((ev, idx) => (
-                        <li key={idx}>
-                          <span>{ev.message}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
+                  {turn.role === 'assistant' &&
+                    (turn.isStreaming || (turn.events && turn.events.length > 0)) && (
+                      <div className="chat-activity-stack">
+                        {turn.isStreaming && (
+                          <div className="chat-streaming-state" role="status">
+                            <span className="ai-spinner" aria-hidden="true" />
+                            <span>{turn.stageLabel || 'Thinking...'}</span>
+                          </div>
+                        )}
+                        {turn.events && turn.events.length > 0 && (
+                          <div className="chat-activity-disclosure">
+                            <button
+                              type="button"
+                              className="ai-activity-toggle"
+                              aria-expanded={expandedActivityTurnId === turn.id}
+                              onClick={() =>
+                                setExpandedActivityTurnId(
+                                  expandedActivityTurnId === turn.id ? null : turn.id
+                                )
+                              }
+                            >
+                              {expandedActivityTurnId === turn.id ? (
+                                <ChevronDown size={12} aria-hidden="true" />
+                              ) : (
+                                <ChevronRight size={12} aria-hidden="true" />
+                              )}
+                              <span>
+                                {turn.isStreaming
+                                  ? `Activity (${turn.events.length})`
+                                  : `Inspected ${turn.events.length} step${turn.events.length === 1 ? '' : 's'}`}
+                              </span>
+                            </button>
+                            {expandedActivityTurnId === turn.id && (
+                              <ul className="ai-activity-list">
+                                {turn.events.map((ev, idx) => (
+                                  <li key={idx}>
+                                    <span>{ev.message}</span>
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
 
                   {turn.pendingPreview && (
                     <div className="chat-preview-card">
@@ -610,22 +644,13 @@ export const ChatPage: React.FC<ChatPageProps> = ({
                   )}
 
                   {turn.result && (
-                    <div className="chat-answer-card ai-reveal-block">
-                      <div className="ai-result-head">
-                        <div className="ai-result-badges">
-                          <span className="ai-badge-generated">AI-Generated</span>
-                          <span className="ai-badge-model">{turn.result.provenance.model_id}</span>
-                        </div>
-                        <div className="ai-result-meta">
-                          <span>{turn.result.manifest.context_label}</span>
-                        </div>
-                      </div>
+                    <div className="chat-assistant-flow ai-reveal-block">
                       <p className="chat-answer-summary">{turn.text}</p>
 
                       {turn.result.output.task_kind === 'repository_chat' && (
-                        <div className="chat-answer-blocks">
+                        <div className="chat-answer-sections">
                           {turn.result.output.blocks.map((block, bIdx) => (
-                            <div key={bIdx} className="chat-answer-block">
+                            <section key={bIdx} className="chat-answer-section">
                               <div className="chat-block-header">
                                 {block.heading && <h4>{block.heading}</h4>}
                                 <span className={`ai-claim-badge ai-claim-${block.claim_type}`}>
@@ -652,10 +677,10 @@ export const ChatPage: React.FC<ChatPageProps> = ({
                                 turn.result!.cited_items,
                                 turn.result!.manifest.context
                               )}
-                            </div>
+                            </section>
                           ))}
                           {turn.result.output.suggested_paths.length > 0 && (
-                            <div className="chat-answer-block">
+                            <section className="chat-answer-section">
                               <h4>Inspect next</h4>
                               <ul className="ai-claim-list">
                                 {turn.result.output.suggested_paths.map((sp, sIdx) => (
@@ -674,7 +699,7 @@ export const ChatPage: React.FC<ChatPageProps> = ({
                                   </li>
                                 ))}
                               </ul>
-                            </div>
+                            </section>
                           )}
                           {turn.result.output.limitations.length > 0 && (
                             <div className="chat-limitations">
@@ -688,10 +713,97 @@ export const ChatPage: React.FC<ChatPageProps> = ({
                           )}
                         </div>
                       )}
+
+                      {(turn.result.output.task_kind === 'branch_comparison_summary' ||
+                        turn.result.output.task_kind === 'commit_comparison_summary') && (
+                        <div className="chat-imported-sections">
+                          {turn.result.output.notable_changes.length > 0 && (
+                            <section className="chat-answer-section">
+                              <h4>Notable changes</h4>
+                              <ul className="ai-claim-list">
+                                {turn.result.output.notable_changes.map((nc, idx) => (
+                                  <li key={idx}>
+                                    <span className={`ai-claim-badge ai-claim-${nc.claim_type}`}>
+                                      {nc.claim_type.replace(/_/g, ' ')}
+                                    </span>{' '}
+                                    <span>{nc.claim}</span>
+                                    {renderEvidenceBadges(
+                                      nc.evidence_ids,
+                                      turn.result!.cited_items,
+                                      turn.result!.manifest.context
+                                    )}
+                                  </li>
+                                ))}
+                              </ul>
+                            </section>
+                          )}
+                          {turn.result.output.inspect_next.length > 0 && (
+                            <section className="chat-answer-section">
+                              <h4>Inspect next</h4>
+                              <ul className="ai-claim-list">
+                                {turn.result.output.inspect_next.map((fp, idx) => (
+                                  <li key={idx} className="ai-start-item">
+                                    <button
+                                      type="button"
+                                      className="ai-target-link mono"
+                                      onClick={() =>
+                                        onInspectFile(fp.target, turn.result!.manifest.context)
+                                      }
+                                    >
+                                      {fp.target}
+                                    </button>
+                                    <span className="ai-claim-text">{fp.reason}</span>
+                                  </li>
+                                ))}
+                              </ul>
+                            </section>
+                          )}
+                          {turn.result.output.limitations.length > 0 && (
+                            <div className="chat-limitations">
+                              <strong>Limitations</strong>
+                              <ul>
+                                {turn.result.output.limitations.map((lim, idx) => (
+                                  <li key={idx}>{lim}</li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      <footer className="chat-answer-provenance">
+                        <span className="chat-provenance-text">
+                          {turn.result.provenance.model_id} · {turn.result.manifest.context_label}
+                          {turn.result.cached ? ' · Cached' : ''}
+                        </span>
+                        <button
+                          type="button"
+                          className="chat-copy-answer-btn"
+                          title="Copy answer"
+                          aria-label="Copy answer"
+                          onClick={() => {
+                            const out = turn.result?.output;
+                            const parts = [turn.text];
+                            if (out?.task_kind === 'repository_chat') {
+                              for (const b of out.blocks) {
+                                if (b.heading) parts.push(`\n## ${b.heading}`);
+                                if (b.text) parts.push(b.text);
+                                for (const it of b.items) parts.push(`- ${it}`);
+                              }
+                            }
+                            void navigator.clipboard?.writeText(parts.join('\n'));
+                            setCopiedTurnId(turn.id);
+                            window.setTimeout(() => setCopiedTurnId(null), 1500);
+                          }}
+                        >
+                          {copiedTurnId === turn.id ? <Check size={12} /> : <Copy size={12} />}
+                          <span>{copiedTurnId === turn.id ? 'Copied' : 'Copy'}</span>
+                        </button>
+                      </footer>
                     </div>
                   )}
                 </div>
-              </div>
+              </article>
             ))}
             <div ref={messagesEndRef} />
           </div>

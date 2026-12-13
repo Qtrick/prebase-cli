@@ -7440,3 +7440,158 @@ async fn test_commit_grouping_opt_in_scope_security_and_validation() {
     prebase_server::ai::gemini::validate_commit_grouping(&mut big_resp, &big_allowed, &big_items)
         .unwrap();
 }
+
+#[tokio::test]
+async fn test_campaign21_comparison_chat_prepare_tool_loop_and_policy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    let run_git = |args: &[&str]| {
+        let st = std::process::Command::new("git")
+            .current_dir(repo)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {:?} failed", args);
+    };
+
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.name", "PreBase Test"]);
+    run_git(&["config", "user.email", "test@prebase.dev"]);
+
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(
+        repo.join("src/auth.ts"),
+        "export function checkAuth(token: string) { return true; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join(".env"),
+        "SECRET_CANARY=AIzaSyNeverLeakComparisonCanary999\n",
+    )
+    .unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "feat: initial permissive auth"]);
+    let base_sha = String::from_utf8_lossy(
+        &std::process::Command::new("git")
+            .current_dir(repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+
+    std::fs::write(
+        repo.join("src/auth.ts"),
+        "export function checkAuth(token: string) { return token.length > 10; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/routes.ts"),
+        "import { checkAuth } from './auth';\nexport const route = () => checkAuth('abcdefghijk');\n",
+    )
+    .unwrap();
+    run_git(&["add", "."]);
+    run_git(&[
+        "commit",
+        "-m",
+        "fix(auth): validate token length and add routes",
+    ]);
+    let target_sha = String::from_utf8_lossy(
+        &std::process::Command::new("git")
+            .current_dir(repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+
+    let state = Arc::new(prebase_server::state::AppState::new(
+        repo.to_path_buf(),
+        "repo".to_string(),
+        "repo-c21".to_string(),
+        "test-token".to_string(),
+        None,
+        0,
+        false,
+    ));
+
+    let pair_ctx = prebase_server::ai::AiContextSelector::BranchComparison {
+        base_commit: base_sha.clone(),
+        target_commit: target_sha.clone(),
+        effective_base_commit: base_sha.clone(),
+        effective_target_commit: target_sha.clone(),
+        mode: prebase_git::ComparisonMode::TipToTip,
+        selected_merge_base: None,
+    };
+
+    let bundle = prebase_server::ai::evidence::prepare_repository_chat_bundle(
+        &state,
+        pair_ctx.clone(),
+        "what exactly changes (in terms of features)?".to_string(),
+        vec![],
+        vec![],
+        vec![],
+        12000,
+        2048,
+        Some("AIzaSyNeverLeakComparisonCanary999"),
+    )
+    .await
+    .expect("comparison chat preparation must succeed");
+
+    let serialized = serde_json::to_string(&bundle.items).unwrap();
+    assert!(!serialized.contains("AIzaSyNeverLeakComparisonCanary999"));
+    assert!(bundle
+        .items
+        .iter()
+        .any(|it| it.kind == prebase_server::ai::EvidenceItemKind::ComparisonAggregate));
+    assert!(bundle
+        .items
+        .iter()
+        .any(|it| it.kind == prebase_server::ai::EvidenceItemKind::DiffHunk));
+    assert!(bundle
+        .items
+        .iter()
+        .any(|it| it.side.as_deref() == Some("target")));
+
+    // CommitComparison (root commit vs empty tree) also succeeds
+    let root_ctx = prebase_server::ai::AiContextSelector::CommitComparison {
+        commit_hash: base_sha,
+        selected_parent_hash: None,
+        is_root_commit: true,
+    };
+    let root_bundle = prebase_server::ai::evidence::prepare_repository_chat_bundle(
+        &state,
+        root_ctx,
+        "What was introduced in the root commit?".to_string(),
+        vec![],
+        vec![],
+        vec![],
+        12000,
+        2048,
+        None,
+    )
+    .await
+    .expect("root commit chat preparation must succeed");
+    assert!(!root_bundle.items.is_empty());
+
+    // Synthetic context is cleanly rejected
+    let synth = prebase_server::ai::evidence::prepare_repository_chat_bundle(
+        &state,
+        prebase_server::ai::AiContextSelector::Synthetic,
+        "hello".to_string(),
+        vec![],
+        vec![],
+        vec![],
+        4000,
+        512,
+        None,
+    )
+    .await;
+    assert!(synth.is_err());
+}

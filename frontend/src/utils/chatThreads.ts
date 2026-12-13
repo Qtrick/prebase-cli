@@ -39,18 +39,47 @@ export interface ChatThread {
 }
 
 export function formatContextKey(ctx: AiContextSelector): string {
-  if (ctx.kind === 'working_tree') return `working_tree:r${ctx.published_revision}`;
-  if (ctx.kind === 'committed') return `committed:${ctx.commit_id}`;
+  if (ctx.kind === 'working_tree') return JSON.stringify(['working_tree', ctx.published_revision]);
+  if (ctx.kind === 'committed') return JSON.stringify(['committed', ctx.commit_id]);
   if (ctx.kind === 'branch_comparison') {
-    return `branch_comparison:${ctx.base_commit}:${ctx.target_commit}:${ctx.mode}`;
+    return JSON.stringify([
+      'branch_comparison',
+      ctx.base_commit,
+      ctx.target_commit,
+      ctx.effective_base_commit,
+      ctx.effective_target_commit,
+      ctx.mode,
+      ctx.selected_merge_base ?? null,
+    ]);
   }
   if (ctx.kind === 'commit_comparison') {
-    return `commit_comparison:${ctx.commit_hash}:${ctx.selected_parent_hash ?? ''}`;
+    return JSON.stringify([
+      'commit_comparison',
+      ctx.commit_hash,
+      ctx.selected_parent_hash ?? null,
+      ctx.is_root_commit,
+    ]);
   }
   if (ctx.kind === 'multi_branch_comparison') {
-    return `multi:${ctx.reference_commit}:${ctx.candidate_commits.join(',')}`;
+    return JSON.stringify([
+      'multi_branch_comparison',
+      ctx.reference_commit,
+      ctx.candidate_commits,
+      ctx.semantics,
+    ]);
   }
-  return 'synthetic';
+  if (ctx.kind === 'commit_history_scope') {
+    return JSON.stringify([
+      'commit_history_scope',
+      ctx.scope_kind,
+      ctx.anchor_commit ?? null,
+      ctx.base_commit ?? null,
+      ctx.target_commit ?? null,
+      ctx.file_filter ?? null,
+      ctx.commit_ids,
+    ]);
+  }
+  return JSON.stringify(['synthetic']);
 }
 
 export function deriveThreadTitle(text: string): string {

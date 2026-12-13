@@ -19,6 +19,9 @@ import time
 
 from playwright.sync_api import expect, sync_playwright
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from browser_test_helpers import poll_until
+
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RELEASE_BIN = os.path.join(ROOT_DIR, "target", "release", "prebase.exe" if os.name == "nt" else "prebase")
 DEBUG_BIN = os.path.join(ROOT_DIR, "target", "debug", "prebase.exe" if os.name == "nt" else "prebase")
@@ -198,9 +201,7 @@ def main() -> None:
             dialog.get_by_role("button", name="Back to workspace").click()
             expect(dialog).to_be_hidden()
             page.locator(".theme-toggle-btn").click()
-            page.wait_for_function(
-                "() => document.documentElement.getAttribute('data-theme') === 'light'"
-            )
+            expect(page.locator("html")).to_have_attribute("data-theme", "light", timeout=5000)
             page.set_viewport_size({"width": 1024, "height": 768})
             trigger.click()
             expect(dialog).to_be_visible()
@@ -272,7 +273,11 @@ def main() -> None:
             source.press("Enter")
             target.fill("src/helper.ts")
             target.press("Enter")
-            page.wait_for_function("() => window.__heldPath === true")
+            poll_until(
+                page,
+                "() => window.__heldPath === true",
+                description="__heldPath === true",
+            )
             expect(panel.get_by_role("status")).to_contain_text("Tracing dependency path")
             target.fill("not-a-selected-file")
             page.evaluate("() => { window.__releasePath(); window.__restorePathFetch(); }")
@@ -288,10 +293,14 @@ def main() -> None:
             problem_path = os.path.join(repo, "src", "problem.tsx")
             with open(problem_path, "w") as problem:
                 problem.write("import { absent } from './absent';\nexport const Broken = () => <div>{\n")
-            page.wait_for_function("""async () => {
-              const snapshot = await (await fetch('/api/v1/network')).json();
-              return snapshot.issues.some(issue => issue.file_path === 'src/problem.tsx');
-            }""")
+            poll_until(
+                page,
+                """async () => {
+                  const snapshot = await (await fetch('/api/v1/network')).json();
+                  return snapshot.issues.some(issue => issue.file_path === 'src/problem.tsx');
+                }""",
+                description="src/problem.tsx issue published",
+            )
             page.get_by_role("button", name="Analysis", exact=True).click()
             expect(analysis).to_be_visible()
             expect(analysis).to_contain_text("problem.tsx")
@@ -321,10 +330,14 @@ def main() -> None:
             selected_kind = next(issue["issue_kind"] for issue in snapshot["issues"] if issue["file_path"] == "src/problem.tsx")
             category.select_option(selected_kind)
             os.unlink(problem_path)
-            page.wait_for_function("""async () => {
-              const snapshot = await (await fetch('/api/v1/network')).json();
-              return !snapshot.issues.some(issue => issue.file_path === 'src/problem.tsx');
-            }""")
+            poll_until(
+                page,
+                """async () => {
+                  const snapshot = await (await fetch('/api/v1/network')).json();
+                  return !snapshot.issues.some(issue => issue.file_path === 'src/problem.tsx');
+                }""",
+                description="src/problem.tsx issue cleared",
+            )
             expect(analysis).to_contain_text("No analysis issues in this revision.")
             expect(category).to_have_count(0)
             analysis.get_by_role("button", name="Back to workspace").click()

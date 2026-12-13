@@ -269,6 +269,37 @@ export const api = {
     }
     return request<HistoryPage>(url, signal);
   },
+  searchHistory: (
+    params: {
+      rev?: string | null;
+      file?: string | null;
+      q?: string;
+      date_field?: 'committer' | 'author';
+      from?: number | null;
+      to?: number | null;
+      sort?: 'newest' | 'oldest';
+      limit?: number;
+      max_scan?: number;
+      cursor?: string | null;
+    },
+    signal?: AbortSignal
+  ) => {
+    const search = new URLSearchParams();
+    if (params.rev) search.set('rev', params.rev);
+    if (params.file) search.set('file', params.file);
+    if (params.q) search.set('q', params.q);
+    if (params.date_field) search.set('date_field', params.date_field);
+    if (params.from !== undefined && params.from !== null) search.set('from', String(params.from));
+    if (params.to !== undefined && params.to !== null) search.set('to', String(params.to));
+    if (params.sort) search.set('sort', params.sort);
+    if (params.limit) search.set('limit', String(params.limit));
+    if (params.max_scan) search.set('max_scan', String(params.max_scan));
+    if (params.cursor) search.set('cursor', params.cursor);
+    return request<import('../types/temporal').HistorySearchResult>(
+      `/api/v1/history/search?${search.toString()}`,
+      signal
+    );
+  },
   getCommitDetails: (hash: string, signal?: AbortSignal) =>
     request<CommitDetails>(`/api/v1/commits/${encodeURIComponent(hash)}`, signal),
   getFileHistory: (

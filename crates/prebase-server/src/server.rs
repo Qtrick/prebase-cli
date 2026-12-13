@@ -52,6 +52,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/edges/*edge_id", get(handle_inspect_edge))
         .route("/source/*file_path", get(handle_get_source))
         .route("/history", get(handle_history))
+        .route("/history/search", get(handle_history_search))
         .route("/commits/*hash", get(handle_commit_details))
         .route("/file-history", get(handle_file_history))
         .route("/git/status", get(handle_git_status))

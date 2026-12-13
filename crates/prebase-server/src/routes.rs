@@ -83,6 +83,20 @@ pub struct ImpactQuery {
 }
 
 #[derive(Deserialize)]
+pub struct HistorySearchQuery {
+    pub rev: Option<String>,
+    pub file: Option<String>,
+    pub q: Option<String>,
+    pub date_field: Option<String>,
+    pub from: Option<i64>,
+    pub to: Option<i64>,
+    pub sort: Option<String>,
+    pub limit: Option<usize>,
+    pub max_scan: Option<usize>,
+    pub cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
 pub struct DependencyPathQuery {
     pub source: Option<String>,
     pub from: Option<String>,
@@ -521,6 +535,105 @@ pub async fn handle_history(
         prebase_git::GitError::InvalidRevision(_) => (StatusCode::BAD_REQUEST, e.to_string()),
         _ => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     })
+}
+
+pub async fn handle_history_search(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<HistorySearchQuery>,
+) -> Result<Json<prebase_git::HistorySearchResult>, (StatusCode, String)> {
+    let git = state.git_engine.clone();
+    let file_filter = match query
+        .file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(fp) => {
+            let clean_path = fp.trim_start_matches('/').trim_start_matches('\\');
+            if !is_safe_relative_path(clean_path)
+                || RepositoryScanner::is_excluded_relative_path(clean_path)
+            {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "Access denied for excluded or invalid path".to_string(),
+                ));
+            }
+            Some(clean_path.to_string())
+        }
+        None => None,
+    };
+
+    let date_field = match query.date_field.as_deref().unwrap_or("committer") {
+        "committer" => prebase_git::HistorySearchDateField::Committer,
+        "author" => prebase_git::HistorySearchDateField::Author,
+        other => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("Unsupported date_field: {other}"),
+            ))
+        }
+    };
+
+    let sort = match query.sort.as_deref().unwrap_or("newest") {
+        "newest" => prebase_git::HistorySearchSort::Newest,
+        "oldest" => prebase_git::HistorySearchSort::Oldest,
+        other => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("Unsupported sort: {other}"),
+            ))
+        }
+    };
+
+    let anchor = if let Some(rev) = query
+        .rev
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let g = git.clone();
+        let r = rev.to_string();
+        let resolved = tokio::task::spawn_blocking(move || g.resolve_revision(&r))
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .map_err(|_| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "Invalid revision anchor".to_string(),
+                )
+            })?;
+        Some(resolved.commit_id)
+    } else {
+        None
+    };
+
+    let params = prebase_git::HistorySearchParams {
+        anchor,
+        file_filter,
+        query: query.q.unwrap_or_default(),
+        date_field,
+        from_inclusive: query.from,
+        to_exclusive: query.to,
+        sort,
+        limit: query.limit.unwrap_or(50).clamp(1, 200),
+        max_scan: query.max_scan.unwrap_or(5000).clamp(100, 10000),
+        cursor: query.cursor,
+    };
+
+    tokio::task::spawn_blocking(move || git.search_history_at(&params))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map(Json)
+        .map_err(|e| match e {
+            prebase_git::GitError::StaleCursor(_) => {
+                (StatusCode::GONE, "Search cursor is stale".to_string())
+            }
+            prebase_git::GitError::InvalidRevision(msg) => (StatusCode::BAD_REQUEST, msg),
+            _ => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "History search failed".to_string(),
+            ),
+        })
 }
 
 pub async fn handle_commit_details(

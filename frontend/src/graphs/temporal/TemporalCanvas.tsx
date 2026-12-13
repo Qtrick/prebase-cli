@@ -30,6 +30,7 @@ interface TemporalCanvasProps {
   activeThemeMemberHashes?: Set<string> | null;
   initialScrollTop?: number;
   onScrollTopChange?: (scrollTop: number) => void;
+  revealCommitRequest?: { hash: string; timestamp: number } | null;
 }
 
 export const TemporalCanvas: React.FC<TemporalCanvasProps> = ({
@@ -49,6 +50,7 @@ export const TemporalCanvas: React.FC<TemporalCanvasProps> = ({
   activeThemeMemberHashes = null,
   initialScrollTop,
   onScrollTopChange,
+  revealCommitRequest,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
@@ -69,6 +71,15 @@ export const TemporalCanvas: React.FC<TemporalCanvasProps> = ({
   const didDragRef = useRef(false);
 
   const layout = useMemo(() => computeTemporalLayout(commits, isFiltered), [commits, isFiltered]);
+
+  const totalContentHeight = useMemo(() => {
+    if (layout.nodes.length === 0) return 0;
+    const lastNode = layout.nodes[layout.nodes.length - 1];
+    const rowBottom = lastNode.y + ROW_HEIGHT / 2;
+    const maxEdgeY = layout.edges.reduce((acc, e) => Math.max(acc, e.fromY, e.toY), 0);
+    const paintedBottom = Math.max(rowBottom, maxEdgeY + 8);
+    return Math.ceil(paintedBottom + 24);
+  }, [layout]);
 
   // Fit View helper: aligns view to top without squishing vertical timeline or altering scale
   const fitView = useCallback(() => {
@@ -113,6 +124,35 @@ export const TemporalCanvas: React.FC<TemporalCanvasProps> = ({
       }
     }
   }, [commits, fitView, initialScrollTop]);
+
+  // Clamp native scrollTop when content shrinks (e.g. file filter or branch switch)
+  useEffect(() => {
+    const sc = scrollContainerRef.current;
+    if (!sc) return;
+    const maxScroll = Math.max(0, totalContentHeight - sc.clientHeight);
+    if (sc.scrollTop > maxScroll) {
+      sc.scrollTop = maxScroll;
+      onScrollTopChange?.(maxScroll);
+      setTransform({ x: 0, y: -maxScroll, k: 1.0 });
+    }
+  }, [totalContentHeight, viewportSize.height, onScrollTopChange]);
+
+  // Reveal requested commit (e.g. from History search)
+  useEffect(() => {
+    if (!revealCommitRequest?.hash) return;
+    const targetNode = layout.nodes.find(
+      (n) => n.commit.hash.toLowerCase() === revealCommitRequest.hash.toLowerCase()
+    );
+    if (targetNode && scrollContainerRef.current) {
+      const height = scrollContainerRef.current.clientHeight || viewportSize.height || 600;
+      const maxScroll = Math.max(0, totalContentHeight - height);
+      const targetY = Math.max(0, Math.min(maxScroll, targetNode.y - height / 2));
+      scrollContainerRef.current.scrollTo({
+        top: targetY,
+        behavior: isDocumentMotionEnabled() ? 'smooth' : 'auto',
+      });
+    }
+  }, [revealCommitRequest, layout.nodes, totalContentHeight, viewportSize.height]);
 
   // External trigger for fit view
   useEffect(() => {
@@ -642,7 +682,14 @@ export const TemporalCanvas: React.FC<TemporalCanvasProps> = ({
     <div
       ref={containerRef}
       className="temporal-canvas-container"
-      style={{ width: '100%', height: '100%', position: 'relative', overflow: 'hidden' }}
+      style={{
+        width: '100%',
+        height: '100%',
+        flex: '1 1 0',
+        minHeight: 0,
+        position: 'relative',
+        overflow: 'hidden',
+      }}
     >
       <div
         ref={scrollContainerRef}
@@ -652,6 +699,7 @@ export const TemporalCanvas: React.FC<TemporalCanvasProps> = ({
           height: '100%',
           overflowY: 'auto',
           overflowX: 'hidden',
+          overscrollBehaviorY: 'contain',
           position: 'relative',
         }}
         onScroll={handleNativeScroll}
@@ -679,7 +727,7 @@ export const TemporalCanvas: React.FC<TemporalCanvasProps> = ({
         <div
           className="temporal-scroll-spacer"
           style={{
-            height: Math.max(layout.bounds.height + 120, 600),
+            height: Math.max(0, totalContentHeight - viewportSize.height),
             width: '100%',
             position: 'relative',
             pointerEvents: 'none',

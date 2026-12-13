@@ -224,3 +224,31 @@ export type ServerEvent =
   | { type: 'workspace.navigate'; data: WorkspaceNavigateEventData }
   | { type: 'heartbeat'; data: { timestamp: number } };
 
+export type HistorySearchDateField = 'committer' | 'author';
+export type HistorySearchSort = 'newest' | 'oldest';
+export type HistorySearchMatchKind = 'sha' | 'subject' | 'body' | 'date';
+
+export interface HistorySearchItem {
+  hash: string;
+  short_hash: string;
+  parent_hashes: string[];
+  author_name: string;
+  author_timestamp: number;
+  committer_timestamp: number;
+  subject: string;
+  match_kind: HistorySearchMatchKind;
+  match_snippet?: string | null;
+  topo_index: number;
+}
+
+export interface HistorySearchResult {
+  pinned_head: string;
+  items: HistorySearchItem[];
+  next_cursor: string | null;
+  has_more: boolean;
+  total_matches: number | null;
+  scanned_count: number;
+  truncated_by_scan_limit: boolean;
+  ambiguous_sha_prefix: boolean;
+}
+

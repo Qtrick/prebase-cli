@@ -27,8 +27,8 @@ export function computeTemporalTextLayout(
 ): TemporalTextLayoutResult {
   const { containerWidth, summaryX, summaryText, metaText, measureText } = params;
 
-  // Leave 20px padding from the right canvas edge
-  const availableWidth = Math.max(60, containerWidth - summaryX - 20);
+  // Leave 16px padding from the right canvas edge without forcing overflow on narrow panes
+  const availableWidth = Math.max(0, containerWidth - summaryX - 16);
 
   const truncate = (text: string, maxPx: number): { text: string; width: number } => {
     const measured = measureText(text);
@@ -60,8 +60,8 @@ export function computeTemporalTextLayout(
     const maxSummaryWidth = Math.min(540, availableWidth - 220);
     const summaryRes = truncate(summaryText, maxSummaryWidth);
     const metaX = summaryX + Math.max(summaryRes.width + 24, Math.min(360, maxSummaryWidth + 16));
-    const maxMetaWidth = containerWidth - 20 - metaX;
-    const metaRes = truncate(metaText, Math.max(60, maxMetaWidth));
+    const maxMetaWidth = Math.max(0, containerWidth - 16 - metaX);
+    const metaRes = truncate(metaText, maxMetaWidth);
 
     return {
       summaryX,

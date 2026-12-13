@@ -6,6 +6,27 @@ cd "$ROOT_DIR"
 
 echo "==> Running full verification check..."
 
+# 0. Strict-CSP browser test lint guard (no active string-eval wait_for_function)
+echo "--> Checking browser test scripts for strict-CSP safety..."
+if python3 -c "
+import pathlib, sys, tokenize
+bad = []
+for p in sorted(pathlib.Path('scripts').glob('*.py')):
+    with p.open('rb') as f:
+        tokens = list(tokenize.tokenize(f.readline))
+    for i in range(len(tokens) - 1):
+        if tokens[i].type == tokenize.NAME and tokens[i].string == 'wait_for_function' and tokens[i + 1].string == '(':
+            bad.append(f'{p}:{tokens[i].start[0]}: active wait_for_function(')
+if bad:
+    print('Strict-CSP violation: active wait_for_function() found (use browser_test_helpers.poll_until):')
+    print('\n'.join(bad))
+    sys.exit(1)
+"; then
+    echo "Strict-CSP browser script check passed."
+else
+    exit 1
+fi
+
 # 1. Shell script syntax
 echo "--> Checking Shell script syntax..."
 for script in scripts/*.sh; do

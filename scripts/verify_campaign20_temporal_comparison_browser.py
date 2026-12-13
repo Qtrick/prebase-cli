@@ -33,6 +33,9 @@ import subprocess
 import sys
 import tempfile
 import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from browser_test_helpers import poll_until
 from pathlib import Path
 from playwright.sync_api import expect, sync_playwright
 
@@ -249,7 +252,11 @@ def verify_part_a_release_binary(fixture: dict) -> None:
             canvas_box = page.locator("canvas.temporal-canvas").bounding_box()
             assert canvas_box is not None
             # Wait for canvas layout ready
-            page.wait_for_function("() => window.__prebaseTemporalDebug && window.__prebaseTemporalDebug.getLayout().nodes.length > 5")
+            poll_until(
+                page,
+                "() => Boolean(window.__prebaseTemporalDebug && window.__prebaseTemporalDebug.getLayout().nodes.length > 5)",
+                description="temporal layout nodes > 5",
+            )
             pos0 = page.evaluate("() => window.__prebaseTemporalDebug.getScreenPosition(0)")
             pos3 = page.evaluate("() => window.__prebaseTemporalDebug.getScreenPosition(3)")
             assert pos0 is not None and pos3 is not None
@@ -275,7 +282,13 @@ def verify_part_a_release_binary(fixture: dict) -> None:
             expect(load_more_btn).to_be_visible()
             initial_count = page.evaluate("() => window.__prebaseTemporalDebug.getLayout().nodes.length")
             load_more_btn.click()
-            page.wait_for_function(f"() => window.__prebaseTemporalDebug.getLayout().nodes.length > {initial_count}", timeout=10000)
+            poll_until(
+                page,
+                "(prevCount) => (window.__prebaseTemporalDebug?.getLayout().nodes.length ?? 0) > prevCount",
+                arg=initial_count,
+                timeout_s=10.0,
+                description="temporal layout nodes > initial_count",
+            )
             ok("History pagination expanded commit graph while preserving comparison state")
 
             # Drill out to Network and return Back to History
@@ -289,7 +302,7 @@ def verify_part_a_release_binary(fixture: dict) -> None:
 
             # Check Light theme & narrow viewport (1020x840)
             page.get_by_role("button", name="Switch to light mode").click()
-            page.wait_for_function("() => document.documentElement.getAttribute('data-theme') === 'light'")
+            expect(page.locator("html")).to_have_attribute("data-theme", "light", timeout=5000)
             page.wait_for_timeout(350)
             page.screenshot(path=str(OUT_DIR / "02-history-pair-compare-light-1500.png"))
             page.set_viewport_size({"width": 1020, "height": 840})
@@ -407,7 +420,11 @@ def verify_part_b_ai_grouping_lifecycle() -> None:
 
             # Toggle theme highlight -> verify TemporalCanvas debug overlay
             panel.get_by_role("button", name="Highlight").first.click()
-            page.wait_for_function("() => window.__prebaseTemporalDebug && window.__prebaseTemporalDebug.getComparisonState().activeThemeCount === 2")
+            poll_until(
+                page,
+                "() => Boolean(window.__prebaseTemporalDebug && window.__prebaseTemporalDebug.getComparisonState().activeThemeCount === 2)",
+                description="activeThemeCount === 2",
+            )
             page.screenshot(path=str(OUT_DIR / "04-history-ai-grouping-dark.png"))
             ok("Verified theme grouping consent, groups, ungrouped partition, and DAG highlight")
 
@@ -424,7 +441,11 @@ def verify_part_b_ai_grouping_lifecycle() -> None:
             expect(cg_off).not_to_be_checked(timeout=10000)
             page.locator(".bottom-nav").get_by_role("button", name="History").click()
             expect(page.locator(".history-grouping-panel")).to_have_count(0)
-            page.wait_for_function("() => window.__prebaseTemporalDebug && window.__prebaseTemporalDebug.getComparisonState().activeThemeCount === 0")
+            poll_until(
+                page,
+                "() => Boolean(window.__prebaseTemporalDebug && window.__prebaseTemporalDebug.getComparisonState().activeThemeCount === 0)",
+                description="activeThemeCount === 0",
+            )
             ok("Toggling off AI commit grouping cleared grouping panel and DAG highlight cleanly")
 
             assert len(page_errors) == 0, f"Uncaught page errors: {page_errors}"

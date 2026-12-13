@@ -15,7 +15,7 @@ export function computeTemporalScrollBounds(
   contentHeight: number,
   viewportHeight: number,
   topPadding = 60,
-  bottomPadding = 120
+  bottomPadding = 24
 ): TemporalScrollBounds {
   const maxY = topPadding;
   const minY = Math.min(maxY, viewportHeight - contentHeight - bottomPadding);

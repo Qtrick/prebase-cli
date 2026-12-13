@@ -306,3 +306,67 @@ pub struct CommitGroupingRecord {
     pub total_changed_files: usize,
     pub excluded_files_count: usize,
 }
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HistorySearchDateField {
+    Committer,
+    Author,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HistorySearchSort {
+    Newest,
+    Oldest,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HistorySearchMatchKind {
+    Sha,
+    Subject,
+    Body,
+    Date,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HistorySearchParams {
+    pub anchor: Option<String>,
+    pub file_filter: Option<String>,
+    pub query: String,
+    pub date_field: HistorySearchDateField,
+    pub from_inclusive: Option<i64>,
+    pub to_exclusive: Option<i64>,
+    pub sort: HistorySearchSort,
+    pub limit: usize,
+    pub max_scan: usize,
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HistorySearchItem {
+    pub hash: String,
+    pub short_hash: String,
+    pub parent_hashes: Vec<String>,
+    pub author_name: String,
+    pub author_timestamp: i64,
+    pub committer_timestamp: i64,
+    pub subject: String,
+    pub match_kind: HistorySearchMatchKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_snippet: Option<String>,
+    pub topo_index: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HistorySearchResult {
+    pub pinned_head: String,
+    pub items: Vec<HistorySearchItem>,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+    pub total_matches: Option<usize>,
+    pub scanned_count: usize,
+    pub truncated_by_scan_limit: bool,
+    pub ambiguous_sha_prefix: bool,
+}

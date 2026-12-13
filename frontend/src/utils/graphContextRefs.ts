@@ -108,6 +108,14 @@ export function graphRefKey(ref: GraphContextReference): string {
       const b = normalizePath(ref.second_path);
       return a <= b ? `file_pair:${a}<>${b}` : `file_pair:${b}<>${a}`;
     }
+    case 'comparison_file':
+      return `cmp_file:${ref.side ?? 'both'}:${ref.old_path ?? ''}:${ref.path}`;
+    case 'commit':
+      return `commit:${ref.commit_id.trim()}`;
+    case 'commit_set': {
+      const ids = Array.from(new Set(ref.commit_ids.map((id) => id.trim()).filter(Boolean))).sort();
+      return `commit_set:${ref.label ?? ''}:${ids.join(',')}`;
+    }
   }
 }
 
@@ -139,6 +147,12 @@ export function formatGraphRefLabel(
       return `${ref.area_ids.length} areas`;
     case 'file_pair':
       return `${basename(ref.first_path)} ↔ ${basename(ref.second_path)}`;
+    case 'comparison_file':
+      return ref.side ? `${basename(ref.path)} (${ref.side})` : basename(ref.path);
+    case 'commit':
+      return `Commit ${ref.commit_id.slice(0, 7)}`;
+    case 'commit_set':
+      return ref.label?.trim() || `${ref.commit_ids.length} commits`;
   }
 }
 
@@ -158,6 +172,12 @@ export function formatGraphRefTitle(ref: GraphContextReference): string {
       return `Areas (${ref.area_ids.join(', ')})`;
     case 'file_pair':
       return `File pair: ${normalizePath(ref.first_path)} ↔ ${normalizePath(ref.second_path)}`;
+    case 'comparison_file':
+      return `Comparison file: ${ref.path}${ref.old_path ? ` (from ${ref.old_path})` : ''}${ref.side ? ` [${ref.side}]` : ''}`;
+    case 'commit':
+      return `Commit: ${ref.commit_id}`;
+    case 'commit_set':
+      return `Commits (${ref.commit_ids.length}): ${ref.label ?? ''}`;
   }
 }
 
@@ -177,6 +197,12 @@ export function buildDefaultQuestionForRef(ref: GraphContextReference): string {
       return `Explain how these ${ref.area_ids.length} selected areas relate and depend on each other.`;
     case 'file_pair':
       return `Explain how ${normalizePath(ref.first_path)} and ${normalizePath(ref.second_path)} are connected.`;
+    case 'comparison_file':
+      return `Explain what changed in ${ref.path} and how it affects behavior.`;
+    case 'commit':
+      return `Explain what commit ${ref.commit_id.slice(0, 7)} changes.`;
+    case 'commit_set':
+      return `Summarize what these ${ref.commit_ids.length} commits change.`;
   }
 }
 

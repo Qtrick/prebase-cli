@@ -11,7 +11,8 @@ use crate::error::GitError;
 use crate::model::{
     BranchCatalog, BranchInfo, BranchKind, CommitDetails, CommitStats, CommitSummary, FileChange,
     FileChangeStatus, FileHistoryResult, GitStatus, GitTreeEntry, GitTreeEntryKind, HistoryPage,
-    ResolvedRevision,
+    HistorySearchDateField, HistorySearchItem, HistorySearchMatchKind, HistorySearchParams,
+    HistorySearchResult, HistorySearchSort, ResolvedRevision,
 };
 use crate::topology::assign_topological_lanes;
 
@@ -970,6 +971,281 @@ impl GitEngine {
             total_commits,
         })
     }
+
+    pub fn search_history_at(
+        &self,
+        params: &HistorySearchParams,
+    ) -> Result<HistorySearchResult, GitError> {
+        if !self.is_git_repository() {
+            return Err(GitError::NotAGitRepository(self.root_path.clone()));
+        }
+
+        if params.query.len() > 512 || params.query.chars().count() > 256 {
+            return Err(GitError::InvalidRevision(
+                "Search query exceeds maximum length".to_string(),
+            ));
+        }
+
+        if let (Some(from), Some(to)) = (params.from_inclusive, params.to_exclusive) {
+            if from >= to {
+                return Err(GitError::InvalidRevision(
+                    "Invalid date range: start must precede end".to_string(),
+                ));
+            }
+        }
+
+        let clean_file_filter = match params.file_filter.as_deref() {
+            Some(fp) => {
+                let cleaned = fp.trim_start_matches('/').trim_start_matches('\\');
+                if cleaned.is_empty() {
+                    None
+                } else {
+                    if cleaned.contains('\0')
+                        || std::path::Path::new(cleaned)
+                            .components()
+                            .any(|c| matches!(c, std::path::Component::ParentDir))
+                    {
+                        return Err(GitError::InvalidRevision(cleaned.to_string()));
+                    }
+                    Some(cleaned.to_string())
+                }
+            }
+            None => None,
+        };
+
+        let current_head = match params.anchor.as_deref() {
+            Some(rev) => {
+                let r = rev.trim();
+                if !is_valid_commit_hash(r) {
+                    return Err(GitError::InvalidRevision(r.to_string()));
+                }
+                r.to_string()
+            }
+            None => match self.get_head_commit() {
+                Some(h) => h,
+                None => {
+                    return Ok(HistorySearchResult {
+                        pinned_head: String::new(),
+                        items: Vec::new(),
+                        next_cursor: None,
+                        has_more: false,
+                        total_matches: Some(0),
+                        scanned_count: 0,
+                        truncated_by_scan_limit: false,
+                        ambiguous_sha_prefix: false,
+                    });
+                }
+            },
+        };
+
+        let fetch_limit = params.limit.clamp(1, 200);
+        let max_scan = params.max_scan.clamp(100, 10000);
+        let fingerprint = compute_search_fingerprint(
+            clean_file_filter.as_deref(),
+            &params.query,
+            params.date_field,
+            params.from_inclusive,
+            params.to_exclusive,
+            params.sort,
+            max_scan,
+        );
+
+        let (pinned_head, offset) = match params.cursor.as_deref() {
+            Some(c) if !c.trim().is_empty() => {
+                let cursor_str = c.trim();
+                let parts: Vec<&str> = cursor_str.split(':').collect();
+                if parts.len() != 4 || parts[0] != "v1" {
+                    return Err(GitError::StaleCursor(cursor_str.to_string()));
+                }
+                let head_part = parts[1].trim();
+                let fp_part = parts[2].trim();
+                let offset_part = parts[3].trim();
+
+                if !is_valid_commit_hash(head_part) || fp_part != fingerprint {
+                    return Err(GitError::StaleCursor(cursor_str.to_string()));
+                }
+
+                if params.anchor.is_some() && head_part != current_head {
+                    return Err(GitError::StaleCursor(cursor_str.to_string()));
+                }
+
+                let is_valid_ancestor = if head_part == current_head {
+                    true
+                } else {
+                    self.run_git_cmd(&["merge-base", "--is-ancestor", head_part, &current_head])
+                        .is_ok()
+                };
+                if !is_valid_ancestor {
+                    return Err(GitError::StaleCursor(cursor_str.to_string()));
+                }
+
+                let parsed_offset = offset_part
+                    .parse::<usize>()
+                    .map_err(|_| GitError::StaleCursor(cursor_str.to_string()))?;
+                (head_part.to_string(), parsed_offset)
+            }
+            _ => (current_head.clone(), 0),
+        };
+
+        let scan_n_arg = (max_scan + 1).to_string();
+        let mut args: Vec<&str> = vec![
+            "log",
+            "--topo-order",
+            "--format=%H%x00%P%x00%an%x00%at%x00%ct%x00%s%x00%b%x00",
+            "-n",
+            &scan_n_arg,
+        ];
+        if clean_file_filter.is_some() {
+            args.push("--follow");
+        }
+        args.push(&pinned_head);
+        if let Some(ref fp) = clean_file_filter {
+            args.push("--");
+            args.push(fp.as_str());
+        }
+
+        let output_bytes = self.run_git_cmd(&args)?;
+        let fields: Vec<&[u8]> = output_bytes.split(|&b| b == 0).collect();
+        let chunks = fields.as_chunks::<7>().0;
+
+        let truncated_by_scan_limit = chunks.len() > max_scan;
+        let scanned_chunks = if truncated_by_scan_limit {
+            &chunks[..max_scan]
+        } else {
+            chunks
+        };
+        let scanned_count = scanned_chunks.len();
+
+        let q = params.query.as_str();
+        let q_lower = q.to_lowercase();
+        let is_hex_prefix = q.len() >= 4 && q.chars().all(|c| c.is_ascii_hexdigit());
+
+        let mut matches: Vec<HistorySearchItem> = Vec::new();
+        let mut sha_match_count = 0usize;
+
+        for (topo_index, chunk) in scanned_chunks.iter().enumerate() {
+            let hash = String::from_utf8_lossy(chunk[0]).trim().to_string();
+            if hash.is_empty() {
+                continue;
+            }
+            let short_hash = if hash.len() >= 7 {
+                hash[..7].to_string()
+            } else {
+                hash.clone()
+            };
+            let parent_hashes = String::from_utf8_lossy(chunk[1])
+                .split_whitespace()
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .collect();
+            let author_name = sanitize_git_text(&String::from_utf8_lossy(chunk[2]));
+            let author_timestamp = String::from_utf8_lossy(chunk[3])
+                .trim()
+                .parse::<i64>()
+                .unwrap_or(0);
+            let committer_timestamp = String::from_utf8_lossy(chunk[4])
+                .trim()
+                .parse::<i64>()
+                .unwrap_or(0);
+            let subject = sanitize_git_text(&String::from_utf8_lossy(chunk[5]));
+            let body = sanitize_git_multiline(&String::from_utf8_lossy(chunk[6]));
+
+            let ts = match params.date_field {
+                HistorySearchDateField::Author => author_timestamp,
+                HistorySearchDateField::Committer => committer_timestamp,
+            };
+            if let Some(from) = params.from_inclusive {
+                if ts < from {
+                    continue;
+                }
+            }
+            if let Some(to) = params.to_exclusive {
+                if ts >= to {
+                    continue;
+                }
+            }
+
+            let (match_kind, match_snippet) = if q_lower.is_empty() {
+                (HistorySearchMatchKind::Date, None)
+            } else if is_hex_prefix && hash.to_ascii_lowercase().starts_with(&q_lower) {
+                sha_match_count += 1;
+                (HistorySearchMatchKind::Sha, None)
+            } else if subject.to_lowercase().contains(&q_lower) {
+                (HistorySearchMatchKind::Subject, None)
+            } else if let Some(snippet) = extract_body_match_snippet(&body, &q_lower) {
+                (HistorySearchMatchKind::Body, Some(snippet))
+            } else {
+                continue;
+            };
+
+            matches.push(HistorySearchItem {
+                hash,
+                short_hash,
+                parent_hashes,
+                author_name,
+                author_timestamp,
+                committer_timestamp,
+                subject,
+                match_kind,
+                match_snippet,
+                topo_index,
+            });
+        }
+
+        let ambiguous_sha_prefix = is_hex_prefix && sha_match_count > 1;
+
+        matches.sort_by(|a, b| {
+            // Exact SHA match ranks first when searching by hex
+            if is_hex_prefix {
+                let a_exact = a.hash.eq_ignore_ascii_case(&q_lower);
+                let b_exact = b.hash.eq_ignore_ascii_case(&q_lower);
+                if a_exact != b_exact {
+                    return b_exact.cmp(&a_exact);
+                }
+            }
+            let ts_a = match params.date_field {
+                HistorySearchDateField::Author => a.author_timestamp,
+                HistorySearchDateField::Committer => a.committer_timestamp,
+            };
+            let ts_b = match params.date_field {
+                HistorySearchDateField::Author => b.author_timestamp,
+                HistorySearchDateField::Committer => b.committer_timestamp,
+            };
+            let ord = match params.sort {
+                HistorySearchSort::Newest => ts_b.cmp(&ts_a),
+                HistorySearchSort::Oldest => ts_a.cmp(&ts_b),
+            };
+            ord.then_with(|| a.hash.cmp(&b.hash))
+        });
+
+        let total_found = matches.len();
+        let total_matches = if truncated_by_scan_limit {
+            None
+        } else {
+            Some(total_found)
+        };
+
+        let start = offset.min(total_found);
+        let end = (start + fetch_limit).min(total_found);
+        let has_more = end < total_found;
+        let items = matches[start..end].to_vec();
+        let next_cursor = if has_more {
+            Some(format!("v1:{pinned_head}:{fingerprint}:{end}"))
+        } else {
+            None
+        };
+
+        Ok(HistorySearchResult {
+            pinned_head,
+            items,
+            next_cursor,
+            has_more,
+            total_matches,
+            scanned_count,
+            truncated_by_scan_limit,
+            ambiguous_sha_prefix,
+        })
+    }
 }
 
 pub fn is_valid_commit_hash(s: &str) -> bool {
@@ -1156,6 +1432,93 @@ fn sanitize_git_text(raw: &str) -> String {
         .collect::<String>()
         .trim()
         .to_string()
+}
+
+fn sanitize_git_multiline(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| (!c.is_control() || c == ' ' || c == '\n') && !is_bidi_control(c))
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn extract_body_match_snippet(body: &str, q_lower: &str) -> Option<String> {
+    if q_lower.is_empty() || body.is_empty() {
+        return None;
+    }
+    let body_lower = body.to_lowercase();
+    let byte_idx = body_lower.find(q_lower)?;
+    // Find safe char boundary around byte_idx
+    let mut start_char = 0usize;
+    let mut match_char = 0usize;
+    for (ci, (bi, _)) in body.char_indices().enumerate() {
+        if bi <= byte_idx {
+            match_char = ci;
+        } else {
+            break;
+        }
+    }
+    if match_char > 40 {
+        start_char = match_char - 40;
+    }
+    let snippet_chars: String = body
+        .chars()
+        .skip(start_char)
+        .take(140)
+        .map(|c| if c == '\n' { ' ' } else { c })
+        .collect();
+    let trimmed = snippet_chars.trim();
+    if trimmed.is_empty() {
+        None
+    } else if start_char > 0 {
+        Some(format!("…{trimmed}"))
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn compute_search_fingerprint(
+    file_filter: Option<&str>,
+    query: &str,
+    date_field: HistorySearchDateField,
+    from_inclusive: Option<i64>,
+    to_exclusive: Option<i64>,
+    sort: HistorySearchSort,
+    max_scan: usize,
+) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x100000001b3);
+    };
+    feed(file_filter.unwrap_or("").as_bytes());
+    feed(query.as_bytes());
+    feed(match date_field {
+        HistorySearchDateField::Committer => b"committer",
+        HistorySearchDateField::Author => b"author",
+    });
+    feed(
+        from_inclusive
+            .map(|v| v.to_string())
+            .unwrap_or_default()
+            .as_bytes(),
+    );
+    feed(
+        to_exclusive
+            .map(|v| v.to_string())
+            .unwrap_or_default()
+            .as_bytes(),
+    );
+    feed(match sort {
+        HistorySearchSort::Newest => b"newest",
+        HistorySearchSort::Oldest => b"oldest",
+    });
+    feed(max_scan.to_string().as_bytes());
+    format!("{hash:016x}")
 }
 
 /// Parses NUL-terminated `git for-each-ref` records into `BranchInfo` entries.

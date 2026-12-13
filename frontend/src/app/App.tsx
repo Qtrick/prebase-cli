@@ -56,6 +56,7 @@ const CommitInspector = lazy(() =>
 import { BranchSelector, RepositoryViewContext } from '../components/BranchSelector';
 import { ComparisonBar } from '../components/ComparisonBar';
 import { HistoryComparisonDetail } from '../components/HistoryComparisonDetail';
+import { HistorySearchBar } from '../components/HistorySearchBar';
 const AiSettingsModal = lazy(() =>
   import('../components/AiSettingsModal').then((m) => ({ default: m.AiSettingsModal }))
 );
@@ -75,6 +76,7 @@ import {
   BranchInfo,
   ComparisonFileEntry,
   ComparisonMode,
+  HistorySearchItem,
 } from '../types/temporal';
 import {
   Share2,
@@ -467,6 +469,10 @@ export const App: React.FC = () => {
   const [historySelectedEntry, setHistorySelectedEntry] = useState<ComparisonFileEntry | null>(null);
   const [historyMobilePane, setHistoryMobilePane] = useState<'timeline' | 'details'>('details');
   const historyScrollTopRef = useRef(0);
+  const [revealCommitRequest, setRevealCommitRequest] = useState<{
+    hash: string;
+    timestamp: number;
+  } | null>(null);
   const historyCompareGenRef = useRef(0);
   const historyCompareAbortRef = useRef<AbortController | null>(null);
   const historyMembershipAbortRef = useRef<AbortController | null>(null);
@@ -805,6 +811,100 @@ export const App: React.FC = () => {
       }
     }
   }, [nextCursor, isLoadingMore, loadCommits, temporalFilterPath, showLiveNotice]);
+
+  const handleSelectAndRevealSearchCommit = useCallback(
+    async (item: HistorySearchItem) => {
+      const existing = commits.find((c) => c.hash.toLowerCase() === item.hash.toLowerCase());
+      if (existing) {
+        setSelectedCommit(existing);
+        setRevealCommitRequest({ hash: existing.hash, timestamp: Date.now() });
+        return;
+      }
+
+      const fallbackSummary: CommitSummary = {
+        hash: item.hash,
+        short_hash: item.short_hash,
+        parent_hashes: item.parent_hashes,
+        author_name: item.author_name,
+        author_email: '',
+        author_timestamp: item.author_timestamp,
+        summary: item.subject,
+        lane: 0,
+      };
+      setSelectedCommit(fallbackSummary);
+
+      // Bounded pagination to reveal unloaded commit in the DAG (up to 5 pages of 200)
+      if (!nextCursor || !hasMoreCommits || item.topo_index >= 1000) {
+        return;
+      }
+      if (commitsAbortControllerRef.current) {
+        commitsAbortControllerRef.current.abort();
+      }
+      const controller = new AbortController();
+      commitsAbortControllerRef.current = controller;
+      const currentToken = ++commitsRequestTokenRef.current;
+      const revAnchor = activeRevRef.current;
+      setIsLoadingMore(true);
+      try {
+        let cursorIter: string | null = nextCursor;
+        let more: boolean = hasMoreCommits;
+        let total = totalCommits;
+        const appended: CommitSummary[] = [];
+        let foundInAppended = false;
+        for (let pageIdx = 0; pageIdx < 5 && cursorIter && more; pageIdx++) {
+          if (temporalFilterPath) {
+            const res = await api.getFileHistory(
+              temporalFilterPath,
+              200,
+              cursorIter,
+              controller.signal,
+              revAnchor
+            );
+            if (currentToken !== commitsRequestTokenRef.current) return;
+            appended.push(...res.commits);
+            cursorIter = res.next_cursor || null;
+            more = res.has_more ?? false;
+            total = res.total_commits ?? total;
+            if (res.commits.some((c) => c.hash.toLowerCase() === item.hash.toLowerCase())) {
+              foundInAppended = true;
+              break;
+            }
+          } else {
+            const res = await api.getHistory(200, cursorIter, controller.signal, revAnchor);
+            if (currentToken !== commitsRequestTokenRef.current) return;
+            appended.push(...res.commits);
+            cursorIter = res.next_cursor;
+            more = res.has_more;
+            total = res.total_commits;
+            if (res.commits.some((c) => c.hash.toLowerCase() === item.hash.toLowerCase())) {
+              foundInAppended = true;
+              break;
+            }
+          }
+        }
+        if (appended.length > 0) {
+          setCommits((prev) => {
+            const seen = new Set(prev.map((c) => c.hash));
+            const unique = appended.filter((c) => !seen.has(c.hash));
+            return [...prev, ...unique];
+          });
+          setNextCursor(cursorIter);
+          setHasMoreCommits(more);
+          setTotalCommits(total);
+        }
+        if (foundInAppended) {
+          setRevealCommitRequest({ hash: item.hash, timestamp: Date.now() });
+        }
+      } catch (err: unknown) {
+        if (err instanceof Error && err.name === 'AbortError') return;
+      } finally {
+        if (currentToken === commitsRequestTokenRef.current) {
+          setIsLoadingMore(false);
+        }
+      }
+    },
+    [commits, nextCursor, hasMoreCommits, totalCommits, temporalFilterPath]
+  );
 
   // Load commits when active tab is temporal or filter changes (gated by session initialization)
   useEffect(() => {
@@ -2568,21 +2668,61 @@ export const App: React.FC = () => {
     });
   }, []);
 
-  const currentAiContext = useMemo(
-    () =>
-      viewContext.kind === 'committed'
-        ? { kind: 'committed' as const, commit_id: viewContext.commitId }
-        : { kind: 'working_tree' as const, published_revision: snapshot?.revision ?? 1 },
-    [viewContext, snapshot?.revision]
-  );
+  const activeScopedComparison =
+    activeTab === 'temporal'
+      ? historyComparison
+      : activeTab === 'network'
+        ? comparison
+        : null;
 
-  const currentAiContextLabel = useMemo(
-    () =>
-      viewContext.kind === 'committed'
-        ? `${viewContext.displayRef} (${viewContext.shortCommitId})`
-        : `Working tree (r${snapshot?.revision ?? 1})`,
-    [viewContext, snapshot?.revision]
-  );
+  const currentAiContext = useMemo(() => {
+    if (activeScopedComparison) {
+      if (activeScopedComparison.selectedCommit) {
+        return {
+          kind: 'commit_comparison' as const,
+          commit_hash: activeScopedComparison.selectedCommit.commit_hash,
+          selected_parent_hash: activeScopedComparison.selectedCommit.selected_parent_hash ?? null,
+          is_root_commit: activeScopedComparison.selectedCommit.is_root_commit,
+        };
+      }
+      return {
+        kind: 'branch_comparison' as const,
+        base_commit: activeScopedComparison.result.base_commit,
+        target_commit: activeScopedComparison.result.target_commit,
+        effective_base_commit: activeScopedComparison.result.effective_base_commit,
+        effective_target_commit: activeScopedComparison.result.effective_target_commit,
+        mode: activeScopedComparison.result.mode,
+        selected_merge_base: activeScopedComparison.result.selected_merge_base ?? null,
+      };
+    }
+    if (activeTab === 'temporal' && selectedCommit) {
+      return { kind: 'committed' as const, commit_id: selectedCommit.hash };
+    }
+    return viewContext.kind === 'committed'
+      ? { kind: 'committed' as const, commit_id: viewContext.commitId }
+      : { kind: 'working_tree' as const, published_revision: snapshot?.revision ?? 1 };
+  }, [activeScopedComparison, activeTab, selectedCommit, viewContext, snapshot?.revision]);
+
+  const currentAiContextLabel = useMemo(() => {
+    if (activeScopedComparison) {
+      if (activeScopedComparison.selectedCommit) {
+        const shortC = activeScopedComparison.selectedCommit.short_hash;
+        const parent = activeScopedComparison.selectedCommit.is_root_commit
+          ? 'empty tree'
+          : (activeScopedComparison.selectedCommit.selected_parent_hash ?? '').slice(0, 7);
+        return `Commit ${shortC} vs ${parent}`;
+      }
+      const shortB = activeScopedComparison.result.effective_base_commit.slice(0, 7);
+      const shortT = activeScopedComparison.result.effective_target_commit.slice(0, 7);
+      return `Comparison: ${shortB} → ${shortT}`;
+    }
+    if (activeTab === 'temporal' && selectedCommit) {
+      return `Commit ${selectedCommit.short_hash}`;
+    }
+    return viewContext.kind === 'committed'
+      ? `${viewContext.displayRef} (${viewContext.shortCommitId})`
+      : `Working tree (r${snapshot?.revision ?? 1})`;
+  }, [activeScopedComparison, activeTab, selectedCommit, viewContext, snapshot?.revision]);
 
   const chatController = useChatController(currentAiContext, currentAiContextLabel, aiSettings);
 
@@ -4182,6 +4322,32 @@ export const App: React.FC = () => {
                         }`}
                       >
                         <div className="history-timeline-pane">
+                          <HistorySearchBar
+                            anchorCommit={
+                              viewContext.kind === 'committed' ? viewContext.commitId : null
+                            }
+                            fileFilter={temporalFilterPath}
+                            hasCommits={commits.length > 0}
+                            onSelectAndRevealCommit={handleSelectAndRevealSearchCommit}
+                            onSetComparisonBase={(hash) => {
+                              const currentTarget =
+                                historyCompareTargetCommit &&
+                                historyCompareTargetCommit.toLowerCase() !== hash.toLowerCase()
+                                  ? historyCompareTargetCommit
+                                  : commits.find((c) => c.hash.toLowerCase() !== hash.toLowerCase())?.hash ??
+                                    hash;
+                              void runHistoryCommitPairComparison(hash, currentTarget, 'tip');
+                            }}
+                            onSetComparisonTarget={(hash) => {
+                              const currentBase =
+                                historyCompareBaseCommit &&
+                                historyCompareBaseCommit.toLowerCase() !== hash.toLowerCase()
+                                  ? historyCompareBaseCommit
+                                  : commits.find((c) => c.hash.toLowerCase() !== hash.toLowerCase())?.hash ??
+                                    hash;
+                              void runHistoryCommitPairComparison(currentBase, hash, 'tip');
+                            }}
+                          />
                           <HistoryGroupingPanel
                             commits={commits}
                             totalCommits={totalCommits}
@@ -4276,6 +4442,7 @@ export const App: React.FC = () => {
                               onScrollTopChange={(y) => {
                                 historyScrollTopRef.current = y;
                               }}
+                              revealCommitRequest={revealCommitRequest}
                             />
                           </Suspense>
 
@@ -4409,6 +4576,18 @@ export const App: React.FC = () => {
                             onArchitectureLoaded={setArchitectureData}
                             aiReady={aiReady}
                             onOpenAiSettings={openAiSettings}
+                            onAskAboutComparison={() => {
+                              if (!aiReady?.enabled) return;
+                              chatController.createNewThread();
+                              chatController.setComposerText(
+                                'What changes in this comparison in terms of features and behavior?'
+                              );
+                              updateLayoutPrefs((prev) => ({
+                                ...prev,
+                                agentPaneMode:
+                                  prev.agentPaneMode === 'closed' ? 'docked' : prev.agentPaneMode,
+                              }));
+                            }}
                           />
                         )}
                       </div>

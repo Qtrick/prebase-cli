@@ -17,7 +17,7 @@ use crate::ai::evidence::{
     prepare_area_overview_bundle, prepare_branch_comparison_bundle,
     prepare_commit_comparison_bundle, prepare_commit_grouping_bundle, prepare_file_overview_bundle,
     prepare_multi_branch_bundle, prepare_relationship_overview_bundle,
-    prepare_repository_chat_bundle, prepare_repository_overview_bundle, resolve_single_context,
+    prepare_repository_chat_bundle, prepare_repository_overview_bundle, resolve_chat_context,
 };
 use crate::ai::gemini::{
     build_generate_request_body, build_repository_chat_step_body,
@@ -27,8 +27,8 @@ use crate::ai::gemini::{
     PlannedExecution, ReqwestGeminiTransport,
 };
 use crate::ai::tools::{
-    execute_read_only_tool, gemini_function_declarations, ToolExecutionContext, MAX_TOOL_CALLS,
-    MAX_TOOL_ROUNDS,
+    execute_read_only_tool, gemini_function_declarations_for_context, ToolExecutionContext,
+    MAX_TOOL_CALLS, MAX_TOOL_ROUNDS,
 };
 use crate::ai::types::{
     AiCacheStats, AiContextSelector, AiError, AiErrorCode, AiExecutionPlanSummary,
@@ -1502,6 +1502,17 @@ impl AiService {
                 context_references,
                 history,
             } => {
+                if matches!(context, AiContextSelector::CommitHistoryScope { .. }) {
+                    let inner = self.inner.lock().unwrap();
+                    if !inner.prefs.commit_grouping_enabled {
+                        return Err(AiError::new(
+                            AiErrorCode::Disabled,
+                            "AI commit grouping is disabled in Settings.",
+                            false,
+                            "Enable AI commit grouping in Settings to ask about commit theme groups.",
+                        ));
+                    }
+                }
                 prepare_repository_chat_bundle(
                     app_state,
                     context,
@@ -2815,7 +2826,8 @@ impl AiService {
         timings: &mut AiStageTimings,
         provider_start: Instant,
     ) -> Result<GeminiGenerationOutput, AiError> {
-        let resolved = resolve_single_context(app_state, context).await?;
+        let resolved = resolve_chat_context(app_state, context).await?;
+        let tool_declarations = gemini_function_declarations_for_context(&resolved);
         let tool_ctx = ToolExecutionContext {
             state: app_state,
             resolved: &resolved,
@@ -2850,6 +2862,16 @@ impl AiService {
             {
                 let mut inner = self.inner.lock().unwrap();
                 self.sync_and_require_enabled(&mut inner)?;
+                if matches!(context, AiContextSelector::CommitHistoryScope { .. })
+                    && !inner.prefs.commit_grouping_enabled
+                {
+                    return Err(AiError::new(
+                        AiErrorCode::ConfigurationChanged,
+                        "AI commit grouping was disabled during execution.",
+                        false,
+                        "Re-enable AI commit grouping in Settings if needed.",
+                    ));
+                }
                 if inner.policy_generation != prep_policy_generation
                     || is_model_disabled(
                         inner.prefs.provider,
@@ -2868,7 +2890,7 @@ impl AiService {
             let body_bytes = build_repository_chat_step_body(
                 gen_input,
                 &contents,
-                Some(gemini_function_declarations()),
+                Some(tool_declarations.clone()),
                 false,
             )?;
             let step = tokio::select! {

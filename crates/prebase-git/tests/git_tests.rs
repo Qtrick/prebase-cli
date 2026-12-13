@@ -663,3 +663,136 @@ fn test_hist_01_file_rename_history_tracking() {
     assert_eq!(summaries[2], "commit 2: update old.txt");
     assert_eq!(summaries[3], "commit 1: add old.txt");
 }
+
+#[test]
+fn test_campaign21_history_search_body_sha_dates_and_stale_cursor() {
+    use prebase_git::{
+        HistorySearchDateField, HistorySearchMatchKind, HistorySearchParams, HistorySearchSort,
+    };
+
+    let dir = tempdir().expect("failed to create tempdir");
+    let repo_path = dir.path();
+    run_git(repo_path, &["init", "-b", "main"]);
+    run_git(repo_path, &["config", "user.name", "PreBase Test"]);
+    run_git(repo_path, &["config", "user.email", "test@prebase.dev"]);
+
+    let mut hashes = Vec::new();
+    for i in 1..=65 {
+        fs::write(repo_path.join("app.txt"), format!("v{i}\n")).unwrap();
+        run_git(repo_path, &["add", "app.txt"]);
+        let msg = if i == 5 {
+            "fix(ci): [a+b] literal punctuation\n\nBody-only token: OMEGA_BODY_TOKEN_05".to_string()
+        } else {
+            format!("chore: tick {i}")
+        };
+        let author_ts = format!("2026-01-{:02}T10:00:00+00:00", (i % 28) + 1);
+        let commit_ts = format!("2026-02-{:02}T10:00:00+00:00", (i % 28) + 1);
+        let status = Command::new("git")
+            .current_dir(repo_path)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env("GIT_AUTHOR_DATE", &author_ts)
+            .env("GIT_COMMITTER_DATE", &commit_ts)
+            .args(["commit", "-m", &msg])
+            .status()
+            .expect("git commit");
+        assert!(status.success());
+        let out = Command::new("git")
+            .current_dir(repo_path)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        hashes.push(String::from_utf8_lossy(&out.stdout).trim().to_string());
+    }
+
+    let engine = GitEngine::new(repo_path.to_path_buf());
+
+    // 1. Body-only search beyond loaded 50 commits (commit #5 is at topo_index 60)
+    let res_body = engine
+        .search_history_at(&HistorySearchParams {
+            anchor: None,
+            file_filter: None,
+            query: "omega_body_token_05".to_string(),
+            date_field: HistorySearchDateField::Committer,
+            from_inclusive: None,
+            to_exclusive: None,
+            sort: HistorySearchSort::Newest,
+            limit: 50,
+            max_scan: 5000,
+            cursor: None,
+        })
+        .expect("body search");
+    assert_eq!(res_body.items.len(), 1);
+    assert_eq!(res_body.items[0].hash, hashes[4]);
+    assert_eq!(res_body.items[0].match_kind, HistorySearchMatchKind::Body);
+    assert!(res_body.items[0].topo_index >= 50);
+
+    // 2. Literal punctuation (no regex expansion)
+    let res_lit = engine
+        .search_history_at(&HistorySearchParams {
+            anchor: None,
+            file_filter: None,
+            query: "fix(ci): [a+b]".to_string(),
+            date_field: HistorySearchDateField::Committer,
+            from_inclusive: None,
+            to_exclusive: None,
+            sort: HistorySearchSort::Newest,
+            limit: 50,
+            max_scan: 5000,
+            cursor: None,
+        })
+        .expect("literal search");
+    assert_eq!(res_lit.items.len(), 1);
+    assert_eq!(res_lit.items[0].match_kind, HistorySearchMatchKind::Subject);
+
+    // 3. Abbreviated SHA search
+    let prefix = &hashes[10][..8];
+    let res_sha = engine
+        .search_history_at(&HistorySearchParams {
+            anchor: None,
+            file_filter: None,
+            query: prefix.to_string(),
+            date_field: HistorySearchDateField::Committer,
+            from_inclusive: None,
+            to_exclusive: None,
+            sort: HistorySearchSort::Newest,
+            limit: 50,
+            max_scan: 5000,
+            cursor: None,
+        })
+        .expect("sha search");
+    assert!(res_sha.items.iter().any(|it| it.hash == hashes[10]));
+
+    // 4. Date sort oldest first + cursor mismatch rejection
+    let page1 = engine
+        .search_history_at(&HistorySearchParams {
+            anchor: None,
+            file_filter: None,
+            query: String::new(),
+            date_field: HistorySearchDateField::Committer,
+            from_inclusive: None,
+            to_exclusive: None,
+            sort: HistorySearchSort::Oldest,
+            limit: 20,
+            max_scan: 5000,
+            cursor: None,
+        })
+        .expect("oldest page 1");
+    assert_eq!(page1.items.len(), 20);
+    assert!(page1.has_more);
+    assert!(page1.items[0].committer_timestamp <= page1.items[19].committer_timestamp);
+
+    let stale = engine.search_history_at(&HistorySearchParams {
+        anchor: None,
+        file_filter: None,
+        query: String::new(),
+        date_field: HistorySearchDateField::Committer,
+        from_inclusive: None,
+        to_exclusive: None,
+        sort: HistorySearchSort::Newest,
+        limit: 20,
+        max_scan: 5000,
+        cursor: page1.next_cursor.clone(),
+    });
+    assert!(matches!(stale, Err(prebase_git::GitError::StaleCursor(_))));
+}
