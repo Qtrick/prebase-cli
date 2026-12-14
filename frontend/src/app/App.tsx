@@ -57,6 +57,9 @@ import { BranchSelector, RepositoryViewContext } from '../components/BranchSelec
 import { ComparisonBar } from '../components/ComparisonBar';
 import { HistoryComparisonDetail } from '../components/HistoryComparisonDetail';
 import { HistorySearchBar } from '../components/HistorySearchBar';
+import { HistoryActivityStrip } from '../components/HistoryActivityStrip';
+import { SegmentInspector } from '../inspector/SegmentInspector';
+import type { EvolutionSegmentItem } from '../graphs/temporal/evolutionLayout';
 const AiSettingsModal = lazy(() =>
   import('../components/AiSettingsModal').then((m) => ({ default: m.AiSettingsModal }))
 );
@@ -408,12 +411,7 @@ export const App: React.FC = () => {
   const workspaceDestinationOpenRef = useRef(false);
   workspaceDestinationOpenRef.current = isAiSettingsOpen || isAnalysisOpen;
   const [aiConfigGeneration, setAiConfigGeneration] = useState<number | null>(null);
-  const [aiReady, setAiReady] = useState<{
-    enabled: boolean;
-    configured: boolean;
-    sendOnRequestedAction?: boolean;
-    repoId?: string;
-  } | null>(null);
+  const [aiReady, setAiReady] = useState<import('../types/ai').AiReadinessState | null>(null);
   const isCompareOpenRef = useRef(isCompareOpen);
   isCompareOpenRef.current = isCompareOpen;
   const [compareBranches, setCompareBranches] = useState<BranchInfo[]>([]);
@@ -468,6 +466,11 @@ export const App: React.FC = () => {
   const [historyCompareFilter, setHistoryCompareFilter] = useState<ComparisonStatusFilter>('all');
   const [historySelectedEntry, setHistorySelectedEntry] = useState<ComparisonFileEntry | null>(null);
   const [historyMobilePane, setHistoryMobilePane] = useState<'timeline' | 'details'>('details');
+  const [historyViewMode, setHistoryViewMode] = useState<'commits' | 'evolution'>('commits');
+  const [expandedSegmentIds, setExpandedSegmentIds] = useState<Set<string>>(() => new Set());
+  const [selectedHistorySegment, setSelectedHistorySegment] =
+    useState<EvolutionSegmentItem | null>(null);
+  const [searchRevealHashes, setSearchRevealHashes] = useState<Set<string>>(() => new Set());
   const historyScrollTopRef = useRef(0);
   const [revealCommitRequest, setRevealCommitRequest] = useState<{
     hash: string;
@@ -476,6 +479,10 @@ export const App: React.FC = () => {
   const historyCompareGenRef = useRef(0);
   const historyCompareAbortRef = useRef<AbortController | null>(null);
   const historyMembershipAbortRef = useRef<AbortController | null>(null);
+  const attemptedMembershipHashesRef = useRef<{ pairKey: string; hashes: Set<string> }>({
+    pairKey: '',
+    hashes: new Set(),
+  });
   const [activeThemeGroupId, setActiveThemeGroupId] = useState<string | null>(null);
   const [activeThemeMemberHashes, setActiveThemeMemberHashes] = useState<Set<string> | null>(null);
 
@@ -814,6 +821,13 @@ export const App: React.FC = () => {
 
   const handleSelectAndRevealSearchCommit = useCallback(
     async (item: HistorySearchItem) => {
+      setSelectedHistorySegment(null);
+      setSearchRevealHashes((prev) => {
+        if (prev.has(item.hash)) return prev;
+        const next = new Set(prev);
+        next.add(item.hash);
+        return next;
+      });
       const existing = commits.find((c) => c.hash.toLowerCase() === item.hash.toLowerCase());
       if (existing) {
         setSelectedCommit(existing);
@@ -1282,7 +1296,7 @@ export const App: React.FC = () => {
     };
 
     window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
 
   const exit2DTo3DRef = useRef<(() => void) | null>(null);
@@ -1347,10 +1361,16 @@ export const App: React.FC = () => {
             (s.transmission_policy?.mode === 'send_on_requested_action' &&
               s.transmission_policy.repo_id === s.repo_id))
         );
+        const autoSummaryForRepo = Boolean(
+          s.repo_id && s.approved_auto_summary_repos?.includes(s.repo_id)
+        );
         setAiReady({
           enabled: s.enabled,
           configured,
           sendOnRequestedAction: autoSendForRepo,
+          autoSummariesEnabled: Boolean(s.enabled && s.auto_summaries_enabled),
+          autoSummaryApprovedForRepo: autoSummaryForRepo,
+          autoSummaryGeneration: s.auto_summary_generation,
           repoId: s.repo_id,
         });
       })
@@ -1526,6 +1546,8 @@ export const App: React.FC = () => {
         setPendingBranchLabel(null);
         reconcileSelectionsToSnapshot(nextSnap);
         setSelectedCommit(null);
+        setSelectedHistorySegment(null);
+        setExpandedSegmentIds(new Set());
         setCommits([]);
         setNextCursor(null);
         setHasMoreCommits(false);
@@ -1577,6 +1599,8 @@ export const App: React.FC = () => {
       reconcileSelectionsToSnapshot(snapshotRef.current);
     }
     setSelectedCommit(null);
+    setSelectedHistorySegment(null);
+    setExpandedSegmentIds(new Set());
     setCommits([]);
     setNextCursor(null);
     setHasMoreCommits(false);
@@ -1728,21 +1752,23 @@ export const App: React.FC = () => {
     setSelectedNode(null);
   }, []);
 
-  // Refresh branch catalog metadata on live git updates without silently mutating pinned comparison results.
+  // Refresh branch catalog metadata for History & Compare views without mutating pinned comparison results.
   useEffect(() => {
-    if (!isCompareOpen || standaloneCommitComparison || gitEventVersion === 0) return;
+    if (!hasSnapshot) return;
+    if (!isCompareOpen && activeTab !== 'temporal') return;
+    if (isCompareOpen && standaloneCommitComparison && gitEventVersion > 0) return;
     const ctrl = new AbortController();
     api
       .getGitBranches(ctrl.signal)
       .then((cat) => {
-        if (!ctrl.signal.aborted && isCompareOpenRef.current) {
+        if (!ctrl.signal.aborted) {
           setCompareBranches(cat.branches);
           setCompareCurrentRef(cat.current_ref ?? null);
         }
       })
       .catch(() => {});
     return () => ctrl.abort();
-  }, [isCompareOpen, standaloneCommitComparison, gitEventVersion]);
+  }, [hasSnapshot, isCompareOpen, activeTab, standaloneCommitComparison, gitEventVersion]);
 
   const handleSelectComparisonCommit = useCallback(
     async (commit: CommitSummary, parentIndex = 0) => {
@@ -1953,15 +1979,30 @@ export const App: React.FC = () => {
     []
   );
 
+  // Clear Evolution segment state cleanly when file history filter changes
+  useEffect(() => {
+    setSelectedHistorySegment(null);
+    setExpandedSegmentIds(new Set());
+  }, [temporalFilterPath]);
+
   // Classify newly loaded/paginated commits against active commit_pair comparison
   useEffect(() => {
     if (!historyComparison || historyComparison.scopeKind !== 'commit_pair') return;
+    const pairKey = `${historyComparison.baseCommitId}..${historyComparison.targetCommitId}`;
+    if (attemptedMembershipHashesRef.current.pairKey !== pairKey) {
+      attemptedMembershipHashesRef.current = { pairKey, hashes: new Set() };
+    }
     const missing = commits
-      .filter((c) => historyMembershipMap[c.hash] === undefined)
+      .filter(
+        (c) =>
+          historyMembershipMap[c.hash] === undefined &&
+          !attemptedMembershipHashesRef.current.hashes.has(c.hash),
+      )
       .slice(0, 200)
       .map((c) => c.hash);
     if (missing.length === 0) return;
 
+    missing.forEach((h) => attemptedMembershipHashesRef.current.hashes.add(h));
     historyMembershipAbortRef.current?.abort();
     const ctrl = new AbortController();
     historyMembershipAbortRef.current = ctrl;
@@ -2028,6 +2069,9 @@ export const App: React.FC = () => {
 
   const handleSelectHistoryTemporalCommit = useCallback(
     (commit: CommitSummary | null) => {
+      if (commit) {
+        setSelectedHistorySegment(null);
+      }
       if (!commit) {
         if (!historyPairSelection.active && !historyComparison) {
           setSelectedCommit(null);
@@ -2737,10 +2781,16 @@ export const App: React.FC = () => {
           (s.transmission_policy?.mode === 'send_on_requested_action' &&
             s.transmission_policy.repo_id === s.repo_id))
       );
+      const autoSummaryForRepo = Boolean(
+        s.repo_id && s.approved_auto_summary_repos?.includes(s.repo_id)
+      );
       setAiReady({
         enabled: s.enabled,
         configured,
         sendOnRequestedAction: autoSendForRepo,
+        autoSummariesEnabled: Boolean(s.enabled && s.auto_summaries_enabled),
+        autoSummaryApprovedForRepo: autoSummaryForRepo,
+        autoSummaryGeneration: s.auto_summary_generation,
         repoId: s.repo_id,
       });
       if (!s.enabled) {
@@ -3018,7 +3068,7 @@ export const App: React.FC = () => {
       const rafId = window.requestAnimationFrame(() => {
         (document.querySelector('button[aria-label="Show repository inspector"]') as HTMLElement | null)?.focus();
       });
-      return () => window.cancelAnimationFrame(rafId);
+  return () => window.cancelAnimationFrame(rafId);
     }
   }, [leftPresence.mounted, isLeftClosing]);
 
@@ -3031,7 +3081,7 @@ export const App: React.FC = () => {
       const rafId = window.requestAnimationFrame(() => {
         (document.querySelector('button[aria-label="Toggle Ask PreBase"]') as HTMLElement | null)?.focus();
       });
-      return () => window.cancelAnimationFrame(rafId);
+  return () => window.cancelAnimationFrame(rafId);
     }
   }, [agentPresence.mounted, isAgentClosing]);
   const attachablePaths = useMemo(() => {
@@ -3049,11 +3099,37 @@ export const App: React.FC = () => {
       : activeSnapshot
     )?.issues.length ?? 0;
 
+  const comparisonUncertainEdges = useMemo(
+    () =>
+      architectureData
+        ? new Set(architectureData.delta.relationships.filter((r) => r.uncertain).map((r) => `architecture:${r.id}`))
+        : undefined,
+    [architectureData]
+  );
+  const historyMergeBaseHashes = useMemo(
+    () =>
+      historyComparison && historyComparison.result.merge_bases.length > 0
+        ? new Set(historyComparison.result.merge_bases)
+        : null,
+    [historyComparison]
+  );
+
+  const historyProtectedHashes = useMemo(() => {
+    const out = new Set<string>();
+    if (gitStatus?.head_commit) out.add(gitStatus.head_commit);
+    for (const b of compareBranches) {
+      if (b.commit_id) out.add(b.commit_id);
+    }
+    return out;
+  }, [gitStatus?.head_commit, compareBranches]);
+
   return (
     <AiTaskSessionProvider
       configGeneration={aiConfigGeneration}
+      autoSummaryGeneration={aiSettings?.auto_summary_generation ?? null}
+      autoSummariesEnabled={Boolean(aiSettings?.enabled && aiSettings?.auto_summaries_enabled)}
       onOpenInChat={handleOpenInChat}
-      onAskAbout={handleAskAbout}
+      onAskAbout={aiSettings?.enabled ? handleAskAbout : undefined}
     ><div className="app-shell">
         <div className="workspace-row">
           {/* 1. Left Contextual Pane */}
@@ -3126,28 +3202,59 @@ export const App: React.FC = () => {
 
                 <div className="left-inspector-body" data-testid="left-contextual-inspector">
                   {activeTab === 'temporal' ? (
-                    <Suspense fallback={null}>
-                      <CommitInspector
-                        selectedCommit={selectedCommit}
-                        snapshot={activeSnapshot}
-                        onClose={() => setSelectedCommit(null)}
-                        onNavigateToNetwork={handleNavigateToNetwork}
-                        onCompareCommit={(commit) => void handleCompareHistoryCommit(commit)}
-                        onStartPairCompareWithBase={(commit) => handleStartHistoryPairCompare(commit)}
-                        onStartHistoryCompare={() => handleStartHistoryPairCompare(null)}
-                        gitStatus={gitStatus}
-                        totalCommits={totalCommits}
-                        loadedCommitsCount={commits.length}
-                        temporalFilterPath={temporalFilterPath}
-                        onClearFilter={() => setTemporalFilterPath(null)}
-                        hasMoreCommits={hasMoreCommits}
-                        isLoadingMore={isLoadingMore}
-                        onLoadMore={handleLoadMoreCommits}
-                        viewContext={viewContext}
-                        aiReady={aiReady}
-                        onOpenAiSettings={openAiSettings}
+                    selectedHistorySegment && !selectedCommit ? (
+                      <SegmentInspector
+                        segment={selectedHistorySegment}
+                        isExpanded={expandedSegmentIds.has(selectedHistorySegment.segmentId)}
+                        activeThemeMemberHashes={activeThemeMemberHashes}
+                        onExpandToggle={(segId) => {
+                          setExpandedSegmentIds((prev) => {
+                            const next = new Set(prev);
+                            if (next.has(segId)) next.delete(segId);
+                            else next.add(segId);
+                            return next;
+                          });
+                        }}
+                        onSelectCommit={(c) => {
+                          setSelectedHistorySegment(null);
+                          setSelectedCommit(c);
+                          setRevealCommitRequest({ hash: c.hash, timestamp: Date.now() });
+                        }}
+                        onCompareRange={(baseHash, targetHash) => {
+                          void runHistoryCommitPairComparison(baseHash, targetHash, 'tip');
+                        }}
+                        onClose={() => setSelectedHistorySegment(null)}
                       />
-                    </Suspense>
+                    ) : (
+                      <Suspense fallback={null}>
+                        <CommitInspector
+                          selectedCommit={selectedCommit}
+                          snapshot={activeSnapshot}
+                          onClose={() => setSelectedCommit(null)}
+                          onNavigateToNetwork={handleNavigateToNetwork}
+                          onCompareCommit={(commit) => void handleCompareHistoryCommit(commit)}
+                          onStartPairCompareWithBase={(commit) => handleStartHistoryPairCompare(commit)}
+                          onStartHistoryCompare={() => handleStartHistoryPairCompare(null)}
+                          gitStatus={gitStatus}
+                          totalCommits={totalCommits}
+                          loadedCommitsCount={commits.length}
+                          temporalFilterPath={temporalFilterPath}
+                          onClearFilter={() => setTemporalFilterPath(null)}
+                          hasMoreCommits={hasMoreCommits}
+                          isLoadingMore={isLoadingMore}
+                          onLoadMore={handleLoadMoreCommits}
+                          viewContext={viewContext}
+                          aiReady={aiReady}
+                          onOpenAiSettings={openAiSettings}
+                          surfaceActive={
+                            activeTab === 'temporal' &&
+                            layoutPrefs.leftPaneOpen &&
+                            !isAiSettingsOpen &&
+                            !isAnalysisOpen
+                          }
+                        />
+                      </Suspense>
+                    )
                   ) : isCompareOpen && comparison ? (
                     <Suspense fallback={null}>
                       <ComparisonInspector
@@ -3271,6 +3378,12 @@ export const App: React.FC = () => {
                         setIsPathExplorerOpen(true);
                       }}
                       theme={theme}
+                      surfaceActive={
+                        activeTab === 'network' &&
+                        layoutPrefs.leftPaneOpen &&
+                        !isAiSettingsOpen &&
+                        !isAnalysisOpen
+                      }
                     />
                   )}
 
@@ -3324,7 +3437,7 @@ export const App: React.FC = () => {
                         ? `Working tree: ${statusInfo.text}`
                         : statusInfo.text;
 
-                    return (
+                return (
                       <div
                         className={`live-watcher-badge ${reconciliationFailed ? 'interactive-retry' : ''}`}
                         title={reconciliationFailed ? 'Click to retry synchronization' : displayWatcherText}
@@ -3785,7 +3898,7 @@ export const App: React.FC = () => {
                         {selectedFolderPath && (() => {
                           const segments = selectedFolderPath.split('/').filter(Boolean);
                           const visibleStart = segments.length > 3 ? segments.length - 3 : 0;
-                          return (
+                      return (
                             <>
                               {visibleStart > 0 && (
                                 <>
@@ -3803,7 +3916,7 @@ export const App: React.FC = () => {
                               {segments.slice(visibleStart).map((seg, idx) => {
                                 const fullSegPath = segments.slice(0, visibleStart + idx + 1).join('/');
                                 const isLast = fullSegPath === selectedFolderPath;
-                                return (
+                            return (
                                   <React.Fragment key={fullSegPath}>
                                     <span className="crumb-sep" aria-hidden="true">/</span>
                                     <button
@@ -4072,7 +4185,7 @@ export const App: React.FC = () => {
                               highlightedNodeIds={architecturePresentation && architecturePresentation.highlightedNodeIds.size ? architecturePresentation.highlightedNodeIds : highlightedNodeIds}
                               highlightedEdgeIds={architecturePresentation && architecturePresentation.highlightedEdgeIds.size ? architecturePresentation.highlightedEdgeIds : highlightedEdgeIds}
                               comparisonEdgeStatuses={architecturePresentation?.edgeStatus}
-                              comparisonUncertainEdges={architectureData ? new Set(architectureData.delta.relationships.filter(r => r.uncertain).map(r => `architecture:${r.id}`)) : undefined}
+                              comparisonUncertainEdges={comparisonUncertainEdges}
                               onSelectNode={(node) => {
                                 if (isCompareOpen && comparisonModel) {
                                   setSelectedNode(node);
@@ -4220,6 +4333,29 @@ export const App: React.FC = () => {
                         )}
 
                         <div className="history-workspace-actions">
+                          <div className="history-view-mode-switch" role="tablist" aria-label="History graph view mode">
+                            <button
+                              type="button"
+                              role="tab"
+                              aria-selected={historyViewMode === 'commits'}
+                              className={`history-mode-btn ${historyViewMode === 'commits' ? 'active' : ''}`}
+                              onClick={() => {
+                                setHistoryViewMode('commits');
+                                setSelectedHistorySegment(null);
+                              }}
+                            >
+                              Commits
+                            </button>
+                            <button
+                              type="button"
+                              role="tab"
+                              aria-selected={historyViewMode === 'evolution'}
+                              className={`history-mode-btn ${historyViewMode === 'evolution' ? 'active' : ''}`}
+                              onClick={() => setHistoryViewMode('evolution')}
+                            >
+                              Evolution
+                            </button>
+                          </div>
                           {historyPairSelection.active ? (
                             <div className="history-pair-prompt" role="status">
                               <span>
@@ -4398,6 +4534,20 @@ export const App: React.FC = () => {
                             aiReady={aiReady}
                             aiSettings={aiSettings}
                           />
+                          <HistoryActivityStrip
+                            commits={commits}
+                            totalCommits={totalCommits}
+                            selectedCommitHash={selectedCommit?.hash ?? null}
+                            activeThemeMemberHashes={activeThemeMemberHashes}
+                            searchMatchHashes={searchRevealHashes}
+                            membershipByHash={historyMembershipStatusMap}
+                            onJumpToCommitHash={(hash) => {
+                              const found = commits.find((c) => c.hash.toLowerCase() === hash.toLowerCase());
+                              if (found) setSelectedCommit(found);
+                              setSelectedHistorySegment(null);
+                              setRevealCommitRequest({ hash, timestamp: Date.now() });
+                            }}
+                          />
                           {temporalError && (
                             <div className="temporal-error-banner" role="alert">
                               <span>{temporalError}</span>
@@ -4432,17 +4582,34 @@ export const App: React.FC = () => {
                               membershipByHash={
                                 historyComparison ? historyMembershipMap : null
                               }
-                              mergeBaseHashes={
-                                historyComparison && historyComparison.result.merge_bases.length > 0
-                                  ? new Set(historyComparison.result.merge_bases)
-                                  : null
-                              }
+                              mergeBaseHashes={historyMergeBaseHashes}
                               activeThemeMemberHashes={activeThemeMemberHashes}
                               initialScrollTop={historyScrollTopRef.current}
                               onScrollTopChange={(y) => {
                                 historyScrollTopRef.current = y;
                               }}
                               revealCommitRequest={revealCommitRequest}
+                              viewMode={historyViewMode}
+                              expandedSegmentIds={expandedSegmentIds}
+                              selectedSegmentId={selectedHistorySegment?.segmentId ?? null}
+                              onSelectSegment={(seg) => {
+                                setSelectedHistorySegment(seg);
+                                if (seg && !layoutPrefs.leftPaneOpen) {
+                                  updateLayoutPrefs((prev) => ({ ...prev, leftPaneOpen: true }));
+                                }
+                              }}
+                              onToggleSegment={(segId) => {
+                                setExpandedSegmentIds((prev) => {
+                                  const next = new Set(prev);
+                                  if (next.has(segId)) next.delete(segId);
+                                  else next.add(segId);
+                                  return next;
+                                });
+                              }}
+                              searchRevealHashes={searchRevealHashes}
+                              protectedHashes={historyProtectedHashes}
+                              hasMoreOlderCommits={hasMoreCommits}
+                              onAnnounce={setAnnouncement}
                             />
                           </Suspense>
 
@@ -4522,6 +4689,20 @@ export const App: React.FC = () => {
                                 mode,
                                 mode === 'tip' || !matchesPending ? undefined : historyComparison?.selectedMergeBase
                               );
+                            }}
+                            availableBranches={compareBranches}
+                            onSelectCommitHash={(hash) => {
+                              const found = commits.find((c) => c.hash.toLowerCase() === hash.toLowerCase());
+                              if (found) {
+                                setSelectedHistorySegment(null);
+                                setSelectedCommit(found);
+                                setRevealCommitRequest({ hash: found.hash, timestamp: Date.now() });
+                              } else {
+                                setRevealCommitRequest({ hash, timestamp: Date.now() });
+                              }
+                            }}
+                            onSetComparisonPair={(baseHash, targetHash) => {
+                              void runHistoryCommitPairComparison(baseHash, targetHash, 'tip');
                             }}
                             onSelectMergeBase={(mb) => {
                               void runHistoryCommitPairComparison(

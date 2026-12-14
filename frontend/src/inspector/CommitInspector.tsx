@@ -47,6 +47,7 @@ interface CommitInspectorProps {
   onCompareCommit?: (commit: CommitSummary) => void;
   onStartPairCompareWithBase?: (commit: CommitSummary) => void;
   onStartHistoryCompare?: () => void;
+  surfaceActive?: boolean;
 }
 
 export const CommitInspector: React.FC<CommitInspectorProps> = ({
@@ -68,6 +69,7 @@ export const CommitInspector: React.FC<CommitInspectorProps> = ({
   onCompareCommit,
   onStartPairCompareWithBase,
   onStartHistoryCompare,
+  surfaceActive = true,
 }) => {
   const [details, setDetails] = useState<CommitDetails | null>(null);
   const [loading, setLoading] = useState(false);
@@ -437,6 +439,8 @@ export const CommitInspector: React.FC<CommitInspectorProps> = ({
               <AiTaskPanel
                 taskKey={`commit:${selectedCommit.hash}`}
                 buttonLabel="Summarize this commit"
+                autoEligible
+                surfaceActive={surfaceActive}
                 prepareArgs={{
                   task_kind: 'commit_comparison_summary',
                   context: {

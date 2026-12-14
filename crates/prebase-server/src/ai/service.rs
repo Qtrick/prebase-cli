@@ -34,11 +34,11 @@ use crate::ai::types::{
     AiCacheStats, AiContextSelector, AiError, AiErrorCode, AiExecutionPlanSummary,
     AiOperationEvent, AiOperationEventKind, AiPreferences, AiProvenance, AiProviderId,
     AiRequestResult, AiSessionUsageSummary, AiSettingsResponse, AiTaskKind, AiTaskOutput,
-    AiUsageMetadata, AreaScopeInput, BudgetSelection, ChatHistoryTurn, CommitGroupingScopeKind,
-    ConnectionStatus, CredentialPersistenceMode, CredentialSourceKind, CredentialState,
-    DiagnosticMode, ExecutionOptions, GraphContextReference, ModelMetadata, ModelSelection,
-    PreparedRequestPreview, ReasoningEffort, RepositoryChatResponse, ToggleModelAvailability,
-    TransmissionPolicy, HARD_MAX_INPUT_TOKENS,
+    AiTriggerMode, AiUsageMetadata, AreaScopeInput, BudgetSelection, ChatHistoryTurn,
+    CommitGroupingScopeKind, ConnectionStatus, CredentialPersistenceMode, CredentialSourceKind,
+    CredentialState, DiagnosticMode, ExecutionOptions, GraphContextReference, ModelMetadata,
+    ModelSelection, PreparedRequestPreview, ReasoningEffort, RepoAutoSummaryApproval,
+    RepositoryChatResponse, ToggleModelAvailability, TransmissionPolicy, HARD_MAX_INPUT_TOKENS,
 };
 use crate::state::AppState;
 
@@ -157,9 +157,11 @@ struct StoredPreparation {
     client_id: String,
     repo_id: String,
     task_kind: AiTaskKind,
+    trigger_mode: AiTriggerMode,
     config_generation: u64,
     policy_generation: u64,
     commit_grouping_generation: u64,
+    auto_summary_generation: u64,
     key_fingerprint: Option<[u8; 32]>,
     model_id: String,
     model_version: Option<String>,
@@ -199,6 +201,7 @@ struct AiCacheKey {
 struct CachedAiEntry {
     key: AiCacheKey,
     result: AiRequestResult,
+    generated_by_auto: bool,
     approx_bytes: usize,
     inserted_at: Instant,
     last_accessed: Instant,
@@ -207,6 +210,7 @@ struct CachedAiEntry {
 struct ActiveRequestEntry {
     client_id: String,
     task_kind: AiTaskKind,
+    trigger_mode: AiTriggerMode,
     cancel_tx: watch::Sender<bool>,
 }
 
@@ -220,6 +224,7 @@ struct AiServiceInner {
     config_generation: u64,
     policy_generation: u64,
     commit_grouping_generation: u64,
+    auto_summary_generation: u64,
     cache_epoch: u64,
     catalog_epoch: u64,
     models: Vec<ModelMetadata>,
@@ -395,6 +400,7 @@ impl AiService {
                 config_generation: 1,
                 policy_generation: 1,
                 commit_grouping_generation: 1,
+                auto_summary_generation: 1,
                 cache_epoch: 1,
                 catalog_epoch: 1,
                 models: Vec::new(),
@@ -458,6 +464,30 @@ impl AiService {
                     }
                 }
             }
+            if disk_prefs.auto_summaries_enabled != inner.prefs.auto_summaries_enabled
+                || disk_prefs.approved_auto_summary_repos != inner.prefs.approved_auto_summary_repos
+            {
+                inner.auto_summary_generation = inner.auto_summary_generation.wrapping_add(1);
+                inner
+                    .preparations
+                    .retain(|_, p| p.trigger_mode != AiTriggerMode::AutomaticSummary);
+                if !disk_prefs.auto_summaries_enabled
+                    || disk_prefs.approved_auto_summary_repos.len()
+                        < inner.prefs.approved_auto_summary_repos.len()
+                    || inner
+                        .prefs
+                        .approved_auto_summary_repos
+                        .iter()
+                        .any(|r| !disk_prefs.approved_auto_summary_repos.contains(r))
+                {
+                    inner.cache.retain(|c| !c.generated_by_auto);
+                    for active in inner.active_requests.values() {
+                        if active.trigger_mode == AiTriggerMode::AutomaticSummary {
+                            let _ = active.cancel_tx.send(true);
+                        }
+                    }
+                }
+            }
             inner.prefs = disk_prefs;
         }
     }
@@ -475,19 +505,48 @@ impl AiService {
         Ok(())
     }
 
-    fn sync_and_require_task_enabled(
+    fn sync_and_require_task_enabled_with_trigger(
         &self,
         inner: &mut AiServiceInner,
         task_kind: AiTaskKind,
+        trigger_mode: AiTriggerMode,
     ) -> Result<(), AiError> {
         self.sync_and_require_enabled(inner)?;
-        if task_kind == AiTaskKind::CommitGrouping && !inner.prefs.commit_grouping_enabled {
-            return Err(AiError::new(
-                AiErrorCode::Disabled,
-                "Optional AI commit grouping is disabled.",
-                false,
-                "Enable AI commit grouping in Settings > AI to analyze commit themes.",
-            ));
+        if task_kind == AiTaskKind::CommitGrouping {
+            if trigger_mode == AiTriggerMode::AutomaticSummary {
+                return Err(AiError::new(
+                    AiErrorCode::Disabled,
+                    "Automatic summary trigger cannot invoke commit grouping.",
+                    false,
+                    "Use explicit AI commit grouping when enabled.",
+                ));
+            }
+            if !inner.prefs.commit_grouping_enabled {
+                return Err(AiError::new(
+                    AiErrorCode::Disabled,
+                    "Optional AI commit grouping is disabled.",
+                    false,
+                    "Enable AI commit grouping in Settings > AI to analyze commit themes.",
+                ));
+            }
+        }
+        if trigger_mode == AiTriggerMode::AutomaticSummary {
+            if !task_kind.is_summary_task() {
+                return Err(AiError::new(
+                    AiErrorCode::InvalidPreparation,
+                    "Automatic summary trigger is restricted to supported summary tasks.",
+                    false,
+                    "Trigger this task manually instead.",
+                ));
+            }
+            if !inner.prefs.auto_summaries_enabled {
+                return Err(AiError::new(
+                    AiErrorCode::Disabled,
+                    "Automatic summary generation is disabled.",
+                    false,
+                    "Enable Automatically generate summaries in Settings > AI & privacy, or trigger manually.",
+                ));
+            }
         }
         Ok(())
     }
@@ -596,6 +655,42 @@ impl AiService {
         toggle_model_availability: Option<ToggleModelAvailability>,
         commit_grouping_enabled: Option<bool>,
     ) -> Result<AiSettingsResponse, AiError> {
+        self.update_settings_with_auto_summary(
+            enabled,
+            selected_model,
+            model_selection,
+            input_token_budget,
+            output_token_budget,
+            budget_selection,
+            transmission_policy,
+            max_requests_per_session,
+            cache_enabled,
+            disabled_models,
+            toggle_model_availability,
+            commit_grouping_enabled,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_settings_with_auto_summary(
+        &self,
+        enabled: Option<bool>,
+        selected_model: Option<Option<String>>,
+        model_selection: Option<ModelSelection>,
+        input_token_budget: Option<u32>,
+        output_token_budget: Option<u32>,
+        budget_selection: Option<BudgetSelection>,
+        transmission_policy: Option<TransmissionPolicy>,
+        max_requests_per_session: Option<u32>,
+        cache_enabled: Option<bool>,
+        disabled_models: Option<Vec<String>>,
+        toggle_model_availability: Option<ToggleModelAvailability>,
+        commit_grouping_enabled: Option<bool>,
+        auto_summaries_enabled: Option<bool>,
+        auto_summary_repo_approval: Option<RepoAutoSummaryApproval>,
+    ) -> Result<AiSettingsResponse, AiError> {
         let mut inner = self.inner.lock().unwrap();
         self.sync_preferences_from_disk(&mut inner);
         prune_expired(&mut inner);
@@ -608,6 +703,35 @@ impl AiService {
             }
             if let Some(cg) = commit_grouping_enabled {
                 next_prefs.commit_grouping_enabled = cg;
+            }
+            if let Some(auto_en) = auto_summaries_enabled {
+                next_prefs.auto_summaries_enabled = auto_en;
+            }
+            if let Some(ref approval) = auto_summary_repo_approval {
+                let trimmed = approval.repo_id.trim();
+                if trimmed.is_empty() || trimmed.len() > 256 {
+                    return Err(AiError::new(
+                        AiErrorCode::InvalidPreparation,
+                        "Repository identifier for automatic summaries is invalid.",
+                        false,
+                        "Select a valid repository.",
+                    ));
+                }
+                if approval.approved {
+                    if !next_prefs
+                        .approved_auto_summary_repos
+                        .iter()
+                        .any(|r| r == trimmed)
+                    {
+                        next_prefs
+                            .approved_auto_summary_repos
+                            .push(trimmed.to_string());
+                    }
+                } else {
+                    next_prefs
+                        .approved_auto_summary_repos
+                        .retain(|r| r != trimmed);
+                }
             }
             if let Some(ref dm) = disabled_models {
                 if dm.len() > 200 {
@@ -871,6 +995,29 @@ impl AiService {
             if !next_prefs.commit_grouping_enabled {
                 for active in inner.active_requests.values() {
                     if active.task_kind == AiTaskKind::CommitGrouping {
+                        let _ = active.cancel_tx.send(true);
+                    }
+                }
+            }
+        }
+        if next_prefs.auto_summaries_enabled != prev_prefs.auto_summaries_enabled
+            || next_prefs.approved_auto_summary_repos != prev_prefs.approved_auto_summary_repos
+            || (!next_prefs.enabled && prev_prefs.enabled)
+        {
+            inner.auto_summary_generation = inner.auto_summary_generation.wrapping_add(1);
+            inner
+                .preparations
+                .retain(|_, p| p.trigger_mode != AiTriggerMode::AutomaticSummary);
+            let revoked_auto = !next_prefs.enabled
+                || !next_prefs.auto_summaries_enabled
+                || prev_prefs
+                    .approved_auto_summary_repos
+                    .iter()
+                    .any(|r| !next_prefs.approved_auto_summary_repos.contains(r));
+            if revoked_auto {
+                inner.cache.retain(|c| !c.generated_by_auto);
+                for active in inner.active_requests.values() {
+                    if active.trigger_mode == AiTriggerMode::AutomaticSummary {
                         let _ = active.cancel_tx.send(true);
                     }
                 }
@@ -1220,6 +1367,24 @@ impl AiService {
         req: AiPrepareTaskRequest,
         execution_options: Option<ExecutionOptions>,
     ) -> Result<PreparedRequestPreview, AiError> {
+        self.prepare_task_with_options_and_trigger(
+            app_state,
+            client_id,
+            req,
+            execution_options,
+            AiTriggerMode::Manual,
+        )
+        .await
+    }
+
+    pub async fn prepare_task_with_options_and_trigger(
+        &self,
+        app_state: &Arc<AppState>,
+        client_id: &str,
+        req: AiPrepareTaskRequest,
+        execution_options: Option<ExecutionOptions>,
+        trigger_mode: AiTriggerMode,
+    ) -> Result<PreparedRequestPreview, AiError> {
         let prep_start = Instant::now();
         let mut catalog_ms: u128 = 0;
         let task_kind = req.task_kind();
@@ -1264,7 +1429,20 @@ impl AiService {
         };
         {
             let mut inner = self.inner.lock().unwrap();
-            self.sync_and_require_task_enabled(&mut inner, task_kind)?;
+            self.sync_and_require_task_enabled_with_trigger(&mut inner, task_kind, trigger_mode)?;
+            if trigger_mode == AiTriggerMode::AutomaticSummary
+                && inner
+                    .active_requests
+                    .values()
+                    .any(|r| r.trigger_mode == AiTriggerMode::AutomaticSummary)
+            {
+                return Err(AiError::new(
+                    AiErrorCode::Busy,
+                    "Another automatic summary is already running.",
+                    true,
+                    "Wait for the active automatic summary to finish or trigger manually.",
+                ));
+            }
         }
         if !req.is_synthetic() {
             {
@@ -1297,10 +1475,11 @@ impl AiService {
             config_gen,
             policy_gen,
             grouping_gen,
+            auto_summary_gen,
         ) = {
             let mut inner = self.inner.lock().unwrap();
             prune_expired(&mut inner);
-            self.sync_and_require_task_enabled(&mut inner, task_kind)?;
+            self.sync_and_require_task_enabled_with_trigger(&mut inner, task_kind, trigger_mode)?;
             if inner.credential_state == CredentialState::Unconfigured {
                 return Err(AiError::new(
                     AiErrorCode::Unconfigured,
@@ -1350,6 +1529,7 @@ impl AiService {
                 inner.config_generation,
                 inner.policy_generation,
                 inner.commit_grouping_generation,
+                inner.auto_summary_generation,
             )
         };
 
@@ -1628,14 +1808,17 @@ impl AiService {
             items: bundle.items.clone(),
             privacy_notice: "Only the items shown below will be transmitted to Google Gemini Developer API under your own API key and Google project terms. Unpaid tiers may be used by Google for product improvement.".to_string(),
             execution_plan: Some(plan_summary.clone()),
+            trigger_mode,
         };
 
         let mut inner = self.inner.lock().unwrap();
-        self.sync_and_require_task_enabled(&mut inner, task_kind)?;
+        self.sync_and_require_task_enabled_with_trigger(&mut inner, task_kind, trigger_mode)?;
         if inner.config_generation != config_gen
             || inner.policy_generation != policy_gen
             || (task_kind == AiTaskKind::CommitGrouping
                 && inner.commit_grouping_generation != grouping_gen)
+            || (trigger_mode == AiTriggerMode::AutomaticSummary
+                && inner.auto_summary_generation != auto_summary_gen)
         {
             return Err(AiError::new(
                 AiErrorCode::ConfigurationChanged,
@@ -1660,9 +1843,11 @@ impl AiService {
                 client_id: client_id.to_string(),
                 repo_id: app_state.repo_id.clone(),
                 task_kind,
+                trigger_mode,
                 config_generation: config_gen,
                 policy_generation: policy_gen,
                 commit_grouping_generation: grouping_gen,
+                auto_summary_generation: auto_summary_gen,
                 key_fingerprint,
                 model_id,
                 model_version,
@@ -1887,6 +2072,36 @@ impl AiService {
                         "Enable AI commit grouping in Settings > AI to analyze commit themes.",
                     ));
                 }
+                if peek.trigger_mode == AiTriggerMode::AutomaticSummary {
+                    if !peek.task_kind.is_summary_task() {
+                        return Err(AiError::new(
+                            AiErrorCode::InvalidPreparation,
+                            "Automatic summary trigger is restricted to supported summary tasks.",
+                            false,
+                            "Prepare a manual request instead.",
+                        ));
+                    }
+                    if !inner.prefs.auto_summaries_enabled {
+                        return Err(AiError::new(
+                            AiErrorCode::Disabled,
+                            "Automatic summary generation is disabled.",
+                            false,
+                            "Enable Automatically generate summaries in Settings > AI & privacy.",
+                        ));
+                    }
+                    if inner
+                        .active_requests
+                        .values()
+                        .any(|r| r.trigger_mode == AiTriggerMode::AutomaticSummary)
+                    {
+                        return Err(AiError::new(
+                            AiErrorCode::Busy,
+                            "Another automatic summary is already running.",
+                            true,
+                            "Wait for the active automatic summary to finish or trigger manually.",
+                        ));
+                    }
+                }
 
                 if peek.client_id != client_id || peek.repo_id != app_state.repo_id {
                     return Err(AiError::new(
@@ -1900,6 +2115,8 @@ impl AiService {
                     || peek.policy_generation != inner.policy_generation
                     || (peek.task_kind == AiTaskKind::CommitGrouping
                         && peek.commit_grouping_generation != inner.commit_grouping_generation)
+                    || (peek.trigger_mode == AiTriggerMode::AutomaticSummary
+                        && peek.auto_summary_generation != inner.auto_summary_generation)
                 {
                     return Err(AiError::new(
                         AiErrorCode::ConfigurationChanged,
@@ -1908,12 +2125,23 @@ impl AiService {
                         "Prepare a fresh preview under the current settings.",
                     ));
                 }
-                let policy_allows_auto = inner.prefs.allows_auto_send_for(&app_state.repo_id)
-                    && peek.transmission_policy_at_prep == inner.prefs.transmission_policy;
+                let policy_allows_auto = match peek.trigger_mode {
+                    AiTriggerMode::Manual => {
+                        inner.prefs.allows_auto_send_for(&app_state.repo_id)
+                            && peek.transmission_policy_at_prep == inner.prefs.transmission_policy
+                    }
+                    AiTriggerMode::AutomaticSummary => {
+                        inner.prefs.allows_auto_summary_for(&app_state.repo_id)
+                    }
+                };
                 if !consent_confirmed && !policy_allows_auto {
                     return Err(AiError::new(
                         AiErrorCode::ConsentRequired,
-                        "Explicit transmission consent is required before sending to Gemini.",
+                        if peek.trigger_mode == AiTriggerMode::AutomaticSummary {
+                            "Repository consent for automatic summaries is required before sending to Gemini."
+                        } else {
+                            "Explicit transmission consent is required before sending to Gemini."
+                        },
                         false,
                         "Review the prepared manifest and confirm transmission.",
                     ));
@@ -1960,38 +2188,65 @@ impl AiService {
                 }
             }
 
+            let prep_trigger_mode = inner
+                .preparations
+                .get(preparation_id)
+                .map(|p| p.trigger_mode)
+                .unwrap_or(AiTriggerMode::Manual);
             if remember_for_repo && consent_confirmed {
                 let trimmed_repo = app_state.repo_id.trim();
-                if !trimmed_repo.is_empty()
-                    && trimmed_repo.len() <= 256
-                    && !inner
+                if !trimmed_repo.is_empty() && trimmed_repo.len() <= 256 {
+                    if prep_trigger_mode == AiTriggerMode::AutomaticSummary {
+                        if !inner
+                            .prefs
+                            .approved_auto_summary_repos
+                            .iter()
+                            .any(|r| r == trimmed_repo)
+                        {
+                            self.prefs_store.update(&mut inner.prefs, |next_prefs| {
+                                if !next_prefs
+                                    .approved_auto_summary_repos
+                                    .iter()
+                                    .any(|r| r == trimmed_repo)
+                                {
+                                    next_prefs
+                                        .approved_auto_summary_repos
+                                        .push(trimmed_repo.to_string());
+                                }
+                                Ok(())
+                            })?;
+                        }
+                    } else if !inner
                         .prefs
                         .approved_auto_send_repos
                         .iter()
                         .any(|r| r == trimmed_repo)
-                {
-                    self.prefs_store.update(&mut inner.prefs, |next_prefs| {
-                        if !next_prefs
-                            .approved_auto_send_repos
-                            .iter()
-                            .any(|r| r == trimmed_repo)
-                        {
-                            next_prefs
+                    {
+                        self.prefs_store.update(&mut inner.prefs, |next_prefs| {
+                            if !next_prefs
                                 .approved_auto_send_repos
-                                .push(trimmed_repo.to_string());
-                        }
-                        Ok(())
-                    })?;
+                                .iter()
+                                .any(|r| r == trimmed_repo)
+                            {
+                                next_prefs
+                                    .approved_auto_send_repos
+                                    .push(trimmed_repo.to_string());
+                            }
+                            Ok(())
+                        })?;
+                    }
                 }
             }
             let prep = inner.preparations.remove(preparation_id).unwrap();
             let prep_task_kind = prep.task_kind;
+            let prep_trigger = prep.trigger_mode;
             // Register cancellation atomically with consuming the preparation, before key/vault awaits.
             inner.active_requests.insert(
                 request_id.clone(),
                 ActiveRequestEntry {
                     client_id: client_id.to_string(),
                     task_kind: prep_task_kind,
+                    trigger_mode: prep_trigger,
                     cancel_tx: cancel_tx.clone(),
                 },
             );
@@ -2000,6 +2255,7 @@ impl AiService {
                 ActiveRequestEntry {
                     client_id: client_id.to_string(),
                     task_kind: prep_task_kind,
+                    trigger_mode: prep_trigger,
                     cancel_tx,
                 },
             );
@@ -2102,13 +2358,31 @@ impl AiService {
 
         if let Some(mut cached_res) = maybe_cached {
             let mut inner = self.inner.lock().unwrap();
-            self.sync_and_require_task_enabled(&mut inner, prep.task_kind)?;
+            self.sync_and_require_task_enabled_with_trigger(
+                &mut inner,
+                prep.task_kind,
+                prep.trigger_mode,
+            )?;
+            if prep.trigger_mode == AiTriggerMode::AutomaticSummary
+                && !consent_confirmed
+                && !inner.prefs.allows_auto_summary_for(&app_state.repo_id)
+            {
+                return Err(AiError::new(
+                    AiErrorCode::ConsentRequired,
+                    "Repository consent for automatic summaries was revoked.",
+                    false,
+                    "Review or re-enable automatic summaries for this repository.",
+                ));
+            }
             if inner.prefs.cache_enabled
                 && inner.config_generation == prep.config_generation
                 && inner.cache_epoch == cache_epoch_at_start
+                && (prep.trigger_mode != AiTriggerMode::AutomaticSummary
+                    || inner.auto_summary_generation == prep.auto_summary_generation)
             {
                 inner.cache_hits += 1;
                 cached_res.cached = true;
+                cached_res.provenance.trigger_mode = prep.trigger_mode;
                 cached_res.request_id = random_token_id("req");
                 emitter.emit(
                     AiOperationEventKind::StageCompleted,
@@ -2136,8 +2410,15 @@ impl AiService {
 
         {
             let mut inner = self.inner.lock().unwrap();
-            self.sync_and_require_task_enabled(&mut inner, prep.task_kind)?;
-            if inner.config_generation != prep.config_generation {
+            self.sync_and_require_task_enabled_with_trigger(
+                &mut inner,
+                prep.task_kind,
+                prep.trigger_mode,
+            )?;
+            if inner.config_generation != prep.config_generation
+                || (prep.trigger_mode == AiTriggerMode::AutomaticSummary
+                    && inner.auto_summary_generation != prep.auto_summary_generation)
+            {
                 return Err(AiError::new(
                     AiErrorCode::ConfigurationChanged,
                     "AI configuration changed before dispatch.",
@@ -2271,9 +2552,15 @@ impl AiService {
                 };
                 {
                     let mut inner = self.inner.lock().unwrap();
-                    self.sync_and_require_task_enabled(&mut inner, prep.task_kind)?;
+                    self.sync_and_require_task_enabled_with_trigger(
+                        &mut inner,
+                        prep.task_kind,
+                        prep.trigger_mode,
+                    )?;
                     if inner.config_generation != prep.config_generation
                         || inner.policy_generation != prep.policy_generation
+                        || (prep.trigger_mode == AiTriggerMode::AutomaticSummary
+                            && inner.auto_summary_generation != prep.auto_summary_generation)
                         || is_model_disabled(
                             inner.prefs.provider,
                             &prep.model_id,
@@ -2378,6 +2665,7 @@ impl AiService {
                 payload_digest: prep.payload_digest.clone(),
                 captured_at_unix: now_unix(),
                 execution_plan: Some(plan_summary.clone()),
+                trigger_mode: prep.trigger_mode,
             },
             usage: output.usage,
             cited_items,
@@ -2385,10 +2673,16 @@ impl AiService {
         };
 
         let mut inner = self.inner.lock().unwrap();
-        self.sync_and_require_task_enabled(&mut inner, prep.task_kind)?;
+        self.sync_and_require_task_enabled_with_trigger(
+            &mut inner,
+            prep.task_kind,
+            prep.trigger_mode,
+        )?;
         if inner.config_generation != prep.config_generation
             || (prep.task_kind == AiTaskKind::CommitGrouping
                 && inner.commit_grouping_generation != prep.commit_grouping_generation)
+            || (prep.trigger_mode == AiTriggerMode::AutomaticSummary
+                && inner.auto_summary_generation != prep.auto_summary_generation)
         {
             return Err(AiError::new(
                 AiErrorCode::ConfigurationChanged,
@@ -2426,7 +2720,12 @@ impl AiService {
                 prompt_version: prep.task_kind.prompt_version(),
                 payload_digest: prep.payload_digest,
             };
-            insert_cache(&mut inner.cache, cache_key, result.clone());
+            insert_cache(
+                &mut inner.cache,
+                cache_key,
+                result.clone(),
+                prep.trigger_mode == AiTriggerMode::AutomaticSummary,
+            );
         }
 
         timings.validate_ms = validate_start.elapsed().as_millis();
@@ -2615,6 +2914,9 @@ impl AiService {
             approved_auto_send_repos: inner.prefs.approved_auto_send_repos.clone(),
             disabled_models: inner.prefs.disabled_models.clone(),
             commit_grouping_enabled: inner.prefs.commit_grouping_enabled,
+            auto_summaries_enabled: inner.prefs.auto_summaries_enabled,
+            approved_auto_summary_repos: inner.prefs.approved_auto_summary_repos.clone(),
+            auto_summary_generation: inner.auto_summary_generation,
             policy_generation: inner.policy_generation,
             effective_model_id,
             effective_model_reason,
@@ -2678,7 +2980,12 @@ fn lookup_cache(cache: &mut [CachedAiEntry], key: &AiCacheKey) -> Option<AiReque
     None
 }
 
-fn insert_cache(cache: &mut Vec<CachedAiEntry>, key: AiCacheKey, result: AiRequestResult) {
+fn insert_cache(
+    cache: &mut Vec<CachedAiEntry>,
+    key: AiCacheKey,
+    result: AiRequestResult,
+    generated_by_auto: bool,
+) {
     let approx_bytes = serde_json::to_vec(&result).map(|v| v.len()).unwrap_or(4096);
     if approx_bytes > MAX_AI_CACHE_BYTES {
         return;
@@ -2688,6 +2995,7 @@ fn insert_cache(cache: &mut Vec<CachedAiEntry>, key: AiCacheKey, result: AiReque
     cache.push(CachedAiEntry {
         key,
         result,
+        generated_by_auto,
         approx_bytes,
         inserted_at: now,
         last_accessed: now,

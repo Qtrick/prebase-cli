@@ -6,13 +6,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::ai::AiService;
 use crate::revision::{
-    analyze_committed_revision, CachedRevisionAnalysis, ComparisonCache, RevisionCache,
-    MAX_CACHED_COMPARISONS, MAX_CACHED_REVISIONS,
+    analyze_committed_revision_with_cache, CachedRevisionAnalysis, ComparisonCache, RevisionCache,
+    MAX_CACHED_COMPARISONS, MAX_CACHED_REVISIONS, MAX_CACHED_REVISION_BYTES,
 };
 use axum::http::StatusCode;
 use prebase_core::index::GraphIndex;
 use prebase_core::model::{GraphSnapshot, IndexingStatus, RepositoryInfo, WatcherHealth};
 use prebase_git::GitEngine;
+use prebase_parser::ExtractionCache;
 use serde::Serialize;
 use tokio::sync::{broadcast, oneshot, watch, Notify};
 use tracing::info;
@@ -129,6 +130,9 @@ pub struct AppState {
         Mutex<crate::revision::RevisionLruCache<Arc<crate::architecture::ArchitectureComparison>>>,
     pub revision_in_flight: Mutex<HashMap<String, watch::Sender<bool>>>,
     pub revision_semaphore: Arc<tokio::sync::Semaphore>,
+    pub history_search_semaphore: Arc<tokio::sync::Semaphore>,
+    pub extraction_cache: Arc<ExtractionCache>,
+    pub committed_extraction_cache: Arc<ExtractionCache>,
     pub ai: Arc<AiService>,
 }
 
@@ -183,13 +187,19 @@ impl AppState {
             sse_conn_counter: AtomicU64::new(0),
             pending_nav_acks: Mutex::new(HashMap::new()),
             launch_pending_until: Mutex::new(None),
-            revision_cache: Mutex::new(RevisionCache::new(MAX_CACHED_REVISIONS)),
+            revision_cache: Mutex::new(RevisionCache::with_byte_budget(
+                MAX_CACHED_REVISIONS,
+                MAX_CACHED_REVISION_BYTES,
+            )),
             comparison_cache: Mutex::new(ComparisonCache::new(MAX_CACHED_COMPARISONS)),
             architecture_cache: Mutex::new(crate::revision::RevisionLruCache::new(
                 MAX_CACHED_COMPARISONS,
             )),
             revision_in_flight: Mutex::new(HashMap::new()),
             revision_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
+            history_search_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
+            extraction_cache: Arc::new(ExtractionCache::default()),
+            committed_extraction_cache: Arc::new(ExtractionCache::default()),
             ai: Arc::new(AiService::production()),
         }
     }
@@ -301,13 +311,19 @@ impl AppState {
             let cid_clone = commit_id.clone();
             let tid_clone = tree_id.clone();
             let shutdown_flag = self.is_shutting_down.clone();
+            let committed_cache = self.committed_extraction_cache.clone();
 
             let analyzed = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 let _guard = guard;
-                analyze_committed_revision(&git_clone, &repo_id, &cid_clone, &tid_clone, &|| {
-                    shutdown_flag.load(Ordering::SeqCst)
-                })
+                analyze_committed_revision_with_cache(
+                    &git_clone,
+                    &repo_id,
+                    &cid_clone,
+                    &tid_clone,
+                    Some(committed_cache),
+                    &|| shutdown_flag.load(Ordering::SeqCst),
+                )
             })
             .await
             .map_err(|_| {
@@ -323,11 +339,13 @@ impl AppState {
                 )
             })?;
 
+            let approx_bytes = analyzed.approx_bytes;
             let arc_res = Arc::new(analyzed);
-            self.revision_cache
-                .lock()
-                .unwrap()
-                .insert(commit_id.clone(), arc_res.clone());
+            self.revision_cache.lock().unwrap().insert_with_bytes(
+                commit_id.clone(),
+                arc_res.clone(),
+                approx_bytes,
+            );
             return Ok(arc_res);
         }
     }
@@ -582,6 +600,8 @@ impl AppState {
 
     pub fn set_shutting_down(&self) {
         self.is_shutting_down.store(true, Ordering::SeqCst);
+        self.extraction_cache.clear();
+        self.committed_extraction_cache.clear();
         self.ai.shutdown();
     }
 

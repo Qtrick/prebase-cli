@@ -370,3 +370,88 @@ pub struct HistorySearchResult {
     pub truncated_by_scan_limit: bool,
     pub ambiguous_sha_prefix: bool,
 }
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CompareGraphSide {
+    BaseOnly,
+    TargetOnly,
+    Shared,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CompareHistoryGraphNode {
+    pub hash: String,
+    pub short_hash: String,
+    pub parent_hashes: Vec<String>,
+    pub author_name: String,
+    pub author_timestamp: i64,
+    pub summary: String,
+    pub side: CompareGraphSide,
+    pub is_base_endpoint: bool,
+    pub is_target_endpoint: bool,
+    pub is_merge_base: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CompareHistoryGraphEdge {
+    pub child_hash: String,
+    pub parent_hash: String,
+    pub parent_in_graph: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CompareHistoryGraphResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_commit: Option<String>,
+    pub target_commit: String,
+    pub same_tree: bool,
+    pub relation: AncestryRelation,
+    pub merge_bases: Vec<String>,
+    pub total_base_only: usize,
+    pub total_target_only: usize,
+    pub base_only_truncated: bool,
+    pub target_only_truncated: bool,
+    pub shared_truncated: bool,
+    pub nodes: Vec<CompareHistoryGraphNode>,
+    pub edges: Vec<CompareHistoryGraphEdge>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PatchUnavailableReason {
+    MergeCommit,
+    BinaryOrModeOnly,
+    EmptyDiff,
+    ExcludedFilesOnly,
+    PatchTooLarge,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PatchMatchUnavailableEntry {
+    pub commit_hash: String,
+    pub side: CompareGraphSide,
+    pub reason: PatchUnavailableReason,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PatchMatchGroup {
+    pub patch_id: String,
+    pub base_commits: Vec<String>,
+    pub target_commits: Vec<String>,
+    pub is_ambiguous: bool,
+    pub partial_due_to_exclusions: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ComparePatchMatchesResult {
+    pub algorithm: String,
+    pub base_commit: String,
+    pub target_commit: String,
+    pub base_truncated: bool,
+    pub target_truncated: bool,
+    pub scanned_base_count: usize,
+    pub scanned_target_count: usize,
+    pub groups: Vec<PatchMatchGroup>,
+    pub unavailable: Vec<PatchMatchUnavailableEntry>,
+}

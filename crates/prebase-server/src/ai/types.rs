@@ -155,6 +155,21 @@ pub struct ExecutionOptions {
     pub reasoning_effort: Option<ReasoningEffort>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AiTriggerMode {
+    #[default]
+    Manual,
+    AutomaticSummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RepoAutoSummaryApproval {
+    pub repo_id: String,
+    pub approved: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ToggleModelAvailability {
@@ -279,6 +294,10 @@ pub struct AiPreferences {
     pub disabled_models: Vec<String>,
     #[serde(default)]
     pub commit_grouping_enabled: bool,
+    #[serde(default)]
+    pub auto_summaries_enabled: bool,
+    #[serde(default)]
+    pub approved_auto_summary_repos: Vec<String>,
 }
 
 fn default_input_tokens() -> u32 {
@@ -300,7 +319,7 @@ fn default_true() -> bool {
 impl Default for AiPreferences {
     fn default() -> Self {
         Self {
-            schema_version: 5,
+            schema_version: 6,
             enabled: false,
             provider: AiProviderId::Gemini,
             selected_model: None,
@@ -315,6 +334,8 @@ impl Default for AiPreferences {
             has_stored_credential_hint: false,
             disabled_models: Vec::new(),
             commit_grouping_enabled: false,
+            auto_summaries_enabled: false,
+            approved_auto_summary_repos: Vec::new(),
         }
     }
 }
@@ -326,6 +347,15 @@ impl AiPreferences {
                 &self.transmission_policy,
                 TransmissionPolicy::SendOnRequestedAction { repo_id: r } if r == repo_id
             )
+    }
+
+    pub fn allows_auto_summary_for(&self, repo_id: &str) -> bool {
+        self.enabled
+            && self.auto_summaries_enabled
+            && self
+                .approved_auto_summary_repos
+                .iter()
+                .any(|r| r == repo_id)
     }
 }
 
@@ -397,6 +427,19 @@ pub enum AiTaskKind {
 }
 
 impl AiTaskKind {
+    pub fn is_summary_task(self) -> bool {
+        matches!(
+            self,
+            AiTaskKind::RepositoryOverview
+                | AiTaskKind::ArchitecturalAreaOverview
+                | AiTaskKind::BranchComparisonSummary
+                | AiTaskKind::CommitComparisonSummary
+                | AiTaskKind::FileOverview
+                | AiTaskKind::RelationshipOverview
+                | AiTaskKind::MultiBranchOverview
+        )
+    }
+
     pub fn schema_version(self) -> &'static str {
         match self {
             AiTaskKind::Diagnostic => AI_TASK_SCHEMA_VERSION,
@@ -598,6 +641,8 @@ pub struct PreparedRequestPreview {
     pub privacy_notice: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_plan: Option<AiExecutionPlanSummary>,
+    #[serde(default)]
+    pub trigger_mode: AiTriggerMode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -896,6 +941,8 @@ pub struct AiProvenance {
     pub captured_at_unix: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_plan: Option<AiExecutionPlanSummary>,
+    #[serde(default)]
+    pub trigger_mode: AiTriggerMode,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -988,6 +1035,12 @@ pub struct AiSettingsResponse {
     pub disabled_models: Vec<String>,
     #[serde(default)]
     pub commit_grouping_enabled: bool,
+    #[serde(default)]
+    pub auto_summaries_enabled: bool,
+    #[serde(default)]
+    pub approved_auto_summary_repos: Vec<String>,
+    #[serde(default)]
+    pub auto_summary_generation: u64,
     #[serde(default)]
     pub policy_generation: u64,
     pub effective_model_id: Option<String>,

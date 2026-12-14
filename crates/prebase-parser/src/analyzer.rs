@@ -1,6 +1,8 @@
-use std::collections::HashSet;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tracing::{debug, info, warn};
 
@@ -12,19 +14,164 @@ use prebase_core::model::{
 use prebase_core::scanner::{DiscoveredFile, RepositoryScanner, ScanOutput, ScannerConfig};
 use prebase_core::{RepoContentSource, WorkingTreeSource};
 
-use crate::ast::SourceParser;
+use crate::ast::{ParseLocation, ParsedImport, SourceParser};
 use crate::resolver::{ImportResolver, ResolvedTarget, RustCrateInfo, UnresolvedReasonKind};
 use crate::tsconfig::TsConfig;
+
+const EXTRACTION_CACHE_VERSION: u32 = 1;
+pub const MAX_EXTRACTION_CACHE_ENTRIES: usize = 8192;
+pub const MAX_EXTRACTION_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ExtractionCacheKey {
+    version: u32,
+    extension: String,
+    content_sha256: [u8; 32],
+}
+
+#[derive(Debug, Clone)]
+struct CachedExtraction {
+    imports: Vec<ParsedImport>,
+    parse_location: Option<ParseLocation>,
+    approx_bytes: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExtractionStats {
+    pub cache_hits: usize,
+    pub cache_misses: usize,
+    pub files_parsed: usize,
+    pub evictions: usize,
+    pub cache_entries: usize,
+    pub cache_approx_bytes: usize,
+}
+
+struct ExtractionCacheInner {
+    max_entries: usize,
+    max_bytes: usize,
+    approx_bytes: usize,
+    tick: u64,
+    lru_order: BTreeMap<u64, ExtractionCacheKey>,
+    entries: HashMap<ExtractionCacheKey, (u64, CachedExtraction)>,
+    evictions: usize,
+}
+
+/// Bounded content-addressed LRU cache of pure AST extraction facts (`ParsedImport` + `ParseLocation`).
+/// Keyed by `(extraction_version, file_extension, content_sha256)` after a safe read succeeds;
+/// never caches read errors or path aliases, and always lets `ImportResolver` run over the full repo.
+pub struct ExtractionCache {
+    inner: Mutex<ExtractionCacheInner>,
+}
+
+impl Default for ExtractionCache {
+    fn default() -> Self {
+        Self::new(MAX_EXTRACTION_CACHE_ENTRIES, MAX_EXTRACTION_CACHE_BYTES)
+    }
+}
+
+impl ExtractionCache {
+    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            inner: Mutex::new(ExtractionCacheInner {
+                max_entries: max_entries.max(1),
+                max_bytes: max_bytes.max(1024),
+                approx_bytes: 0,
+                tick: 0,
+                lru_order: BTreeMap::new(),
+                entries: HashMap::new(),
+                evictions: 0,
+            }),
+        }
+    }
+
+    pub fn clear(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.lru_order.clear();
+        inner.entries.clear();
+        inner.approx_bytes = 0;
+    }
+
+    pub fn stats_snapshot(&self) -> (usize, usize, usize) {
+        let inner = self.inner.lock().unwrap();
+        (inner.entries.len(), inner.approx_bytes, inner.evictions)
+    }
+
+    fn get(&self, key: &ExtractionCacheKey) -> Option<(Vec<ParsedImport>, Option<ParseLocation>)> {
+        let mut inner = self.inner.lock().unwrap();
+        let new_tick = inner.tick.wrapping_add(1);
+        inner.tick = new_tick;
+        let old_tick = {
+            let entry = inner.entries.get_mut(key)?;
+            let old = entry.0;
+            entry.0 = new_tick;
+            old
+        };
+        inner.lru_order.remove(&old_tick);
+        inner.lru_order.insert(new_tick, key.clone());
+        let entry = &inner.entries.get(key)?.1;
+        Some((entry.imports.clone(), entry.parse_location.clone()))
+    }
+
+    fn insert(
+        &self,
+        key: ExtractionCacheKey,
+        imports: Vec<ParsedImport>,
+        parse_location: Option<ParseLocation>,
+    ) {
+        let mut approx_bytes = 128 + key.extension.len();
+        for imp in &imports {
+            approx_bytes += 64 + imp.specifier.len();
+        }
+        let mut inner = self.inner.lock().unwrap();
+        if approx_bytes > inner.max_bytes {
+            return;
+        }
+        if let Some((old_tick, old_val)) = inner.entries.remove(&key) {
+            inner.lru_order.remove(&old_tick);
+            inner.approx_bytes = inner.approx_bytes.saturating_sub(old_val.approx_bytes);
+        }
+        while inner.entries.len() >= inner.max_entries
+            || (!inner.entries.is_empty() && inner.approx_bytes + approx_bytes > inner.max_bytes)
+        {
+            let Some((&oldest_tick, _)) = inner.lru_order.iter().next() else {
+                break;
+            };
+            if let Some(oldest_key) = inner.lru_order.remove(&oldest_tick) {
+                if let Some((_, evicted)) = inner.entries.remove(&oldest_key) {
+                    inner.approx_bytes = inner.approx_bytes.saturating_sub(evicted.approx_bytes);
+                    inner.evictions += 1;
+                }
+            }
+        }
+        let tick = inner.tick.wrapping_add(1);
+        inner.tick = tick;
+        inner.approx_bytes += approx_bytes;
+        inner.lru_order.insert(tick, key.clone());
+        inner.entries.insert(
+            key,
+            (
+                tick,
+                CachedExtraction {
+                    imports,
+                    parse_location,
+                    approx_bytes,
+                },
+            ),
+        );
+    }
+}
 
 #[derive(Debug)]
 pub struct AnalysisResult {
     pub snapshot: GraphSnapshot,
     pub index: GraphIndex,
     pub duration_ms: u128,
+    pub extraction_stats: ExtractionStats,
 }
 
 pub struct RepositoryAnalyzer {
     scanner_config: ScannerConfig,
+    extraction_cache: Option<Arc<ExtractionCache>>,
 }
 
 impl Default for RepositoryAnalyzer {
@@ -35,7 +182,20 @@ impl Default for RepositoryAnalyzer {
 
 impl RepositoryAnalyzer {
     pub fn new(scanner_config: ScannerConfig) -> Self {
-        Self { scanner_config }
+        Self {
+            scanner_config,
+            extraction_cache: None,
+        }
+    }
+
+    pub fn with_extraction_cache(
+        scanner_config: ScannerConfig,
+        extraction_cache: Arc<ExtractionCache>,
+    ) -> Self {
+        Self {
+            scanner_config,
+            extraction_cache: Some(extraction_cache),
+        }
     }
 
     pub fn analyze_path(&self, repo_path: &Path) -> Result<AnalysisResult, String> {
@@ -69,7 +229,7 @@ impl RepositoryAnalyzer {
             scan_output.traversal_errors.len(),
         );
 
-        let result = self.analyze_discovered_internal(
+        let (result, extraction_stats) = self.analyze_discovered_with_stats(
             scanner.root(),
             &repo_id,
             scan_output,
@@ -84,6 +244,7 @@ impl RepositoryAnalyzer {
             snapshot: result.0,
             index: result.1,
             duration_ms,
+            extraction_stats,
         })
     }
 
@@ -95,7 +256,7 @@ impl RepositoryAnalyzer {
         excluded_count: usize,
         revision: u64,
     ) -> Result<(GraphSnapshot, GraphIndex), String> {
-        self.analyze_discovered_internal(
+        let (res, _) = self.analyze_discovered_with_stats(
             root,
             repository_id,
             ScanOutput {
@@ -105,19 +266,20 @@ impl RepositoryAnalyzer {
             },
             revision,
             &|| false,
-        )
+        )?;
+        Ok(res)
     }
 
-    fn analyze_discovered_internal(
+    fn analyze_discovered_with_stats(
         &self,
         root: &Path,
         repository_id: &str,
         scan_output: ScanOutput,
         revision: u64,
         is_cancelled: &dyn Fn() -> bool,
-    ) -> Result<(GraphSnapshot, GraphIndex), String> {
+    ) -> Result<((GraphSnapshot, GraphIndex), ExtractionStats), String> {
         let source = WorkingTreeSource::new(root.to_path_buf());
-        self.analyze_with_source(&source, repository_id, scan_output, revision, is_cancelled)
+        self.analyze_with_source_stats(&source, repository_id, scan_output, revision, is_cancelled)
     }
 
     pub fn analyze_with_source(
@@ -128,6 +290,24 @@ impl RepositoryAnalyzer {
         revision: u64,
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<(GraphSnapshot, GraphIndex), String> {
+        let (res, _) = self.analyze_with_source_stats(
+            source,
+            repository_id,
+            scan_output,
+            revision,
+            is_cancelled,
+        )?;
+        Ok(res)
+    }
+
+    pub fn analyze_with_source_stats(
+        &self,
+        source: &dyn RepoContentSource,
+        repository_id: &str,
+        scan_output: ScanOutput,
+        revision: u64,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<((GraphSnapshot, GraphIndex), ExtractionStats), String> {
         let mut graph = CanonicalGraph::new();
         let discovered_files = scan_output.discovered;
         let excluded_count = scan_output.excluded_count;
@@ -290,6 +470,8 @@ impl RepositoryAnalyzer {
             });
         }
 
+        let mut stats = ExtractionStats::default();
+
         for file in &discovered_files {
             if is_cancelled() {
                 return Err("Analysis cancelled during AST parsing".to_string());
@@ -316,9 +498,34 @@ impl RepositoryAnalyzer {
                 }
             };
 
-            let (parsed_imports, parse_location) =
+            let cache_key = self.extraction_cache.as_ref().map(|_| {
+                let mut hasher = Sha256::new();
+                hasher.update(content.as_bytes());
+                let digest: [u8; 32] = hasher.finalize().into();
+                ExtractionCacheKey {
+                    version: EXTRACTION_CACHE_VERSION,
+                    extension: file.extension.clone(),
+                    content_sha256: digest,
+                }
+            });
+
+            let cached = cache_key
+                .as_ref()
+                .and_then(|key| self.extraction_cache.as_ref().and_then(|c| c.get(key)));
+
+            let (parsed_imports, parse_location) = if let Some(hit) = cached {
+                stats.cache_hits += 1;
+                hit
+            } else {
+                stats.cache_misses += 1;
+                stats.files_parsed += 1;
                 match parser.parse_file_with_location(&file.extension, &content) {
-                    Ok(res) => res,
+                    Ok(res) => {
+                        if let (Some(cache), Some(key)) = (&self.extraction_cache, cache_key) {
+                            cache.insert(key, res.0.clone(), res.1.clone());
+                        }
+                        res
+                    }
                     Err(e) => {
                         warn!("Parser error in {}: {e}", file.relative_path);
                         if let Some(node) = graph.get_node_mut(&file.relative_path) {
@@ -333,7 +540,8 @@ impl RepositoryAnalyzer {
                         });
                         continue;
                     }
-                };
+                }
+            };
 
             if let Some(location) = parse_location {
                 issues.push(AnalysisIssue {
@@ -440,7 +648,14 @@ impl RepositoryAnalyzer {
         let snapshot = graph.build_snapshot(repository_id, revision, coverage);
         let index = GraphIndex::build(&snapshot);
 
-        Ok((snapshot, index))
+        if let Some(cache) = &self.extraction_cache {
+            let (entries, bytes, evictions) = cache.stats_snapshot();
+            stats.cache_entries = entries;
+            stats.cache_approx_bytes = bytes;
+            stats.evictions = evictions;
+        }
+
+        Ok(((snapshot, index), stats))
     }
 
     fn infer_language(extension: &str) -> String {

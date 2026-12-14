@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { aiLogicalTaskKey, useAiAskAbout, useAiOpenInChat, useAiTaskOperation } from './AiTaskSession';
 import {
   AiContextSelector,
@@ -50,6 +50,8 @@ export interface AiTaskPrepareArgs {
   commit_ids?: string[];
 }
 
+export const AUTO_SUMMARY_DWELL_MS = 320;
+
 interface AiTaskPanelProps {
   taskKey: string;
   buttonLabel: string;
@@ -58,6 +60,9 @@ interface AiTaskPanelProps {
     enabled: boolean;
     configured: boolean;
     sendOnRequestedAction?: boolean;
+    autoSummariesEnabled?: boolean;
+    autoSummaryApprovedForRepo?: boolean;
+    autoSummaryGeneration?: number;
     repoId?: string;
   } | null;
   onOpenAiSettings: () => void;
@@ -65,6 +70,8 @@ interface AiTaskPanelProps {
   onOpenInChat?: (result: AiRequestResult) => void;
   initialResult?: AiRequestResult | null;
   selectionReference?: GraphContextReference;
+  surfaceActive?: boolean;
+  autoEligible?: boolean;
 }
 
 const TASK_TITLES: Record<AiTaskKind, string> = {
@@ -97,12 +104,15 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
   onOpenInChat,
   initialResult = null,
   selectionReference,
+  surfaceActive = true,
+  autoEligible = false,
 }) => {
   const contextOpenInChat = useAiOpenInChat();
   const contextAskAbout = useAiAskAbout();
   const effectiveOpenInChat = onOpenInChat ?? contextOpenInChat;
-  const { operation, state } = useAiTaskOperation(
-    aiLogicalTaskKey(taskKey, prepareArgs, aiReady?.repoId), initialResult
+  const logicalKey = aiLogicalTaskKey(taskKey, prepareArgs, aiReady?.repoId);
+  const { operation, state, session, sessionVersion } = useAiTaskOperation(
+    logicalKey, initialResult
   );
   const { preview, result, error: errorInfo } = state;
   const preparing = state.phase === 'preparing';
@@ -112,10 +122,102 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
   const [activeEvidenceId, setActiveEvidenceId] = useState<string | null>(null);
   const [showDetails, setShowDetails] = useState(true);
   const [elapsed, setElapsed] = useState(0);
+  const [documentVisible, setDocumentVisible] = useState(
+    () => typeof document === 'undefined' || document.visibilityState !== 'hidden'
+  );
+  const dwellTimerRef = useRef<number | null>(null);
+  const prepareArgsRef = useRef(prepareArgs);
+  prepareArgsRef.current = prepareArgs;
+
   operation.setAutoSendAllowed(Boolean(aiReady?.enabled && aiReady.configured && aiReady.sendOnRequestedAction));
+  operation.setAutoSummarySendAllowed(Boolean(
+    aiReady?.enabled &&
+    aiReady.configured &&
+    aiReady.autoSummariesEnabled &&
+    aiReady.autoSummaryApprovedForRepo
+  ));
+
   useEffect(() => {
     if (aiReady && (!aiReady.enabled || !aiReady.configured)) operation.invalidate();
   }, [aiReady?.enabled, aiReady?.configured, operation]);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    if (!autoEligible || !surfaceActive || !aiReady?.enabled || !aiReady.configured || !aiReady.autoSummariesEnabled) {
+      return;
+    }
+    const syncVisibility = () => {
+      setDocumentVisible(document.visibilityState !== 'hidden');
+    };
+    syncVisibility();
+    document.addEventListener('visibilitychange', syncVisibility);
+    return () => {
+      document.removeEventListener('visibilitychange', syncVisibility);
+    };
+  }, [autoEligible, surfaceActive, aiReady?.enabled, aiReady?.configured, aiReady?.autoSummariesEnabled]);
+
+  useEffect(() => {
+    if (dwellTimerRef.current !== null) {
+      window.clearTimeout(dwellTimerRef.current);
+      dwellTimerRef.current = null;
+    }
+    const autoReady = Boolean(
+      autoEligible &&
+      surfaceActive &&
+      documentVisible &&
+      aiReady?.enabled &&
+      aiReady.configured &&
+      aiReady.autoSummariesEnabled
+    );
+    if (!autoReady) return;
+    if (
+      state.phase !== 'idle' ||
+      result !== null ||
+      session.hasAutoAttempted(logicalKey) ||
+      session.hasActiveAutoOperation
+    ) {
+      return;
+    }
+    const expectedRepoId = aiReady?.repoId;
+    const timer = window.setTimeout(() => {
+      dwellTimerRef.current = null;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (
+        session.hasAutoAttempted(logicalKey) ||
+        session.hasActiveAutoOperation ||
+        operation.state.phase !== 'idle' ||
+        operation.state.result !== null
+      ) {
+        return;
+      }
+      session.markAutoAttempted(logicalKey);
+      void operation.prepare(prepareArgsRef.current, false, expectedRepoId, 'automatic_summary');
+    }, AUTO_SUMMARY_DWELL_MS);
+    dwellTimerRef.current = timer;
+    return () => {
+      if (dwellTimerRef.current === timer) {
+        dwellTimerRef.current = null;
+      }
+      window.clearTimeout(timer);
+    };
+  }, [
+    autoEligible,
+    surfaceActive,
+    documentVisible,
+    aiReady?.enabled,
+    aiReady?.configured,
+    aiReady?.autoSummariesEnabled,
+    aiReady?.autoSummaryApprovedForRepo,
+    aiReady?.autoSummaryGeneration,
+    aiReady?.repoId,
+    logicalKey,
+    state.phase,
+    result,
+    operation,
+    session,
+    sessionVersion,
+  ]);
+
   useEffect(() => {
     setRememberRepo(false);
     setActiveEvidenceId(null);
@@ -130,8 +232,12 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
   }, [preparing, executing, state.startedAt]);
   function handlePrepare(forceRegenerate = false) {
     if (!aiReady || !aiReady.enabled || !aiReady.configured) { onOpenAiSettings(); return; }
+    if (dwellTimerRef.current !== null) {
+      window.clearTimeout(dwellTimerRef.current);
+      dwellTimerRef.current = null;
+    }
     setShowDetails(true);
-    void operation.prepare(prepareArgs, forceRegenerate, aiReady.repoId);
+    void operation.prepare(prepareArgs, forceRegenerate, aiReady.repoId, 'manual');
   }
   function handleCancel() { operation.cancel(); }
   const capturedRevision = result?.provenance.context.kind === 'working_tree'
@@ -225,6 +331,10 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
     result.output.task_kind === 'diagnostic' ? result.output.brief_observation : result.output.summary) : '';
 
   const activeEvidence = activeEvidenceId ? evidenceById.get(activeEvidenceId) ?? null : null;
+  const isAutoPreview = (preview?.trigger_mode ?? state.triggerMode) === 'automatic_summary';
+  const autoConsentActive = isAutoPreview
+    ? Boolean(aiReady?.autoSummaryApprovedForRepo)
+    : Boolean(aiReady?.sendOnRequestedAction);
 
   if (!aiReady || !aiReady.enabled) {
     return null;
@@ -315,7 +425,7 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
         </div>
       )}
 
-      {preview && !aiReady?.sendOnRequestedAction && !executing && (
+      {preview && !autoConsentActive && !executing && (
         <div className="ai-preview-box" role="region" aria-label="Prepared AI request preview">
           <div className="ai-preview-header">
             <ShieldCheck size={13} className="ai-accent-icon" />
@@ -398,10 +508,16 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
               checked={rememberRepo}
               onChange={(e) => setRememberRepo(e.target.checked)}
             />
-            <span>Don&apos;t ask again for this repository</span>
+            <span>
+              {isAutoPreview
+                ? 'Allow automatic summaries for this repository'
+                : "Don't ask again for this repository"}
+            </span>
           </label>
           <p className="ai-micro-note">
-            Sends immediately when you trigger AI in this repository. Change anytime in{' '}
+            {isAutoPreview
+              ? 'Prepares and sends automatic summaries for this repository without per-summary confirmation. Change anytime in '
+              : 'Sends immediately when you trigger AI in this repository. Change anytime in '}
             <button type="button" className="ai-inline-link" onClick={onOpenAiSettings}>
               AI Settings
             </button>.
@@ -828,6 +944,7 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
 
               <div className="ai-result-meta mono">
                 <span>{result.provenance.context_label}</span>
+                {result.provenance.trigger_mode === 'automatic_summary' && <span>Auto</span>}
                 <span>{result.manifest.analysis_coverage_summary}</span>
                 <span>
                   Usage: in={result.usage.prompt_token_count ?? 'unknown'} · out=

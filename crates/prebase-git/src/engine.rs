@@ -1,9 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::debug;
 
@@ -18,15 +18,150 @@ use crate::topology::assign_topological_lanes;
 
 const GIT_COMMAND_TIMEOUT_SECS: u64 = 10;
 const GIT_MAX_OUTPUT_BYTES: usize = 10 * 1024 * 1024; // 10MB
+const MAX_HISTORY_SCAN_CACHE_ENTRIES: usize = 4;
+const MAX_HISTORY_SCAN_CACHE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PATCH_ID_CACHE_ENTRIES: usize = 2048;
+
+#[derive(Debug, Clone)]
+pub(crate) enum CachedPatchOutcome {
+    Valid {
+        patch_id: String,
+        partial_excluded: bool,
+    },
+    Unavailable(crate::model::PatchUnavailableReason),
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PatchIdCache {
+    order: VecDeque<(String, Option<String>)>,
+    entries: HashMap<(String, Option<String>), CachedPatchOutcome>,
+}
+
+impl PatchIdCache {
+    pub(crate) fn get(&self, key: &(String, Option<String>)) -> Option<CachedPatchOutcome> {
+        self.entries.get(key).cloned()
+    }
+
+    pub(crate) fn insert(&mut self, key: (String, Option<String>), val: CachedPatchOutcome) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) =
+            self.entries.entry(key.clone())
+        {
+            entry.insert(val);
+            return;
+        }
+        if self.entries.len() >= MAX_PATCH_ID_CACHE_ENTRIES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, val);
+    }
+}
 
 #[cfg(windows)]
 const GIT_CONFIG_NULL_DEVICE: &str = "NUL";
 #[cfg(not(windows))]
 const GIT_CONFIG_NULL_DEVICE: &str = "/dev/null";
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct HistoryScanCacheKey {
+    pinned_head: String,
+    file_filter: Option<String>,
+    max_scan: usize,
+    shallow_state: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedScanRecord {
+    hash: String,
+    short_hash: String,
+    parent_hashes: Vec<String>,
+    author_name: String,
+    author_timestamp: i64,
+    committer_timestamp: i64,
+    subject: String,
+    body: String,
+    topo_index: usize,
+}
+
+#[derive(Debug, Clone)]
+struct CachedHistoryScan {
+    records: Arc<Vec<CachedScanRecord>>,
+    truncated_by_scan_limit: bool,
+    approx_bytes: usize,
+}
+
+#[derive(Debug, Default)]
+struct HistoryScanCache {
+    order: VecDeque<HistoryScanCacheKey>,
+    entries: HashMap<HistoryScanCacheKey, CachedHistoryScan>,
+    total_bytes: usize,
+    hits: usize,
+    misses: usize,
+}
+
+impl HistoryScanCache {
+    fn get(&mut self, key: &HistoryScanCacheKey) -> Option<(Arc<Vec<CachedScanRecord>>, bool)> {
+        if let Some(entry) = self.entries.get(key) {
+            let res = (entry.records.clone(), entry.truncated_by_scan_limit);
+            self.hits += 1;
+            if let Some(pos) = self.order.iter().position(|k| k == key) {
+                self.order.remove(pos);
+                self.order.push_back(key.clone());
+            }
+            return Some(res);
+        }
+        self.misses += 1;
+        None
+    }
+
+    fn insert(
+        &mut self,
+        key: HistoryScanCacheKey,
+        records: Arc<Vec<CachedScanRecord>>,
+        truncated_by_scan_limit: bool,
+        approx_bytes: usize,
+    ) {
+        if approx_bytes > MAX_HISTORY_SCAN_CACHE_BYTES {
+            return;
+        }
+        if let Some(old) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.approx_bytes);
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
+        }
+        while self.entries.len() >= MAX_HISTORY_SCAN_CACHE_ENTRIES
+            || (!self.entries.is_empty()
+                && self.total_bytes + approx_bytes > MAX_HISTORY_SCAN_CACHE_BYTES)
+        {
+            if let Some(oldest) = self.order.pop_front() {
+                if let Some(evicted) = self.entries.remove(&oldest) {
+                    self.total_bytes = self.total_bytes.saturating_sub(evicted.approx_bytes);
+                }
+            } else {
+                break;
+            }
+        }
+        self.total_bytes += approx_bytes;
+        self.order.push_back(key.clone());
+        self.entries.insert(
+            key,
+            CachedHistoryScan {
+                records,
+                truncated_by_scan_limit,
+                approx_bytes,
+            },
+        );
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct GitEngine {
     pub(crate) root_path: PathBuf,
+    history_scan_cache: Arc<Mutex<HistoryScanCache>>,
+    pub(crate) patch_id_cache: Arc<Mutex<PatchIdCache>>,
 }
 
 /// Parses NUL-delimited `git status --porcelain=v1 -z` bytes without trimming
@@ -64,7 +199,43 @@ pub(crate) fn parse_porcelain_z_dirty_files(status_bytes: &[u8]) -> Vec<String> 
 
 impl GitEngine {
     pub fn new(root_path: PathBuf) -> Self {
-        Self { root_path }
+        Self {
+            root_path,
+            history_scan_cache: Arc::new(Mutex::new(HistoryScanCache::default())),
+            patch_id_cache: Arc::new(Mutex::new(PatchIdCache::default())),
+        }
+    }
+
+    pub fn history_scan_cache_stats(&self) -> (usize, usize) {
+        let guard = self.history_scan_cache.lock().unwrap();
+        (guard.hits, guard.misses)
+    }
+
+    pub(crate) fn shallow_state_marker(&self) -> Option<String> {
+        let is_shallow = self
+            .run_git_str(&["rev-parse", "--is-shallow-repository"])
+            .ok()
+            .is_some_and(|s| s.trim() == "true");
+        if !is_shallow {
+            return None;
+        }
+        let shallow_path = self
+            .run_git_str(&["rev-parse", "--git-path", "shallow"])
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let resolved = shallow_path
+            .map(|p| {
+                let pb = PathBuf::from(&p);
+                if pb.is_absolute() {
+                    pb
+                } else {
+                    self.root_path.join(pb)
+                }
+            })
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .unwrap_or_else(|| "shallow-unknown".to_string());
+        Some(resolved)
     }
 
     pub fn root_path(&self) -> &Path {
@@ -1087,34 +1258,110 @@ impl GitEngine {
             _ => (current_head.clone(), 0),
         };
 
-        let scan_n_arg = (max_scan + 1).to_string();
-        let mut args: Vec<&str> = vec![
-            "log",
-            "--topo-order",
-            "--format=%H%x00%P%x00%an%x00%at%x00%ct%x00%s%x00%b%x00",
-            "-n",
-            &scan_n_arg,
-        ];
-        if clean_file_filter.is_some() {
-            args.push("--follow");
-        }
-        args.push(&pinned_head);
-        if let Some(ref fp) = clean_file_filter {
-            args.push("--");
-            args.push(fp.as_str());
-        }
-
-        let output_bytes = self.run_git_cmd(&args)?;
-        let fields: Vec<&[u8]> = output_bytes.split(|&b| b == 0).collect();
-        let chunks = fields.as_chunks::<7>().0;
-
-        let truncated_by_scan_limit = chunks.len() > max_scan;
-        let scanned_chunks = if truncated_by_scan_limit {
-            &chunks[..max_scan]
-        } else {
-            chunks
+        let shallow_state = self.shallow_state_marker();
+        let cache_key = HistoryScanCacheKey {
+            pinned_head: pinned_head.clone(),
+            file_filter: clean_file_filter.clone(),
+            max_scan,
+            shallow_state,
         };
-        let scanned_count = scanned_chunks.len();
+
+        let cached_scan = {
+            let mut cache = self.history_scan_cache.lock().unwrap();
+            cache.get(&cache_key)
+        };
+
+        let (records, truncated_by_scan_limit) = if let Some(hit) = cached_scan {
+            hit
+        } else {
+            let scan_n_arg = (max_scan + 1).to_string();
+            let mut args: Vec<&str> = vec![
+                "log",
+                "--topo-order",
+                "--format=%H%x00%P%x00%an%x00%at%x00%ct%x00%s%x00%b%x00",
+                "-n",
+                &scan_n_arg,
+            ];
+            if clean_file_filter.is_some() {
+                args.push("--follow");
+            }
+            args.push(&pinned_head);
+            if let Some(ref fp) = clean_file_filter {
+                args.push("--");
+                args.push(fp.as_str());
+            }
+
+            let output_bytes = self.run_git_cmd(&args)?;
+            let fields: Vec<&[u8]> = output_bytes.split(|&b| b == 0).collect();
+            let chunks = fields.as_chunks::<7>().0;
+
+            let truncated_by_scan_limit = chunks.len() > max_scan;
+            let scanned_chunks = if truncated_by_scan_limit {
+                &chunks[..max_scan]
+            } else {
+                chunks
+            };
+
+            let mut parsed = Vec::with_capacity(scanned_chunks.len());
+            let mut approx_bytes = 64usize;
+            for (topo_index, chunk) in scanned_chunks.iter().enumerate() {
+                let hash = String::from_utf8_lossy(chunk[0]).trim().to_string();
+                if hash.is_empty() {
+                    continue;
+                }
+                let short_hash = if hash.len() >= 7 {
+                    hash[..7].to_string()
+                } else {
+                    hash.clone()
+                };
+                let parent_hashes: Vec<String> = String::from_utf8_lossy(chunk[1])
+                    .split_whitespace()
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect();
+                let author_name = sanitize_git_text(&String::from_utf8_lossy(chunk[2]));
+                let author_timestamp = String::from_utf8_lossy(chunk[3])
+                    .trim()
+                    .parse::<i64>()
+                    .unwrap_or(0);
+                let committer_timestamp = String::from_utf8_lossy(chunk[4])
+                    .trim()
+                    .parse::<i64>()
+                    .unwrap_or(0);
+                let subject = sanitize_git_text(&String::from_utf8_lossy(chunk[5]));
+                let body = sanitize_git_multiline(&String::from_utf8_lossy(chunk[6]));
+                approx_bytes += 128
+                    + hash.len()
+                    + author_name.len()
+                    + subject.len()
+                    + body.len()
+                    + parent_hashes.len() * 48;
+                parsed.push(CachedScanRecord {
+                    hash,
+                    short_hash,
+                    parent_hashes,
+                    author_name,
+                    author_timestamp,
+                    committer_timestamp,
+                    subject,
+                    body,
+                    topo_index,
+                });
+            }
+            let arc_records = Arc::new(parsed);
+            if approx_bytes <= MAX_HISTORY_SCAN_CACHE_BYTES {
+                let mut cache = self.history_scan_cache.lock().unwrap();
+                cache.insert(
+                    cache_key,
+                    arc_records.clone(),
+                    truncated_by_scan_limit,
+                    approx_bytes,
+                );
+            }
+            (arc_records, truncated_by_scan_limit)
+        };
+
+        let scanned_count = records.len();
 
         let q = params.query.as_str();
         let q_lower = q.to_lowercase();
@@ -1123,36 +1370,10 @@ impl GitEngine {
         let mut matches: Vec<HistorySearchItem> = Vec::new();
         let mut sha_match_count = 0usize;
 
-        for (topo_index, chunk) in scanned_chunks.iter().enumerate() {
-            let hash = String::from_utf8_lossy(chunk[0]).trim().to_string();
-            if hash.is_empty() {
-                continue;
-            }
-            let short_hash = if hash.len() >= 7 {
-                hash[..7].to_string()
-            } else {
-                hash.clone()
-            };
-            let parent_hashes = String::from_utf8_lossy(chunk[1])
-                .split_whitespace()
-                .map(|p| p.trim().to_string())
-                .filter(|p| !p.is_empty())
-                .collect();
-            let author_name = sanitize_git_text(&String::from_utf8_lossy(chunk[2]));
-            let author_timestamp = String::from_utf8_lossy(chunk[3])
-                .trim()
-                .parse::<i64>()
-                .unwrap_or(0);
-            let committer_timestamp = String::from_utf8_lossy(chunk[4])
-                .trim()
-                .parse::<i64>()
-                .unwrap_or(0);
-            let subject = sanitize_git_text(&String::from_utf8_lossy(chunk[5]));
-            let body = sanitize_git_multiline(&String::from_utf8_lossy(chunk[6]));
-
+        for rec in records.iter() {
             let ts = match params.date_field {
-                HistorySearchDateField::Author => author_timestamp,
-                HistorySearchDateField::Committer => committer_timestamp,
+                HistorySearchDateField::Author => rec.author_timestamp,
+                HistorySearchDateField::Committer => rec.committer_timestamp,
             };
             if let Some(from) = params.from_inclusive {
                 if ts < from {
@@ -1167,28 +1388,28 @@ impl GitEngine {
 
             let (match_kind, match_snippet) = if q_lower.is_empty() {
                 (HistorySearchMatchKind::Date, None)
-            } else if is_hex_prefix && hash.to_ascii_lowercase().starts_with(&q_lower) {
+            } else if is_hex_prefix && rec.hash.to_ascii_lowercase().starts_with(&q_lower) {
                 sha_match_count += 1;
                 (HistorySearchMatchKind::Sha, None)
-            } else if subject.to_lowercase().contains(&q_lower) {
+            } else if rec.subject.to_lowercase().contains(&q_lower) {
                 (HistorySearchMatchKind::Subject, None)
-            } else if let Some(snippet) = extract_body_match_snippet(&body, &q_lower) {
+            } else if let Some(snippet) = extract_body_match_snippet(&rec.body, &q_lower) {
                 (HistorySearchMatchKind::Body, Some(snippet))
             } else {
                 continue;
             };
 
             matches.push(HistorySearchItem {
-                hash,
-                short_hash,
-                parent_hashes,
-                author_name,
-                author_timestamp,
-                committer_timestamp,
-                subject,
+                hash: rec.hash.clone(),
+                short_hash: rec.short_hash.clone(),
+                parent_hashes: rec.parent_hashes.clone(),
+                author_name: rec.author_name.clone(),
+                author_timestamp: rec.author_timestamp,
+                committer_timestamp: rec.committer_timestamp,
+                subject: rec.subject.clone(),
                 match_kind,
                 match_snippet,
-                topo_index,
+                topo_index: rec.topo_index,
             });
         }
 

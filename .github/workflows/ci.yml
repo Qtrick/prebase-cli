@@ -206,6 +206,12 @@ jobs:
       - name: Run Campaign 21 History Search, Bounded Scroll, Comparison UI & Context-Aware Chat Verification
         run: python3 scripts/verify_campaign21_history_search_and_chat_browser.py
 
+      - name: Run Campaign 22 Deterministic Resource & Virtualization Efficiency Verification
+        run: python3 scripts/verify_campaign22_resource_efficiency.py
+
+      - name: Run Campaign 22 Performance, Temporal Expansion & Optional Auto-Summary Browser Verification
+        run: python3 scripts/verify_campaign22_performance_temporal_and_auto_summary_browser.py
+
       - name: Run Performance Benchmarks
         run: ./scripts/benchmark.sh
 
@@ -323,6 +329,10 @@ jobs:
           python scripts/verify_campaign20_temporal_comparison_browser.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/verify_campaign21_history_search_and_chat_browser.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/verify_campaign22_resource_efficiency.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/verify_campaign22_performance_temporal_and_auto_summary_browser.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload browser failure artifacts on failure

@@ -289,6 +289,7 @@ export const MultiBranchPanel: React.FC<MultiBranchPanelProps> = ({
                 <AiTaskPanel
                   taskKey={`multi_branch:${result.reference_commit}:${result.candidates.map((c) => c.branch_id).join(',')}`}
                   buttonLabel="Summarize multi-branch"
+                  autoEligible
                   prepareArgs={{
                     task_kind: 'multi_branch_overview',
                     reference_commit: result.reference_commit,

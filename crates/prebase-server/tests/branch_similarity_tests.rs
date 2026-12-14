@@ -3,7 +3,7 @@ use std::process::Command;
 use std::sync::Arc;
 
 use prebase_server::architecture::{
-    compute_branch_similarity, BranchSimilarityInput, BranchSimilarityRequest,
+    compute_branch_similarity, BranchSimilarityInput, BranchSimilarityRequest, SimilarityLensKind,
 };
 use prebase_server::state::AppState;
 
@@ -118,6 +118,7 @@ async fn test_branch_similarity_git_dag_invariants_and_non_mutation() {
                     commit: orphan_sha.clone(),
                 },
             ],
+            metrics: None,
         },
     )
     .await
@@ -155,6 +156,46 @@ async fn test_branch_similarity_git_dag_invariants_and_non_mutation() {
         .find(|p| p.a_index == 0 && p.b_index == 3)
         .unwrap();
     assert_eq!(p_main_orphan.ancestry_jaccard, 1.0);
+
+    // Lazy lens selection: History + Tree only must NOT trigger Architecture AST revision analysis
+    let lazy_resp = compute_branch_similarity(
+        &state,
+        BranchSimilarityRequest {
+            branches: vec![
+                BranchSimilarityInput {
+                    branch_id: "refs/heads/main".into(),
+                    label: "main".into(),
+                    commit: base_sha.clone(),
+                },
+                BranchSimilarityInput {
+                    branch_id: "refs/heads/feat-comment".into(),
+                    label: "feat-comment".into(),
+                    commit: comment_sha.clone(),
+                },
+                BranchSimilarityInput {
+                    branch_id: "refs/heads/feat-arch".into(),
+                    label: "feat-arch".into(),
+                    commit: arch_sha.clone(),
+                },
+            ],
+            metrics: Some(vec![SimilarityLensKind::History, SimilarityLensKind::Tree]),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        lazy_resp.computed_metrics,
+        vec![SimilarityLensKind::History, SimilarityLensKind::Tree]
+    );
+    assert!(lazy_resp
+        .nodes
+        .iter()
+        .all(|n| n.analyzed_files == 0 && n.discovered_files == 0 && n.edge_count == 0));
+    assert!(lazy_resp
+        .pairs
+        .iter()
+        .all(|p| p.architecture_edge_jaccard == 0.0));
+    assert!(lazy_resp.pairs[0].ancestry_jaccard > 0.0);
 
     // Git non-mutation check
     assert_eq!(git(root, &["rev-parse", "HEAD"]), head_before);

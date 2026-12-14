@@ -88,6 +88,7 @@ interface InspectorProps {
   theme?: 'dark' | 'light';
   activeRev?: string | null;
   workingTreeRevision?: number;
+  surfaceActive?: boolean;
   aiReady?: {
     enabled: boolean;
     configured: boolean;
@@ -173,6 +174,7 @@ export const Inspector: React.FC<InspectorProps> = ({
   theme = 'dark',
   activeRev = null,
   workingTreeRevision,
+  surfaceActive = true,
   aiReady = null,
   onOpenAiSettings = () => {},
   relationshipArrangement = 'network',
@@ -767,6 +769,8 @@ export const Inspector: React.FC<InspectorProps> = ({
             <AiTaskPanel
               taskKey={`area:${selectedAreaId}:${activeRev ?? `wt:${workingTreeRevision ?? snapshot.revision}`}`}
               buttonLabel="Explain area"
+              autoEligible
+              surfaceActive={surfaceActive}
               selectionReference={makeAreaRef(
                 selectedAreaId,
                 currentArea?.name || selectedAreaId,
@@ -952,6 +956,8 @@ export const Inspector: React.FC<InspectorProps> = ({
             <AiTaskPanel
               taskKey={`repo:${snapshot.repository_id}:${activeRev ?? `wt:${workingTreeRevision ?? snapshot.revision}`}`}
               buttonLabel="Understand repository"
+              autoEligible
+              surfaceActive={surfaceActive}
               prepareArgs={{
                 task_kind: 'repository_overview',
                 context: (activeRev
@@ -1367,6 +1373,8 @@ export const Inspector: React.FC<InspectorProps> = ({
                   <AiTaskPanel
                     taskKey={relTaskKey}
                     buttonLabel="Explain relationship"
+                    autoEligible
+                    surfaceActive={surfaceActive}
                     selectionReference={makeDependencyEdgeRef(
                       snapshot?.nodes.find((n) => n.id === selectedEdge.source_file_id)
                         ?.relative_path ?? selectedEdge.source_file_id,
@@ -1563,6 +1571,8 @@ export const Inspector: React.FC<InspectorProps> = ({
           <AiTaskPanel
             taskKey={`file:${selectedNode.relative_path}:${activeRev ?? `wt:${workingTreeRevision ?? snapshot.revision}`}`}
             buttonLabel="Explain file"
+            autoEligible
+            surfaceActive={surfaceActive}
             selectionReference={makeFileRef(selectedNode.relative_path)}
             prepareArgs={{
               task_kind: 'file_overview',

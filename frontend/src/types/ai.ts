@@ -242,6 +242,23 @@ export interface AiExecutionPlanSummary {
   resolved_effort?: ReasoningEffort | null;
 }
 
+export type AiTriggerMode = 'manual' | 'automatic_summary';
+
+export interface RepoAutoSummaryApproval {
+  repo_id: string;
+  approved: boolean;
+}
+
+export interface AiReadinessState {
+  enabled: boolean;
+  configured: boolean;
+  sendOnRequestedAction?: boolean;
+  autoSummariesEnabled?: boolean;
+  autoSummaryApprovedForRepo?: boolean;
+  autoSummaryGeneration?: number;
+  repoId?: string;
+}
+
 export interface PreparedRequestPreview {
   preparation_id: string;
   payload_digest: string;
@@ -249,6 +266,7 @@ export interface PreparedRequestPreview {
   destination: string;
   model_id: string;
   task_kind: AiTaskKind;
+  trigger_mode?: AiTriggerMode;
   schema_version: string;
   config_generation: number;
   expires_in_secs: number;
@@ -468,6 +486,7 @@ export interface AiProvenance {
   tree_id?: string | null;
   mode: DiagnosticMode;
   task_kind: AiTaskKind;
+  trigger_mode?: AiTriggerMode;
   schema_version: string;
   payload_digest: string;
   captured_at_unix: number;
@@ -541,6 +560,9 @@ export interface AiSettingsResponse {
   approved_auto_send_repos?: string[];
   disabled_models?: string[];
   commit_grouping_enabled?: boolean;
+  auto_summaries_enabled?: boolean;
+  approved_auto_summary_repos?: string[];
+  auto_summary_generation?: number;
   policy_generation?: number;
   effective_model_id?: string | null;
   effective_model_reason?: string | null;

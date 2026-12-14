@@ -493,6 +493,14 @@ pub const SIMILARITY_METRIC_VERSION: &str = "sim-v1";
 const MAX_SIMILARITY_BRANCHES: usize = 16;
 const MAX_ANCESTRY_COMMITS: usize = 1000;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SimilarityLensKind {
+    History,
+    Tree,
+    Architecture,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct BranchSimilarityInput {
     pub branch_id: String,
@@ -503,6 +511,8 @@ pub struct BranchSimilarityInput {
 #[derive(Debug, Clone, Deserialize)]
 pub struct BranchSimilarityRequest {
     pub branches: Vec<BranchSimilarityInput>,
+    #[serde(default)]
+    pub metrics: Option<Vec<SimilarityLensKind>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -533,6 +543,8 @@ pub struct BranchSimilarityResponse {
     pub pairs: Vec<BranchSimilarityPair>,
     pub caveats: Vec<String>,
     pub computation_ms: u64,
+    #[serde(default)]
+    pub computed_metrics: Vec<SimilarityLensKind>,
 }
 
 fn jaccard_distance<T: Eq + std::hash::Hash>(a: &HashSet<T>, b: &HashSet<T>) -> f64 {
@@ -718,6 +730,26 @@ pub async fn compute_branch_similarity(
         }
     }
 
+    let computed_metrics = match req.metrics {
+        Some(ref list) if !list.is_empty() => {
+            let mut dedup = Vec::new();
+            for m in list {
+                if !dedup.contains(m) {
+                    dedup.push(*m);
+                }
+            }
+            dedup
+        }
+        _ => vec![
+            SimilarityLensKind::History,
+            SimilarityLensKind::Tree,
+            SimilarityLensKind::Architecture,
+        ],
+    };
+    let need_history = computed_metrics.contains(&SimilarityLensKind::History);
+    let need_tree = computed_metrics.contains(&SimilarityLensKind::Tree);
+    let need_arch = computed_metrics.contains(&SimilarityLensKind::Architecture);
+
     struct NodeFeatureSets {
         ancestry: HashSet<String>,
         tree: HashSet<(String, String)>,
@@ -731,41 +763,59 @@ pub async fn compute_branch_similarity(
 
     for (idx, commit) in commit_order.iter().enumerate() {
         let (labels, branch_ids) = grouped.remove(commit).unwrap_or_default();
-        let (ancestry, truncated) = read_commit_ancestry(&state.root_path, commit).await?;
-        any_ancestry_truncated |= truncated;
-        let tree = read_commit_tree_blobs(&state.root_path, commit).await?;
-        let rev_snap = state.get_or_analyze_revision(commit).await?;
+        let ancestry = if need_history {
+            let (set, truncated) = read_commit_ancestry(&state.root_path, commit).await?;
+            any_ancestry_truncated |= truncated;
+            set
+        } else {
+            HashSet::new()
+        };
+        let tree = if need_tree {
+            read_commit_tree_blobs(&state.root_path, commit).await?
+        } else {
+            HashSet::new()
+        };
 
-        let snap = &rev_snap.snapshot;
-        if snap.coverage.total_analyzed < snap.coverage.total_discovered {
-            any_partial_analysis = true;
-        }
-        let path_by_id: BTreeMap<&str, &str> = snap
-            .nodes
-            .iter()
-            .map(|n| (n.id.as_str(), n.relative_path.as_str()))
-            .collect();
-        let mut edge_set = HashSet::new();
-        for edge in &snap.edges {
-            if let (Some(src), Some(tgt)) = (
-                path_by_id.get(edge.source_file_id.as_str()),
-                path_by_id.get(edge.target_file_id.as_str()),
-            ) {
-                edge_set.insert((
-                    (*src).to_string(),
-                    (*tgt).to_string(),
-                    format!("{:?}", edge.relationship_kind),
-                ));
+        let (analyzed_files, discovered_files, edge_set) = if need_arch {
+            let rev_snap = state.get_or_analyze_revision(commit).await?;
+            let snap = &rev_snap.snapshot;
+            if snap.coverage.total_analyzed < snap.coverage.total_discovered {
+                any_partial_analysis = true;
             }
-        }
+            let path_by_id: BTreeMap<&str, &str> = snap
+                .nodes
+                .iter()
+                .map(|n| (n.id.as_str(), n.relative_path.as_str()))
+                .collect();
+            let mut set = HashSet::new();
+            for edge in &snap.edges {
+                if let (Some(src), Some(tgt)) = (
+                    path_by_id.get(edge.source_file_id.as_str()),
+                    path_by_id.get(edge.target_file_id.as_str()),
+                ) {
+                    set.insert((
+                        (*src).to_string(),
+                        (*tgt).to_string(),
+                        format!("{:?}", edge.relationship_kind),
+                    ));
+                }
+            }
+            (
+                snap.coverage.total_analyzed,
+                snap.coverage.total_discovered,
+                set,
+            )
+        } else {
+            (0, 0, HashSet::new())
+        };
 
         nodes.push(BranchSimilarityNode {
             node_id: format!("n{idx}"),
             commit: commit.clone(),
             labels,
             branch_ids,
-            analyzed_files: snap.coverage.total_analyzed,
-            discovered_files: snap.coverage.total_discovered,
+            analyzed_files,
+            discovered_files,
             edge_count: edge_set.len(),
         });
         features.push(NodeFeatureSets {
@@ -781,9 +831,21 @@ pub async fn compute_branch_similarity(
             pairs.push(BranchSimilarityPair {
                 a_index: i,
                 b_index: j,
-                ancestry_jaccard: jaccard_distance(&features[i].ancestry, &features[j].ancestry),
-                tree_identity_jaccard: jaccard_distance(&features[i].tree, &features[j].tree),
-                architecture_edge_jaccard: jaccard_distance(&features[i].edges, &features[j].edges),
+                ancestry_jaccard: if need_history {
+                    jaccard_distance(&features[i].ancestry, &features[j].ancestry)
+                } else {
+                    0.0
+                },
+                tree_identity_jaccard: if need_tree {
+                    jaccard_distance(&features[i].tree, &features[j].tree)
+                } else {
+                    0.0
+                },
+                architecture_edge_jaccard: if need_arch {
+                    jaccard_distance(&features[i].edges, &features[j].edges)
+                } else {
+                    0.0
+                },
             });
         }
     }
@@ -808,5 +870,6 @@ pub async fn compute_branch_similarity(
         pairs,
         caveats,
         computation_ms: started.elapsed().as_millis() as u64,
+        computed_metrics,
     })
 }

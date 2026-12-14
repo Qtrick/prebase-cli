@@ -219,6 +219,8 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
 }): React.ReactElement => {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const isVisibleRef = useRef<boolean>(isVisible);
+  isVisibleRef.current = isVisible;
 
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
   const [hoveredAreaId, setHoveredAreaId] = useState<string | null>(null);
@@ -290,6 +292,7 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
 
   const requestRender = useCallback(() => {
     isDirtyRef.current = true;
+    if (typeof document !== 'undefined' && document.hidden) return;
     if (rafIdRef.current === null) {
       rafIdRef.current = requestAnimationFrame((timestamp) => {
         renderLoopRef.current(timestamp);
@@ -428,22 +431,10 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
     Map<string, { key: string; labelText: string; countText: string; boxWidth: number; boxHeight: number }>
   >(new Map());
   const frameGenerationRef = useRef<number>(0);
-  const frameSnapshotRef = useRef<{
+  const frameSnapshotMetaRef = useRef<{
     frameGeneration: number;
     timestamp: number;
     camera: NetworkCamera;
-    anchors: {
-      areaId: string;
-      name: string;
-      fileCount: number;
-      screenX: number;
-      screenY: number;
-      radius: number;
-      isFront: boolean;
-      z: number;
-    }[];
-    renderedLabels: RenderedAreaLabel[];
-    fadeStates: (AreaFadeState & { id: string })[];
     isAnyFadeActive: boolean;
     rafScheduled: boolean;
     isInertiaActive: boolean;
@@ -482,9 +473,24 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
             z: a.proj.z,
           })),
         getFrameSnapshot: () =>
-          frameSnapshotRef.current
+          frameSnapshotMetaRef.current
             ? {
-                ...frameSnapshotRef.current,
+                ...frameSnapshotMetaRef.current,
+                anchors: Array.from(projectedAreaAnchorsRef.current.values()).map((a) => ({
+                  areaId: a.area.id,
+                  name: a.area.name,
+                  fileCount: a.area.fileCount,
+                  screenX: a.screenX,
+                  screenY: a.screenY,
+                  radius: a.radius,
+                  isFront: a.isFront,
+                  z: a.proj.z,
+                })),
+                renderedLabels: Array.from(renderedAreaLabelsRef.current.values()),
+                fadeStates: Array.from(labelFadeStatesRef.current.entries()).map(([id, v]) => ({
+                  id,
+                  ...v,
+                })),
                 isInertiaActive: inertiaRafRef.current !== null,
                 hasPendingRender:
                   isDirtyRef.current || rafIdRef.current !== null || inertiaRafRef.current !== null,
@@ -905,7 +911,7 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
   const renderLoop = useCallback(
     (timestamp: number) => {
       rafIdRef.current = null;
-      if (!isVisible) return;
+      if (!isVisible || (typeof document !== 'undefined' && document.hidden)) return;
 
       // Handle active camera animation (cubic ease-out)
       if (cameraAnimRef.current) {
@@ -1916,25 +1922,10 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
       // If animation or opacity fade is still running, mark dirty and schedule next frame
       const rafScheduled = Boolean(cameraAnimRef.current || isAnyLabelTransitionActive);
       frameGenerationRef.current += 1;
-      frameSnapshotRef.current = {
+      frameSnapshotMetaRef.current = {
         frameGeneration: frameGenerationRef.current,
         timestamp: timestamp || performance.now(),
         camera: { ...cameraRef.current },
-        anchors: Array.from(projectedAreaAnchorsRef.current.values()).map((a) => ({
-          areaId: a.area.id,
-          name: a.area.name,
-          fileCount: a.area.fileCount,
-          screenX: a.screenX,
-          screenY: a.screenY,
-          radius: a.radius,
-          isFront: a.isFront,
-          z: a.proj.z,
-        })),
-        renderedLabels: Array.from(renderedAreaLabelsRef.current.values()),
-        fadeStates: Array.from(labelFadeStatesRef.current.entries()).map(([id, v]) => ({
-          id,
-          ...v,
-        })),
         isAnyFadeActive: isAnyLabelTransitionActive,
         rafScheduled,
         isInertiaActive: inertiaRafRef.current !== null,
@@ -1978,9 +1969,15 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
   useEffect(() => {
     if (isVisible) {
       requestRender();
-    } else if (rafIdRef.current !== null) {
-      cancelAnimationFrame(rafIdRef.current);
-      rafIdRef.current = null;
+    } else {
+      if (rafIdRef.current !== null) {
+        cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
+      if (inertiaRafRef.current !== null) {
+        cancelAnimationFrame(inertiaRafRef.current);
+        inertiaRafRef.current = null;
+      }
     }
   }, [
     snapshot,
@@ -2004,9 +2001,30 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
     requestRender,
   ]);
 
-  // Clean up RAF and inertia on unmount
+  // Clean up RAF and inertia on unmount or document hidden
   useEffect(() => {
+    const onVisibility = () => {
+      if (document.hidden) {
+        if (rafIdRef.current !== null) {
+          cancelAnimationFrame(rafIdRef.current);
+          rafIdRef.current = null;
+        }
+        if (inertiaRafRef.current !== null) {
+          cancelAnimationFrame(inertiaRafRef.current);
+          inertiaRafRef.current = null;
+        }
+        velocityRef.current = { vx: 0, vy: 0 };
+      } else if (isVisible) {
+        requestRender();
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibility);
+    }
     return () => {
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibility);
+      }
       if (rafIdRef.current !== null) {
         cancelAnimationFrame(rafIdRef.current);
         rafIdRef.current = null;
@@ -2016,7 +2034,7 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
         inertiaRafRef.current = null;
       }
     };
-  }, []);
+  }, [isVisible, requestRender]);
 
   // Hit testing helpers using authoritative projection
   const findNodeAtPoint = useCallback(
@@ -2599,6 +2617,10 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
         let lastT = performance.now();
 
         const coast = (t: number) => {
+          if (!isVisibleRef.current || (typeof document !== 'undefined' && document.hidden)) {
+            inertiaRafRef.current = null;
+            return;
+          }
           const delta = Math.min(32, t - lastT);
           lastT = t;
 

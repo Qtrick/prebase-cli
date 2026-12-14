@@ -300,4 +300,61 @@ describe('AiSettingsModal', () => {
     expect(manualBudgetHtml).toMatch(/Input Token Cap \(max 200000\)<input[^>]*value="64000"/);
     expect(manualBudgetHtml).not.toMatch(/Input Token Cap \(max 200000\)<input[^>]*disabled=""/);
   });
+
+  it('renders independent default-off Automatically generate summaries and per-repo summary approval controls', () => {
+    const defaultOffHtml = renderToStaticMarkup(
+      <AiSettingsModal
+        isOpen={true}
+        onClose={() => {}}
+        viewContext={{ kind: 'working-tree' }}
+        workingTreeRevision={1}
+        activeSnapshot={null}
+        selectedNodeId={null}
+        isCompareMode={false}
+        repoId="repo-1"
+        initialSettings={makeSettings({
+          enabled: true,
+          auto_summaries_enabled: false,
+          approved_auto_send_repos: ['repo-1'],
+          approved_auto_summary_repos: [],
+          transmission_policy: { mode: 'send_on_requested_action', repo_id: 'repo-1' },
+        })}
+      />
+    );
+
+    expect(defaultOffHtml).toContain('Automatically generate summaries');
+    expect(defaultOffHtml).toContain('Allow automatic summaries for this repository');
+    // Unchecked despite manual auto-send being approved
+    expect(defaultOffHtml).not.toMatch(
+      /type="checkbox"[^>]*checked=""[^>]*\/><span>Automatically generate summaries<\/span>/
+    );
+    expect(defaultOffHtml).not.toMatch(
+      /type="checkbox"[^>]*checked=""[^>]*\/><span>Allow automatic summaries for this repository<\/span>/
+    );
+
+    const disabledMasterHtml = renderToStaticMarkup(
+      <AiSettingsModal
+        isOpen={true}
+        onClose={() => {}}
+        viewContext={{ kind: 'working-tree' }}
+        workingTreeRevision={1}
+        activeSnapshot={null}
+        selectedNodeId={null}
+        isCompareMode={false}
+        repoId="repo-1"
+        initialSettings={makeSettings({
+          enabled: false,
+          auto_summaries_enabled: true,
+          approved_auto_summary_repos: ['repo-1'],
+        })}
+      />
+    );
+
+    expect(disabledMasterHtml).toMatch(
+      /<input[^>]*disabled=""[^>]*\/><span>Automatically generate summaries<\/span>/
+    );
+    expect(disabledMasterHtml).toMatch(
+      /<input[^>]*disabled=""[^>]*\/><span>Allow automatic summaries for this repository<\/span>/
+    );
+  });
 });

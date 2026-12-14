@@ -796,3 +796,223 @@ fn test_campaign21_history_search_body_sha_dates_and_stale_cursor() {
     });
     assert!(matches!(stale, Err(prebase_git::GitError::StaleCursor(_))));
 }
+
+#[test]
+fn test_search_history_scan_cache_hits_and_head_invalidation() {
+    use prebase_git::{HistorySearchDateField, HistorySearchParams, HistorySearchSort};
+    let dir = tempdir().expect("tempdir");
+    let root = dir.path();
+
+    let run = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {:?} failed", args);
+    };
+    run(&["init", "-b", "main"]);
+    run(&["config", "user.name", "Tester"]);
+    run(&["config", "user.email", "tester@example.com"]);
+
+    for i in 1..=5 {
+        fs::write(
+            root.join("app.rs"),
+            format!("pub fn v() -> i32 {{ {i} }}\n"),
+        )
+        .unwrap();
+        run(&["add", "app.rs"]);
+        run(&["commit", "-m", &format!("feat: step {i} alpha")]);
+    }
+
+    let engine = GitEngine::new(root.to_path_buf());
+    let fresh_engine = GitEngine::new(root.to_path_buf());
+
+    let p1 = HistorySearchParams {
+        anchor: None,
+        file_filter: None,
+        query: "step 2".to_string(),
+        date_field: HistorySearchDateField::Committer,
+        from_inclusive: None,
+        to_exclusive: None,
+        sort: HistorySearchSort::Newest,
+        limit: 50,
+        max_scan: 5000,
+        cursor: None,
+    };
+    let r1 = engine.search_history_at(&p1).expect("q1");
+    assert_eq!(r1.items.len(), 1);
+    assert_eq!(engine.history_scan_cache_stats(), (0, 1));
+
+    // Different query + different sort on same pinned head -> hits cached scan!
+    let p2 = HistorySearchParams {
+        query: "alpha".to_string(),
+        sort: HistorySearchSort::Oldest,
+        ..p1.clone()
+    };
+    let r2 = engine.search_history_at(&p2).expect("q2");
+    assert_eq!(r2.items.len(), 5);
+    assert_eq!(r2, fresh_engine.search_history_at(&p2).expect("fresh q2"));
+    assert_eq!(engine.history_scan_cache_stats(), (1, 1));
+
+    // Different file_filter -> separate cache key -> miss
+    let p3 = HistorySearchParams {
+        file_filter: Some("app.rs".to_string()),
+        ..p2.clone()
+    };
+    let r3 = engine.search_history_at(&p3).expect("q3");
+    assert_eq!(r3.items.len(), 5);
+    assert_eq!(engine.history_scan_cache_stats(), (1, 2));
+
+    // New commit changes HEAD -> miss and picks up new commit
+    fs::write(root.join("app.rs"), "pub fn v() -> i32 { 6 }\n").unwrap();
+    run(&["add", "app.rs"]);
+    run(&["commit", "-m", "feat: step 6 beta"]);
+    let p4 = HistorySearchParams {
+        query: "beta".to_string(),
+        ..p1
+    };
+    let r4 = engine.search_history_at(&p4).expect("q4");
+    assert_eq!(r4.items.len(), 1);
+    assert_eq!(engine.history_scan_cache_stats(), (1, 3));
+}
+
+#[test]
+fn test_compare_history_graph_relations_and_patch_correspondence() {
+    use prebase_git::{AncestryRelation, CompareGraphSide, PatchUnavailableReason};
+
+    let dir = tempdir().expect("tempdir");
+    let root = dir.path();
+
+    let run = |args: &[&str]| -> String {
+        let out = Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    run(&["init", "-b", "main"]);
+    run(&["config", "user.name", "Tester"]);
+    run(&["config", "user.email", "tester@prebase.dev"]);
+
+    fs::write(root.join("app.rs"), "pub fn base() -> i32 { 1 }\n").unwrap();
+    run(&["add", "app.rs"]);
+    run(&["commit", "-m", "chore: root commit"]);
+    let root_sha = run(&["rev-parse", "HEAD"]);
+
+    fs::write(root.join("app.rs"), "pub fn base() -> i32 { 2 }\n").unwrap();
+    run(&["add", "app.rs"]);
+    run(&["commit", "-m", "feat: shared ancestor"]);
+    let base_mb = run(&["rev-parse", "HEAD"]);
+
+    // Branch B (feat) creates 3 commits: a regular patch, a duplicate empty/binary-or-env excluded, and a non-matching change
+    run(&["checkout", "-b", "feat", &base_mb]);
+    fs::write(root.join("feat.rs"), "pub fn feat_helper() -> i32 { 42 }\n").unwrap();
+    run(&["add", "feat.rs"]);
+    run(&["commit", "-m", "feat: cherry-pickable helper"]);
+    let feat_pick = run(&["rev-parse", "HEAD"]);
+
+    // Secret/excluded-only commit must be ExcludedFilesOnly and never produce a patch-id!
+    fs::write(root.join(".env"), "SECRET_KEY=topsecret\n").unwrap();
+    run(&["add", "-f", ".env"]);
+    run(&["commit", "-m", "chore: env secret only"]);
+    let feat_env = run(&["rev-parse", "HEAD"]);
+
+    // Binary commit (non-UTF8 bytes with no @@ hunks) -> BinaryOrModeOnly (never 0000..0 false match!)
+    fs::write(root.join("blob.bin"), [0u8, 159u8, 146u8, 150u8, 0u8]).unwrap();
+    run(&["add", "blob.bin"]);
+    run(&["commit", "-m", "chore: add binary blob"]);
+    let feat_bin = run(&["rev-parse", "HEAD"]);
+    let feat_tip = run(&["rev-parse", "HEAD"]);
+
+    // Branch A (main) diverges first with other.rs, then cherry-picks feat_pick and adds a binary commit
+    run(&["checkout", "main"]);
+    fs::write(root.join("other.rs"), "pub fn other() -> i32 { 9 }\n").unwrap();
+    run(&["add", "other.rs"]);
+    run(&["commit", "-m", "feat: diverged main work"]);
+
+    run(&["cherry-pick", &feat_pick]);
+    let main_pick = run(&["rev-parse", "HEAD"]);
+
+    fs::write(root.join("blob_main.bin"), [0u8, 1u8, 2u8, 3u8, 0u8]).unwrap();
+    run(&["add", "blob_main.bin"]);
+    run(&["commit", "-m", "chore: add main binary"]);
+    let main_bin = run(&["rev-parse", "HEAD"]);
+    let main_tip = run(&["rev-parse", "HEAD"]);
+
+    let engine = GitEngine::new(root.to_path_buf());
+    let exclude_fn = |p: &str| p == ".env";
+
+    // 1. Compare graph diverged relation
+    let graph = engine
+        .get_compare_history_graph(Some(&main_tip), &feat_tip, 120, 24)
+        .expect("compare graph");
+    assert_eq!(graph.relation, AncestryRelation::Diverged);
+    assert_eq!(graph.merge_bases, vec![base_mb.clone()]);
+    assert_eq!(graph.total_base_only, 3);
+    assert_eq!(graph.total_target_only, 3);
+    assert!(!graph.base_only_truncated);
+    assert!(!graph.target_only_truncated);
+    assert!(graph
+        .nodes
+        .iter()
+        .any(|n| n.hash == main_tip && n.is_base_endpoint && n.side == CompareGraphSide::BaseOnly));
+    assert!(graph.nodes.iter().any(|n| n.hash == feat_tip
+        && n.is_target_endpoint
+        && n.side == CompareGraphSide::TargetOnly));
+    assert!(graph
+        .nodes
+        .iter()
+        .any(|n| n.hash == base_mb && n.is_merge_base && n.side == CompareGraphSide::Shared));
+
+    // 2. Root commit compare graph (base = None)
+    let root_graph = engine
+        .get_compare_history_graph(None, &root_sha, 120, 24)
+        .expect("root compare graph");
+    assert!(root_graph.base_commit.is_none());
+    assert_eq!(root_graph.nodes.len(), 1);
+    assert_eq!(root_graph.nodes[0].hash, root_sha);
+
+    // 3. Same commit compare graph
+    let same_graph = engine
+        .get_compare_history_graph(Some(&main_tip), &main_tip, 120, 24)
+        .expect("same commit graph");
+    assert_eq!(same_graph.relation, AncestryRelation::SameCommit);
+    assert!(same_graph.same_tree);
+    assert_eq!(same_graph.total_base_only, 0);
+    assert_eq!(same_graph.total_target_only, 0);
+
+    // 4. Patch correspondence: matches cherry-picked feat.rs commit, rejects binary false match & .env excluded commit!
+    let matches = engine
+        .compute_compare_patch_matches(&main_tip, &feat_tip, &[], &[], &exclude_fn)
+        .expect("patch matches");
+    assert_eq!(matches.groups.len(), 1);
+    assert_eq!(matches.groups[0].base_commits, vec![main_pick]);
+    assert_eq!(matches.groups[0].target_commits, vec![feat_pick]);
+    assert!(!matches.groups[0].is_ambiguous);
+    assert!(matches.unavailable.iter().any(
+        |u| u.commit_hash == feat_env && u.reason == PatchUnavailableReason::ExcludedFilesOnly
+    ));
+    assert!(
+        matches
+            .unavailable
+            .iter()
+            .any(|u| u.commit_hash == feat_bin
+                && u.reason == PatchUnavailableReason::BinaryOrModeOnly)
+    );
+    assert!(
+        matches
+            .unavailable
+            .iter()
+            .any(|u| u.commit_hash == main_bin
+                && u.reason == PatchUnavailableReason::BinaryOrModeOnly)
+    );
+}

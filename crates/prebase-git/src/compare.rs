@@ -6,9 +6,12 @@ use crate::engine::{
 use crate::error::GitError;
 use crate::model::{
     AncestryRelation, BranchComparisonResult, CommitComparisonResult, CommitGroupingRecord,
-    CommitGroupingScope, CommitMembershipStatus, ComparisonFileEntry, ComparisonFileStatus,
+    CommitGroupingScope, CommitMembershipStatus, CommitSummary, CompareGraphSide,
+    CompareHistoryGraphEdge, CompareHistoryGraphNode, CompareHistoryGraphResult,
+    ComparePatchMatchesResult, ComparisonFileEntry, ComparisonFileStatus,
     ComparisonMembershipEntry, ComparisonMembershipResult, ComparisonMode, ComparisonSummary,
-    FileDiffPatch, HistoryPage,
+    FileDiffPatch, HistoryPage, PatchMatchGroup, PatchMatchUnavailableEntry,
+    PatchUnavailableReason,
 };
 use crate::topology::assign_topological_lanes;
 
@@ -1215,5 +1218,531 @@ impl GitEngine {
             });
         }
         Ok(out)
+    }
+
+    /// Builds a bounded structural comparison DAG (unique Base A lane, unique Target B lane,
+    /// and shared trunk from merge bases) for the Compare Graph tab.
+    pub fn get_compare_history_graph(
+        &self,
+        base_commit: Option<&str>,
+        target_commit: &str,
+        limit_per_side: usize,
+        shared_limit: usize,
+    ) -> Result<CompareHistoryGraphResult, GitError> {
+        if !self.is_git_repository() {
+            return Err(GitError::NotAGitRepository(self.root_path.clone()));
+        }
+        if !is_valid_commit_hash(target_commit) {
+            return Err(GitError::InvalidRevision(
+                "Target comparison commit must be a valid commit SHA".to_string(),
+            ));
+        }
+
+        let side_cap = limit_per_side.clamp(1, 120);
+        let shared_cap = shared_limit.clamp(1, 60);
+
+        let base_trimmed = base_commit.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(base) = base_trimmed {
+            if !is_valid_commit_hash(base) {
+                return Err(GitError::InvalidRevision(
+                    "Base comparison commit must be a valid commit SHA".to_string(),
+                ));
+            }
+
+            let base_resolved = self.resolve_revision(base)?;
+            let target_resolved = self.resolve_revision(target_commit)?;
+            let base_sha = base_resolved.commit_id;
+            let target_sha = target_resolved.commit_id;
+            let same_tree = base_resolved.tree_id == target_resolved.tree_id;
+            let same_commit = base_sha == target_sha;
+
+            let merge_bases = if same_commit {
+                vec![target_sha.clone()]
+            } else {
+                self.compute_merge_bases(&base_sha, &target_sha)?
+            };
+            let mb_set: HashSet<&str> = merge_bases.iter().map(|s| s.as_str()).collect();
+
+            let relation = if same_commit {
+                AncestryRelation::SameCommit
+            } else if self.is_ancestor(&base_sha, &target_sha)? {
+                AncestryRelation::BaseAncestorOfTarget
+            } else if self.is_ancestor(&target_sha, &base_sha)? {
+                AncestryRelation::TargetAncestorOfBase
+            } else if merge_bases.is_empty() {
+                AncestryRelation::Unrelated
+            } else {
+                AncestryRelation::Diverged
+            };
+
+            let (total_base_only, total_target_only) = if same_commit {
+                (0, 0)
+            } else {
+                self.count_unique_commits(&base_sha, &target_sha)?
+            };
+
+            let mut base_only_commits = Vec::new();
+            let mut base_only_truncated = false;
+            if total_base_only > 0 {
+                let limit_arg = (side_cap + 1).to_string();
+                let range = format!("{target_sha}..{base_sha}");
+                let bytes = self.run_git_cmd(&[
+                    "log",
+                    "--topo-order",
+                    "--format=%H%x00%P%x00%an%x00%ae%x00%at%x00%s%x00",
+                    "-n",
+                    &limit_arg,
+                    &range,
+                ])?;
+                base_only_commits = parse_commits_from_bytes(&bytes);
+                if base_only_commits.len() > side_cap {
+                    base_only_commits.truncate(side_cap);
+                    base_only_truncated = true;
+                } else if base_only_commits.len() < total_base_only {
+                    base_only_truncated = true;
+                }
+            }
+
+            let mut target_only_commits = Vec::new();
+            let mut target_only_truncated = false;
+            if total_target_only > 0 {
+                let limit_arg = (side_cap + 1).to_string();
+                let range = format!("{base_sha}..{target_sha}");
+                let bytes = self.run_git_cmd(&[
+                    "log",
+                    "--topo-order",
+                    "--format=%H%x00%P%x00%an%x00%ae%x00%at%x00%s%x00",
+                    "-n",
+                    &limit_arg,
+                    &range,
+                ])?;
+                target_only_commits = parse_commits_from_bytes(&bytes);
+                if target_only_commits.len() > side_cap {
+                    target_only_commits.truncate(side_cap);
+                    target_only_truncated = true;
+                } else if target_only_commits.len() < total_target_only {
+                    target_only_truncated = true;
+                }
+            }
+
+            let mut shared_commits = Vec::new();
+            let mut shared_truncated = false;
+            if !merge_bases.is_empty() {
+                let limit_arg = (shared_cap + 1).to_string();
+                let mut args: Vec<&str> = vec![
+                    "log",
+                    "--topo-order",
+                    "--format=%H%x00%P%x00%an%x00%ae%x00%at%x00%s%x00",
+                    "-n",
+                    &limit_arg,
+                ];
+                for mb in merge_bases.iter().take(64) {
+                    args.push(mb.as_str());
+                }
+                let bytes = self.run_git_cmd(&args)?;
+                shared_commits = parse_commits_from_bytes(&bytes);
+                if shared_commits.len() > shared_cap {
+                    shared_commits.truncate(shared_cap);
+                    shared_truncated = true;
+                }
+            }
+
+            let mut seen = HashSet::new();
+            let mut nodes = Vec::with_capacity(
+                base_only_commits.len() + target_only_commits.len() + shared_commits.len(),
+            );
+            let push_side = |commits: Vec<CommitSummary>,
+                             side: CompareGraphSide,
+                             seen: &mut HashSet<String>,
+                             nodes: &mut Vec<CompareHistoryGraphNode>| {
+                for c in commits {
+                    if !seen.insert(c.hash.clone()) {
+                        continue;
+                    }
+                    let is_base_endpoint = c.hash == base_sha;
+                    let is_target_endpoint = c.hash == target_sha;
+                    let is_merge_base = mb_set.contains(c.hash.as_str());
+                    nodes.push(CompareHistoryGraphNode {
+                        hash: c.hash,
+                        short_hash: c.short_hash,
+                        parent_hashes: c.parent_hashes,
+                        author_name: c.author_name,
+                        author_timestamp: c.author_timestamp,
+                        summary: c.summary,
+                        side,
+                        is_base_endpoint,
+                        is_target_endpoint,
+                        is_merge_base,
+                    });
+                }
+            };
+
+            push_side(
+                target_only_commits,
+                CompareGraphSide::TargetOnly,
+                &mut seen,
+                &mut nodes,
+            );
+            push_side(
+                base_only_commits,
+                CompareGraphSide::BaseOnly,
+                &mut seen,
+                &mut nodes,
+            );
+            push_side(
+                shared_commits,
+                CompareGraphSide::Shared,
+                &mut seen,
+                &mut nodes,
+            );
+
+            let mut edges = Vec::new();
+            for node in &nodes {
+                for parent in &node.parent_hashes {
+                    edges.push(CompareHistoryGraphEdge {
+                        child_hash: node.hash.clone(),
+                        parent_hash: parent.clone(),
+                        parent_in_graph: seen.contains(parent),
+                    });
+                }
+            }
+
+            Ok(CompareHistoryGraphResult {
+                base_commit: Some(base_sha),
+                target_commit: target_sha,
+                same_tree,
+                relation,
+                merge_bases,
+                total_base_only,
+                total_target_only,
+                base_only_truncated,
+                target_only_truncated,
+                shared_truncated,
+                nodes,
+                edges,
+            })
+        } else {
+            // Root commit compare against empty tree
+            let target_resolved = self.resolve_revision(target_commit)?;
+            let target_sha = target_resolved.commit_id;
+            let bytes = self.run_git_cmd(&[
+                "log",
+                "-n",
+                "1",
+                "--format=%H%x00%P%x00%an%x00%ae%x00%at%x00%s%x00",
+                &target_sha,
+            ])?;
+            let parsed = parse_commits_from_bytes(&bytes);
+            let mut nodes = Vec::with_capacity(parsed.len());
+            let mut edges = Vec::new();
+            let mut seen = HashSet::new();
+            for c in parsed {
+                seen.insert(c.hash.clone());
+                nodes.push(CompareHistoryGraphNode {
+                    hash: c.hash.clone(),
+                    short_hash: c.short_hash,
+                    parent_hashes: c.parent_hashes.clone(),
+                    author_name: c.author_name,
+                    author_timestamp: c.author_timestamp,
+                    summary: c.summary,
+                    side: CompareGraphSide::TargetOnly,
+                    is_base_endpoint: false,
+                    is_target_endpoint: true,
+                    is_merge_base: false,
+                });
+            }
+            for node in &nodes {
+                for parent in &node.parent_hashes {
+                    edges.push(CompareHistoryGraphEdge {
+                        child_hash: node.hash.clone(),
+                        parent_hash: parent.clone(),
+                        parent_in_graph: seen.contains(parent),
+                    });
+                }
+            }
+            Ok(CompareHistoryGraphResult {
+                base_commit: None,
+                target_commit: target_sha,
+                same_tree: false,
+                relation: AncestryRelation::BaseAncestorOfTarget,
+                merge_bases: Vec::new(),
+                total_base_only: 0,
+                total_target_only: nodes.len(),
+                base_only_truncated: false,
+                target_only_truncated: false,
+                shared_truncated: false,
+                nodes,
+                edges,
+            })
+        }
+    }
+
+    /// Computes opt-in `git patch-id --stable` correspondences between unique commits on
+    /// Base A and Target B, explicitly handling merges, empty/binary/mode diffs,
+    /// excluded paths, and ambiguous duplicate patch-ids.
+    pub fn compute_compare_patch_matches(
+        &self,
+        base_commit: &str,
+        target_commit: &str,
+        base_commits: &[String],
+        target_commits: &[String],
+        is_excluded: &dyn Fn(&str) -> bool,
+    ) -> Result<ComparePatchMatchesResult, GitError> {
+        const MAX_PER_SIDE: usize = 60;
+
+        if !self.is_git_repository() {
+            return Err(GitError::NotAGitRepository(self.root_path.clone()));
+        }
+        if !is_valid_commit_hash(base_commit) || !is_valid_commit_hash(target_commit) {
+            return Err(GitError::InvalidRevision(
+                "Comparison endpoints must be valid commit SHAs".to_string(),
+            ));
+        }
+        if base_commits.len() > MAX_PER_SIDE || target_commits.len() > MAX_PER_SIDE {
+            return Err(GitError::InvalidRevision(format!(
+                "Patch correspondence is capped at {MAX_PER_SIDE} commits per side"
+            )));
+        }
+
+        let base_sha = self.resolve_revision(base_commit)?.commit_id;
+        let target_sha = self.resolve_revision(target_commit)?.commit_id;
+
+        let (base_list, base_truncated) = if !base_commits.is_empty() || !target_commits.is_empty()
+        {
+            for cid in base_commits {
+                if !is_valid_commit_hash(cid) {
+                    return Err(GitError::InvalidRevision(cid.clone()));
+                }
+            }
+            (base_commits.to_vec(), false)
+        } else {
+            let page = self.get_unique_commits(&base_sha, &target_sha, false, MAX_PER_SIDE, 0)?;
+            (
+                page.commits.into_iter().map(|c| c.hash).collect(),
+                page.has_more,
+            )
+        };
+
+        let (target_list, target_truncated) = if !base_commits.is_empty()
+            || !target_commits.is_empty()
+        {
+            for cid in target_commits {
+                if !is_valid_commit_hash(cid) {
+                    return Err(GitError::InvalidRevision(cid.clone()));
+                }
+            }
+            (target_commits.to_vec(), false)
+        } else {
+            let page = self.get_unique_commits(&base_sha, &target_sha, true, MAX_PER_SIDE, 0)?;
+            (
+                page.commits.into_iter().map(|c| c.hash).collect(),
+                page.has_more,
+            )
+        };
+
+        let shallow_marker = self.shallow_state_marker();
+
+        struct SideBuckets {
+            base: Vec<String>,
+            target: Vec<String>,
+            partial_excluded: bool,
+        }
+        let mut by_patch_id: std::collections::BTreeMap<String, SideBuckets> =
+            std::collections::BTreeMap::new();
+        let mut patch_order: Vec<String> = Vec::new();
+        let mut unavailable = Vec::new();
+
+        for (side, commits) in [
+            (CompareGraphSide::BaseOnly, &base_list),
+            (CompareGraphSide::TargetOnly, &target_list),
+        ] {
+            for commit_hash in commits {
+                let outcome =
+                    self.resolve_commit_patch_id(commit_hash, &shallow_marker, is_excluded)?;
+                match outcome {
+                    crate::engine::CachedPatchOutcome::Unavailable(reason) => {
+                        unavailable.push(PatchMatchUnavailableEntry {
+                            commit_hash: commit_hash.clone(),
+                            side,
+                            reason,
+                        });
+                    }
+                    crate::engine::CachedPatchOutcome::Valid {
+                        patch_id,
+                        partial_excluded,
+                    } => {
+                        let entry = by_patch_id.entry(patch_id.clone()).or_insert_with(|| {
+                            patch_order.push(patch_id.clone());
+                            SideBuckets {
+                                base: Vec::new(),
+                                target: Vec::new(),
+                                partial_excluded: false,
+                            }
+                        });
+                        entry.partial_excluded |= partial_excluded;
+                        match side {
+                            CompareGraphSide::BaseOnly => {
+                                if !entry.base.iter().any(|h| h == commit_hash) {
+                                    entry.base.push(commit_hash.to_string());
+                                }
+                            }
+                            CompareGraphSide::TargetOnly => {
+                                if !entry.target.iter().any(|h| h == commit_hash) {
+                                    entry.target.push(commit_hash.to_string());
+                                }
+                            }
+                            CompareGraphSide::Shared => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut groups = Vec::new();
+        for patch_id in patch_order {
+            if let Some(bucket) = by_patch_id.remove(&patch_id) {
+                if !bucket.base.is_empty() && !bucket.target.is_empty() {
+                    let is_ambiguous = bucket.base.len() > 1 || bucket.target.len() > 1;
+                    groups.push(PatchMatchGroup {
+                        patch_id,
+                        base_commits: bucket.base,
+                        target_commits: bucket.target,
+                        is_ambiguous,
+                        partial_due_to_exclusions: bucket.partial_excluded,
+                    });
+                }
+            }
+        }
+
+        Ok(ComparePatchMatchesResult {
+            algorithm: "git-patch-id-stable-v1".to_string(),
+            base_commit: base_sha,
+            target_commit: target_sha,
+            base_truncated,
+            target_truncated,
+            scanned_base_count: base_list.len(),
+            scanned_target_count: target_list.len(),
+            groups,
+            unavailable,
+        })
+    }
+
+    fn resolve_commit_patch_id(
+        &self,
+        commit_hash: &str,
+        shallow_marker: &Option<String>,
+        is_excluded: &dyn Fn(&str) -> bool,
+    ) -> Result<crate::engine::CachedPatchOutcome, GitError> {
+        let cache_key = (commit_hash.to_string(), shallow_marker.clone());
+        if let Some(cached) = self.patch_id_cache.lock().unwrap().get(&cache_key) {
+            return Ok(cached);
+        }
+
+        let parents_out = self.run_git_str(&["rev-list", "--parents", "-n", "1", commit_hash])?;
+        let mut tokens = parents_out.split_ascii_whitespace();
+        let _self_sha = tokens.next();
+        let parent_count = tokens.filter(|s| is_valid_commit_hash(s)).count();
+
+        let outcome = if parent_count > 1 {
+            crate::engine::CachedPatchOutcome::Unavailable(PatchUnavailableReason::MergeCommit)
+        } else {
+            let raw_files = self.run_git_cmd(&[
+                "diff-tree",
+                "--root",
+                "--no-commit-id",
+                "-r",
+                "-z",
+                "--name-only",
+                commit_hash,
+                "--",
+            ])?;
+            let all_paths: Vec<String> = raw_files
+                .split(|&b| b == 0)
+                .filter(|s| !s.is_empty())
+                .map(|s| String::from_utf8_lossy(s).to_string())
+                .collect();
+
+            if all_paths.is_empty() {
+                crate::engine::CachedPatchOutcome::Unavailable(PatchUnavailableReason::EmptyDiff)
+            } else {
+                let included: Vec<String> = all_paths
+                    .iter()
+                    .filter(|p| !is_excluded(p))
+                    .cloned()
+                    .collect();
+                let any_excluded = included.len() < all_paths.len();
+
+                let cli_bytes: usize = included.iter().map(|p| p.len() + 1).sum();
+                if included.is_empty() {
+                    crate::engine::CachedPatchOutcome::Unavailable(
+                        PatchUnavailableReason::ExcludedFilesOnly,
+                    )
+                } else if any_excluded && (included.len() > 400 || cli_bytes > 24_000) {
+                    crate::engine::CachedPatchOutcome::Unavailable(
+                        PatchUnavailableReason::PatchTooLarge,
+                    )
+                } else {
+                    let mut args: Vec<String> = vec![
+                        "diff-tree".into(),
+                        "--root".into(),
+                        "--no-commit-id".into(),
+                        "-p".into(),
+                        "--no-ext-diff".into(),
+                        "--no-textconv".into(),
+                        "--no-color".into(),
+                        "--no-renames".into(),
+                        commit_hash.to_string(),
+                        "--".into(),
+                    ];
+                    if any_excluded {
+                        args.extend(included);
+                    }
+                    let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+                    let patch_bytes = self.run_git_cmd(&arg_refs)?;
+                    if patch_bytes.len() > 2 * 1024 * 1024 {
+                        crate::engine::CachedPatchOutcome::Unavailable(
+                            PatchUnavailableReason::PatchTooLarge,
+                        )
+                    } else {
+                        let patch_text = String::from_utf8_lossy(&patch_bytes);
+                        if patch_text.trim().is_empty() {
+                            crate::engine::CachedPatchOutcome::Unavailable(
+                                PatchUnavailableReason::EmptyDiff,
+                            )
+                        } else if !patch_text.lines().any(|l| l.starts_with("@@ ")) {
+                            crate::engine::CachedPatchOutcome::Unavailable(
+                                PatchUnavailableReason::BinaryOrModeOnly,
+                            )
+                        } else {
+                            let pid_bytes = self
+                                .run_git_cmd_with_stdin(&["patch-id", "--stable"], &patch_bytes)?;
+                            let pid_str = String::from_utf8_lossy(&pid_bytes);
+                            let patch_id = pid_str
+                                .split_ascii_whitespace()
+                                .next()
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            if patch_id.len() != 40 || patch_id.chars().all(|c| c == '0') {
+                                crate::engine::CachedPatchOutcome::Unavailable(
+                                    PatchUnavailableReason::BinaryOrModeOnly,
+                                )
+                            } else {
+                                crate::engine::CachedPatchOutcome::Valid {
+                                    patch_id,
+                                    partial_excluded: any_excluded,
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        self.patch_id_cache
+            .lock()
+            .unwrap()
+            .insert(cache_key, outcome.clone());
+        Ok(outcome)
     }
 }

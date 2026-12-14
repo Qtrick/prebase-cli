@@ -290,6 +290,37 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
     }
   }
 
+  async function handleToggleAutoSummaries(autoSummariesEnabled: boolean) {
+    setErrorInfo(null);
+    try {
+      const next = await api.updateAiSettings({
+        auto_summaries_enabled: autoSummariesEnabled,
+      });
+      applySettings(next);
+    } catch (err) {
+      handleError(err);
+    }
+  }
+
+  async function handleToggleAutoSummaryRepoApproval(approved: boolean) {
+    setErrorInfo(null);
+    const effectiveRepoId = repoId?.trim() || settings?.repo_id || '';
+    if (!effectiveRepoId) {
+      setErrorInfo({
+        message: 'Repository identity is not ready yet; cannot change automatic summary permission.',
+      });
+      return;
+    }
+    try {
+      const next = await api.updateAiSettings({
+        auto_summary_repo_approval: { repo_id: effectiveRepoId, approved },
+      });
+      applySettings(next);
+    } catch (err) {
+      handleError(err);
+    }
+  }
+
   async function handleTestModels() {
     setTestingModels(true);
     setErrorInfo(null);
@@ -599,6 +630,22 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
                     remain 100% deterministic.
                   </p>
                 </div>
+                <div className="ai-optional-feature-row">
+                  <label className="ai-toggle-label">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(settings.auto_summaries_enabled)}
+                      disabled={!settings.enabled}
+                      onChange={(e) => void handleToggleAutoSummaries(e.target.checked)}
+                    />
+                    <span>Automatically generate summaries</span>
+                  </label>
+                  <p className="ai-micro-note">
+                    Optional default-off convenience. Prepare summaries when you open repository,
+                    file, area, or comparison views. Requests use your configured AI provider and
+                    repository data-sharing permissions.
+                  </p>
+                </div>
               </section>
 
               {/* 2. Credential Management */}
@@ -813,22 +860,45 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
                           settings.transmission_policy.repo_id === effectiveRepoId))
                   );
                   const reviewEach = !autoApprovedForRepo;
+                  const autoSummaryApprovedForRepo = Boolean(
+                    effectiveRepoId && settings.approved_auto_summary_repos?.includes(effectiveRepoId)
+                  );
                   return (
-                    <div className="ai-policy-row">
-                      <label className="ai-toggle-label">
-                        <input
-                          type="checkbox"
-                          checked={reviewEach}
-                          onChange={(e) => void handleTransmissionPolicyToggle(e.target.checked)}
-                        />
-                        <span>Review data before sending (recommended)</span>
-                      </label>
-                      <p className="ai-micro-note">
-                        {reviewEach
-                          ? 'Every AI action shows a local payload preview before anything leaves your machine.'
-                          : 'Scoped to this repository: clicking an AI action sends the bounded payload directly to Google Gemini without a second confirmation step.'}
-                      </p>
-                    </div>
+                    <>
+                      <div className="ai-policy-row">
+                        <label className="ai-toggle-label">
+                          <input
+                            type="checkbox"
+                            checked={reviewEach}
+                            onChange={(e) => void handleTransmissionPolicyToggle(e.target.checked)}
+                          />
+                          <span>Review data before sending (recommended)</span>
+                        </label>
+                        <p className="ai-micro-note">
+                          {reviewEach
+                            ? 'Every AI action shows a local payload preview before anything leaves your machine.'
+                            : 'Scoped to this repository: clicking an AI action sends the bounded payload directly to Google Gemini without a second confirmation step.'}
+                        </p>
+                      </div>
+                      <div className="ai-policy-row">
+                        <label className="ai-toggle-label">
+                          <input
+                            type="checkbox"
+                            checked={autoSummaryApprovedForRepo}
+                            disabled={!settings.enabled || !effectiveRepoId}
+                            onChange={(e) =>
+                              void handleToggleAutoSummaryRepoApproval(e.target.checked)
+                            }
+                          />
+                          <span>Allow automatic summaries for this repository</span>
+                        </label>
+                        <p className="ai-micro-note">
+                          {autoSummaryApprovedForRepo
+                            ? 'Automatic summary views for this repository may dispatch bounded requests directly without per-summary confirmation.'
+                            : 'Separate per-repository consent (default off). Even if Automatically generate summaries is enabled, opening a summary surface will show a local preview until you allow automatic summaries for this repository.'}
+                        </p>
+                      </div>
+                    </>
                   );
                 })()}
               </section>

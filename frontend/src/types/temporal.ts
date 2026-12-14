@@ -252,3 +252,72 @@ export interface HistorySearchResult {
   ambiguous_sha_prefix: boolean;
 }
 
+export type CompareGraphSide = 'base_only' | 'target_only' | 'shared';
+
+export interface CompareHistoryGraphNode {
+  hash: string;
+  short_hash: string;
+  parent_hashes: string[];
+  author_name: string;
+  author_timestamp: number;
+  summary: string;
+  side: CompareGraphSide;
+  is_base_endpoint: boolean;
+  is_target_endpoint: boolean;
+  is_merge_base: boolean;
+}
+
+export interface CompareHistoryGraphEdge {
+  child_hash: string;
+  parent_hash: string;
+  parent_in_graph: boolean;
+}
+
+export interface CompareHistoryGraphResult {
+  base_commit?: string | null;
+  target_commit: string;
+  same_tree: boolean;
+  relation: AncestryRelation;
+  merge_bases: string[];
+  total_base_only: number;
+  total_target_only: number;
+  base_only_truncated: boolean;
+  target_only_truncated: boolean;
+  shared_truncated: boolean;
+  nodes: CompareHistoryGraphNode[];
+  edges: CompareHistoryGraphEdge[];
+}
+
+export type PatchUnavailableReason =
+  | 'merge_commit'
+  | 'binary_or_mode_only'
+  | 'empty_diff'
+  | 'excluded_files_only'
+  | 'patch_too_large';
+
+export interface PatchMatchUnavailableEntry {
+  commit_hash: string;
+  side: CompareGraphSide;
+  reason: PatchUnavailableReason;
+}
+
+export interface PatchMatchGroup {
+  patch_id: string;
+  base_commits: string[];
+  target_commits: string[];
+  is_ambiguous: boolean;
+  partial_due_to_exclusions: boolean;
+}
+
+export interface ComparePatchMatchesResult {
+  algorithm: string;
+  base_commit: string;
+  target_commit: string;
+  base_truncated: boolean;
+  target_truncated: boolean;
+  scanned_base_count: number;
+  scanned_target_count: number;
+  groups: PatchMatchGroup[];
+  unavailable: PatchMatchUnavailableEntry[];
+}
+

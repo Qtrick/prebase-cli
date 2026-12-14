@@ -15,6 +15,8 @@ import {
   BranchComparisonResult,
   CommitComparisonResult,
   CommitDetails,
+  CompareHistoryGraphResult,
+  ComparePatchMatchesResult,
   ComparisonMembershipResult,
   ComparisonMode,
   FileDiffPatch,
@@ -486,6 +488,8 @@ export const api = {
       disabled_models?: string[];
       toggle_model_availability?: import('../types/ai').ToggleModelAvailability;
       commit_grouping_enabled?: boolean;
+      auto_summaries_enabled?: boolean;
+      auto_summary_repo_approval?: import('../types/ai').RepoAutoSummaryApproval;
     },
     signal?: AbortSignal
   ): Promise<AiSettingsResponse> {
@@ -566,6 +570,7 @@ export const api = {
       file_filter?: string | null;
       commit_ids?: string[];
       execution_options?: import('../types/ai').ExecutionOptions;
+      trigger_mode?: import('../types/ai').AiTriggerMode;
     },
     signal?: AbortSignal
   ): Promise<PreparedRequestPreview> {
@@ -757,10 +762,43 @@ export const api = {
   compareBranchSimilarity(
     payload: {
       branches: Array<{ branch_id: string; label: string; commit: string }>;
+      metrics?: Array<'history' | 'tree' | 'architecture'>;
     },
     signal?: AbortSignal
   ): Promise<BranchSimilarityResponse> {
     return aiRequest<BranchSimilarityResponse>('/api/v1/git/compare/similarity', {
+      method: 'POST',
+      body: payload,
+      signal,
+    });
+  },
+
+  getCompareHistoryGraph(
+    payload: {
+      base: string | null;
+      target: string;
+      limit_per_side?: number;
+      shared_limit?: number;
+    },
+    signal?: AbortSignal
+  ): Promise<CompareHistoryGraphResult> {
+    return aiRequest<CompareHistoryGraphResult>('/api/v1/git/compare/history-graph', {
+      method: 'POST',
+      body: payload,
+      signal,
+    });
+  },
+
+  getComparePatchMatches(
+    payload: {
+      base: string;
+      target: string;
+      base_commits?: string[];
+      target_commits?: string[];
+    },
+    signal?: AbortSignal
+  ): Promise<ComparePatchMatchesResult> {
+    return aiRequest<ComparePatchMatchesResult>('/api/v1/git/compare/patch-matches', {
       method: 'POST',
       body: payload,
       signal,
@@ -798,6 +836,7 @@ export interface BranchSimilarityResponse {
   pairs: BranchSimilarityPair[];
   caveats: string[];
   computation_ms: number;
+  computed_metrics?: Array<'history' | 'tree' | 'architecture'>;
 }
 
 export interface MultiBranchCandidateResult {

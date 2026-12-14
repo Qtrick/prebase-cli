@@ -3,7 +3,7 @@ pub mod ast;
 pub mod resolver;
 pub mod tsconfig;
 
-pub use analyzer::{AnalysisResult, RepositoryAnalyzer};
+pub use analyzer::{AnalysisResult, ExtractionCache, ExtractionStats, RepositoryAnalyzer};
 pub use ast::{ParsedImport, SourceParser};
 pub use resolver::{ImportResolver, ResolvedTarget, RustCrateInfo, UnresolvedReasonKind};
 pub use tsconfig::{clean_jsonc, TsConfig};
@@ -532,5 +532,80 @@ mod tests {
         });
         assert!(res_mid.is_err());
         assert!(res_mid.unwrap_err().contains("Analysis cancelled"));
+    }
+
+    #[test]
+    fn test_extraction_cache_equivalence_and_invalidation() {
+        use std::fs;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let src_dir = root.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        fs::write(
+            src_dir.join("a.ts"),
+            "import { b } from './b';\nimport { missing } from './missing';\nexport const a = b + missing;\n",
+        )
+        .unwrap();
+        fs::write(src_dir.join("b.ts"), "export const b = 1;\n").unwrap();
+        fs::write(src_dir.join("c.ts"), "export const c = 2;\n").unwrap();
+
+        let cache = Arc::new(ExtractionCache::default());
+        let inc_analyzer =
+            RepositoryAnalyzer::with_extraction_cache(Default::default(), cache.clone());
+        let cold_analyzer = RepositoryAnalyzer::default();
+
+        // 1. Cold run populates cache
+        let r1 = inc_analyzer.analyze_path(root).unwrap();
+        assert_eq!(r1.extraction_stats.files_parsed, 3);
+        assert_eq!(r1.extraction_stats.cache_hits, 0);
+
+        // 2. Same-content rerun -> 0 files parsed, exact parity
+        let r2 = inc_analyzer.analyze_path(root).unwrap();
+        assert_eq!(r2.extraction_stats.files_parsed, 0);
+        assert_eq!(r2.extraction_stats.cache_hits, 3);
+        let cold2 = cold_analyzer.analyze_path(root).unwrap();
+        assert_eq!(r2.snapshot.nodes, cold2.snapshot.nodes);
+        assert_eq!(r2.snapshot.edges, cold2.snapshot.edges);
+        assert_eq!(r2.snapshot.issues, cold2.snapshot.issues);
+
+        // 3. Same-byte-length edit to b.ts (e.g. change '1' to '2' or import './c')
+        fs::write(
+            src_dir.join("b.ts"),
+            "import { c } from './c';\nexport const b = c;\n",
+        )
+        .unwrap();
+        let r3 = inc_analyzer.analyze_path(root).unwrap();
+        assert_eq!(r3.extraction_stats.files_parsed, 1);
+        assert_eq!(r3.extraction_stats.cache_hits, 2);
+        let cold3 = cold_analyzer.analyze_path(root).unwrap();
+        assert_eq!(r3.snapshot.nodes, cold3.snapshot.nodes);
+        assert_eq!(r3.snapshot.edges, cold3.snapshot.edges);
+        assert_eq!(r3.snapshot.issues, cold3.snapshot.issues);
+
+        // 4. Adding formerly missing target resolves unresolved import in cached a.ts
+        fs::write(src_dir.join("missing.ts"), "export const missing = 42;\n").unwrap();
+        let r4 = inc_analyzer.analyze_path(root).unwrap();
+        assert_eq!(r4.extraction_stats.files_parsed, 1);
+        assert_eq!(r4.extraction_stats.cache_hits, 3);
+        let cold4 = cold_analyzer.analyze_path(root).unwrap();
+        assert_eq!(r4.snapshot.nodes, cold4.snapshot.nodes);
+        assert_eq!(r4.snapshot.edges, cold4.snapshot.edges);
+        assert_eq!(r4.snapshot.issues, cold4.snapshot.issues);
+        assert!(r4
+            .snapshot
+            .edges
+            .iter()
+            .any(|e| e.source_file_id == "src/a.ts" && e.target_file_id == "src/missing.ts"));
+
+        // 5. Bounded LRU eviction
+        let tiny_cache = ExtractionCache::new(2, 1024 * 1024);
+        let tiny_analyzer =
+            RepositoryAnalyzer::with_extraction_cache(Default::default(), Arc::new(tiny_cache));
+        let r5 = tiny_analyzer.analyze_path(root).unwrap();
+        assert!(r5.extraction_stats.cache_entries <= 2);
+        assert!(r5.extraction_stats.evictions >= 2);
     }
 }

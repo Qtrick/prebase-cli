@@ -1,6 +1,6 @@
 import React, { createContext, useContext, useEffect, useRef, useSyncExternalStore } from 'react';
 import { api } from '../transport/api';
-import { AiApiError, AiOperationEvent, AiRequestResult, PreparedRequestPreview } from '../types/ai';
+import { AiApiError, AiOperationEvent, AiRequestResult, AiTriggerMode, PreparedRequestPreview } from '../types/ai';
 import type { AiTaskPrepareArgs } from './AiTaskPanel';
 
 export type AiOperationPhase = 'idle' | 'preparing' | 'review' | 'executing' | 'succeeded' | 'failed' | 'canceled';
@@ -13,6 +13,7 @@ export interface AiOperationState {
   startedAt: number | null;
   events: AiOperationEvent[];
   stageLabel: string | null;
+  triggerMode: AiTriggerMode;
 }
 
 /** The publication number is evidence provenance, not a new working-tree task. */
@@ -29,12 +30,13 @@ export class AiTaskOperation {
   private generation = 0;
   private controller: AbortController | null = null;
   private autoSendAllowed = false;
+  private autoSummarySendAllowed = false;
   private blocked = false;
   private expectedRepoId: string | undefined;
   constructor(initialResult: AiRequestResult | null = null, blocked = false) {
     this.blocked = blocked;
     this.state = { phase: initialResult ? 'succeeded' : 'idle', preview: null, result: initialResult,
-      error: null, forceRegenerate: false, startedAt: null, events: [], stageLabel: null };
+      error: null, forceRegenerate: false, startedAt: null, events: [], stageLabel: null, triggerMode: 'manual' };
     if (blocked) this.state = { ...this.state, phase: 'failed', error: { message: 'Too many active AI tasks. Cancel an active request before continuing.' } };
   }
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
@@ -44,29 +46,49 @@ export class AiTaskOperation {
     this.listeners.forEach((listener) => listener());
   }
   setAutoSendAllowed(allowed: boolean) { this.autoSendAllowed = allowed; }
+  setAutoSummarySendAllowed(allowed: boolean) { this.autoSummarySendAllowed = allowed; }
   private fail(error: unknown) {
     this.update({ phase: 'failed', preview: null, error: error instanceof AiApiError
       ? { message: error.message, action: error.action }
       : { message: 'AI request could not be completed.', action: 'Prepare a fresh request and retry.' } });
   }
-  async prepare(args: AiTaskPrepareArgs, forceRegenerate: boolean, expectedRepoId?: string) {
-    if (this.blocked || this.state.phase === 'preparing' || this.state.phase === 'executing') return;
+  async prepare(
+    args: AiTaskPrepareArgs,
+    forceRegenerate: boolean,
+    expectedRepoId?: string,
+    triggerMode: AiTriggerMode = 'manual',
+  ) {
+    if (this.blocked) return;
+    if (this.state.phase === 'preparing' || this.state.phase === 'executing') {
+      // Explicit manual action preempts an in-flight automatic preparation (never vice versa).
+      if (triggerMode === 'manual' && this.state.triggerMode === 'automatic_summary') {
+        if (this.state.phase === 'executing') this.controller?.abort();
+        if (this.state.preview) void api.cancelAiRequest(this.state.preview.preparation_id).catch(() => {});
+        ++this.generation;
+      } else {
+        return;
+      }
+    }
     // A replacement preview revokes the earlier authorization record.
     if (this.state.preview) void api.cancelAiRequest(this.state.preview.preparation_id).catch(() => {});
     this.expectedRepoId = expectedRepoId;
     const generation = ++this.generation;
     const controller = new AbortController();
     this.controller = controller;
-    this.update({ phase: 'preparing', preview: null, error: null, forceRegenerate, startedAt: Date.now() });
+    this.update({ phase: 'preparing', preview: null, error: null, forceRegenerate, startedAt: Date.now(), triggerMode });
     try {
-      const preview = await api.prepareAiTask(args, controller.signal);
+      const payload = triggerMode === 'automatic_summary' ? { ...args, trigger_mode: 'automatic_summary' as const } : args;
+      const preview = await api.prepareAiTask(payload, controller.signal);
       if (generation !== this.generation) {
         void api.cancelAiRequest(preview.preparation_id).catch(() => {});
         return;
       }
       if (preview.task_kind !== args.task_kind) throw new Error('Unexpected prepared task');
       this.update({ phase: 'review', preview });
-      if (this.autoSendAllowed) await this.execute(false);
+      const effectiveAutoSend = triggerMode === 'automatic_summary'
+        ? this.autoSummarySendAllowed
+        : this.autoSendAllowed;
+      if (effectiveAutoSend) await this.execute(false);
     } catch (error) {
       if (generation === this.generation) this.fail(error);
     } finally {
@@ -75,7 +97,11 @@ export class AiTaskOperation {
   }
   async execute(consentConfirmed: boolean, rememberForRepo = false) {
     const preview = this.state.preview;
-    if (!preview || this.state.phase !== 'review' || (!consentConfirmed && !this.autoSendAllowed)) return;
+    const triggerMode = preview?.trigger_mode ?? this.state.triggerMode;
+    const effectiveAutoSend = triggerMode === 'automatic_summary'
+      ? this.autoSummarySendAllowed
+      : this.autoSendAllowed;
+    if (!preview || this.state.phase !== 'review' || (!consentConfirmed && !effectiveAutoSend)) return;
     const generation = ++this.generation;
     const controller = new AbortController();
     this.controller = controller;
@@ -146,6 +172,7 @@ export class AiTaskSession {
   snapshot = () => this.version;
   private publish = () => { ++this.version; this.listeners.forEach((listener) => listener()); };
   private operations = new Map<string, AiTaskOperation>();
+  private attemptedAutoKeys = new Set<string>();
   operation(key: string, initial: AiRequestResult | null) {
     let operation = this.operations.get(key);
     if (!operation) {
@@ -164,10 +191,34 @@ export class AiTaskSession {
     }
     return operation;
   }
+  hasAutoAttempted(key: string) { return this.attemptedAutoKeys.has(key); }
+  markAutoAttempted(key: string) { this.attemptedAutoKeys.add(key); }
+  clearAutoAttempted(key: string) { this.attemptedAutoKeys.delete(key); }
+  resetAutoAttempts() { this.attemptedAutoKeys.clear(); this.publish(); }
+  get hasActiveAutoOperation() {
+    return [...this.operations.values()].some(
+      (entry) => entry.pending && entry.state.triggerMode === 'automatic_summary',
+    );
+  }
   get activeCount() { return [...this.operations.values()].filter((entry) => entry.pending).length; }
+  cancelAutoSummaries(reason = 'Automatic summaries were turned off.') {
+    this.attemptedAutoKeys.clear();
+    this.operations.forEach((entry) => {
+      if (entry.state.triggerMode === 'automatic_summary' && (entry.pending || entry.state.phase === 'review')) {
+        entry.cancel(reason);
+      }
+    });
+  }
   cancelActive() { this.operations.forEach((entry) => { if (entry.pending) entry.cancel(); }); }
-  invalidate() { this.operations.forEach((entry) => entry.invalidate()); }
-  dispose() { this.operations.forEach((operation) => { if (operation.pending || operation.state.preview) operation.cancel('Workspace closed.'); }); this.operations.clear(); }
+  invalidate() {
+    this.attemptedAutoKeys.clear();
+    this.operations.forEach((entry) => entry.invalidate());
+  }
+  dispose() {
+    this.attemptedAutoKeys.clear();
+    this.operations.forEach((operation) => { if (operation.pending || operation.state.preview) operation.cancel('Workspace closed.'); });
+    this.operations.clear();
+  }
 }
 const SessionContext = createContext<AiTaskSession | null>(null);
 const OpenInChatContext = createContext<((result: AiRequestResult) => void) | undefined>(undefined);
@@ -193,11 +244,15 @@ export function createAiSessionLifetime(dispose: () => void) {
 export function AiTaskSessionProvider({
   children,
   configGeneration = null,
+  autoSummaryGeneration = null,
+  autoSummariesEnabled = false,
   onOpenInChat,
   onAskAbout,
 }: {
   children: React.ReactNode;
   configGeneration?: number | null;
+  autoSummaryGeneration?: number | null;
+  autoSummariesEnabled?: boolean;
   onOpenInChat?: (result: AiRequestResult) => void;
   onAskAbout?: (
     promptText: string,
@@ -208,11 +263,30 @@ export function AiTaskSessionProvider({
   const session = useRef(new AiTaskSession());
   const lifetime = useRef(createAiSessionLifetime(() => session.current.dispose()));
   const generation = useRef(configGeneration);
+  const autoGen = useRef(autoSummaryGeneration);
+  const autoEnabledRef = useRef(autoSummariesEnabled);
   useEffect(() => lifetime.current(), []);
   useEffect(() => {
     if (generation.current !== null && configGeneration !== null && generation.current !== configGeneration) session.current.invalidate();
     generation.current = configGeneration;
   }, [configGeneration]);
+  useEffect(() => {
+    const prevGen = autoGen.current;
+    const prevEnabled = autoEnabledRef.current;
+    autoGen.current = autoSummaryGeneration;
+    autoEnabledRef.current = autoSummariesEnabled;
+    if (prevEnabled && !autoSummariesEnabled) {
+      session.current.cancelAutoSummaries('Automatic summaries disabled in Settings.');
+    } else if (prevGen !== null && autoSummaryGeneration !== null && prevGen !== autoSummaryGeneration) {
+      if (!autoSummariesEnabled) {
+        session.current.cancelAutoSummaries('Automatic summary settings changed.');
+      } else {
+        // Policy/approval changed while enabled: allow previously unapproved views to re-evaluate,
+        // without canceling any manual operations or cached results.
+        session.current.resetAutoAttempts();
+      }
+    }
+  }, [autoSummaryGeneration, autoSummariesEnabled]);
   return (
     <SessionContext.Provider value={session.current}>
       <OpenInChatContext.Provider value={onOpenInChat}>
@@ -232,9 +306,11 @@ export function useAiTaskOperation(key: string, initial: AiRequestResult | null)
   const session = useContext(SessionContext);
   const fallback = useRef<AiTaskSession>();
   if (!fallback.current) fallback.current = new AiTaskSession();
+  const activeSession = session ?? fallback.current;
   const lifetime = useRef(createAiSessionLifetime(() => fallback.current?.dispose()));
-  const operation = (session ?? fallback.current).operation(key, initial);
+  const operation = activeSession.operation(key, initial);
   const state = useSyncExternalStore(operation.subscribe, operation.snapshot, operation.snapshot);
+  const sessionVersion = useSyncExternalStore(activeSession.subscribe, activeSession.snapshot, activeSession.snapshot);
   useEffect(() => { if (!session) return lifetime.current(); }, [session]);
-  return { operation, state };
+  return { operation, state, session: activeSession, sessionVersion };
 }

@@ -4665,8 +4665,10 @@ fn test_campaign06_preferences_v1_to_v2_migration() {
     .unwrap();
     let (prefs1, warn1) = AiPreferencesStore::with_path(Some(p1)).load();
     assert!(warn1.is_none());
-    assert_eq!(prefs1.schema_version, 5);
+    assert_eq!(prefs1.schema_version, 6);
     assert!(!prefs1.commit_grouping_enabled);
+    assert!(!prefs1.auto_summaries_enabled);
+    assert!(prefs1.approved_auto_summary_repos.is_empty());
     assert_eq!(prefs1.budget_selection, BudgetSelection::Automatic);
     assert_eq!(prefs1.model_selection, ModelSelection::Automatic);
     assert_eq!(
@@ -4694,8 +4696,10 @@ fn test_campaign06_preferences_v1_to_v2_migration() {
     .unwrap();
     let (prefs2, warn2) = AiPreferencesStore::with_path(Some(p2)).load();
     assert!(warn2.is_none());
-    assert_eq!(prefs2.schema_version, 5);
+    assert_eq!(prefs2.schema_version, 6);
     assert!(!prefs2.commit_grouping_enabled);
+    assert!(!prefs2.auto_summaries_enabled);
+    assert!(prefs2.approved_auto_summary_repos.is_empty());
     assert!(prefs2.approved_auto_send_repos.is_empty());
     assert_eq!(prefs2.budget_selection, BudgetSelection::Automatic);
     assert_eq!(
@@ -4728,8 +4732,9 @@ fn test_campaign06_preferences_v1_to_v2_migration() {
     .unwrap();
     let (prefs3, warn3) = AiPreferencesStore::with_path(Some(p3)).load();
     assert!(warn3.is_none());
-    assert_eq!(prefs3.schema_version, 5);
+    assert_eq!(prefs3.schema_version, 6);
     assert!(!prefs3.commit_grouping_enabled);
+    assert!(!prefs3.auto_summaries_enabled);
     assert_eq!(
         prefs3.budget_selection,
         BudgetSelection::Manual {
@@ -6386,8 +6391,10 @@ async fn test_campaign11_policy_migration_effort_isolation_and_cross_daemon_race
     .unwrap();
     let (migrated, warn) = AiPreferencesStore::with_path(Some(prefs_path.clone())).load();
     assert!(warn.is_none());
-    assert_eq!(migrated.schema_version, 5);
+    assert_eq!(migrated.schema_version, 6);
     assert!(!migrated.commit_grouping_enabled);
+    assert!(!migrated.auto_summaries_enabled);
+    assert!(migrated.approved_auto_summary_repos.is_empty());
     assert_eq!(
         migrated.model_selection,
         ModelSelection::Preferred {
@@ -7594,4 +7601,487 @@ async fn test_campaign21_comparison_chat_prepare_tool_loop_and_policy() {
     )
     .await;
     assert!(synth.is_err());
+}
+
+#[tokio::test]
+async fn test_campaign22_auto_summary_policy_consent_and_kill_switch() {
+    use prebase_server::ai::credentials::AiPreferencesStore;
+    use prebase_server::ai::types::{
+        AiContextSelector, AiErrorCode, AiTaskKind, AiTriggerMode, RepoAutoSummaryApproval,
+        TransmissionPolicy,
+    };
+
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/main.rs"), "pub fn main() {}\n").unwrap();
+
+    // 1. v5 migration never expands SendOnRequestedAction to auto summaries
+    let prefs_path = dir.path().join("ai_settings.json");
+    fs::write(
+        &prefs_path,
+        serde_json::json!({
+            "schema_version": 5,
+            "enabled": true,
+            "transmission_policy": { "mode": "send_on_requested_action", "repo_id": "repo-auto-test" },
+            "approved_auto_send_repos": ["repo-auto-test"],
+            "commit_grouping_enabled": false
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (migrated, warn) = AiPreferencesStore::with_path(Some(prefs_path.clone())).load();
+    assert!(warn.is_none());
+    assert_eq!(migrated.schema_version, 6);
+    assert!(!migrated.auto_summaries_enabled);
+    assert!(migrated.approved_auto_summary_repos.is_empty());
+
+    // Build test service with fake transport & vault call tracking
+    let transport = Arc::new(FakeGeminiTransport::new());
+    let cred_store = Arc::new(InMemoryTestCredentialStore::new());
+
+    let ai = Arc::new(AiService::new(
+        cred_store.clone(),
+        transport.clone(),
+        AiPreferencesStore::with_path(Some(prefs_path.clone())),
+    ));
+    ai.set_credential(
+        "AIzaSyFakeAutoSummaryKey123456".to_string(),
+        CredentialPersistenceMode::Native,
+    )
+    .await
+    .unwrap();
+    let state = Arc::new(
+        AppState::new(
+            root.clone(),
+            "repo-auto-test".to_string(),
+            "repo-auto-test".to_string(),
+            "tok".to_string(),
+            None,
+            0,
+            false,
+        )
+        .with_ai_service(ai.clone()),
+    );
+    let analyzer = prebase_parser::RepositoryAnalyzer::default();
+    let analyzed = analyzer.analyze_path(&root).unwrap();
+    state
+        .publish_network(analyzed.snapshot, analyzed.index, vec![], None)
+        .unwrap();
+
+    // 2. Auto-summary trigger rejected when auto_summaries_enabled == false (0 provider calls)
+    let prep_off = ai
+        .prepare_task_with_options_and_trigger(
+            &state,
+            "client-1",
+            AiPrepareTaskRequest::RepositoryOverview {
+                context: AiContextSelector::WorkingTree {
+                    published_revision: 1,
+                },
+            },
+            None,
+            AiTriggerMode::AutomaticSummary,
+        )
+        .await;
+    assert_eq!(prep_off.unwrap_err().code, AiErrorCode::Disabled);
+    assert_eq!(transport.list_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(transport.generate_call_count(), 0);
+
+    // 3. Enable auto_summaries_enabled, keep repo unapproved for auto summaries (old SendOnRequestedAction must NOT auto-send!)
+    ai.update_settings_with_auto_summary(
+        Some(true),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(true),
+        None,
+    )
+    .unwrap();
+
+    // Non-summary tasks are rejected under AutomaticSummary trigger
+    let chat_auto = ai
+        .prepare_task_with_options_and_trigger(
+            &state,
+            "client-1",
+            AiPrepareTaskRequest::RepositoryChat {
+                context: AiContextSelector::WorkingTree {
+                    published_revision: 1,
+                },
+                question: "hi".to_string(),
+                attached_paths: vec![],
+                context_references: vec![],
+                history: vec![],
+            },
+            None,
+            AiTriggerMode::AutomaticSummary,
+        )
+        .await;
+    assert_eq!(chat_auto.unwrap_err().code, AiErrorCode::InvalidPreparation);
+    let grouping_auto = ai
+        .prepare_task_with_options_and_trigger(
+            &state,
+            "client-1",
+            AiPrepareTaskRequest::CommitGrouping {
+                scope_kind: prebase_server::ai::types::CommitGroupingScopeKind::LoadedHistory,
+                anchor_commit: None,
+                base_commit: None,
+                target_commit: None,
+                file_filter: None,
+                commit_ids: vec![],
+            },
+            None,
+            AiTriggerMode::AutomaticSummary,
+        )
+        .await;
+    assert_eq!(grouping_auto.unwrap_err().code, AiErrorCode::Disabled);
+
+    // 4. Prepare RepositoryOverview as AutomaticSummary: succeeds locally, but consent_confirmed=false MUST fail with ConsentRequired!
+    let preview = ai
+        .prepare_task_with_options_and_trigger(
+            &state,
+            "client-1",
+            AiPrepareTaskRequest::RepositoryOverview {
+                context: AiContextSelector::WorkingTree {
+                    published_revision: 1,
+                },
+            },
+            None,
+            AiTriggerMode::AutomaticSummary,
+        )
+        .await
+        .expect("auto summary preparation succeeds");
+    assert_eq!(preview.trigger_mode, AiTriggerMode::AutomaticSummary);
+    assert_eq!(transport.generate_call_count(), 0);
+
+    let unapproved_exec = ai
+        .execute_preparation(
+            &state,
+            "client-1",
+            &preview.preparation_id,
+            &preview.payload_digest,
+            false,
+            false,
+        )
+        .await;
+    assert_eq!(
+        unapproved_exec.unwrap_err().code,
+        AiErrorCode::ConsentRequired
+    );
+    assert_eq!(transport.generate_call_count(), 0);
+
+    // 5. Explicit per-repo automatic summary approval allows auto execution without second click
+    ai.update_settings_with_auto_summary(
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(TransmissionPolicy::ReviewEachRequest),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(RepoAutoSummaryApproval {
+            repo_id: "repo-auto-test".to_string(),
+            approved: true,
+        }),
+    )
+    .unwrap();
+
+    // Old preview created before approval change is invalidated by auto_summary_generation bump!
+    let stale_exec = ai
+        .execute_preparation(
+            &state,
+            "client-1",
+            &preview.preparation_id,
+            &preview.payload_digest,
+            false,
+            false,
+        )
+        .await;
+    assert_eq!(
+        stale_exec.unwrap_err().code,
+        AiErrorCode::InvalidPreparation
+    );
+
+    let preview2 = ai
+        .prepare_task_with_options_and_trigger(
+            &state,
+            "client-1",
+            AiPrepareTaskRequest::RepositoryOverview {
+                context: AiContextSelector::WorkingTree {
+                    published_revision: 1,
+                },
+            },
+            None,
+            AiTriggerMode::AutomaticSummary,
+        )
+        .await
+        .expect("prepare with approval");
+
+    let res2 = ai
+        .execute_preparation(
+            &state,
+            "client-1",
+            &preview2.preparation_id,
+            &preview2.payload_digest,
+            false,
+            false,
+        )
+        .await
+        .expect("approved auto summary executes");
+    assert_eq!(
+        res2.provenance.trigger_mode,
+        AiTriggerMode::AutomaticSummary
+    );
+    assert_eq!(transport.generate_call_count(), 1);
+
+    // 6. Disabling auto_summaries_enabled invalidates auto preview/cache while manual tasks continue
+    let preview_auto = ai
+        .prepare_task_with_options_and_trigger(
+            &state,
+            "client-1",
+            AiPrepareTaskRequest::FileOverview {
+                context: AiContextSelector::WorkingTree {
+                    published_revision: 1,
+                },
+                target_file: "src/main.rs".to_string(),
+            },
+            None,
+            AiTriggerMode::AutomaticSummary,
+        )
+        .await
+        .unwrap();
+    let preview_manual = ai
+        .prepare_task_with_options_and_trigger(
+            &state,
+            "client-1",
+            AiPrepareTaskRequest::FileOverview {
+                context: AiContextSelector::WorkingTree {
+                    published_revision: 1,
+                },
+                target_file: "src/main.rs".to_string(),
+            },
+            None,
+            AiTriggerMode::Manual,
+        )
+        .await
+        .unwrap();
+
+    ai.update_settings_with_auto_summary(
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(false),
+        None,
+    )
+    .unwrap();
+
+    // Auto preparation is gone/rejected; manual preparation still executes cleanly!
+    let auto_after_off = ai
+        .execute_preparation(
+            &state,
+            "client-1",
+            &preview_auto.preparation_id,
+            &preview_auto.payload_digest,
+            true,
+            false,
+        )
+        .await;
+    assert_eq!(
+        auto_after_off.unwrap_err().code,
+        AiErrorCode::InvalidPreparation
+    );
+    let manual_res = ai
+        .execute_preparation(
+            &state,
+            "client-1",
+            &preview_manual.preparation_id,
+            &preview_manual.payload_digest,
+            true,
+            false,
+        )
+        .await
+        .expect("manual task survives auto_summaries_enabled=false");
+    assert_eq!(manual_res.provenance.task_kind, AiTaskKind::FileOverview);
+
+    // 7. Global AI master kill switch cancels/blocks everything including vault/catalog/execute
+    let preview_manual2 = ai
+        .prepare_task_with_options_and_trigger(
+            &state,
+            "client-1",
+            AiPrepareTaskRequest::RepositoryOverview {
+                context: AiContextSelector::WorkingTree {
+                    published_revision: 1,
+                },
+            },
+            None,
+            AiTriggerMode::Manual,
+        )
+        .await
+        .unwrap();
+
+    ai.update_settings(Some(false), None, None, None, None, None)
+        .unwrap();
+    let after_master_off = ai
+        .execute_preparation(
+            &state,
+            "client-1",
+            &preview_manual2.preparation_id,
+            &preview_manual2.payload_digest,
+            true,
+            false,
+        )
+        .await;
+    assert_eq!(after_master_off.unwrap_err().code, AiErrorCode::Disabled);
+
+    // 8. Cross-daemon disk sync revokes auto summaries when another daemon turns auto_summaries_enabled off
+    let prefs_store_b = AiPreferencesStore::with_path(Some(prefs_path.clone()));
+    let mut external_prefs = prefs_store_b.load().0;
+    external_prefs.enabled = true;
+    external_prefs.auto_summaries_enabled = false;
+    prefs_store_b.save(&external_prefs).unwrap();
+
+    let synced_after_external_disable = ai
+        .prepare_task_with_options_and_trigger(
+            &state,
+            "client-1",
+            AiPrepareTaskRequest::RepositoryOverview {
+                context: AiContextSelector::WorkingTree {
+                    published_revision: 1,
+                },
+            },
+            None,
+            AiTriggerMode::AutomaticSummary,
+        )
+        .await;
+    assert_eq!(
+        synced_after_external_disable.unwrap_err().code,
+        AiErrorCode::Disabled
+    );
+}
+
+#[tokio::test]
+async fn test_campaign22_master_kill_switch_mid_flight_barrier_prevents_provider_send() {
+    use prebase_server::ai::credentials::AiPreferencesStore;
+    use prebase_server::ai::types::{
+        AiContextSelector, AiErrorCode, AiTriggerMode, RepoAutoSummaryApproval,
+    };
+
+    let dir = tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/main.rs"), "pub fn main() {}\n").unwrap();
+    let prefs_path = dir.path().join("prefs.json");
+
+    let list_started = Arc::new(Notify::new());
+    let list_release = Arc::new(Notify::new());
+    let transport = Arc::new(FakeGeminiTransport::with_list_blocking(
+        list_started.clone(),
+        list_release.clone(),
+    ));
+    let cred_store = Arc::new(InMemoryTestCredentialStore::new());
+
+    let ai = Arc::new(AiService::new(
+        cred_store,
+        transport.clone(),
+        AiPreferencesStore::with_path(Some(prefs_path)),
+    ));
+    ai.set_credential(
+        "AIzaSyFakeBarrierKey1234567".to_string(),
+        CredentialPersistenceMode::Session,
+    )
+    .await
+    .unwrap();
+    ai.update_settings_with_auto_summary(
+        Some(true),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(true),
+        Some(RepoAutoSummaryApproval {
+            repo_id: "repo-barrier-test".to_string(),
+            approved: true,
+        }),
+    )
+    .unwrap();
+
+    let state = Arc::new(
+        AppState::new(
+            root.clone(),
+            "repo-barrier-test".to_string(),
+            "repo-barrier-test".to_string(),
+            "tok".to_string(),
+            None,
+            0,
+            false,
+        )
+        .with_ai_service(ai.clone()),
+    );
+    let analyzer = prebase_parser::RepositoryAnalyzer::default();
+    let analyzed = analyzer.analyze_path(&root).unwrap();
+    state
+        .publish_network(analyzed.snapshot, analyzed.index, vec![], None)
+        .unwrap();
+
+    let ai_bg = ai.clone();
+    let state_bg = state.clone();
+    let handle = tokio::spawn(async move {
+        ai_bg
+            .prepare_task_with_options_and_trigger(
+                &state_bg,
+                "client-1",
+                AiPrepareTaskRequest::RepositoryOverview {
+                    context: AiContextSelector::WorkingTree {
+                        published_revision: 1,
+                    },
+                },
+                None,
+                AiTriggerMode::AutomaticSummary,
+            )
+            .await
+    });
+
+    // Wait deterministically until list_models is blocked mid-preparation, then disable AI globally
+    list_started.notified().await;
+    ai.update_settings(Some(false), None, None, None, None, None)
+        .unwrap();
+    list_release.notify_one();
+
+    let result = handle.await.unwrap();
+    let err = result.unwrap_err();
+    assert!(
+        matches!(err.code, AiErrorCode::Disabled | AiErrorCode::Canceled),
+        "expected Disabled or Canceled after mid-flight kill switch, got {:?}",
+        err.code
+    );
+    assert_eq!(transport.generate_call_count(), 0);
 }

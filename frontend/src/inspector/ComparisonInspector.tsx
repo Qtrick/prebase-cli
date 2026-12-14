@@ -682,6 +682,7 @@ export const ComparisonInspector: React.FC<ComparisonInspectorProps> = ({
             <AiTaskPanel
               taskKey={aiTaskKey}
               buttonLabel={isCommitMode ? 'Summarize this commit' : 'Summarize changes'}
+              autoEligible
               prepareArgs={aiPrepareArgs}
               aiReady={aiReady}
               onOpenAiSettings={onOpenAiSettings}

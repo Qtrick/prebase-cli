@@ -10,10 +10,11 @@ use prebase_core::{is_safe_relative_path, RepoContentSource, SafeReadError};
 use prebase_git::{
     is_valid_commit_hash, BranchComparisonResult, GitEngine, GitTreeEntry, GitTreeEntryKind,
 };
-use prebase_parser::RepositoryAnalyzer;
+use prebase_parser::{ExtractionCache, RepositoryAnalyzer};
 
 pub const MAX_CACHED_REVISIONS: usize = 8;
 pub const MAX_CACHED_COMPARISONS: usize = 8;
+pub const MAX_CACHED_REVISION_BYTES: usize = 64 * 1024 * 1024;
 const MAX_BLOB_BYTES: u64 = 2 * 1024 * 1024; // 2MB
 const BLOB_BATCH_CHUNK_SIZE: usize = 400;
 const BLOB_BATCH_MAX_BYTES: u64 = 6 * 1024 * 1024; // Keep well under GitEngine's 10MB output cap
@@ -26,45 +27,104 @@ pub struct CachedRevisionAnalysis {
     pub index: Arc<GraphIndex>,
     pub tree_entries: Arc<HashMap<String, GitTreeEntry>>,
     pub analysis_duration_ms: u64,
+    pub approx_bytes: usize,
 }
 
-/// Bounded in-memory LRU cache for immutable committed revision analyses.
+pub fn estimate_revision_bytes(
+    snapshot: &GraphSnapshot,
+    tree_entries: &HashMap<String, GitTreeEntry>,
+) -> usize {
+    let mut bytes = 512usize;
+    for node in &snapshot.nodes {
+        // Account for GraphSnapshot node plus GraphIndex node/adjacency overhead
+        bytes += 192 + node.id.len() + node.relative_path.len() + node.filename.len();
+    }
+    for edge in &snapshot.edges {
+        bytes += 176 + edge.id.len() + edge.source_file_id.len() + edge.target_file_id.len();
+        bytes += edge.evidence.len() * 96;
+    }
+    for issue in &snapshot.issues {
+        bytes += 96 + issue.file_path.len() + issue.message.len();
+    }
+    bytes += tree_entries.len() * 144;
+    bytes
+}
+
+/// Bounded in-memory LRU cache for immutable committed revision analyses (bounded by entry count and optional byte budget).
 pub struct RevisionLruCache<V> {
     capacity: usize,
+    max_bytes: Option<usize>,
+    total_bytes: usize,
     order: VecDeque<String>,
-    entries: HashMap<String, V>,
+    entries: HashMap<String, (V, usize)>,
 }
 
 impl<V: Clone> RevisionLruCache<V> {
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity: capacity.max(1),
+            max_bytes: None,
+            total_bytes: 0,
             order: VecDeque::new(),
             entries: HashMap::new(),
         }
     }
 
+    pub fn with_byte_budget(capacity: usize, max_bytes: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            max_bytes: Some(max_bytes.max(1024)),
+            total_bytes: 0,
+            order: VecDeque::new(),
+            entries: HashMap::new(),
+        }
+    }
+
+    pub fn approx_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     pub fn get(&mut self, key: &str) -> Option<V> {
-        let val = self.entries.get(key)?.clone();
+        let val = self.entries.get(key)?.0.clone();
         self.touch(key);
         Some(val)
     }
 
     pub fn insert(&mut self, key: String, val: V) {
-        if self.entries.contains_key(&key) {
-            self.entries.insert(key.clone(), val);
-            self.touch(&key);
-            return;
+        self.insert_with_bytes(key, val, 0);
+    }
+
+    pub fn insert_with_bytes(&mut self, key: String, val: V, approx_bytes: usize) {
+        if let Some((_, old_bytes)) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
         }
-        while self.entries.len() >= self.capacity {
+        while self.entries.len() >= self.capacity
+            || (self.max_bytes.is_some_and(|limit| {
+                !self.entries.is_empty() && self.total_bytes + approx_bytes > limit
+            }))
+        {
             if let Some(oldest) = self.order.pop_front() {
-                self.entries.remove(&oldest);
+                if let Some((_, evicted_bytes)) = self.entries.remove(&oldest) {
+                    self.total_bytes = self.total_bytes.saturating_sub(evicted_bytes);
+                }
             } else {
                 break;
             }
         }
+        self.total_bytes += approx_bytes;
         self.order.push_back(key.clone());
-        self.entries.insert(key, val);
+        self.entries.insert(key, (val, approx_bytes));
     }
 
     fn touch(&mut self, key: &str) {
@@ -167,6 +227,24 @@ pub fn analyze_committed_revision(
     tree_id: &str,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<CachedRevisionAnalysis, String> {
+    analyze_committed_revision_with_cache(
+        git,
+        repository_id,
+        commit_id,
+        tree_id,
+        None,
+        is_cancelled,
+    )
+}
+
+pub fn analyze_committed_revision_with_cache(
+    git: &Arc<GitEngine>,
+    repository_id: &str,
+    commit_id: &str,
+    tree_id: &str,
+    extraction_cache: Option<Arc<ExtractionCache>>,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<CachedRevisionAnalysis, String> {
     if !is_valid_commit_hash(commit_id) {
         return Err(format!("Invalid commit identifier: {commit_id}"));
     }
@@ -259,15 +337,15 @@ pub fn analyze_committed_revision(
         traversal_errors: Vec::new(),
     };
 
-    let (snapshot, index) = RepositoryAnalyzer::default().analyze_with_source(
-        &source,
-        repository_id,
-        scan_output,
-        1,
-        is_cancelled,
-    )?;
+    let analyzer = match extraction_cache {
+        Some(cache) => RepositoryAnalyzer::with_extraction_cache(Default::default(), cache),
+        None => RepositoryAnalyzer::default(),
+    };
+    let (snapshot, index) =
+        analyzer.analyze_with_source(&source, repository_id, scan_output, 1, is_cancelled)?;
 
     let duration_ms = start.elapsed().as_millis() as u64;
+    let approx_bytes = estimate_revision_bytes(&snapshot, &entries_arc);
     Ok(CachedRevisionAnalysis {
         commit_id: commit_id.to_string(),
         tree_id: tree_id.to_string(),
@@ -275,5 +353,6 @@ pub fn analyze_committed_revision(
         index: Arc::new(index),
         tree_entries: entries_arc,
         analysis_duration_ms: duration_ms,
+        approx_bytes,
     })
 }

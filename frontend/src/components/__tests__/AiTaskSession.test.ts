@@ -193,3 +193,72 @@ describe('area capture and retained previews', () => {
     expect(cancel).toHaveBeenCalledWith('prep-1');
   });
 });
+
+describe('Campaign 22 automatic summary policy and precedence', () => {
+  it('enforces independent repo consent for automatic_summary vs manual auto-send and sends trigger_mode', async () => {
+    const prep = vi.spyOn(api, 'prepareAiTask').mockResolvedValue({ ...preview, trigger_mode: 'automatic_summary' });
+    const exec = vi.spyOn(api, 'executeAiStream').mockResolvedValue(result);
+    const operation = new AiTaskOperation();
+    // Manual auto-send enabled does NOT auto-dispatch an automatic_summary preview!
+    operation.setAutoSendAllowed(true);
+    operation.setAutoSummarySendAllowed(false);
+
+    await operation.prepare(args, false, 'repo-1', 'automatic_summary');
+    expect(prep).toHaveBeenCalledTimes(1);
+    expect(prep.mock.calls[0][0]).toMatchObject({ trigger_mode: 'automatic_summary' });
+    expect(operation.state.phase).toBe('review');
+    expect(exec).not.toHaveBeenCalled();
+
+    // Explicit opt-in for automatic summaries allows dispatch without second confirmation step
+    operation.setAutoSummarySendAllowed(true);
+    await operation.execute(false, false);
+    expect(exec).toHaveBeenCalledTimes(1);
+    expect(operation.state.phase).toBe('succeeded');
+  });
+
+  it('cancels only automatic summary operations on cancelAutoSummaries while preserving manual tasks', async () => {
+    const { AiTaskSession } = await import('../AiTaskSession');
+    const session = new AiTaskSession();
+    const autoOp = session.operation('auto-repo', null);
+    const manualOp = session.operation('manual-file', result);
+    vi.spyOn(api, 'prepareAiTask').mockResolvedValue({ ...preview, preparation_id: 'prep-auto', trigger_mode: 'automatic_summary' });
+    const cancelSpy = vi.spyOn(api, 'cancelAiRequest').mockResolvedValue({ canceled: true });
+
+    await autoOp.prepare(args, false, 'repo-1', 'automatic_summary');
+    expect(autoOp.state.phase).toBe('review');
+
+    session.cancelAutoSummaries('Automatic summaries turned off');
+    expect(autoOp.state.phase).toBe('canceled');
+    expect(cancelSpy).toHaveBeenCalledWith('prep-auto');
+    expect(manualOp.state.phase).toBe('succeeded');
+    expect(manualOp.state.result).toBe(result);
+  });
+
+  it('allows explicit manual trigger to preempt an in-flight automatic preparation', async () => {
+    const first = deferred<PreparedRequestPreview>();
+    const second = deferred<PreparedRequestPreview>();
+    const prep = vi.spyOn(api, 'prepareAiTask')
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise);
+    const cancelSpy = vi.spyOn(api, 'cancelAiRequest').mockResolvedValue({ canceled: true });
+    const operation = new AiTaskOperation();
+
+    const autoPrep = operation.prepare(args, false, 'repo-1', 'automatic_summary');
+    expect(operation.state.phase).toBe('preparing');
+    expect(operation.state.triggerMode).toBe('automatic_summary');
+
+    // Explicit manual click preempts automatic preparation cleanly
+    const manualPrep = operation.prepare(args, true, 'repo-1', 'manual');
+    expect(prep).toHaveBeenCalledTimes(2);
+    expect(operation.state.triggerMode).toBe('manual');
+
+    first.resolve({ ...preview, preparation_id: 'prep-stale-auto', trigger_mode: 'automatic_summary' });
+    await autoPrep;
+    expect(cancelSpy).toHaveBeenCalledWith('prep-stale-auto');
+
+    second.resolve({ ...preview, preparation_id: 'prep-manual', trigger_mode: 'manual' });
+    await manualPrep;
+    expect(operation.state.phase).toBe('review');
+    expect(operation.state.preview?.preparation_id).toBe('prep-manual');
+  });
+});

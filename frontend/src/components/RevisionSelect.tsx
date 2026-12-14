@@ -33,6 +33,7 @@ interface RevisionSelectProps {
   searchPlaceholder?: string;
   emptyMessage?: string;
   prefixLabel?: string;
+  fluid?: boolean;
   className?: string;
 }
 
@@ -49,6 +50,7 @@ export const RevisionSelect: React.FC<RevisionSelectProps> = ({
   searchPlaceholder = 'Filter branches or commit SHA...',
   emptyMessage = 'No matching revisions.',
   prefixLabel,
+  fluid = false,
   className = '',
 }) => {
   const [open, setOpen] = useState(false);
@@ -363,7 +365,7 @@ export const RevisionSelect: React.FC<RevisionSelectProps> = ({
     open && visibleOptions[activeIndex] ? `${listboxId}-opt-${activeIndex}` : undefined;
 
   return (
-    <div className={`rev-select-wrap ${className}`}>
+    <div className={`rev-select-wrap ${fluid ? 'fluid' : ''} ${className}`}>
       <button
         ref={triggerRef}
         id={id}
@@ -418,6 +420,11 @@ export const RevisionSelect: React.FC<RevisionSelectProps> = ({
               left: `${pos.left}px`,
               width: `${pos.width}px`,
               maxHeight: `${pos.maxHeight}px`,
+            }}
+            onMouseDown={(e) => {
+              if ((e.target as HTMLElement).tagName !== 'INPUT') {
+                e.preventDefault();
+              }
             }}
             onKeyDown={handleListKeyDown}
             onBlur={(e) => {

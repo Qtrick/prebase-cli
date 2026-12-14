@@ -252,7 +252,10 @@ pub async fn run_server(
         state_clone.set_analyzing(true);
         let start = Instant::now();
         let initial_gen = state_clone.get_next_generation();
-        let analyzer = RepositoryAnalyzer::default();
+        let analyzer = RepositoryAnalyzer::with_extraction_cache(
+            Default::default(),
+            state_clone.extraction_cache.clone(),
+        );
         let state_cancel = state_clone.clone();
         match tokio::task::spawn_blocking(move || {
             analyzer.analyze_path_cancellable(&root_clone, move || state_cancel.is_shutting_down())

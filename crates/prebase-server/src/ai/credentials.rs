@@ -327,7 +327,7 @@ impl AiPreferencesStore {
 
         match serde_json::from_slice::<AiPreferences>(&buf) {
             Ok(mut prefs) => {
-                if !matches!(prefs.schema_version, 1..=5) {
+                if !matches!(prefs.schema_version, 1..=6) {
                     return (
                         AiPreferences::default(),
                         Some("Unsupported AI preferences version; using defaults.".to_string()),
@@ -601,7 +601,14 @@ pub fn sanitize_preferences(prefs: &mut AiPreferences) {
         prefs.approved_auto_send_repos.clear();
     }
 
-    prefs.schema_version = 5;
+    if prefs.schema_version < 6 {
+        // Explicit v1-v5 -> v6 migration: automatic summaries default off and existing manual
+        // transmission approvals never silently expand to automatic background summaries.
+        prefs.auto_summaries_enabled = false;
+        prefs.approved_auto_summary_repos.clear();
+    }
+
+    prefs.schema_version = 6;
     prefs.input_token_budget = prefs.input_token_budget.clamp(512, HARD_MAX_INPUT_TOKENS);
     prefs.output_token_budget = prefs.output_token_budget.clamp(128, HARD_MAX_OUTPUT_TOKENS);
     prefs.max_requests_per_session = prefs
@@ -691,6 +698,18 @@ pub fn sanitize_preferences(prefs: &mut AiPreferences) {
         }
     }
     prefs.approved_auto_send_repos = clean_repos;
+
+    let mut clean_summary_repos = Vec::new();
+    for repo in prefs.approved_auto_summary_repos.drain(..) {
+        let trimmed = repo.trim().to_string();
+        if !trimmed.is_empty() && trimmed.len() <= 256 && !clean_summary_repos.contains(&trimmed) {
+            clean_summary_repos.push(trimmed);
+            if clean_summary_repos.len() >= 64 {
+                break;
+            }
+        }
+    }
+    prefs.approved_auto_summary_repos = clean_summary_repos;
 
     if let Some(ref model) = prefs.selected_model {
         let trimmed = model.trim();

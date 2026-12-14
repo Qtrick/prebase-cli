@@ -23,8 +23,9 @@ use prebase_core::model::{
 use prebase_core::scanner::RepositoryScanner;
 use prebase_git::{
     BranchCatalog, BranchComparisonResult, CommitComparisonResult, CommitDetails,
-    ComparisonMembershipResult, ComparisonMode, FileDiffPatch, FileHistoryResult, GitStatus,
-    GitTreeEntryKind, HistoryPage, ResolvedRevision,
+    CompareHistoryGraphResult, ComparePatchMatchesResult, ComparisonMembershipResult,
+    ComparisonMode, FileDiffPatch, FileHistoryResult, GitStatus, GitTreeEntryKind, HistoryPage,
+    ResolvedRevision,
 };
 
 use crate::ai::{
@@ -620,20 +621,35 @@ pub async fn handle_history_search(
         cursor: query.cursor,
     };
 
-    tokio::task::spawn_blocking(move || git.search_history_at(&params))
+    let permit = state
+        .history_search_semaphore
+        .clone()
+        .acquire_owned()
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .map(Json)
-        .map_err(|e| match e {
-            prebase_git::GitError::StaleCursor(_) => {
-                (StatusCode::GONE, "Search cursor is stale".to_string())
-            }
-            prebase_git::GitError::InvalidRevision(msg) => (StatusCode::BAD_REQUEST, msg),
-            _ => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "History search failed".to_string(),
-            ),
-        })
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "History search unavailable".to_string(),
+            )
+        })?;
+
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        git.search_history_at(&params)
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map(Json)
+    .map_err(|e| match e {
+        prebase_git::GitError::StaleCursor(_) => {
+            (StatusCode::GONE, "Search cursor is stale".to_string())
+        }
+        prebase_git::GitError::InvalidRevision(msg) => (StatusCode::BAD_REQUEST, msg),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "History search failed".to_string(),
+        ),
+    })
 }
 
 pub async fn handle_commit_details(
@@ -999,6 +1015,119 @@ pub async fn handle_git_compare_membership(
             "Failed to classify commit comparison membership".to_string(),
         ),
     })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompareHistoryGraphRequest {
+    pub base: Option<String>,
+    pub target: String,
+    #[serde(default)]
+    pub limit_per_side: Option<usize>,
+    #[serde(default)]
+    pub shared_limit: Option<usize>,
+}
+
+pub async fn handle_git_compare_history_graph(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CompareHistoryGraphRequest>,
+) -> Result<Response, (StatusCode, String)> {
+    let git = state.git_engine.clone();
+    let limit_per_side = req.limit_per_side.unwrap_or(120);
+    let shared_limit = req.shared_limit.unwrap_or(24);
+    let res = tokio::task::spawn_blocking(move || {
+        let target_id = git.resolve_revision(&req.target)?.commit_id;
+        let base_id = match req.base.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(b) => Some(git.resolve_revision(b)?.commit_id),
+            None => None,
+        };
+        git.get_compare_history_graph(base_id.as_deref(), &target_id, limit_per_side, shared_limit)
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Worker thread failed".to_string(),
+        )
+    })?
+    .map_err(|e| match e {
+        prebase_git::GitError::InvalidRevision(m) => (StatusCode::BAD_REQUEST, m),
+        prebase_git::GitError::NotAGitRepository(p) => (
+            StatusCode::BAD_REQUEST,
+            format!("Not a git repository: {}", p.display()),
+        ),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to load comparison commit graph".to_string(),
+        ),
+    })?;
+
+    let mut resp = Json::<CompareHistoryGraphResult>(res).into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    Ok(resp)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComparePatchMatchesRequest {
+    pub base: String,
+    pub target: String,
+    #[serde(default)]
+    pub base_commits: Vec<String>,
+    #[serde(default)]
+    pub target_commits: Vec<String>,
+}
+
+pub async fn handle_git_compare_patch_matches(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ComparePatchMatchesRequest>,
+) -> Result<Response, (StatusCode, String)> {
+    if req.base_commits.len() > 60 || req.target_commits.len() > 60 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Patch match request exceeds 60 commits per side".to_string(),
+        ));
+    }
+    let git = state.git_engine.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let base_id = git.resolve_revision(&req.base)?.commit_id;
+        let target_id = git.resolve_revision(&req.target)?.commit_id;
+        git.compute_compare_patch_matches(
+            &base_id,
+            &target_id,
+            &req.base_commits,
+            &req.target_commits,
+            &RepositoryScanner::is_excluded_relative_path,
+        )
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Worker thread failed".to_string(),
+        )
+    })?
+    .map_err(|e| match e {
+        prebase_git::GitError::InvalidRevision(m) => (StatusCode::BAD_REQUEST, m),
+        prebase_git::GitError::NotAGitRepository(p) => (
+            StatusCode::BAD_REQUEST,
+            format!("Not a git repository: {}", p.display()),
+        ),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to compute patch correspondence".to_string(),
+        ),
+    })?;
+
+    let mut resp = Json::<ComparePatchMatchesResult>(res).into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    Ok(resp)
 }
 
 #[derive(Deserialize)]
@@ -1463,6 +1592,8 @@ pub struct UpdateAiSettingsRequest {
     pub disabled_models: Option<Vec<String>>,
     pub toggle_model_availability: Option<crate::ai::ToggleModelAvailability>,
     pub commit_grouping_enabled: Option<bool>,
+    pub auto_summaries_enabled: Option<bool>,
+    pub auto_summary_repo_approval: Option<crate::ai::RepoAutoSummaryApproval>,
 }
 
 pub async fn handle_ai_update_settings(
@@ -1483,7 +1614,20 @@ pub async fn handle_ai_update_settings(
             );
         }
     }
-    let res = state.ai.update_settings_with_grouping(
+    if let Some(ref approval) = req.auto_summary_repo_approval {
+        if approval.repo_id.trim() != state.repo_id {
+            return ai_no_store_json(
+                StatusCode::BAD_REQUEST,
+                &AiError::new(
+                    AiErrorCode::InvalidPreparation,
+                    "Automatic summary approval must match the active repository ID.",
+                    false,
+                    "Approve automatic summaries only for the active repository.",
+                ),
+            );
+        }
+    }
+    let res = state.ai.update_settings_with_auto_summary(
         req.enabled,
         req.selected_model,
         req.model_selection,
@@ -1496,6 +1640,8 @@ pub async fn handle_ai_update_settings(
         req.disabled_models,
         req.toggle_model_availability,
         req.commit_grouping_enabled,
+        req.auto_summaries_enabled,
+        req.auto_summary_repo_approval,
     );
     if res.is_ok() {
         if let Some(TransmissionPolicy::ReviewEachRequest) = req.transmission_policy {
@@ -1563,6 +1709,8 @@ pub struct PrepareAiRequest {
     pub file_filter: Option<String>,
     pub commit_ids: Option<Vec<String>>,
     pub execution_options: Option<crate::ai::ExecutionOptions>,
+    #[serde(default)]
+    pub trigger_mode: crate::ai::AiTriggerMode,
 }
 
 pub async fn handle_ai_prepare(
@@ -1772,7 +1920,13 @@ pub async fn handle_ai_prepare(
     };
     let res = state
         .ai
-        .prepare_task_with_options(&state, &client_id, task_req, req.execution_options)
+        .prepare_task_with_options_and_trigger(
+            &state,
+            &client_id,
+            task_req,
+            req.execution_options,
+            req.trigger_mode,
+        )
         .await;
     ai_result_response(res)
 }

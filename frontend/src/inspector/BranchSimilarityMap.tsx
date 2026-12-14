@@ -9,6 +9,9 @@ export type SimilarityLens = 'history' | 'tree' | 'architecture';
 interface BranchSimilarityMapProps {
   data: BranchSimilarityResponse;
   onOpenCandidate: (branchRef: string, commitId: string, label: string) => void;
+  activeLens?: SimilarityLens;
+  onLensChange?: (lens: SimilarityLens) => void;
+  candidateActionLabel?: (refLabel: string) => string;
 }
 
 const LENS_LABELS: Record<SimilarityLens, string> = {
@@ -20,8 +23,16 @@ const LENS_LABELS: Record<SimilarityLens, string> = {
 export const BranchSimilarityMap: React.FC<BranchSimilarityMapProps> = ({
   data,
   onOpenCandidate,
+  activeLens,
+  onLensChange,
+  candidateActionLabel,
 }) => {
-  const [lens, setLens] = useState<SimilarityLens>('architecture');
+  const [internalLens, setInternalLens] = useState<SimilarityLens>('architecture');
+  const lens = activeLens ?? internalLens;
+  const setLens = (next: SimilarityLens) => {
+    setInternalLens(next);
+    onLensChange?.(next);
+  };
   const [selectedIdx, setSelectedIdx] = useState<number>(data.nodes.length > 1 ? 1 : 0);
   const askAbout = useAiAskAbout();
 
@@ -63,9 +74,32 @@ export const BranchSimilarityMap: React.FC<BranchSimilarityMapProps> = ({
     const pad = 34;
     const w = 280 - pad * 2;
     const h = 180 - pad * 2;
-    return pts.map((p) => ({
+    const basePts = pts.map((p) => ({
       x: rawSpanX < 1e-6 ? pad + w / 2 : pad + ((p.x - minX) / rawSpanX) * w,
       y: rawSpanY < 1e-6 ? pad + h / 2 : pad + ((p.y - minY) / rawSpanY) * h,
+    }));
+    // Deterministically separate degenerate / zero-distance coincident points so markers & labels never overlap
+    const spreadRadius = rawSpanX < 1e-6 && rawSpanY < 1e-6 ? 34 : 18;
+    const result = basePts.map((pt) => ({ ...pt, dx: 0, dy: 0 }));
+    for (let i = 0; i < result.length; i++) {
+      const cluster: number[] = [i];
+      for (let j = i + 1; j < result.length; j++) {
+        if (Math.hypot(result[j].x - result[i].x, result[j].y - result[i].y) < 16) {
+          cluster.push(j);
+        }
+      }
+      if (cluster.length > 1) {
+        cluster.forEach((memberIdx, k) => {
+          if (result[memberIdx].dx !== 0 || result[memberIdx].dy !== 0) return;
+          const angle = (k * 2 * Math.PI) / cluster.length - Math.PI / 2;
+          result[memberIdx].dx = Math.cos(angle) * spreadRadius;
+          result[memberIdx].dy = Math.sin(angle) * spreadRadius;
+        });
+      }
+    }
+    return result.map((pt) => ({
+      x: Math.max(24, Math.min(256, pt.x + pt.dx)),
+      y: Math.max(24, Math.min(162, pt.y + pt.dy)),
     }));
   }, [layout]);
 
@@ -98,8 +132,7 @@ export const BranchSimilarityMap: React.FC<BranchSimilarityMapProps> = ({
       <svg
         className="similarity-svg"
         viewBox="0 0 280 180"
-        role="img"
-        aria-label="Spatial branch similarity map"
+        aria-hidden="true"
       >
         {svgPoints.length > 1 &&
           svgPoints.map((pt, idx) => {
@@ -112,7 +145,7 @@ export const BranchSimilarityMap: React.FC<BranchSimilarityMapProps> = ({
                 y1={svgPoints[0].y}
                 x2={pt.x}
                 y2={pt.y}
-                stroke={isSel ? '#38bdf8' : 'rgba(148, 163, 184, 0.35)'}
+                stroke={isSel ? 'var(--accent-sky, #38bdf8)' : 'rgba(148, 163, 184, 0.35)'}
                 strokeWidth={isSel ? 1.8 : 1}
                 strokeDasharray={isSel ? undefined : '3 3'}
               />
@@ -127,25 +160,21 @@ export const BranchSimilarityMap: React.FC<BranchSimilarityMapProps> = ({
             <g
               key={node.node_id}
               className="similarity-node"
-              role="button"
-              tabIndex={0}
-              aria-pressed={isSel}
-              aria-label={`Select branch ${label}${isRef ? ' (reference)' : ''}`}
               onClick={() => setSelectedIdx(idx)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault();
-                  setSelectedIdx(idx);
-                }
-              }}
               style={{ cursor: 'pointer' }}
             >
               <circle
                 cx={pt.x}
                 cy={pt.y}
                 r={isRef ? 7 : isSel ? 6.5 : 5.5}
-                fill={isRef ? '#a78bfa' : isSel ? '#38bdf8' : '#64748b'}
-                stroke="#0f172a"
+                fill={
+                  isRef
+                    ? 'var(--accent-purple, #a78bfa)'
+                    : isSel
+                      ? 'var(--accent-sky, #38bdf8)'
+                      : 'var(--text-secondary, #64748b)'
+                }
+                stroke="var(--bg-primary, #0f172a)"
                 strokeWidth={1.5}
               />
               <text
@@ -161,6 +190,25 @@ export const BranchSimilarityMap: React.FC<BranchSimilarityMapProps> = ({
           );
         })}
       </svg>
+
+      <div className="similarity-node-selector" role="group" aria-label="Snapshot similarity nodes">
+        {data.nodes.map((node, idx) => {
+          const label = node.labels[0] ?? node.commit.slice(0, 7);
+          const isRef = idx === 0;
+          const isSel = idx === effectiveSelectedIdx;
+          return (
+            <button
+              key={node.node_id}
+              type="button"
+              className={`similarity-node-pill ${isSel ? 'active' : ''}`}
+              aria-pressed={isSel}
+              onClick={() => setSelectedIdx(idx)}
+            >
+              {label}{isRef ? ' (ref)' : ''}
+            </button>
+          );
+        })}
+      </div>
 
       <div className="similarity-meta-row">
         <span>
@@ -179,7 +227,7 @@ export const BranchSimilarityMap: React.FC<BranchSimilarityMapProps> = ({
               )
             }
           >
-            Compare with {refNode.labels[0]}
+            {candidateActionLabel ? candidateActionLabel(refNode.labels[0]) : `Compare with ${refNode.labels[0]}`}
           </button>
         )}
       </div>

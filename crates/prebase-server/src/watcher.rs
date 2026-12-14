@@ -292,7 +292,10 @@ fn spawn_reanalysis(
         }
         let start = std::time::Instant::now();
         let state_cancel = state.clone();
-        let analyzer = RepositoryAnalyzer::default();
+        let analyzer = RepositoryAnalyzer::with_extraction_cache(
+            Default::default(),
+            state.extraction_cache.clone(),
+        );
         match analyzer
             .analyze_path_cancellable(&state.root_path, move || state_cancel.is_shutting_down())
         {

@@ -569,6 +569,7 @@ export const PathExplorer: React.FC<PathExplorerProps> = ({
           <div style={{ marginTop: '12px' }}>
             <AiTaskPanel
               taskKey={`path-rel:${activeRev ?? `wt:${snapshot?.revision ?? 0}`}:${sourceId}->${targetId}:${includeTypes}`}
+              autoEligible
               selectionReference={{
                 kind: 'file_pair',
                 first_path:

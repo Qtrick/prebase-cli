@@ -79,6 +79,14 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             "/git/compare/membership",
             post(handle_git_compare_membership).layer(DefaultBodyLimit::max(64 * 1024)),
         )
+        .route(
+            "/git/compare/history-graph",
+            post(handle_git_compare_history_graph).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/git/compare/patch-matches",
+            post(handle_git_compare_patch_matches).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
         .route("/git/compare/diff", get(handle_git_compare_diff))
         .route("/events", get(handle_events))
         .nest(

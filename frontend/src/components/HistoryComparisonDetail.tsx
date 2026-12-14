@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AncestryRelation,
+  BranchInfo,
   CommitSummary,
   ComparisonFileEntry,
   ComparisonMembershipResult,
@@ -11,6 +12,8 @@ import { ActiveComparisonState, ComparisonStatusFilter } from '../utils/comparis
 import { ArchitectureComparison as ArchitectureData, ArchitectureLens, ArchitectureSelection } from '../types/architecture';
 import { ArchitectureComparison } from '../inspector/ArchitectureComparison';
 import { AiTaskPanel } from './AiTaskPanel';
+import { HistoryCompareGraph } from './HistoryCompareGraph';
+import { SnapshotSimilarityLens } from './SnapshotSimilarityLens';
 import { RevisionSelect, RevisionSelectOption } from './RevisionSelect';
 import { api } from '../transport/api';
 import {
@@ -18,6 +21,7 @@ import {
   ArrowLeftRight,
   ExternalLink,
   FileCode,
+  GitBranch,
   GitCommit,
   GitCompare,
   Layers,
@@ -25,6 +29,7 @@ import {
   MessageSquare,
   RefreshCw,
   Search,
+  Share2,
   Sparkles,
   X,
 } from 'lucide-react';
@@ -68,6 +73,9 @@ interface HistoryComparisonDetailProps {
   } | null;
   onOpenAiSettings?: () => void;
   onAskAboutComparison?: () => void;
+  availableBranches?: readonly BranchInfo[];
+  onSelectCommitHash?: (commitHash: string) => void;
+  onSetComparisonPair?: (baseHash: string, targetHash: string) => void;
 }
 
 function formatRelationLabel(relation: AncestryRelation | undefined, mergeBases: string[]): string {
@@ -125,8 +133,11 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
   aiReady = null,
   onOpenAiSettings = () => {},
   onAskAboutComparison,
+  availableBranches = [],
+  onSelectCommitHash,
+  onSetComparisonPair,
 }) => {
-  const [detailTab, setDetailTab] = useState<'files' | 'architecture' | 'summary'>('files');
+  const [detailTab, setDetailTab] = useState<'files' | 'graph' | 'similarity' | 'architecture' | 'summary'>('files');
   const [sourceTab, setSourceTab] = useState<'diff' | 'base' | 'target'>('diff');
   const [pathQuery, setPathQuery] = useState('');
   const [diffPatch, setDiffPatch] = useState<FileDiffPatch | null>(null);
@@ -166,9 +177,10 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
       }
       if (statusFilter === 'Renamed' && f.status !== 'Renamed') return false;
       if (!q) return true;
+      const normQ = q.replace(/\\/g, '/');
       return (
-        f.path.toLowerCase().includes(q) ||
-        (f.old_path ? f.old_path.toLowerCase().includes(q) : false)
+        f.path.toLowerCase().includes(normQ) ||
+        (f.old_path ? f.old_path.toLowerCase().includes(normQ) : false)
       );
     });
   }, [activeFiles, statusFilter, pathQuery]);
@@ -181,7 +193,10 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
   }, [selectedEntry?.path, selectedEntry?.old_path, effectiveBase, effectiveTarget]);
 
   useEffect(() => {
-    if (!selectedEntry || !effectiveTarget) return;
+    if (!selectedEntry || !effectiveTarget) {
+      setContentLoading(false);
+      return;
+    }
     const reqId = ++contentReqRef.current;
     const ctrl = new AbortController();
     setContentLoading(true);
@@ -347,6 +362,15 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
         }
     : null;
 
+  const effectiveDetailTab =
+    detailTab === 'summary' && !(aiPrepareArgs && aiReady?.enabled) ? 'files' : detailTab;
+
+  useEffect(() => {
+    if (detailTab === 'summary' && !aiReady?.enabled) {
+      setDetailTab('files');
+    }
+  }, [detailTab, aiReady?.enabled]);
+
   return (
     <section className="history-compare-pane" aria-label="History commit comparison details">
       <div className="history-compare-header">
@@ -424,6 +448,7 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
                 value={pendingBaseCommit}
                 options={commitOptions}
                 searchable
+                fluid
                 disabled={loading}
                 onChange={onChangeBaseCommit}
               />
@@ -446,6 +471,7 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
                 value={pendingTargetCommit}
                 options={commitOptions}
                 searchable
+                fluid
                 disabled={loading}
                 onChange={onChangeTargetCommit}
               />
@@ -557,8 +583,8 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
             <button
               type="button"
               role="tab"
-              aria-selected={detailTab === 'files'}
-              className={`comp-tab-btn ${detailTab === 'files' ? 'active' : ''}`}
+              aria-selected={effectiveDetailTab === 'files'}
+              className={`comp-tab-btn ${effectiveDetailTab === 'files' ? 'active' : ''}`}
               onClick={() => setDetailTab('files')}
             >
               <FileCode size={13} aria-hidden="true" />
@@ -567,8 +593,28 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
             <button
               type="button"
               role="tab"
-              aria-selected={detailTab === 'architecture'}
-              className={`comp-tab-btn ${detailTab === 'architecture' ? 'active' : ''}`}
+              aria-selected={effectiveDetailTab === 'graph'}
+              className={`comp-tab-btn ${effectiveDetailTab === 'graph' ? 'active' : ''}`}
+              onClick={() => setDetailTab('graph')}
+            >
+              <GitBranch size={13} aria-hidden="true" />
+              <span>Changes graph</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={effectiveDetailTab === 'similarity'}
+              className={`comp-tab-btn ${effectiveDetailTab === 'similarity' ? 'active' : ''}`}
+              onClick={() => setDetailTab('similarity')}
+            >
+              <Share2 size={13} aria-hidden="true" />
+              <span>Similarity</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={effectiveDetailTab === 'architecture'}
+              className={`comp-tab-btn ${effectiveDetailTab === 'architecture' ? 'active' : ''}`}
               onClick={() => setDetailTab('architecture')}
             >
               <Layers size={13} aria-hidden="true" />
@@ -578,8 +624,8 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
               <button
                 type="button"
                 role="tab"
-                aria-selected={detailTab === 'summary'}
-                className={`comp-tab-btn ${detailTab === 'summary' ? 'active' : ''}`}
+                aria-selected={effectiveDetailTab === 'summary'}
+                className={`comp-tab-btn ${effectiveDetailTab === 'summary' ? 'active' : ''}`}
                 onClick={() => setDetailTab('summary')}
               >
                 <Sparkles size={13} aria-hidden="true" />
@@ -591,13 +637,15 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
           {aiPrepareArgs && aiReady?.enabled && (
             <div
               className="history-compare-scroll"
-              style={{ display: detailTab === 'summary' ? 'flex' : 'none' }}
+              style={{ display: effectiveDetailTab === 'summary' ? 'flex' : 'none' }}
             >
               <AiTaskPanel
                 taskKey={aiTaskKey}
                 buttonLabel={isParentMode ? 'Summarize this commit' : 'Summarize comparison'}
                 prepareArgs={aiPrepareArgs}
                 aiReady={aiReady}
+                autoEligible
+                surfaceActive={effectiveDetailTab === 'summary'}
                 onOpenAiSettings={onOpenAiSettings}
                 onInspectPath={(p) => {
                   const found = activeFiles.find((f) => f.path === p || f.old_path === p);
@@ -610,7 +658,55 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
             </div>
           )}
 
-          {detailTab === 'summary' ? null : detailTab === 'architecture' ? (
+          {effectiveDetailTab === 'summary' ? null : effectiveDetailTab === 'graph' ? (
+            <div className="history-compare-scroll">
+              <HistoryCompareGraph
+                baseCommit={
+                  isParentMode
+                    ? comparison.selectedCommit?.selected_parent_hash ?? null
+                    : comparison.baseCommitId
+                }
+                targetCommit={isParentMode ? comparison.targetCommitId : comparison.targetCommitId}
+                baseLabel={
+                  isParentMode
+                    ? comparison.selectedCommit?.selected_parent_hash?.slice(0, 7) ?? 'Root'
+                    : (comparison.baseName || comparison.baseCommitId.slice(0, 7))
+                }
+                targetLabel={
+                  isParentMode
+                    ? comparison.targetCommitId.slice(0, 7)
+                    : (comparison.targetName || comparison.targetCommitId.slice(0, 7))
+                }
+                onSelectCommitHash={onSelectCommitHash}
+                onOpenRevision={onOpenRevision}
+              />
+            </div>
+          ) : effectiveDetailTab === 'similarity' ? (
+            <div className="history-compare-scroll">
+              <SnapshotSimilarityLens
+                baseCommit={
+                  isParentMode
+                    ? comparison.selectedCommit?.selected_parent_hash ?? null
+                    : comparison.baseCommitId
+                }
+                targetCommit={comparison.targetCommitId}
+                baseLabel={
+                  isParentMode
+                    ? comparison.selectedCommit?.selected_parent_hash?.slice(0, 7) ?? 'Root'
+                    : (comparison.baseName || comparison.baseCommitId.slice(0, 7))
+                }
+                targetLabel={
+                  isParentMode
+                    ? comparison.targetCommitId.slice(0, 7)
+                    : (comparison.targetName || comparison.targetCommitId.slice(0, 7))
+                }
+                loadedCommits={loadedCommits}
+                availableBranches={availableBranches}
+                onSetComparisonEndpoints={onSetComparisonPair}
+                onOpenRevision={onOpenRevision}
+              />
+            </div>
+          ) : effectiveDetailTab === 'architecture' ? (
             <div className="history-compare-scroll">
               <ArchitectureComparison
                 comparison={comparison}
@@ -705,7 +801,7 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
                     <div className="comp-binary-note">Binary file changed.</div>
                   ) : (
                     <pre className="comp-diff-viewer history-diff-viewer mono">
-                      {diffPatch.patch.split('\n').map((line, i) => {
+                      {diffPatch.patch.split(/\r?\n/).map((line, i) => {
                         const cls =
                           line.startsWith('+') && !line.startsWith('+++')
                             ? 'diff-line add'
