@@ -12,7 +12,6 @@ import { ActiveComparisonState, ComparisonStatusFilter } from '../utils/comparis
 import { ArchitectureComparison as ArchitectureData, ArchitectureLens, ArchitectureSelection } from '../types/architecture';
 import { ArchitectureComparison } from '../inspector/ArchitectureComparison';
 import { AiTaskPanel } from './AiTaskPanel';
-import { HistoryCompareGraph } from './HistoryCompareGraph';
 import { SnapshotSimilarityLens } from './SnapshotSimilarityLens';
 import { RevisionSelect, RevisionSelectOption } from './RevisionSelect';
 import { api } from '../transport/api';
@@ -26,13 +25,17 @@ import {
   GitCompare,
   Layers,
   Loader2,
+  Maximize2,
   MessageSquare,
+  Minimize2,
+  PanelRightClose,
   RefreshCw,
   Search,
   Share2,
   Sparkles,
   X,
 } from 'lucide-react';
+import { HistoryEmbeddedNetworkGraph } from './HistoryEmbeddedNetworkGraph';
 
 interface HistoryComparisonDetailProps {
   comparison: ActiveComparisonState | null;
@@ -50,12 +53,24 @@ interface HistoryComparisonDetailProps {
   onChangeStatusFilter: (filter: ComparisonStatusFilter) => void;
   onChangeBaseCommit: (hash: string) => void;
   onChangeTargetCommit: (hash: string) => void;
+  onClearBaseCommit?: () => void;
+  onClearTargetCommit?: () => void;
+  onActivateSlotPicking?: (role: 'base' | 'target') => void;
+  pickingRole?: 'base' | 'target' | null;
+  sameCommitPromptOpen?: boolean;
+  onDismissSameCommitPrompt?: () => void;
   onSwapCommits: () => void;
   onChangeMode: (mode: ComparisonMode) => void;
   onSelectMergeBase: (mergeBase: string) => void;
   onSelectMergeParent: (parentIdx: number) => void;
   onRefresh: () => void;
   onExit: () => void;
+  paneMode?: 'docked' | 'expanded' | 'hidden';
+  onToggleExpandPane?: () => void;
+  onHidePane?: () => void;
+  surfaceVisible?: boolean;
+  theme?: 'dark' | 'light';
+  architectureData?: ArchitectureData | null;
   onDrillOutToNetwork: () => void;
   onOpenRevision: (commitId: string, label: string) => void;
   architectureLens: ArchitectureLens;
@@ -69,6 +84,9 @@ interface HistoryComparisonDetailProps {
     enabled: boolean;
     configured: boolean;
     sendOnRequestedAction?: boolean;
+    autoSummariesEnabled?: boolean;
+    autoSummaryApprovedForRepo?: boolean;
+    autoSummaryGeneration?: number;
     repoId?: string;
   } | null;
   onOpenAiSettings?: () => void;
@@ -115,12 +133,24 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
   onChangeStatusFilter,
   onChangeBaseCommit,
   onChangeTargetCommit,
+  onClearBaseCommit,
+  onClearTargetCommit,
+  onActivateSlotPicking,
+  pickingRole = null,
+  sameCommitPromptOpen = false,
+  onDismissSameCommitPrompt,
   onSwapCommits,
   onChangeMode,
   onSelectMergeBase,
   onSelectMergeParent,
   onRefresh,
   onExit,
+  paneMode = 'docked',
+  onToggleExpandPane,
+  onHidePane,
+  surfaceVisible = true,
+  theme = 'dark',
+  architectureData = null,
   onDrillOutToNetwork,
   onOpenRevision,
   architectureLens,
@@ -145,6 +175,7 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
   const [contentLoading, setContentLoading] = useState(false);
   const [contentError, setContentError] = useState<string | null>(null);
   const contentReqRef = useRef(0);
+  const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
 
   const isParentMode =
     comparison?.scopeKind === 'commit_parent' || Boolean(comparison?.selectedCommit);
@@ -185,6 +216,37 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
     });
   }, [activeFiles, statusFilter, pathQuery]);
 
+  const aiTaskKey = comparison
+    ? isParentMode && comparison.selectedCommit
+      ? `history-commit:${comparison.selectedCommit.commit_hash}:${comparison.selectedCommit.selected_parent_hash ?? 'root'}`
+      : `history-pair:${comparison.result.base_commit}:${comparison.result.target_commit}:${comparison.result.mode}:${comparison.result.selected_merge_base ?? ''}`
+    : '';
+
+  const aiPrepareArgs = comparison
+    ? isParentMode && comparison.selectedCommit
+      ? {
+          task_kind: 'commit_comparison_summary' as const,
+          commit_hash: comparison.selectedCommit.commit_hash,
+          parent_index: comparison.selectedCommit.selected_parent_index ?? 0,
+        }
+      : {
+          task_kind: 'branch_comparison_summary' as const,
+          base_commit: comparison.result.base_commit,
+          target_commit: comparison.result.target_commit,
+          comparison_mode: comparison.result.mode,
+          selected_merge_base: comparison.result.selected_merge_base ?? null,
+        }
+    : null;
+
+  const effectiveDetailTab =
+    detailTab === 'summary' && !(aiPrepareArgs && aiReady?.enabled) ? 'files' : detailTab;
+
+  useEffect(() => {
+    if (detailTab === 'summary' && !aiReady?.enabled) {
+      setDetailTab('files');
+    }
+  }, [detailTab, aiReady?.enabled]);
+
   useEffect(() => {
     setSourceTab('diff');
     setDiffPatch(null);
@@ -193,7 +255,7 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
   }, [selectedEntry?.path, selectedEntry?.old_path, effectiveBase, effectiveTarget]);
 
   useEffect(() => {
-    if (!selectedEntry || !effectiveTarget) {
+    if (!selectedEntry || !effectiveTarget || !surfaceVisible || effectiveDetailTab !== 'files') {
       setContentLoading(false);
       return;
     }
@@ -247,7 +309,7 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
     }
 
     return () => ctrl.abort();
-  }, [selectedEntry, sourceTab, effectiveBase, effectiveTarget]);
+  }, [selectedEntry, sourceTab, effectiveBase, effectiveTarget, surfaceVisible, effectiveDetailTab]);
 
   const commitOptions: RevisionSelectOption[] = useMemo(() => {
     const opts: RevisionSelectOption[] = loadedCommits.map((c) => ({
@@ -340,36 +402,51 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
     [mergeBases]
   );
 
-  const aiTaskKey = comparison
-    ? isParentMode && comparison.selectedCommit
-      ? `history-commit:${comparison.selectedCommit.commit_hash}:${comparison.selectedCommit.selected_parent_hash ?? 'root'}`
-      : `history-pair:${comparison.result.base_commit}:${comparison.result.target_commit}:${comparison.result.mode}:${comparison.result.selected_merge_base ?? ''}`
-    : '';
-
-  const aiPrepareArgs = comparison
-    ? isParentMode && comparison.selectedCommit
-      ? {
-          task_kind: 'commit_comparison_summary' as const,
-          commit_hash: comparison.selectedCommit.commit_hash,
-          parent_index: comparison.selectedCommit.selected_parent_index ?? 0,
-        }
-      : {
-          task_kind: 'branch_comparison_summary' as const,
-          base_commit: comparison.result.base_commit,
-          target_commit: comparison.result.target_commit,
-          comparison_mode: comparison.result.mode,
-          selected_merge_base: comparison.result.selected_merge_base ?? null,
-        }
-    : null;
-
-  const effectiveDetailTab =
-    detailTab === 'summary' && !(aiPrepareArgs && aiReady?.enabled) ? 'files' : detailTab;
-
-  useEffect(() => {
-    if (detailTab === 'summary' && !aiReady?.enabled) {
-      setDetailTab('files');
+  const availableTabKeys = useMemo(() => {
+    const keys: Array<'files' | 'graph' | 'similarity' | 'architecture' | 'summary'> = [
+      'files',
+      'graph',
+      'similarity',
+      'architecture',
+    ];
+    if (aiPrepareArgs && aiReady?.enabled) {
+      keys.push('summary');
     }
-  }, [detailTab, aiReady?.enabled]);
+    return keys;
+  }, [aiPrepareArgs, aiReady?.enabled]);
+
+  const handleTabKeyDown = (
+    e: React.KeyboardEvent<HTMLButtonElement>,
+    currentKey: 'files' | 'graph' | 'similarity' | 'architecture' | 'summary'
+  ) => {
+    const idx = availableTabKeys.indexOf(currentKey);
+    if (idx < 0) return;
+    let nextIdx: number | null = null;
+    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % availableTabKeys.length;
+    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + availableTabKeys.length) % availableTabKeys.length;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = availableTabKeys.length - 1;
+    if (nextIdx !== null) {
+      e.preventDefault();
+      const targetKey = availableTabKeys[nextIdx];
+      tabRefs.current[targetKey]?.focus();
+    }
+  };
+
+  const pairComplete = isParentMode
+    ? Boolean(comparison?.selectedCommit)
+    : Boolean(pendingBaseCommit && pendingTargetCommit);
+
+  const tabMeta: Record<
+    'files' | 'graph' | 'similarity' | 'architecture' | 'summary',
+    { label: string; shortLabel: string }
+  > = {
+    files: { label: `Changed files (${activeFiles.length})`, shortLabel: `Files (${activeFiles.length})` },
+    graph: { label: 'Changes graph', shortLabel: 'Graph' },
+    similarity: { label: 'Similarity', shortLabel: 'Similarity' },
+    architecture: { label: 'Architecture', shortLabel: 'Architecture' },
+    summary: { label: 'Summary', shortLabel: 'Summary' },
+  };
 
   return (
     <section className="history-compare-pane" aria-label="History commit comparison details">
@@ -383,33 +460,59 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
             {comparison && (
               <button
                 type="button"
-                className="comparison-action-btn history-drillout-btn"
+                className="comparison-action-btn history-icon-action-btn"
                 onClick={onDrillOutToNetwork}
                 disabled={loading}
-                title="Open this comparison in the 3D/2D Network Graph"
+                title="Open full comparison in Network workspace"
+                aria-label="View in Network"
               >
-                <ExternalLink size={12} aria-hidden="true" />
-                <span>View in Network</span>
+                <ExternalLink size={13} aria-hidden="true" />
               </button>
             )}
             <button
               type="button"
-              className="comparison-action-btn"
+              className="comparison-action-btn history-icon-action-btn"
               onClick={onRefresh}
-              disabled={loading}
+              disabled={loading || !pairComplete}
               title="Refresh commit comparison"
               aria-label="Refresh commit comparison"
             >
               <RefreshCw size={13} aria-hidden="true" />
             </button>
+            {onToggleExpandPane && (
+              <button
+                type="button"
+                className="comparison-action-btn history-icon-action-btn"
+                onClick={onToggleExpandPane}
+                title={paneMode === 'expanded' ? 'Restore comparison pane size' : 'Expand comparison pane'}
+                aria-label={paneMode === 'expanded' ? 'Restore comparison size' : 'Expand comparison'}
+              >
+                {paneMode === 'expanded' ? (
+                  <Minimize2 size={13} aria-hidden="true" />
+                ) : (
+                  <Maximize2 size={13} aria-hidden="true" />
+                )}
+              </button>
+            )}
+            {onHidePane && (
+              <button
+                type="button"
+                className="comparison-action-btn history-icon-action-btn"
+                onClick={onHidePane}
+                title="Hide comparison pane (keeps A/B endpoints)"
+                aria-label="Hide comparison"
+              >
+                <PanelRightClose size={13} aria-hidden="true" />
+              </button>
+            )}
             <button
               type="button"
-              className="comparison-exit-btn"
+              className="comparison-exit-btn history-icon-exit-btn"
               onClick={onExit}
               title="Exit commit comparison"
+              aria-label="Exit comparison"
             >
               <X size={13} aria-hidden="true" />
-              <span>Exit</span>
             </button>
           </div>
         </div>
@@ -440,41 +543,78 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
           </div>
         ) : (
           <div className="history-compare-endpoint-grid">
-            <div className="history-endpoint-slot">
-              <span className="history-endpoint-label base">Base A</span>
+            <div className={`history-endpoint-slot ${pickingRole === 'base' ? 'picking' : ''}`}>
               <RevisionSelect
                 id="history-compare-base-select"
-                ariaLabel="Base commit"
+                ariaLabel="Base commit A"
+                prefixLabel="A"
+                placeholder="Select Base A"
                 value={pendingBaseCommit}
                 options={commitOptions}
                 searchable
                 fluid
+                compact
+                clearLabel="Release Base A"
+                onClear={onClearBaseCommit}
                 disabled={loading}
                 onChange={onChangeBaseCommit}
+                className="history-endpoint-select base"
               />
             </div>
             <button
               type="button"
               className="comparison-swap-btn history-compare-swap-btn"
               onClick={onSwapCommits}
-              disabled={loading}
-              title="Swap Base and Target commits"
+              disabled={loading || !pendingBaseCommit || !pendingTargetCommit}
+              title={
+                !pendingBaseCommit || !pendingTargetCommit
+                  ? 'Select both Base A and Target B to swap'
+                  : 'Swap Base and Target commits'
+              }
               aria-label="Swap Base and Target commits"
             >
               <ArrowLeftRight size={13} aria-hidden="true" />
             </button>
-            <div className="history-endpoint-slot">
-              <span className="history-endpoint-label target">Target B</span>
+            <div className={`history-endpoint-slot ${pickingRole === 'target' ? 'picking' : ''}`}>
               <RevisionSelect
                 id="history-compare-target-select"
-                ariaLabel="Target commit"
+                ariaLabel="Target commit B"
+                prefixLabel="B"
+                placeholder="Select Target B"
                 value={pendingTargetCommit}
                 options={commitOptions}
                 searchable
                 fluid
+                compact
+                clearLabel="Release Target B"
+                onClear={onClearTargetCommit}
                 disabled={loading}
                 onChange={onChangeTargetCommit}
+                className="history-endpoint-select target"
               />
+            </div>
+          </div>
+        )}
+
+        {!isParentMode && sameCommitPromptOpen && (
+          <div className="history-same-commit-bar" role="status">
+            <span>Same commit assigned to A &amp; B:</span>
+            <div className="history-same-commit-actions">
+              {onClearBaseCommit && (
+                <button type="button" className="comparison-action-btn" onClick={onClearBaseCommit}>
+                  Release A
+                </button>
+              )}
+              {onClearTargetCommit && (
+                <button type="button" className="comparison-action-btn" onClick={onClearTargetCommit}>
+                  Release B
+                </button>
+              )}
+              {onDismissSameCommitPrompt && (
+                <button type="button" className="comparison-action-btn" onClick={onDismissSameCommitPrompt}>
+                  Keep
+                </button>
+              )}
             </div>
           </div>
         )}
@@ -486,10 +626,10 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
               ariaLabel="Commit comparison mode"
               value={pendingMode}
               options={modeOptions}
-              disabled={loading}
+              disabled={loading || !pendingBaseCommit || !pendingTargetCommit}
               onChange={(v) => onChangeMode(v as ComparisonMode)}
             />
-            {hasMultipleMergeBases && (
+            {hasMultipleMergeBases && pairComplete && (
               <RevisionSelect
                 id="history-merge-base-select"
                 ariaLabel="Common ancestor merge base"
@@ -505,15 +645,54 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
                 type="button"
                 className="comparison-action-btn history-ask-btn"
                 onClick={onAskAboutComparison}
-                disabled={loading}
+                disabled={loading || !comparison}
+                title={!comparison ? 'Select Base A and Target B first' : 'Ask PreBase about these changes'}
               >
                 <MessageSquare size={12} aria-hidden="true" />
-                <span>Ask about changes</span>
+                <span>Ask changes</span>
               </button>
             )}
           </div>
         )}
       </div>
+
+      {!isParentMode && !pairComplete && !loading && (
+        <div className="history-compare-incomplete-state" role="status">
+          <GitCompare size={18} aria-hidden="true" />
+          <p className="history-incomplete-title">
+            {!pendingBaseCommit && !pendingTargetCommit
+              ? 'Select Base A and Target B commits'
+              : !pendingBaseCommit
+                ? 'Select Base A in the timeline or dropdown'
+                : 'Select Target B in the timeline or dropdown'}
+          </p>
+          <p className="history-incomplete-sub">
+            Click a commit node in the timeline to fill the active slot, or click an assigned A/B marker to release it.
+          </p>
+          {onActivateSlotPicking && (
+            <div className="history-incomplete-slot-btns">
+              {!pendingBaseCommit && (
+                <button
+                  type="button"
+                  className={`comparison-action-btn ${pickingRole === 'base' ? 'active' : ''}`}
+                  onClick={() => onActivateSlotPicking('base')}
+                >
+                  Pick Base A
+                </button>
+              )}
+              {!pendingTargetCommit && (
+                <button
+                  type="button"
+                  className={`comparison-action-btn ${pickingRole === 'target' ? 'active' : ''}`}
+                  onClick={() => onActivateSlotPicking('target')}
+                >
+                  Pick Target B
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       {temporalFilterPath && (
         <div className="history-compare-notice" role="status">
@@ -534,7 +713,7 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
         </div>
       )}
 
-      {!loading && comparison && activeSummary && (
+      {!loading && pairComplete && comparison && activeSummary && (
         <div className="history-compare-body">
           {/* Metadata & Ancestry Strip */}
           <div className="history-compare-meta-strip">
@@ -578,64 +757,55 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
             </div>
           )}
 
-          {/* Segmented Detail Tabs */}
+          {/* One-line Segmented Detail Tabs */}
           <div className="history-detail-tabs" role="tablist" aria-label="Comparison detail views">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={effectiveDetailTab === 'files'}
-              className={`comp-tab-btn ${effectiveDetailTab === 'files' ? 'active' : ''}`}
-              onClick={() => setDetailTab('files')}
-            >
-              <FileCode size={13} aria-hidden="true" />
-              <span>Changed files ({activeFiles.length})</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={effectiveDetailTab === 'graph'}
-              className={`comp-tab-btn ${effectiveDetailTab === 'graph' ? 'active' : ''}`}
-              onClick={() => setDetailTab('graph')}
-            >
-              <GitBranch size={13} aria-hidden="true" />
-              <span>Changes graph</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={effectiveDetailTab === 'similarity'}
-              className={`comp-tab-btn ${effectiveDetailTab === 'similarity' ? 'active' : ''}`}
-              onClick={() => setDetailTab('similarity')}
-            >
-              <Share2 size={13} aria-hidden="true" />
-              <span>Similarity</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={effectiveDetailTab === 'architecture'}
-              className={`comp-tab-btn ${effectiveDetailTab === 'architecture' ? 'active' : ''}`}
-              onClick={() => setDetailTab('architecture')}
-            >
-              <Layers size={13} aria-hidden="true" />
-              <span>Architecture</span>
-            </button>
-            {aiPrepareArgs && aiReady?.enabled && (
-              <button
-                type="button"
-                role="tab"
-                aria-selected={effectiveDetailTab === 'summary'}
-                className={`comp-tab-btn ${effectiveDetailTab === 'summary' ? 'active' : ''}`}
-                onClick={() => setDetailTab('summary')}
-              >
-                <Sparkles size={13} aria-hidden="true" />
-                <span>Summary</span>
-              </button>
-            )}
+            {(
+              [
+                { key: 'files', icon: <FileCode size={13} aria-hidden="true" /> },
+                { key: 'graph', icon: <GitBranch size={13} aria-hidden="true" /> },
+                { key: 'similarity', icon: <Share2 size={13} aria-hidden="true" /> },
+                { key: 'architecture', icon: <Layers size={13} aria-hidden="true" /> },
+                ...(aiPrepareArgs && aiReady?.enabled
+                  ? [{ key: 'summary' as const, icon: <Sparkles size={13} aria-hidden="true" /> }]
+                  : []),
+              ] as const
+            ).map(({ key, icon }) => {
+              const isSelected = effectiveDetailTab === key;
+              const meta = tabMeta[key];
+              return (
+                <button
+                  key={key}
+                  ref={(el) => {
+                    tabRefs.current[key] = el;
+                  }}
+                  id={`history-tab-${key}`}
+                  type="button"
+                  role="tab"
+                  tabIndex={isSelected ? 0 : -1}
+                  aria-selected={isSelected}
+                  aria-controls={`history-tabpanel-${key}`}
+                  aria-label={meta.label}
+                  title={meta.label}
+                  className={`comp-tab-btn ${isSelected ? 'active' : ''}`}
+                  onClick={() => setDetailTab(key)}
+                  onKeyDown={(e) => handleTabKeyDown(e, key)}
+                >
+                  {icon}
+                  <span className="comp-tab-label">{meta.shortLabel}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="history-active-panel-heading" aria-live="polite">
+            {tabMeta[effectiveDetailTab].label}
           </div>
 
           {aiPrepareArgs && aiReady?.enabled && (
             <div
+              id="history-tabpanel-summary"
+              role="tabpanel"
+              aria-labelledby="history-tab-summary"
               className="history-compare-scroll"
               style={{ display: effectiveDetailTab === 'summary' ? 'flex' : 'none' }}
             >
@@ -645,7 +815,7 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
                 prepareArgs={aiPrepareArgs}
                 aiReady={aiReady}
                 autoEligible
-                surfaceActive={effectiveDetailTab === 'summary'}
+                surfaceActive={Boolean(surfaceVisible && effectiveDetailTab === 'summary' && pairComplete)}
                 onOpenAiSettings={onOpenAiSettings}
                 onInspectPath={(p) => {
                   const found = activeFiles.find((f) => f.path === p || f.old_path === p);
@@ -659,30 +829,35 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
           )}
 
           {effectiveDetailTab === 'summary' ? null : effectiveDetailTab === 'graph' ? (
-            <div className="history-compare-scroll">
-              <HistoryCompareGraph
-                baseCommit={
-                  isParentMode
-                    ? comparison.selectedCommit?.selected_parent_hash ?? null
-                    : comparison.baseCommitId
-                }
-                targetCommit={isParentMode ? comparison.targetCommitId : comparison.targetCommitId}
-                baseLabel={
-                  isParentMode
-                    ? comparison.selectedCommit?.selected_parent_hash?.slice(0, 7) ?? 'Root'
-                    : (comparison.baseName || comparison.baseCommitId.slice(0, 7))
-                }
-                targetLabel={
-                  isParentMode
-                    ? comparison.targetCommitId.slice(0, 7)
-                    : (comparison.targetName || comparison.targetCommitId.slice(0, 7))
-                }
+            <div
+              id="history-tabpanel-graph"
+              role="tabpanel"
+              aria-labelledby="history-tab-graph"
+              className="history-compare-graph-pane"
+            >
+              <HistoryEmbeddedNetworkGraph
+                comparison={comparison}
+                statusFilter={statusFilter}
+                onChangeStatusFilter={onChangeStatusFilter}
+                selectedEntry={selectedEntry}
+                onInspectEntryInFiles={(entry) => {
+                  onSelectEntry(entry);
+                  setDetailTab('files');
+                }}
                 onSelectCommitHash={onSelectCommitHash}
                 onOpenRevision={onOpenRevision}
+                architectureData={architectureData}
+                theme={theme}
+                isVisible={Boolean(surfaceVisible && effectiveDetailTab === 'graph' && pairComplete)}
               />
             </div>
           ) : effectiveDetailTab === 'similarity' ? (
-            <div className="history-compare-scroll">
+            <div
+              id="history-tabpanel-similarity"
+              role="tabpanel"
+              aria-labelledby="history-tab-similarity"
+              className="history-compare-scroll"
+            >
               <SnapshotSimilarityLens
                 baseCommit={
                   isParentMode
@@ -707,7 +882,12 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
               />
             </div>
           ) : effectiveDetailTab === 'architecture' ? (
-            <div className="history-compare-scroll">
+            <div
+              id="history-tabpanel-architecture"
+              role="tabpanel"
+              aria-labelledby="history-tab-architecture"
+              className="history-compare-scroll"
+            >
               <ArchitectureComparison
                 comparison={comparison}
                 lens={architectureLens}
@@ -721,7 +901,12 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
               />
             </div>
           ) : selectedEntry ? (
-            <div className="history-compare-scroll history-diff-detail">
+            <div
+              id="history-tabpanel-files"
+              role="tabpanel"
+              aria-labelledby="history-tab-files"
+              className="history-compare-scroll history-diff-detail"
+            >
               <button
                 type="button"
                 className="folder-back-btn"
@@ -828,7 +1013,12 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
               )}
             </div>
           ) : (
-            <div className="history-compare-scroll">
+            <div
+              id="history-tabpanel-files"
+              role="tabpanel"
+              aria-labelledby="history-tab-files"
+              className="history-compare-scroll"
+            >
               {/* Filter & Search Row */}
               <div className="history-files-toolbar">
                 <div className="comparison-filters" role="group" aria-label="Filter changed files">

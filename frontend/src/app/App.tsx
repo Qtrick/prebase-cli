@@ -110,11 +110,15 @@ import {
   MessageSquare,
   PanelLeftClose,
   PanelLeftOpen,
+  PanelRightOpen,
   GitCompare,
 } from 'lucide-react';
 import {
+  MAX_HISTORY_COMPARE_WIDTH,
   MAX_LEFT_PANE_WIDTH,
   MAX_RIGHT_PANE_WIDTH,
+  MIN_HISTORY_COMPARE_WIDTH,
+  MIN_HISTORY_TIMELINE_WIDTH,
   MIN_LEFT_PANE_WIDTH,
   MIN_RIGHT_PANE_WIDTH,
   WorkspaceLayoutPrefs,
@@ -123,6 +127,23 @@ import {
   useChatController,
   writeLayoutPrefs,
 } from '../utils/chatController';
+import {
+  ComparisonEndpointRole,
+  HistoryComparisonDraft,
+  activateSlotPicking,
+  createInitialHistoryComparisonDraft,
+  exitComparisonSession,
+  handleTimelineCommitClick,
+  isDraftComplete,
+  releaseEndpointRole,
+  setComparisonMode as setDraftComparisonMode,
+  setEndpointPair as setDraftEndpointPair,
+  setEndpointRole as setDraftEndpointRole,
+  setSelectedMergeBase as setDraftSelectedMergeBase,
+  startCommitParentComparison,
+  startPairComparisonSession,
+  swapEndpoints as swapDraftEndpoints,
+} from '../utils/historyComparisonSelection';
 import { AiSettingsResponse } from '../types/ai';
 const ChatPage = lazy(() =>
   import('../components/ChatPage').then((m) => ({ default: m.ChatPage }))
@@ -447,11 +468,11 @@ export const App: React.FC = () => {
   const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [temporalError, setTemporalError] = useState<string | null>(null);
 
-  // Campaign 20: History direct two-commit & parent comparison state
-  const [historyPairSelection, setHistoryPairSelection] = useState<{
-    active: boolean;
-    baseHash: string | null;
-  }>({ active: false, baseHash: null });
+  // Campaign 20/23: History direct two-commit & parent comparison state (single draft authority)
+  const [historyCompareDraft, setHistoryCompareDraft] = useState<HistoryComparisonDraft>(() =>
+    createInitialHistoryComparisonDraft()
+  );
+  const [sameCommitPromptOpen, setSameCommitPromptOpen] = useState(false);
   const [historyComparison, setHistoryComparison] = useState<ActiveComparisonState | null>(null);
   const [historyComparisonMembership, setHistoryComparisonMembership] =
     useState<ComparisonMembershipResult | null>(null);
@@ -460,12 +481,14 @@ export const App: React.FC = () => {
   >({});
   const [historyComparisonLoading, setHistoryComparisonLoading] = useState(false);
   const [historyComparisonError, setHistoryComparisonError] = useState<string | null>(null);
-  const [historyCompareBaseCommit, setHistoryCompareBaseCommit] = useState<string>('');
-  const [historyCompareTargetCommit, setHistoryCompareTargetCommit] = useState<string>('');
-  const [historyCompareMode, setHistoryCompareMode] = useState<ComparisonMode>('tip');
+  const historyCompareBaseCommit = historyCompareDraft.baseHash ?? '';
+  const historyCompareTargetCommit = historyCompareDraft.targetHash ?? '';
+  const historyCompareMode = historyCompareDraft.mode;
   const [historyCompareFilter, setHistoryCompareFilter] = useState<ComparisonStatusFilter>('all');
   const [historySelectedEntry, setHistorySelectedEntry] = useState<ComparisonFileEntry | null>(null);
   const [historyMobilePane, setHistoryMobilePane] = useState<'timeline' | 'details'>('details');
+  const historyStageRef = useRef<HTMLDivElement | null>(null);
+  const [historyStageWidth, setHistoryStageWidth] = useState<number>(0);
   const [historyViewMode, setHistoryViewMode] = useState<'commits' | 'evolution'>('commits');
   const [expandedSegmentIds, setExpandedSegmentIds] = useState<Set<string>>(() => new Set());
   const [selectedHistorySegment, setSelectedHistorySegment] =
@@ -1554,7 +1577,8 @@ return () => window.removeEventListener('keydown', handleKeyDown);
         historyCompareAbortRef.current?.abort();
         historyMembershipAbortRef.current?.abort();
         historyCompareGenRef.current += 1;
-        setHistoryPairSelection({ active: false, baseHash: null });
+        setHistoryCompareDraft((prev) => exitComparisonSession(prev));
+        setSameCommitPromptOpen(false);
         setHistoryComparison(null);
         setHistoryComparisonMembership(null);
         setHistoryMembershipMap({});
@@ -1607,7 +1631,8 @@ return () => window.removeEventListener('keydown', handleKeyDown);
     historyCompareAbortRef.current?.abort();
     historyMembershipAbortRef.current?.abort();
     historyCompareGenRef.current += 1;
-    setHistoryPairSelection({ active: false, baseHash: null });
+    setHistoryCompareDraft((prev) => exitComparisonSession(prev));
+    setSameCommitPromptOpen(false);
     setHistoryComparison(null);
     setHistoryComparisonMembership(null);
     setHistoryMembershipMap({});
@@ -1820,6 +1845,28 @@ return () => window.removeEventListener('keydown', handleKeyDown);
     [comparison]
   );
 
+  const clearHistoryCompareResults = useCallback(() => {
+    historyCompareAbortRef.current?.abort();
+    historyMembershipAbortRef.current?.abort();
+    historyCompareGenRef.current += 1;
+    attemptedMembershipHashesRef.current = { pairKey: '', hashes: new Set() };
+    setHistoryComparison(null);
+    setHistoryComparisonMembership(null);
+    setHistoryMembershipMap({});
+    setHistoryComparisonLoading(false);
+    setHistoryComparisonError(null);
+    setHistorySelectedEntry(null);
+  }, []);
+
+  const ensureHistoryPaneVisible = useCallback(() => {
+    setHistoryMobilePane('details');
+    updateLayoutPrefs((prev) =>
+      prev.historyComparePaneMode === 'hidden'
+        ? { ...prev, historyComparePaneMode: 'docked' }
+        : prev
+    );
+  }, [updateLayoutPrefs]);
+
   const runHistoryCommitPairComparison = useCallback(
     async (
       baseHash: string,
@@ -1827,19 +1874,22 @@ return () => window.removeEventListener('keydown', handleKeyDown);
       mode: ComparisonMode = 'tip',
       mergeBase?: string | null
     ) => {
+      if (!baseHash || !targetHash) return;
       historyCompareAbortRef.current?.abort();
       const controller = new AbortController();
       historyCompareAbortRef.current = controller;
       const gen = ++historyCompareGenRef.current;
 
-      setHistoryCompareBaseCommit(baseHash);
-      setHistoryCompareTargetCommit(targetHash);
-      setHistoryCompareMode(mode);
+      setSameCommitPromptOpen(false);
+      setHistoryCompareDraft((prev) => {
+        const next = setDraftEndpointPair(prev, baseHash, targetHash, mode);
+        return mergeBase !== undefined ? setDraftSelectedMergeBase(next, mergeBase) : next;
+      });
       setHistorySelectedEntry(null);
       setHistoryCompareFilter('all');
       setHistoryComparisonLoading(true);
       setHistoryComparisonError(null);
-      setHistoryMobilePane('details');
+      ensureHistoryPaneVisible();
 
       try {
         const result = await api.compareGitBranches(
@@ -1865,8 +1915,8 @@ return () => window.removeEventListener('keydown', handleKeyDown);
         ]);
         if (gen !== historyCompareGenRef.current) return;
 
-        const baseSummary = commits.find((c) => c.hash === baseHash) ?? null;
-        const targetSummary = commits.find((c) => c.hash === targetHash) ?? null;
+        const baseSummary = commits.find((c) => c.hash.toLowerCase() === baseHash.toLowerCase()) ?? null;
+        const targetSummary = commits.find((c) => c.hash.toLowerCase() === targetHash.toLowerCase()) ?? null;
         const resolvedTargetSnap = targetSnap ?? baseSnap;
 
         setHistoryComparison({
@@ -1905,13 +1955,49 @@ return () => window.removeEventListener('keydown', handleKeyDown);
       } catch (err: unknown) {
         if (err instanceof Error && err.name === 'AbortError') return;
         if (gen !== historyCompareGenRef.current) return;
+        setHistoryComparison(null);
         setHistoryComparisonLoading(false);
         setHistoryComparisonError(
           err instanceof Error ? err.message : 'Commit comparison failed.'
         );
       }
     },
-    [commits]
+    [commits, ensureHistoryPaneVisible]
+  );
+
+  const applyHistoryEndpointRole = useCallback(
+    (role: ComparisonEndpointRole, hash: string) => {
+      setSameCommitPromptOpen(false);
+      const next = setDraftEndpointRole(historyCompareDraft, role, hash);
+      setHistoryCompareDraft(next);
+      ensureHistoryPaneVisible();
+      if (isDraftComplete(next) && next.baseHash && next.targetHash) {
+        void runHistoryCommitPairComparison(next.baseHash, next.targetHash, next.mode);
+      } else {
+        clearHistoryCompareResults();
+        setAnnouncement(
+          role === 'base'
+            ? `Base A ${hash.slice(0, 7)} selected. Select Target B.`
+            : `Target B ${hash.slice(0, 7)} selected. Select Base A.`
+        );
+      }
+    },
+    [clearHistoryCompareResults, ensureHistoryPaneVisible, historyCompareDraft, runHistoryCommitPairComparison]
+  );
+
+  const applyHistoryEndpointRelease = useCallback(
+    (role: ComparisonEndpointRole) => {
+      setSameCommitPromptOpen(false);
+      const next = releaseEndpointRole(historyCompareDraft, role);
+      setHistoryCompareDraft(next);
+      clearHistoryCompareResults();
+      setAnnouncement(
+        role === 'base'
+          ? 'Released Base A. Select a replacement Base A commit.'
+          : 'Released Target B. Select a replacement Target B commit.'
+      );
+    },
+    [clearHistoryCompareResults, historyCompareDraft]
   );
 
   const handleCompareHistoryCommit = useCallback(
@@ -1921,16 +2007,21 @@ return () => window.removeEventListener('keydown', handleKeyDown);
       historyCompareAbortRef.current = controller;
       const generation = ++historyCompareGenRef.current;
 
-      setHistoryPairSelection({ active: false, baseHash: null });
+      setSameCommitPromptOpen(false);
+      setHistoryCompareDraft((prev) =>
+        startCommitParentComparison(
+          prev,
+          commit.hash,
+          commit.parent_hashes[parentIndex] ?? null,
+          parentIndex
+        )
+      );
       setActiveTab('temporal');
-      setHistoryCompareBaseCommit(commit.parent_hashes[parentIndex] ?? '');
-      setHistoryCompareTargetCommit(commit.hash);
-      setHistoryCompareMode('tip');
       setHistorySelectedEntry(null);
       setHistoryCompareFilter('all');
       setHistoryComparisonLoading(true);
       setHistoryComparisonError(null);
-      setHistoryMobilePane('details');
+      ensureHistoryPaneVisible();
 
       try {
         const commitResult = await api.getGitCommitComparison(
@@ -1970,6 +2061,7 @@ return () => window.removeEventListener('keydown', handleKeyDown);
       } catch (err: unknown) {
         if (err instanceof Error && err.name === 'AbortError') return;
         if (generation !== historyCompareGenRef.current) return;
+        setHistoryComparison(null);
         setHistoryComparisonLoading(false);
         setHistoryComparisonError(
           err instanceof Error ? err.message : 'Commit comparison failed.'
@@ -2002,7 +2094,6 @@ return () => window.removeEventListener('keydown', handleKeyDown);
       .map((c) => c.hash);
     if (missing.length === 0) return;
 
-    missing.forEach((h) => attemptedMembershipHashesRef.current.hashes.add(h));
     historyMembershipAbortRef.current?.abort();
     const ctrl = new AbortController();
     historyMembershipAbortRef.current = ctrl;
@@ -2015,6 +2106,8 @@ return () => window.removeEventListener('keydown', handleKeyDown);
       )
       .then((res) => {
         if (ctrl.signal.aborted) return;
+        // Mark attempted only after successful completion so aborts never poison hashes
+        missing.forEach((h) => attemptedMembershipHashesRef.current.hashes.add(h));
         setHistoryComparisonMembership((prev) =>
           prev ? { ...prev, truncated: prev.truncated || res.truncated } : res
         );
@@ -2031,18 +2124,11 @@ return () => window.removeEventListener('keydown', handleKeyDown);
   }, [commits, historyComparison, historyMembershipMap]);
 
   const handleExitHistoryCompare = useCallback(() => {
-    historyCompareAbortRef.current?.abort();
-    historyMembershipAbortRef.current?.abort();
-    historyCompareGenRef.current += 1;
-    setHistoryPairSelection({ active: false, baseHash: null });
-    setHistoryComparison(null);
-    setHistoryComparisonMembership(null);
-    setHistoryMembershipMap({});
-    setHistoryComparisonLoading(false);
-    setHistoryComparisonError(null);
-    setHistorySelectedEntry(null);
+    clearHistoryCompareResults();
+    setSameCommitPromptOpen(false);
+    setHistoryCompareDraft((prev) => exitComparisonSession(prev));
     setAnnouncement('Exited History commit comparison');
-  }, []);
+  }, [clearHistoryCompareResults]);
 
   const handleSelectThemeGroup = useCallback((groupId: string | null, memberHashes: string[]) => {
     setActiveThemeGroupId(groupId);
@@ -2055,17 +2141,19 @@ return () => window.removeEventListener('keydown', handleKeyDown);
 
   const handleStartHistoryPairCompare = useCallback((initialBase?: CommitSummary | null) => {
     const base = initialBase ?? selectedCommit ?? null;
+    clearHistoryCompareResults();
+    setSameCommitPromptOpen(false);
+    setHistoryCompareDraft((prev) => startPairComparisonSession(prev, base?.hash ?? null));
+    ensureHistoryPaneVisible();
     if (base) {
-      setHistoryPairSelection({ active: true, baseHash: base.hash });
       setSelectedCommit(base);
       setAnnouncement(
         `Base commit ${base.short_hash} selected. Click another commit in History to compare.`
       );
     } else {
-      setHistoryPairSelection({ active: true, baseHash: null });
       setAnnouncement('Select a Base commit in History to start comparison.');
     }
-  }, [selectedCommit]);
+  }, [clearHistoryCompareResults, ensureHistoryPaneVisible, selectedCommit]);
 
   const handleSelectHistoryTemporalCommit = useCallback(
     (commit: CommitSummary | null) => {
@@ -2073,29 +2161,38 @@ return () => window.removeEventListener('keydown', handleKeyDown);
         setSelectedHistorySegment(null);
       }
       if (!commit) {
-        if (!historyPairSelection.active && !historyComparison) {
+        if (!historyCompareDraft.sessionActive && !historyComparison) {
           setSelectedCommit(null);
         }
         return;
       }
-      if (historyPairSelection.active) {
-        if (!historyPairSelection.baseHash) {
-          setHistoryPairSelection({ active: true, baseHash: commit.hash });
-          setSelectedCommit(commit);
-          setAnnouncement(
-            `Base commit ${commit.short_hash} selected. Select a Target commit.`
-          );
-          return;
-        }
-        const baseHash = historyPairSelection.baseHash;
-        setHistoryPairSelection({ active: false, baseHash: null });
+      const outcome = handleTimelineCommitClick(historyCompareDraft, commit.hash);
+      if (outcome.action === 'released_endpoint') {
         setSelectedCommit(commit);
-        void runHistoryCommitPairComparison(baseHash, commit.hash, 'tip');
+        applyHistoryEndpointRelease(outcome.role);
+        return;
+      }
+      if (outcome.action === 'picked_endpoint') {
+        setSelectedCommit(commit);
+        applyHistoryEndpointRole(outcome.role, commit.hash);
+        return;
+      }
+      if (outcome.action === 'same_commit_prompt') {
+        setSelectedCommit(commit);
+        setSameCommitPromptOpen(true);
+        ensureHistoryPaneVisible();
+        setAnnouncement('Same commit is assigned to both Base A and Target B. Choose which role to release.');
         return;
       }
       setSelectedCommit(commit);
     },
-    [historyPairSelection, historyComparison, runHistoryCommitPairComparison]
+    [
+      applyHistoryEndpointRelease,
+      applyHistoryEndpointRole,
+      ensureHistoryPaneVisible,
+      historyCompareDraft,
+      historyComparison,
+    ]
   );
 
   const handleDrillOutHistoryComparisonToNetwork = useCallback(() => {
@@ -2865,8 +2962,9 @@ return () => window.removeEventListener('keydown', handleKeyDown);
   );
 
   const startSplitterResize = useCallback(
-    (side: 'left' | 'right', e: React.PointerEvent<HTMLDivElement>) => {
+    (side: 'left' | 'right' | 'historyCompare', e: React.PointerEvent<HTMLDivElement>) => {
       e.preventDefault();
+      e.stopPropagation();
       const targetEl = e.currentTarget;
       try {
         targetEl.setPointerCapture(e.pointerId);
@@ -2875,9 +2973,21 @@ return () => window.removeEventListener('keydown', handleKeyDown);
       }
       const startX = e.clientX;
       const startWidth =
-        side === 'left' ? layoutPrefs.leftPaneWidth : layoutPrefs.rightPaneWidth;
+        side === 'left'
+          ? layoutPrefs.leftPaneWidth
+          : side === 'right'
+            ? layoutPrefs.rightPaneWidth
+            : layoutPrefs.historyComparePaneWidth;
       document.body.classList.add('resizing-panes');
       let latestWidth = startWidth;
+
+      const stageMaxCompare =
+        historyStageWidth > 0
+          ? Math.min(
+              MAX_HISTORY_COMPARE_WIDTH,
+              Math.max(MIN_HISTORY_COMPARE_WIDTH, historyStageWidth - MIN_HISTORY_TIMELINE_WIDTH - 6)
+            )
+          : MAX_HISTORY_COMPARE_WIDTH;
 
       const onMove = (ev: PointerEvent) => {
         const dx = ev.clientX - startX;
@@ -2885,18 +2995,23 @@ return () => window.removeEventListener('keydown', handleKeyDown);
         const maxAllowed =
           side === 'left'
             ? Math.min(MAX_LEFT_PANE_WIDTH, Math.max(MIN_LEFT_PANE_WIDTH, window.innerWidth - 420))
-            : Math.min(MAX_RIGHT_PANE_WIDTH, Math.max(MIN_RIGHT_PANE_WIDTH, window.innerWidth - 420));
-        latestWidth = clampPaneWidth(
-          raw,
-          side === 'left' ? MIN_LEFT_PANE_WIDTH : MIN_RIGHT_PANE_WIDTH,
-          maxAllowed,
-          startWidth
-        );
+            : side === 'right'
+              ? Math.min(MAX_RIGHT_PANE_WIDTH, Math.max(MIN_RIGHT_PANE_WIDTH, window.innerWidth - 420))
+              : stageMaxCompare;
+        const minAllowed =
+          side === 'left'
+            ? MIN_LEFT_PANE_WIDTH
+            : side === 'right'
+              ? MIN_RIGHT_PANE_WIDTH
+              : MIN_HISTORY_COMPARE_WIDTH;
+        latestWidth = clampPaneWidth(raw, minAllowed, maxAllowed, startWidth);
         updateLayoutPrefs(
           (prev) =>
             side === 'left'
               ? { ...prev, leftPaneWidth: latestWidth }
-              : { ...prev, rightPaneWidth: latestWidth },
+              : side === 'right'
+                ? { ...prev, rightPaneWidth: latestWidth }
+                : { ...prev, historyComparePaneWidth: latestWidth },
           false
         );
       };
@@ -2907,11 +3022,14 @@ return () => window.removeEventListener('keydown', handleKeyDown);
         targetEl.removeEventListener('pointerup', onEnd);
         targetEl.removeEventListener('pointercancel', onEnd);
         targetEl.removeEventListener('lostpointercapture', onEnd);
+        window.removeEventListener('blur', onEnd);
         updateLayoutPrefs(
           (prev) =>
             side === 'left'
               ? { ...prev, leftPaneWidth: latestWidth }
-              : { ...prev, rightPaneWidth: latestWidth },
+              : side === 'right'
+                ? { ...prev, rightPaneWidth: latestWidth }
+                : { ...prev, historyComparePaneWidth: latestWidth },
           true
         );
       };
@@ -2920,30 +3038,81 @@ return () => window.removeEventListener('keydown', handleKeyDown);
       targetEl.addEventListener('pointerup', onEnd);
       targetEl.addEventListener('pointercancel', onEnd);
       targetEl.addEventListener('lostpointercapture', onEnd);
+      window.addEventListener('blur', onEnd);
     },
-    [layoutPrefs.leftPaneWidth, layoutPrefs.rightPaneWidth, updateLayoutPrefs]
+    [
+      historyStageWidth,
+      layoutPrefs.historyComparePaneWidth,
+      layoutPrefs.leftPaneWidth,
+      layoutPrefs.rightPaneWidth,
+      updateLayoutPrefs,
+    ]
   );
 
   const handleSplitterKeyDown = useCallback(
-    (side: 'left' | 'right', e: React.KeyboardEvent<HTMLDivElement>) => {
-      const min = side === 'left' ? MIN_LEFT_PANE_WIDTH : MIN_RIGHT_PANE_WIDTH;
-      const max = side === 'left' ? MAX_LEFT_PANE_WIDTH : MAX_RIGHT_PANE_WIDTH;
-      const cur = side === 'left' ? layoutPrefs.leftPaneWidth : layoutPrefs.rightPaneWidth;
+    (side: 'left' | 'right' | 'historyCompare', e: React.KeyboardEvent<HTMLDivElement>) => {
+      const min =
+        side === 'left'
+          ? MIN_LEFT_PANE_WIDTH
+          : side === 'right'
+            ? MIN_RIGHT_PANE_WIDTH
+            : MIN_HISTORY_COMPARE_WIDTH;
+      const max =
+        side === 'left'
+          ? MAX_LEFT_PANE_WIDTH
+          : side === 'right'
+            ? MAX_RIGHT_PANE_WIDTH
+            : historyStageWidth > 0
+              ? Math.min(
+                  MAX_HISTORY_COMPARE_WIDTH,
+                  Math.max(MIN_HISTORY_COMPARE_WIDTH, historyStageWidth - MIN_HISTORY_TIMELINE_WIDTH - 6)
+                )
+              : MAX_HISTORY_COMPARE_WIDTH;
+      const cur =
+        side === 'left'
+          ? layoutPrefs.leftPaneWidth
+          : side === 'right'
+            ? layoutPrefs.rightPaneWidth
+            : layoutPrefs.historyComparePaneWidth;
+      const step = e.shiftKey ? 48 : 16;
       let next: number | null = null;
-      if (e.key === 'ArrowLeft') next = side === 'left' ? cur - 16 : cur + 16;
-      else if (e.key === 'ArrowRight') next = side === 'left' ? cur + 16 : cur - 16;
+      if (e.key === 'ArrowLeft') next = side === 'left' ? cur - step : cur + step;
+      else if (e.key === 'ArrowRight') next = side === 'left' ? cur + step : cur - step;
       else if (e.key === 'Home') next = min;
       else if (e.key === 'End') next = max;
       if (next !== null) {
         e.preventDefault();
         const clamped = clampPaneWidth(next, min, max, cur);
         updateLayoutPrefs((prev) =>
-          side === 'left' ? { ...prev, leftPaneWidth: clamped } : { ...prev, rightPaneWidth: clamped }
+          side === 'left'
+            ? { ...prev, leftPaneWidth: clamped }
+            : side === 'right'
+              ? { ...prev, rightPaneWidth: clamped }
+              : { ...prev, historyComparePaneWidth: clamped }
         );
       }
     },
-    [layoutPrefs.leftPaneWidth, layoutPrefs.rightPaneWidth, updateLayoutPrefs]
+    [
+      historyStageWidth,
+      layoutPrefs.historyComparePaneWidth,
+      layoutPrefs.leftPaneWidth,
+      layoutPrefs.rightPaneWidth,
+      updateLayoutPrefs,
+    ]
   );
+
+  useEffect(() => {
+    const el = historyStageRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const updateWidth = () => {
+      const w = Math.round(el.getBoundingClientRect().width);
+      if (w > 0) setHistoryStageWidth((prev) => (prev === w ? prev : w));
+    };
+    updateWidth();
+    const ro = new ResizeObserver(updateWidth);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [activeTab, commits.length, historyCompareDraft.sessionActive]);
 
   const openAiSettings = useCallback(() => {
     setSettingsCategory('ai');
@@ -4333,46 +4502,58 @@ return () => window.removeEventListener('keydown', handleKeyDown);
                         )}
 
                         <div className="history-workspace-actions">
-                          <div className="history-view-mode-switch" role="tablist" aria-label="History graph view mode">
-                            <button
-                              type="button"
-                              role="tab"
-                              aria-selected={historyViewMode === 'commits'}
-                              className={`history-mode-btn ${historyViewMode === 'commits' ? 'active' : ''}`}
-                              onClick={() => {
-                                setHistoryViewMode('commits');
-                                setSelectedHistorySegment(null);
-                              }}
-                            >
-                              Commits
-                            </button>
-                            <button
-                              type="button"
-                              role="tab"
-                              aria-selected={historyViewMode === 'evolution'}
-                              className={`history-mode-btn ${historyViewMode === 'evolution' ? 'active' : ''}`}
-                              onClick={() => setHistoryViewMode('evolution')}
-                            >
-                              Evolution
-                            </button>
-                          </div>
-                          {historyPairSelection.active ? (
-                            <div className="history-pair-prompt" role="status">
-                              <span>
-                                {historyPairSelection.baseHash
-                                  ? `Base ${historyPairSelection.baseHash.slice(0, 7)} — click Target commit`
-                                  : 'Click Base commit in timeline'}
-                              </span>
-                              <button
-                                type="button"
-                                className="comparison-action-btn"
-                                onClick={() => setHistoryPairSelection({ active: false, baseHash: null })}
-                              >
-                                Cancel
-                              </button>
-                            </div>
-                          ) : historyComparison ? (
+                          <button
+                            type="button"
+                            className={`comparison-action-btn history-fold-toggle-btn ${historyViewMode === 'evolution' ? 'active' : ''}`}
+                            aria-pressed={historyViewMode === 'evolution'}
+                            title="Fold linear history to shorten the timeline. Expand a group to see individual commits."
+                            onClick={() => {
+                              setHistoryViewMode((prev) => {
+                                const next = prev === 'evolution' ? 'commits' : 'evolution';
+                                if (next === 'commits') {
+                                  setSelectedHistorySegment(null);
+                                }
+                                return next;
+                              });
+                            }}
+                          >
+                            <Layers size={13} aria-hidden="true" />
+                            <span>Fold history</span>
+                          </button>
+
+                          {historyCompareDraft.sessionActive ||
+                          historyComparison ||
+                          historyComparisonLoading ||
+                          historyComparisonError ? (
                             <>
+                              {layoutPrefs.historyComparePaneMode === 'hidden' && (
+                                <button
+                                  type="button"
+                                  className="comparison-action-btn history-show-compare-btn"
+                                  onClick={() =>
+                                    updateLayoutPrefs((prev) => ({
+                                      ...prev,
+                                      historyComparePaneMode: 'docked',
+                                    }))
+                                  }
+                                  title="Show comparison pane"
+                                >
+                                  <PanelRightOpen size={13} aria-hidden="true" />
+                                  <span>Show comparison</span>
+                                </button>
+                              )}
+                              {historyCompareDraft.pickingRole &&
+                                (!historyCompareBaseCommit || !historyCompareTargetCommit) && (
+                                  <div className="history-pair-prompt" role="status">
+                                    <span>
+                                      {historyCompareBaseCommit
+                                        ? `Base ${historyCompareBaseCommit.slice(0, 7)} — click Target B`
+                                        : historyCompareTargetCommit
+                                          ? `Target ${historyCompareTargetCommit.slice(0, 7)} — click Base A`
+                                          : 'Click Base A in timeline'}
+                                    </span>
+                                  </div>
+                                )}
                               <div className="history-mobile-pane-switch">
                                 <button
                                   type="button"
@@ -4389,7 +4570,8 @@ return () => window.removeEventListener('keydown', handleKeyDown);
                                   Comparison
                                 </button>
                               </div>
-                              {historyMobilePane === 'timeline' && (
+                              {(historyMobilePane === 'timeline' ||
+                                layoutPrefs.historyComparePaneMode === 'hidden') && (
                                 <button
                                   type="button"
                                   className="comparison-exit-btn history-workspace-exit-btn"
@@ -4451,13 +4633,28 @@ return () => window.removeEventListener('keydown', handleKeyDown);
                       </div>
                     ) : (
                       <div
+                        ref={historyStageRef}
                         className={`history-stage ${
-                          historyComparison || historyComparisonLoading || historyComparisonError
-                            ? `split-active pane-${historyMobilePane}`
+                          historyCompareDraft.sessionActive ||
+                          historyComparison ||
+                          historyComparisonLoading ||
+                          historyComparisonError
+                            ? `split-active pane-${historyMobilePane} compare-mode-${layoutPrefs.historyComparePaneMode}`
                             : ''
                         }`}
                       >
-                        <div className="history-timeline-pane">
+                        <div
+                          className="history-timeline-pane"
+                          aria-hidden={
+                            (historyCompareDraft.sessionActive ||
+                              Boolean(historyComparison) ||
+                              historyComparisonLoading ||
+                              Boolean(historyComparisonError)) &&
+                            layoutPrefs.historyComparePaneMode === 'expanded'
+                              ? true
+                              : undefined
+                          }
+                        >
                           <HistorySearchBar
                             anchorCommit={
                               viewContext.kind === 'committed' ? viewContext.commitId : null
@@ -4465,24 +4662,8 @@ return () => window.removeEventListener('keydown', handleKeyDown);
                             fileFilter={temporalFilterPath}
                             hasCommits={commits.length > 0}
                             onSelectAndRevealCommit={handleSelectAndRevealSearchCommit}
-                            onSetComparisonBase={(hash) => {
-                              const currentTarget =
-                                historyCompareTargetCommit &&
-                                historyCompareTargetCommit.toLowerCase() !== hash.toLowerCase()
-                                  ? historyCompareTargetCommit
-                                  : commits.find((c) => c.hash.toLowerCase() !== hash.toLowerCase())?.hash ??
-                                    hash;
-                              void runHistoryCommitPairComparison(hash, currentTarget, 'tip');
-                            }}
-                            onSetComparisonTarget={(hash) => {
-                              const currentBase =
-                                historyCompareBaseCommit &&
-                                historyCompareBaseCommit.toLowerCase() !== hash.toLowerCase()
-                                  ? historyCompareBaseCommit
-                                  : commits.find((c) => c.hash.toLowerCase() !== hash.toLowerCase())?.hash ??
-                                    hash;
-                              void runHistoryCommitPairComparison(currentBase, hash, 'tip');
-                            }}
+                            onSetComparisonBase={(hash) => applyHistoryEndpointRole('base', hash)}
+                            onSetComparisonTarget={(hash) => applyHistoryEndpointRole('target', hash)}
                           />
                           <HistoryGroupingPanel
                             commits={commits}
@@ -4512,24 +4693,8 @@ return () => window.removeEventListener('keydown', handleKeyDown);
                                 setSelectedCommit(found);
                               }
                             }}
-                            onSetComparisonBase={(hash) => {
-                              const currentTarget =
-                                historyCompareTargetCommit &&
-                                historyCompareTargetCommit.toLowerCase() !== hash.toLowerCase()
-                                  ? historyCompareTargetCommit
-                                  : commits.find((c) => c.hash.toLowerCase() !== hash.toLowerCase())?.hash ??
-                                    hash;
-                              void runHistoryCommitPairComparison(hash, currentTarget, 'tip');
-                            }}
-                            onSetComparisonTarget={(hash) => {
-                              const currentBase =
-                                historyCompareBaseCommit &&
-                                historyCompareBaseCommit.toLowerCase() !== hash.toLowerCase()
-                                  ? historyCompareBaseCommit
-                                  : commits.find((c) => c.hash.toLowerCase() !== hash.toLowerCase())?.hash ??
-                                    hash;
-                              void runHistoryCommitPairComparison(currentBase, hash, 'tip');
-                            }}
+                            onSetComparisonBase={(hash) => applyHistoryEndpointRole('base', hash)}
+                            onSetComparisonTarget={(hash) => applyHistoryEndpointRole('target', hash)}
                             onOpenAiSettings={openAiSettings}
                             aiReady={aiReady}
                             aiSettings={aiSettings}
@@ -4576,9 +4741,19 @@ return () => window.removeEventListener('keydown', handleKeyDown);
                                 historyComparison ? historyComparison.targetCommitId : null
                               }
                               pendingBaseHash={
-                                historyPairSelection.active ? historyPairSelection.baseHash : null
+                                historyCompareDraft.sessionActive && !historyComparison
+                                  ? historyCompareDraft.baseHash
+                                  : null
                               }
-                              isPairSelecting={historyPairSelection.active}
+                              pendingTargetHash={
+                                historyCompareDraft.sessionActive && !historyComparison
+                                  ? historyCompareDraft.targetHash
+                                  : null
+                              }
+                              isPairSelecting={
+                                historyCompareDraft.sessionActive &&
+                                historyCompareDraft.scopeKind === 'pair'
+                              }
                               membershipByHash={
                                 historyComparison ? historyMembershipMap : null
                               }
@@ -4640,137 +4815,231 @@ return () => window.removeEventListener('keydown', handleKeyDown);
                           )}
                         </div>
 
-                        {(historyComparison || historyComparisonLoading || historyComparisonError) && (
-                          <HistoryComparisonDetail
-                            comparison={historyComparison}
-                            membership={historyComparisonMembership}
-                            loading={historyComparisonLoading}
-                            error={historyComparisonError}
-                            loadedCommits={commits}
-                            pendingBaseCommit={historyCompareBaseCommit}
-                            pendingTargetCommit={historyCompareTargetCommit}
-                            pendingMode={historyCompareMode}
-                            temporalFilterPath={temporalFilterPath}
-                            statusFilter={historyCompareFilter}
-                            selectedEntry={historySelectedEntry}
-                            onSelectEntry={setHistorySelectedEntry}
-                            onChangeStatusFilter={setHistoryCompareFilter}
-                            onChangeBaseCommit={(baseHash) => {
-                              void runHistoryCommitPairComparison(
-                                baseHash,
-                                historyCompareTargetCommit || baseHash,
-                                historyCompareMode
-                              );
-                            }}
-                            onChangeTargetCommit={(targetHash) => {
-                              void runHistoryCommitPairComparison(
-                                historyCompareBaseCommit || targetHash,
-                                targetHash,
-                                historyCompareMode
-                              );
-                            }}
-                            onSwapCommits={() => {
-                              if (!historyCompareBaseCommit || !historyCompareTargetCommit) return;
-                              void runHistoryCommitPairComparison(
-                                historyCompareTargetCommit,
-                                historyCompareBaseCommit,
-                                historyCompareMode
-                              );
-                            }}
-                            onChangeMode={(mode) => {
-                              const matchesPending = Boolean(
-                                historyComparison &&
-                                  historyComparison.baseCommitId === historyCompareBaseCommit &&
-                                  historyComparison.targetCommitId === historyCompareTargetCommit
-                              );
-                              void runHistoryCommitPairComparison(
-                                historyCompareBaseCommit,
-                                historyCompareTargetCommit,
-                                mode,
-                                mode === 'tip' || !matchesPending ? undefined : historyComparison?.selectedMergeBase
-                              );
-                            }}
-                            availableBranches={compareBranches}
-                            onSelectCommitHash={(hash) => {
-                              const found = commits.find((c) => c.hash.toLowerCase() === hash.toLowerCase());
-                              if (found) {
-                                setSelectedHistorySegment(null);
-                                setSelectedCommit(found);
-                                setRevealCommitRequest({ hash: found.hash, timestamp: Date.now() });
-                              } else {
-                                setRevealCommitRequest({ hash, timestamp: Date.now() });
-                              }
-                            }}
-                            onSetComparisonPair={(baseHash, targetHash) => {
-                              void runHistoryCommitPairComparison(baseHash, targetHash, 'tip');
-                            }}
-                            onSelectMergeBase={(mb) => {
-                              void runHistoryCommitPairComparison(
-                                historyCompareBaseCommit,
-                                historyCompareTargetCommit,
-                                historyCompareMode,
-                                mb
-                              );
-                            }}
-                            onSelectMergeParent={(parentIdx) => {
-                              if (historyComparison?.selectedCommitSummary) {
-                                void handleCompareHistoryCommit(
-                                  historyComparison.selectedCommitSummary,
-                                  parentIdx
-                                );
-                              }
-                            }}
-                            onRefresh={() => {
-                              if (historyComparison?.scopeKind === 'commit_parent' && historyComparison.selectedCommitSummary) {
-                                void handleCompareHistoryCommit(
-                                  historyComparison.selectedCommitSummary,
-                                  historyComparison.selectedCommit?.selected_parent_index ?? 0
-                                );
-                              } else if (historyCompareBaseCommit && historyCompareTargetCommit) {
-                                void runHistoryCommitPairComparison(
-                                  historyCompareBaseCommit,
-                                  historyCompareTargetCommit,
-                                  historyCompareMode,
-                                  historyComparison?.selectedMergeBase
-                                );
-                              }
-                            }}
-                            onExit={handleExitHistoryCompare}
-                            onDrillOutToNetwork={handleDrillOutHistoryComparisonToNetwork}
-                            onOpenRevision={(commitId, label) => {
-                              const short = commitId.slice(0, 7);
-                              setViewContext({
-                                kind: 'committed',
-                                commitId,
-                                shortCommitId: short,
-                                displayRef: label,
-                                fullRef: commitId,
-                              });
-                              setActiveTab('network');
-                            }}
-                            architectureLens={architectureLens}
-                            architectureSelection={architectureSelection}
-                            architectureShowUnchanged={architectureShowUnchanged}
-                            onArchitectureLensChange={setArchitectureLens}
-                            onArchitectureSelectionChange={setArchitectureSelection}
-                            onArchitectureShowUnchangedChange={setArchitectureShowUnchanged}
-                            onArchitectureLoaded={setArchitectureData}
-                            aiReady={aiReady}
-                            onOpenAiSettings={openAiSettings}
-                            onAskAboutComparison={() => {
-                              if (!aiReady?.enabled) return;
-                              chatController.createNewThread();
-                              chatController.setComposerText(
-                                'What changes in this comparison in terms of features and behavior?'
-                              );
-                              updateLayoutPrefs((prev) => ({
-                                ...prev,
-                                agentPaneMode:
-                                  prev.agentPaneMode === 'closed' ? 'docked' : prev.agentPaneMode,
-                              }));
-                            }}
-                          />
-                        )}
+                        {(historyCompareDraft.sessionActive ||
+                          historyComparison ||
+                          historyComparisonLoading ||
+                          historyComparisonError) &&
+                          (() => {
+                            const paneMode = layoutPrefs.historyComparePaneMode;
+                            const isStageNarrow = historyStageWidth > 0 && historyStageWidth < 620;
+                            const maxCompareWidth =
+                              historyStageWidth > 0
+                                ? Math.min(
+                                    MAX_HISTORY_COMPARE_WIDTH,
+                                    Math.max(
+                                      MIN_HISTORY_COMPARE_WIDTH,
+                                      historyStageWidth - MIN_HISTORY_TIMELINE_WIDTH - 6
+                                    )
+                                  )
+                                : MAX_HISTORY_COMPARE_WIDTH;
+                            const clampedCompareWidth = Math.max(
+                              MIN_HISTORY_COMPARE_WIDTH,
+                              Math.min(layoutPrefs.historyComparePaneWidth, maxCompareWidth)
+                            );
+                            const isCompareVisible =
+                              activeTab === 'temporal' &&
+                              paneMode !== 'hidden' &&
+                              (!isStageNarrow || historyMobilePane === 'details');
+
+                            return (
+                              <>
+                                {paneMode === 'docked' && !isStageNarrow && (
+                                  <div
+                                    role="separator"
+                                    aria-orientation="vertical"
+                                    aria-label="Resize comparison pane"
+                                    aria-valuemin={MIN_HISTORY_COMPARE_WIDTH}
+                                    aria-valuemax={maxCompareWidth}
+                                    aria-valuenow={clampedCompareWidth}
+                                    tabIndex={0}
+                                    className="pane-splitter history-compare-splitter"
+                                    onPointerDown={(e) => startSplitterResize('historyCompare', e)}
+                                    onKeyDown={(e) => handleSplitterKeyDown('historyCompare', e)}
+                                  />
+                                )}
+                                <div
+                                  className={`history-compare-pane-shell mode-${paneMode}`}
+                                  ref={(el) => {
+                                    if (el) el.inert = paneMode === 'hidden';
+                                  }}
+                                  aria-hidden={paneMode === 'hidden' || undefined}
+                                  style={
+                                    paneMode === 'docked' && !isStageNarrow
+                                      ? {
+                                          width: `${clampedCompareWidth}px`,
+                                          flex: `0 0 ${clampedCompareWidth}px`,
+                                        }
+                                      : undefined
+                                  }
+                                >
+                                  <HistoryComparisonDetail
+                                    comparison={historyComparison}
+                                    membership={historyComparisonMembership}
+                                    loading={historyComparisonLoading}
+                                    error={historyComparisonError}
+                                    loadedCommits={commits}
+                                    pendingBaseCommit={historyCompareBaseCommit}
+                                    pendingTargetCommit={historyCompareTargetCommit}
+                                    pendingMode={historyCompareMode}
+                                    temporalFilterPath={temporalFilterPath}
+                                    statusFilter={historyCompareFilter}
+                                    selectedEntry={historySelectedEntry}
+                                    onSelectEntry={setHistorySelectedEntry}
+                                    onChangeStatusFilter={setHistoryCompareFilter}
+                                    onChangeBaseCommit={(baseHash) =>
+                                      applyHistoryEndpointRole('base', baseHash)
+                                    }
+                                    onChangeTargetCommit={(targetHash) =>
+                                      applyHistoryEndpointRole('target', targetHash)
+                                    }
+                                    onClearBaseCommit={() => applyHistoryEndpointRelease('base')}
+                                    onClearTargetCommit={() => applyHistoryEndpointRelease('target')}
+                                    onActivateSlotPicking={(role) =>
+                                      setHistoryCompareDraft((prev) => activateSlotPicking(prev, role))
+                                    }
+                                    pickingRole={historyCompareDraft.pickingRole}
+                                    sameCommitPromptOpen={sameCommitPromptOpen}
+                                    onDismissSameCommitPrompt={() => setSameCommitPromptOpen(false)}
+                                    onSwapCommits={() => {
+                                      const swapped = swapDraftEndpoints(historyCompareDraft);
+                                      if (swapped === historyCompareDraft || !swapped.baseHash || !swapped.targetHash) {
+                                        return;
+                                      }
+                                      setHistoryCompareDraft(swapped);
+                                      void runHistoryCommitPairComparison(
+                                        swapped.baseHash,
+                                        swapped.targetHash,
+                                        swapped.mode
+                                      );
+                                    }}
+                                    onChangeMode={(mode) => {
+                                      setHistoryCompareDraft((prev) => setDraftComparisonMode(prev, mode));
+                                      if (!historyCompareBaseCommit || !historyCompareTargetCommit) return;
+                                      const matchesPending = Boolean(
+                                        historyComparison &&
+                                          historyComparison.baseCommitId === historyCompareBaseCommit &&
+                                          historyComparison.targetCommitId === historyCompareTargetCommit
+                                      );
+                                      void runHistoryCommitPairComparison(
+                                        historyCompareBaseCommit,
+                                        historyCompareTargetCommit,
+                                        mode,
+                                        mode === 'tip' || !matchesPending
+                                          ? undefined
+                                          : historyComparison?.selectedMergeBase
+                                      );
+                                    }}
+                                    availableBranches={compareBranches}
+                                    onSelectCommitHash={(hash) => {
+                                      const found = commits.find(
+                                        (c) => c.hash.toLowerCase() === hash.toLowerCase()
+                                      );
+                                      if (found) {
+                                        setSelectedHistorySegment(null);
+                                        setSelectedCommit(found);
+                                        setRevealCommitRequest({
+                                          hash: found.hash,
+                                          timestamp: Date.now(),
+                                        });
+                                      } else {
+                                        setRevealCommitRequest({ hash, timestamp: Date.now() });
+                                      }
+                                    }}
+                                    onSetComparisonPair={(baseHash, targetHash) => {
+                                      void runHistoryCommitPairComparison(baseHash, targetHash, 'tip');
+                                    }}
+                                    onSelectMergeBase={(mb) => {
+                                      if (!historyCompareBaseCommit || !historyCompareTargetCommit) return;
+                                      void runHistoryCommitPairComparison(
+                                        historyCompareBaseCommit,
+                                        historyCompareTargetCommit,
+                                        historyCompareMode,
+                                        mb
+                                      );
+                                    }}
+                                    onSelectMergeParent={(parentIdx) => {
+                                      if (historyComparison?.selectedCommitSummary) {
+                                        void handleCompareHistoryCommit(
+                                          historyComparison.selectedCommitSummary,
+                                          parentIdx
+                                        );
+                                      }
+                                    }}
+                                    onRefresh={() => {
+                                      if (
+                                        historyComparison?.scopeKind === 'commit_parent' &&
+                                        historyComparison.selectedCommitSummary
+                                      ) {
+                                        void handleCompareHistoryCommit(
+                                          historyComparison.selectedCommitSummary,
+                                          historyComparison.selectedCommit?.selected_parent_index ?? 0
+                                        );
+                                      } else if (
+                                        historyCompareBaseCommit &&
+                                        historyCompareTargetCommit
+                                      ) {
+                                        void runHistoryCommitPairComparison(
+                                          historyCompareBaseCommit,
+                                          historyCompareTargetCommit,
+                                          historyCompareMode,
+                                          historyComparison?.selectedMergeBase
+                                        );
+                                      }
+                                    }}
+                                    onExit={handleExitHistoryCompare}
+                                    paneMode={paneMode}
+                                    onToggleExpandPane={() =>
+                                      updateLayoutPrefs((prev) => ({
+                                        ...prev,
+                                        historyComparePaneMode:
+                                          prev.historyComparePaneMode === 'expanded'
+                                            ? 'docked'
+                                            : 'expanded',
+                                      }))
+                                    }
+                                    onHidePane={() =>
+                                      updateLayoutPrefs((prev) => ({
+                                        ...prev,
+                                        historyComparePaneMode: 'hidden',
+                                      }))
+                                    }
+                                    surfaceVisible={isCompareVisible}
+                                    theme={theme}
+                                    architectureData={architectureData}
+                                    onDrillOutToNetwork={handleDrillOutHistoryComparisonToNetwork}
+                                    onOpenRevision={(commitId, label) => {
+                                      void openCommittedRevision(commitId, label).then(() => {
+                                        setActiveTab('network');
+                                      });
+                                    }}
+                                    architectureLens={architectureLens}
+                                    architectureSelection={architectureSelection}
+                                    architectureShowUnchanged={architectureShowUnchanged}
+                                    onArchitectureLensChange={setArchitectureLens}
+                                    onArchitectureSelectionChange={setArchitectureSelection}
+                                    onArchitectureShowUnchangedChange={setArchitectureShowUnchanged}
+                                    onArchitectureLoaded={setArchitectureData}
+                                    aiReady={aiReady}
+                                    onOpenAiSettings={openAiSettings}
+                                    onAskAboutComparison={() => {
+                                      if (!aiReady?.enabled) return;
+                                      chatController.createNewThread();
+                                      chatController.setComposerText(
+                                        'What changes in this comparison in terms of features and behavior?'
+                                      );
+                                      updateLayoutPrefs((prev) => ({
+                                        ...prev,
+                                        agentPaneMode:
+                                          prev.agentPaneMode === 'closed'
+                                            ? 'docked'
+                                            : prev.agentPaneMode,
+                                      }));
+                                    }}
+                                  />
+                                </div>
+                              </>
+                            );
+                          })()}
                       </div>
                     )}
                   </div>

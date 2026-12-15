@@ -42,6 +42,7 @@ interface TemporalCanvasProps {
   comparisonBaseHash?: string | null;
   comparisonTargetHash?: string | null;
   pendingBaseHash?: string | null;
+  pendingTargetHash?: string | null;
   isPairSelecting?: boolean;
   membershipByHash?: Record<string, CommitMembershipStatus> | null;
   mergeBaseHashes?: Set<string> | null;
@@ -93,6 +94,7 @@ export const TemporalCanvas: React.FC<TemporalCanvasProps> = ({
   comparisonBaseHash = null,
   comparisonTargetHash = null,
   pendingBaseHash = null,
+  pendingTargetHash = null,
   isPairSelecting = false,
   membershipByHash = null,
   mergeBaseHashes = null,
@@ -162,7 +164,7 @@ export const TemporalCanvas: React.FC<TemporalCanvasProps> = ({
       selectedCommitHash,
       comparisonBaseHash,
       comparisonTargetHash,
-      pendingBaseHash,
+      pendingBaseHash: pendingBaseHash ?? pendingTargetHash,
       mergeBaseHashes,
       protectedHashes,
       searchRevealHashes,
@@ -178,6 +180,7 @@ export const TemporalCanvas: React.FC<TemporalCanvasProps> = ({
     comparisonBaseHash,
     comparisonTargetHash,
     pendingBaseHash,
+    pendingTargetHash,
     mergeBaseHashes,
     protectedHashes,
     searchRevealHashes,
@@ -492,6 +495,7 @@ export const TemporalCanvas: React.FC<TemporalCanvasProps> = ({
           baseHash: comparisonBaseHash,
           targetHash: comparisonTargetHash,
           pendingBaseHash,
+          pendingTargetHash,
           membershipCount: membershipByHash ? Object.keys(membershipByHash).length : 0,
           activeThemeCount: activeThemeMemberHashes ? activeThemeMemberHashes.size : 0,
         }),
@@ -513,7 +517,7 @@ export const TemporalCanvas: React.FC<TemporalCanvasProps> = ({
         delete (window as any).__prebaseTemporalDebug;
       }
     };
-  }, [layout, activeDisplay, commits.length, viewMode, comparisonBaseHash, comparisonTargetHash, pendingBaseHash, membershipByHash, activeThemeMemberHashes]);
+  }, [layout, activeDisplay, commits.length, viewMode, comparisonBaseHash, comparisonTargetHash, pendingBaseHash, pendingTargetHash, membershipByHash, activeThemeMemberHashes]);
 
   const drawFrame = useCallback(() => {
     if (!isVisibleRef.current) return;
@@ -602,7 +606,7 @@ export const TemporalCanvas: React.FC<TemporalCanvasProps> = ({
 
     const isLight = theme === 'light';
     const hasComparisonOverlay = Boolean(
-      comparisonBaseHash || comparisonTargetHash || pendingBaseHash
+      comparisonBaseHash || comparisonTargetHash || pendingBaseHash || pendingTargetHash
     );
     const hasThemeOverlay = Boolean(activeThemeMemberHashes && activeThemeMemberHashes.size > 0);
     const roleSlotWidth = hasComparisonOverlay ? 56 : 0;
@@ -729,26 +733,28 @@ export const TemporalCanvas: React.FC<TemporalCanvasProps> = ({
         commit: row.commit!,
       };
       const hash = item.commit.hash;
-      const isSelected = hash === selectedCommitHash;
+      const norm = hash.toLowerCase();
+      const isSelected = Boolean(selectedCommitHash && norm === selectedCommitHash.toLowerCase());
       const isHovered = hash === hoveredKey;
-      const isBase = hash === comparisonBaseHash;
-      const isTarget = hash === comparisonTargetHash;
-      const isPendingBase = hash === pendingBaseHash && !isBase;
-      const isMergeBase = Boolean(mergeBaseHashes?.has(hash));
+      const isBase = Boolean(comparisonBaseHash && norm === comparisonBaseHash.toLowerCase());
+      const isTarget = Boolean(comparisonTargetHash && norm === comparisonTargetHash.toLowerCase());
+      const isPendingBase = Boolean(pendingBaseHash && norm === pendingBaseHash.toLowerCase() && !isBase);
+      const isPendingTarget = Boolean(pendingTargetHash && norm === pendingTargetHash.toLowerCase() && !isTarget);
+      const isMergeBase = Boolean(mergeBaseHashes?.has(hash) || mergeBaseHashes?.has(norm));
       const membership = membershipByHash?.[hash];
       const isThemeMember = activeThemeMemberHashes?.has(hash) ?? false;
       const color = getLaneColor(item.lane);
 
       const isDimmedByOverlay =
         (hasThemeOverlay && !isThemeMember && !isSelected) ||
-        (membership === 'outside' && !isBase && !isTarget && !isSelected);
+        (membership === 'outside' && !isBase && !isTarget && !isPendingBase && !isPendingTarget && !isSelected);
 
       if (membership === 'base_only' || isBase || isPendingBase) {
         ctx.fillStyle = isLight ? 'rgba(2, 132, 199, 0.06)' : 'rgba(56, 189, 248, 0.065)';
         ctx.fillRect(0, item.y - ROW_HEIGHT / 2, width, ROW_HEIGHT);
         ctx.fillStyle = isLight ? '#0284c7' : '#38bdf8';
         ctx.fillRect(0, item.y - ROW_HEIGHT / 2 + 4, 3, ROW_HEIGHT - 8);
-      } else if (membership === 'target_only' || isTarget) {
+      } else if (membership === 'target_only' || isTarget || isPendingTarget) {
         ctx.fillStyle = isLight ? 'rgba(109, 40, 217, 0.06)' : 'rgba(167, 139, 250, 0.075)';
         ctx.fillRect(0, item.y - ROW_HEIGHT / 2, width, ROW_HEIGHT);
         ctx.fillStyle = isLight ? '#6d28d9' : '#a78bfa';
@@ -787,11 +793,11 @@ export const TemporalCanvas: React.FC<TemporalCanvasProps> = ({
 
       const radius = isBase || isTarget || isSelected ? 7 : isHovered ? 6.5 : 5;
 
-      if (isBase || isTarget || isPendingBase) {
+      if (isBase || isTarget || isPendingBase || isPendingTarget) {
         ctx.save();
         ctx.beginPath();
         ctx.arc(item.x, item.y, radius + 4.5, 0, Math.PI * 2);
-        if (isPendingBase) ctx.setLineDash([3, 2]);
+        if (isPendingBase || isPendingTarget) ctx.setLineDash([3, 2]);
         ctx.strokeStyle =
           isBase && isTarget
             ? (isLight ? '#4f46e5' : '#818cf8')
@@ -817,7 +823,7 @@ export const TemporalCanvas: React.FC<TemporalCanvasProps> = ({
         ? (isLight ? '#4f46e5' : '#818cf8')
         : isBase || isPendingBase
           ? (isLight ? '#0284c7' : '#38bdf8')
-          : isTarget
+          : isTarget || isPendingTarget
             ? (isLight ? '#6d28d9' : '#a78bfa')
             : isSelected
               ? (isLight ? '#4f46e5' : '#818cf8')
@@ -837,16 +843,18 @@ export const TemporalCanvas: React.FC<TemporalCanvasProps> = ({
                 ? 'Base?'
                 : isTarget
                   ? 'Tgt B'
-                  : isMergeBase
-                    ? 'Anc'
-                    : null;
+                  : isPendingTarget
+                    ? 'Tgt?'
+                    : isMergeBase
+                      ? 'Anc'
+                      : null;
         if (roleLabel) {
           const roleBg =
             isBase && isTarget
               ? (isLight ? 'rgba(79, 70, 229, 0.14)' : 'rgba(129, 140, 248, 0.22)')
               : isBase || isPendingBase
                 ? (isLight ? 'rgba(2, 132, 199, 0.14)' : 'rgba(56, 189, 248, 0.20)')
-                : isTarget
+                : isTarget || isPendingTarget
                   ? (isLight ? 'rgba(109, 40, 217, 0.14)' : 'rgba(167, 139, 250, 0.22)')
                   : (isLight ? 'rgba(100, 116, 139, 0.14)' : 'rgba(148, 163, 184, 0.18)');
           const roleFg =
@@ -854,7 +862,7 @@ export const TemporalCanvas: React.FC<TemporalCanvasProps> = ({
               ? (isLight ? '#4338ca' : '#a5b4fc')
               : isBase || isPendingBase
                 ? (isLight ? '#0369a1' : '#7dd3fc')
-                : isTarget
+                : isTarget || isPendingTarget
                   ? (isLight ? '#5b21b6' : '#c4b5fd')
                   : (isLight ? '#475569' : '#cbd5e1');
           ctx.fillStyle = roleBg;
@@ -947,6 +955,7 @@ export const TemporalCanvas: React.FC<TemporalCanvasProps> = ({
     comparisonBaseHash,
     comparisonTargetHash,
     pendingBaseHash,
+    pendingTargetHash,
     membershipByHash,
     mergeBaseHashes,
     activeThemeMemberHashes,
@@ -1071,7 +1080,7 @@ export const TemporalCanvas: React.FC<TemporalCanvasProps> = ({
           const seg = hit.evolutionItem;
           const laneAreaWidth = (maxLane + 1) * LANE_WIDTH;
           const hasComparisonOverlay = Boolean(
-            comparisonBaseHash || comparisonTargetHash || pendingBaseHash
+            comparisonBaseHash || comparisonTargetHash || pendingBaseHash || pendingTargetHash
           );
           const roleSlotWidth = hasComparisonOverlay ? 56 : 0;
           const pillX = MARGIN_LEFT + laneAreaWidth + 14 + roleSlotWidth;

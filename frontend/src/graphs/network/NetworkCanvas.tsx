@@ -169,6 +169,7 @@ interface NetworkCanvasProps {
   persistedCameraRef?: React.MutableRefObject<{ repoId: string; camera: NetworkCamera } | null>;
   onDrillDownIntent?: (intent: SpatialActivationIntent) => void;
   captureOverviewRef?: React.MutableRefObject<(() => SpatialSourceFrame) | null>;
+  debugKey?: '__prebaseNetworkDebug' | '__prebaseHistoryCompareNetworkDebug';
 }
 
 interface CameraAnimation {
@@ -216,6 +217,7 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
   comparisonMatchingIds = null,
   onDrillDownIntent,
   captureOverviewRef,
+  debugKey = '__prebaseNetworkDebug',
 }): React.ReactElement => {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -255,13 +257,13 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
     persistedCameraRef?.current && persistedCameraRef.current.repoId === snapshot.repository_id
       ? { ...persistedCameraRef.current.camera }
       : {
-          orientation: DEFAULT_ORIENTATION,
-          yaw: DEFAULT_YAW,
-          pitch: DEFAULT_PITCH,
-          panX: 400,
-          panY: 300,
-          zoom: DEFAULT_ZOOM,
-        }
+        orientation: DEFAULT_ORIENTATION,
+        yaw: DEFAULT_YAW,
+        pitch: DEFAULT_PITCH,
+        panX: 400,
+        panY: 300,
+        zoom: DEFAULT_ZOOM,
+      }
   );
 
   useEffect(() => {
@@ -451,7 +453,7 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
   // Expose authoritative debug metrics for Playwright browser verification & runtime inspection
   useEffect(() => {
     if (typeof window !== 'undefined') {
-      (window as any).__prebaseNetworkDebug = {
+      (window as any)[debugKey] = {
         getCamera: () => ({ ...cameraRef.current }),
         getCentroid: () => ({ ...centroidRef.current }),
         getSphereRadius: () => sphereRadius,
@@ -475,26 +477,26 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
         getFrameSnapshot: () =>
           frameSnapshotMetaRef.current
             ? {
-                ...frameSnapshotMetaRef.current,
-                anchors: Array.from(projectedAreaAnchorsRef.current.values()).map((a) => ({
-                  areaId: a.area.id,
-                  name: a.area.name,
-                  fileCount: a.area.fileCount,
-                  screenX: a.screenX,
-                  screenY: a.screenY,
-                  radius: a.radius,
-                  isFront: a.isFront,
-                  z: a.proj.z,
-                })),
-                renderedLabels: Array.from(renderedAreaLabelsRef.current.values()),
-                fadeStates: Array.from(labelFadeStatesRef.current.entries()).map(([id, v]) => ({
-                  id,
-                  ...v,
-                })),
-                isInertiaActive: inertiaRafRef.current !== null,
-                hasPendingRender:
-                  isDirtyRef.current || rafIdRef.current !== null || inertiaRafRef.current !== null,
-              }
+              ...frameSnapshotMetaRef.current,
+              anchors: Array.from(projectedAreaAnchorsRef.current.values()).map((a) => ({
+                areaId: a.area.id,
+                name: a.area.name,
+                fileCount: a.area.fileCount,
+                screenX: a.screenX,
+                screenY: a.screenY,
+                radius: a.radius,
+                isFront: a.isFront,
+                z: a.proj.z,
+              })),
+              renderedLabels: Array.from(renderedAreaLabelsRef.current.values()),
+              fadeStates: Array.from(labelFadeStatesRef.current.entries()).map(([id, v]) => ({
+                id,
+                ...v,
+              })),
+              isInertiaActive: inertiaRafRef.current !== null,
+              hasPendingRender:
+                isDirtyRef.current || rafIdRef.current !== null || inertiaRafRef.current !== null,
+            }
             : null,
         getRenderedAreaLabels: () => Array.from(renderedAreaLabelsRef.current.values()),
         getRenderedAreaAnchors: () => [...renderedAreaAnchorsRef.current],
@@ -538,10 +540,10 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
     }
     return () => {
       if (typeof window !== 'undefined') {
-        delete (window as any).__prebaseNetworkDebug;
+        delete (window as any)[debugKey];
       }
     };
-  }, [keepGraphCentered, sphereRadius, theme, scope, selectedAreaId, selectedAreaEdge, repoStructure]);
+  }, [debugKey, keepGraphCentered, sphereRadius, theme, scope, selectedAreaId, selectedAreaEdge, repoStructure]);
 
   // Reconcile label fade and cached text metrics when repository structure or scope updates
   useEffect(() => {
@@ -1978,6 +1980,10 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
         cancelAnimationFrame(inertiaRafRef.current);
         inertiaRafRef.current = null;
       }
+      setHoveredNodeId(null);
+      setHoveredAreaId(null);
+      setHoveredAreaEdgeId(null);
+      hoverControllerRef.current?.handlePointerLeaveCanvas();
     }
   }, [
     snapshot,
@@ -2033,6 +2039,10 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
         cancelAnimationFrame(inertiaRafRef.current);
         inertiaRafRef.current = null;
       }
+      setHoveredNodeId(null);
+      setHoveredAreaId(null);
+      setHoveredAreaEdgeId(null);
+      hoverControllerRef.current?.handlePointerLeaveCanvas();
     };
   }, [isVisible, requestRender]);
 
@@ -2743,6 +2753,7 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
     if (!canvas) return;
 
     const onNativeWheel = (e: WheelEvent) => {
+      if (!isVisibleRef.current) return;
       if (e.cancelable) {
         e.preventDefault();
       }
@@ -2763,6 +2774,9 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
     }
 
     if (e.key === 'Escape') {
+      if (selectedNodeId || selectedAreaEdge || selectedAreaId) {
+        e.stopPropagation();
+      }
       if (selectedNodeId) {
         onSelectNode(null);
       } else if (selectedAreaEdge) {

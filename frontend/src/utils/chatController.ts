@@ -32,6 +32,8 @@ export interface WorkspaceLayoutPrefs {
   leftPaneWidth: number;
   rightPaneWidth: number;
   agentPaneMode: 'closed' | 'docked' | 'expanded';
+  historyComparePaneWidth: number;
+  historyComparePaneMode: 'docked' | 'expanded' | 'hidden';
 }
 
 const LAYOUT_PREFS_KEY = 'prebase_workspace_layout_v1';
@@ -41,6 +43,10 @@ export const DEFAULT_LEFT_PANE_WIDTH = 300;
 export const MIN_RIGHT_PANE_WIDTH = 300;
 export const MAX_RIGHT_PANE_WIDTH = 560;
 export const DEFAULT_RIGHT_PANE_WIDTH = 380;
+export const MIN_HISTORY_TIMELINE_WIDTH = 280;
+export const MIN_HISTORY_COMPARE_WIDTH = 320;
+export const MAX_HISTORY_COMPARE_WIDTH = 960;
+export const DEFAULT_HISTORY_COMPARE_WIDTH = 480;
 
 export function clampPaneWidth(val: unknown, min: number, max: number, fallback: number): number {
   if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
@@ -53,6 +59,8 @@ export function readLayoutPrefs(): WorkspaceLayoutPrefs {
     leftPaneWidth: DEFAULT_LEFT_PANE_WIDTH,
     rightPaneWidth: DEFAULT_RIGHT_PANE_WIDTH,
     agentPaneMode: 'closed',
+    historyComparePaneWidth: DEFAULT_HISTORY_COMPARE_WIDTH,
+    historyComparePaneMode: 'docked',
   };
   try {
     const raw = localStorage.getItem(LAYOUT_PREFS_KEY);
@@ -60,6 +68,7 @@ export function readLayoutPrefs(): WorkspaceLayoutPrefs {
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     if (!parsed || typeof parsed !== 'object') return defaults;
     const mode = parsed.agentPaneMode;
+    const historyMode = parsed.historyComparePaneMode;
     return {
       leftPaneOpen: typeof parsed.leftPaneOpen === 'boolean' ? parsed.leftPaneOpen : true,
       leftPaneWidth: clampPaneWidth(
@@ -76,6 +85,16 @@ export function readLayoutPrefs(): WorkspaceLayoutPrefs {
       ),
       agentPaneMode:
         mode === 'closed' || mode === 'docked' || mode === 'expanded' ? mode : 'closed',
+      historyComparePaneWidth: clampPaneWidth(
+        parsed.historyComparePaneWidth,
+        MIN_HISTORY_COMPARE_WIDTH,
+        MAX_HISTORY_COMPARE_WIDTH,
+        DEFAULT_HISTORY_COMPARE_WIDTH
+      ),
+      historyComparePaneMode:
+        historyMode === 'docked' || historyMode === 'expanded' || historyMode === 'hidden'
+          ? historyMode
+          : 'docked',
     };
   } catch {
     return defaults;

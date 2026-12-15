@@ -262,14 +262,14 @@ def verify_part_a_release_binary(fixture: dict) -> None:
             assert pos0 is not None and pos3 is not None
             # Base A via node 0
             page.mouse.click(canvas_box["x"] + pos0["x"], canvas_box["y"] + pos0["y"])
-            expect(page.locator(".history-pair-prompt")).to_contain_text("click Target commit")
+            expect(page.locator(".history-pair-prompt")).to_contain_text("click Target")
             # Target B via node 3
             page.mouse.click(canvas_box["x"] + pos3["x"], canvas_box["y"] + pos3["y"])
 
             compare_pane = page.locator(".history-compare-pane")
             expect(compare_pane).to_be_visible(timeout=15000)
-            expect(compare_pane.get_by_role("button", name="Base commit", exact=True)).to_be_visible()
-            expect(compare_pane.get_by_role("button", name="Target commit", exact=True)).to_be_visible()
+            expect(compare_pane.get_by_role("button", name="Base commit A", exact=True)).to_be_visible()
+            expect(compare_pane.get_by_role("button", name="Target commit B", exact=True)).to_be_visible()
             assert compare_pane.locator("select").count() == 0, "Raw <select> inside HistoryComparisonDetail!"
             page.screenshot(path=str(OUT_DIR / "01-history-pair-compare-dark-1500.png"))
 

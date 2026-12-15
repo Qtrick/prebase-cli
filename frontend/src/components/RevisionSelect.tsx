@@ -34,6 +34,10 @@ interface RevisionSelectProps {
   emptyMessage?: string;
   prefixLabel?: string;
   fluid?: boolean;
+  compact?: boolean;
+  placeholder?: string;
+  clearLabel?: string;
+  onClear?: () => void;
   className?: string;
 }
 
@@ -51,6 +55,10 @@ export const RevisionSelect: React.FC<RevisionSelectProps> = ({
   emptyMessage = 'No matching revisions.',
   prefixLabel,
   fluid = false,
+  compact = false,
+  placeholder,
+  clearLabel = 'Clear selection',
+  onClear,
   className = '',
 }) => {
   const [open, setOpen] = useState(false);
@@ -365,12 +373,12 @@ export const RevisionSelect: React.FC<RevisionSelectProps> = ({
     open && visibleOptions[activeIndex] ? `${listboxId}-opt-${activeIndex}` : undefined;
 
   return (
-    <div className={`rev-select-wrap ${fluid ? 'fluid' : ''} ${className}`}>
+    <div className={`rev-select-wrap ${fluid ? 'fluid' : ''} ${compact ? 'compact' : ''} ${className}`}>
       <button
         ref={triggerRef}
         id={id}
         type="button"
-        className={`rev-select-trigger ${open ? 'open' : ''}`}
+        className={`rev-select-trigger ${compact ? 'compact' : ''} ${!selectedOption && !value ? 'empty' : ''} ${open ? 'open' : ''}`}
         disabled={disabled}
         aria-label={ariaLabel}
         aria-haspopup="listbox"
@@ -379,7 +387,9 @@ export const RevisionSelect: React.FC<RevisionSelectProps> = ({
         title={
           selectedOption
             ? `${selectedOption.label}${selectedOption.shortHash ? ` (${selectedOption.shortHash})` : ''} — ${selectedOption.value}`
-            : ariaLabel
+            : placeholder
+              ? `${ariaLabel}: ${placeholder}`
+              : ariaLabel
         }
         onClick={() => {
           setQuery('');
@@ -394,13 +404,27 @@ export const RevisionSelect: React.FC<RevisionSelectProps> = ({
         }}
       >
         {prefixLabel && <span className="rev-select-prefix">{prefixLabel}</span>}
-        <span className="rev-select-value">
-          {selectedOption ? selectedOption.label : value || 'Select'}
-        </span>
-        {selectedOption?.shortHash && (
-          <span className="rev-select-trigger-sha mono">{selectedOption.shortHash}</span>
+        {compact ? (
+          selectedOption ? (
+            <span className="rev-select-value rev-select-compact-id mono">
+              {selectedOption.shortHash || selectedOption.label}
+            </span>
+          ) : value ? (
+            <span className="rev-select-value rev-select-compact-id mono">{value.slice(0, 7)}</span>
+          ) : (
+            <span className="rev-select-placeholder">{placeholder || 'Select'}</span>
+          )
+        ) : (
+          <>
+            <span className="rev-select-value">
+              {selectedOption ? selectedOption.label : value || placeholder || 'Select'}
+            </span>
+            {selectedOption?.shortHash && (
+              <span className="rev-select-trigger-sha mono">{selectedOption.shortHash}</span>
+            )}
+          </>
         )}
-        <ChevronDown size={12} className={`rev-select-caret ${open ? 'rotated' : ''}`} aria-hidden="true" />
+        <ChevronDown size={compact ? 11 : 12} className={`rev-select-caret ${open ? 'rotated' : ''}`} aria-hidden="true" />
       </button>
 
       {presence.mounted &&
@@ -477,6 +501,22 @@ export const RevisionSelect: React.FC<RevisionSelectProps> = ({
               aria-label={ariaLabel}
               className="rev-select-listbox"
             >
+              {onClear && value && (
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={false}
+                  className="rev-select-option rev-select-clear-option"
+                  onClick={() => {
+                    setOpen(false);
+                    onClear();
+                    triggerRef.current?.focus();
+                  }}
+                >
+                  <X size={12} aria-hidden="true" />
+                  <span>{clearLabel}</span>
+                </button>
+              )}
               {visibleOptions.length === 0 ? (
                 <div className="rev-select-empty" role="status">
                   {emptyMessage}

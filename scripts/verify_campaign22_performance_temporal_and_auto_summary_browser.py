@@ -228,10 +228,10 @@ def main() -> None:
                     assert strip_label.count() == 1 and "Loaded commits" in strip_label.inner_text()
                     ok("Gate F1: Activity overview strip renders with Loaded commits label")
 
-                    # Switch Commits -> Evolution
-                    evo_btn = page.locator("button[role='tab']", has_text="Evolution")
-                    assert evo_btn.count() == 1
-                    evo_btn.click()
+                    # Toggle Fold history ON
+                    fold_btn = page.locator("button.history-fold-toggle-btn")
+                    assert fold_btn.count() == 1
+                    fold_btn.click()
                     poll_until(
                         page,
                         "() => window.__prebaseTemporalDebug?.getMetrics?.()?.viewMode === 'evolution'",
@@ -264,8 +264,8 @@ def main() -> None:
                         description="segment expanded",
                     )
                     page.screenshot(path=str(OUT_DIR / "evolution-dark-1280.png"))
-                    # Switch back cleanly to Commits view
-                    page.locator("button[role='tab']", has_text="Commits").click()
+                    # Toggle Fold history OFF cleanly
+                    page.locator("button.history-fold-toggle-btn").click()
                     poll_until(
                         page,
                         "() => window.__prebaseTemporalDebug?.getMetrics?.()?.viewMode === 'commits'",
@@ -386,11 +386,14 @@ def main() -> None:
                     set_tgt_btn.first.click()
                     expect(page.locator(".history-compare-pane")).to_contain_text("Diverged", timeout=8000)
 
-                    # Open Changes graph tab -> verifies no automatic patch-matches call yet
-                    page.locator("button[role='tab']", has_text="Changes graph").click()
+                    # Open Changes graph tab -> verifies embedded Network Graph & no automatic ancestry/patch-matches calls
+                    page.locator("button[role='tab'][aria-label='Changes graph']").click()
+                    page.wait_for_selector("[data-testid='history-embedded-network-graph']", timeout=10000)
+                    assert len(patch_match_calls) == 0, "Patch correspondence must NOT run automatically without opt-in!"
+                    page.locator("button.history-ancestry-disclosure-btn").click()
                     page.wait_for_selector("[data-testid='compare-history-graph']", timeout=10000)
                     assert len(patch_match_calls) == 0, "Patch correspondence must NOT run automatically without opt-in!"
-                    ok("Gate F2/F3: Changes graph loaded without automatic patch-matches call")
+                    ok("Gate F2/F3: Embedded Network Graph and lazy Commit ancestry loaded without automatic patch-matches call")
 
                     # Now opt-in to Match equivalent patches!
                     patch_toggle = page.locator("label.compare-patch-toggle input[type='checkbox']")
@@ -472,16 +475,16 @@ def main() -> None:
                     # Return to History Compare (re-mounts on Changed files, then Changes graph; Summary tab is HIDDEN)
                     page.locator("button.bottom-nav-item", has_text="History").click()
                     page.wait_for_selector(".history-compare-endpoint-grid", timeout=10000)
-                    page.locator("button[role='tab']", has_text="Changes graph").click()
-                    page.wait_for_selector("[data-testid='compare-history-graph']", timeout=10000)
+                    page.locator("button[role='tab'][aria-label='Changes graph']").click()
+                    page.wait_for_selector("[data-testid='history-embedded-network-graph']", timeout=10000)
                     page.wait_for_timeout(550) # longer than 320ms dwell!
                     assert len(prepare_calls) == 0, f"Hidden Summary tab MUST NOT fire prepare even after 550ms: {prepare_calls}"
                     ok("Gate D: Hidden Summary tab fired 0 prepare requests while Changes graph was active")
 
                     # Click Summary and leave within 100ms (< 320ms dwell) -> must cancel dwell cleanly!
-                    page.locator("button[role='tab']", has_text="Summary").click()
+                    page.locator("button[role='tab'][aria-label='Summary']").click()
                     page.wait_for_timeout(80)
-                    page.locator("button[role='tab']", has_text="Changed files").click()
+                    page.locator("button[role='tab'][aria-label^='Changed files']").click()
                     page.wait_for_timeout(450)
                     assert len(prepare_calls) == 0, f"Dwell < 320ms should cancel automatic summary: {prepare_calls}"
                     ok("Gate D: Sub-320ms tab visit cleanly cancelled automatic summary dwell timer")
