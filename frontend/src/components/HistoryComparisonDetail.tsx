@@ -1,22 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
-  AncestryRelation,
-  BranchInfo,
-  CommitSummary,
-  ComparisonFileEntry,
-  ComparisonMembershipResult,
-  ComparisonMode,
-  FileDiffPatch,
-} from '../types/temporal';
-import { ActiveComparisonState, ComparisonStatusFilter } from '../utils/comparisonGraph';
-import { ArchitectureComparison as ArchitectureData, ArchitectureLens, ArchitectureSelection } from '../types/architecture';
-import { ArchitectureComparison } from '../inspector/ArchitectureComparison';
-import { AiTaskPanel } from './AiTaskPanel';
-import { SnapshotSimilarityLens } from './SnapshotSimilarityLens';
-import { RevisionSelect, RevisionSelectOption } from './RevisionSelect';
-import { api } from '../transport/api';
-import {
-  ArrowLeft,
   ArrowLeftRight,
   ExternalLink,
   FileCode,
@@ -28,14 +11,37 @@ import {
   Maximize2,
   MessageSquare,
   Minimize2,
+  MoveUpRight,
+  PanelRight,
   PanelRightClose,
   RefreshCw,
-  Search,
   Share2,
   Sparkles,
   X,
 } from 'lucide-react';
+import {
+  AncestryRelation,
+  BranchInfo,
+  CommitSummary,
+  ComparisonFileEntry,
+  ComparisonMembershipResult,
+  ComparisonMode,
+} from '../types/temporal';
+import { ActiveComparisonState, ComparisonStatusFilter } from '../utils/comparisonGraph';
+import {
+  ArchitectureComparison as ArchitectureData,
+  ArchitectureLens,
+  ArchitectureSelection,
+} from '../types/architecture';
+import {
+  ComparisonGraphMode,
+  GraphPlacement,
+  LeftDetailTab,
+  RightDetailTab,
+} from '../utils/comparisonPresentation';
+import { HistoryComparisonTabContent } from './HistoryComparisonTabContent';
 import { HistoryEmbeddedNetworkGraph } from './HistoryEmbeddedNetworkGraph';
+import { RevisionSelect, RevisionSelectOption } from './RevisionSelect';
 
 interface HistoryComparisonDetailProps {
   comparison: ActiveComparisonState | null;
@@ -94,6 +100,17 @@ interface HistoryComparisonDetailProps {
   availableBranches?: readonly BranchInfo[];
   onSelectCommitHash?: (commitHash: string) => void;
   onSetComparisonPair?: (baseHash: string, targetHash: string) => void;
+  // Campaign 24 controlled ownership & floating graph props
+  activeDetailTab?: RightDetailTab;
+  onSelectDetailTab?: (tab: RightDetailTab) => void;
+  leftOwnedTab?: LeftDetailTab;
+  graphPlacement?: GraphPlacement;
+  graphMode?: ComparisonGraphMode;
+  onChangeGraphMode?: (mode: ComparisonGraphMode) => void;
+  onDetachToFloating?: () => void;
+  onFocusFloating?: () => void;
+  onDockFromFloating?: () => void;
+  onReopenFloating?: () => void;
 }
 
 function formatRelationLabel(relation: AncestryRelation | undefined, mergeBases: string[]): string {
@@ -166,25 +183,24 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
   availableBranches = [],
   onSelectCommitHash,
   onSetComparisonPair,
+  activeDetailTab,
+  onSelectDetailTab,
+  leftOwnedTab = 'inspector',
+  graphPlacement = 'docked',
+  graphMode = '2d',
+  onChangeGraphMode,
+  onDetachToFloating,
+  onFocusFloating,
+  onDockFromFloating,
+  onReopenFloating,
 }) => {
-  const [detailTab, setDetailTab] = useState<'files' | 'graph' | 'similarity' | 'architecture' | 'summary'>('files');
-  const [sourceTab, setSourceTab] = useState<'diff' | 'base' | 'target'>('diff');
-  const [pathQuery, setPathQuery] = useState('');
-  const [diffPatch, setDiffPatch] = useState<FileDiffPatch | null>(null);
-  const [blobContent, setBlobContent] = useState<string | null>(null);
-  const [contentLoading, setContentLoading] = useState(false);
-  const [contentError, setContentError] = useState<string | null>(null);
-  const contentReqRef = useRef(0);
+  const [uncontrolledTab, setUncontrolledTab] = useState<RightDetailTab>('files');
+  const detailTab = activeDetailTab ?? uncontrolledTab;
+  const setDetailTab = onSelectDetailTab ?? setUncontrolledTab;
   const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
 
   const isParentMode =
     comparison?.scopeKind === 'commit_parent' || Boolean(comparison?.selectedCommit);
-  const effectiveBase = isParentMode
-    ? comparison?.selectedCommit?.selected_parent_hash ?? null
-    : comparison?.result.effective_base_commit ?? null;
-  const effectiveTarget = isParentMode
-    ? comparison?.selectedCommit?.commit_hash ?? ''
-    : comparison?.result.effective_target_commit ?? '';
 
   const activeSummary = isParentMode
     ? comparison?.selectedCommit?.summary
@@ -192,124 +208,6 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
   const activeFiles = isParentMode
     ? comparison?.selectedCommit?.files ?? []
     : comparison?.result.files ?? [];
-
-  const filteredFiles = useMemo(() => {
-    const q = pathQuery.trim().toLowerCase();
-    return activeFiles.filter((f) => {
-      if (statusFilter === 'Added' && f.status !== 'Added') return false;
-      if (statusFilter === 'Removed' && f.status !== 'Removed') return false;
-      if (
-        statusFilter === 'Modified' &&
-        f.status !== 'Modified' &&
-        f.status !== 'ModeChanged' &&
-        f.status !== 'TypeChanged'
-      ) {
-        return false;
-      }
-      if (statusFilter === 'Renamed' && f.status !== 'Renamed') return false;
-      if (!q) return true;
-      const normQ = q.replace(/\\/g, '/');
-      return (
-        f.path.toLowerCase().includes(normQ) ||
-        (f.old_path ? f.old_path.toLowerCase().includes(normQ) : false)
-      );
-    });
-  }, [activeFiles, statusFilter, pathQuery]);
-
-  const aiTaskKey = comparison
-    ? isParentMode && comparison.selectedCommit
-      ? `history-commit:${comparison.selectedCommit.commit_hash}:${comparison.selectedCommit.selected_parent_hash ?? 'root'}`
-      : `history-pair:${comparison.result.base_commit}:${comparison.result.target_commit}:${comparison.result.mode}:${comparison.result.selected_merge_base ?? ''}`
-    : '';
-
-  const aiPrepareArgs = comparison
-    ? isParentMode && comparison.selectedCommit
-      ? {
-          task_kind: 'commit_comparison_summary' as const,
-          commit_hash: comparison.selectedCommit.commit_hash,
-          parent_index: comparison.selectedCommit.selected_parent_index ?? 0,
-        }
-      : {
-          task_kind: 'branch_comparison_summary' as const,
-          base_commit: comparison.result.base_commit,
-          target_commit: comparison.result.target_commit,
-          comparison_mode: comparison.result.mode,
-          selected_merge_base: comparison.result.selected_merge_base ?? null,
-        }
-    : null;
-
-  const effectiveDetailTab =
-    detailTab === 'summary' && !(aiPrepareArgs && aiReady?.enabled) ? 'files' : detailTab;
-
-  useEffect(() => {
-    if (detailTab === 'summary' && !aiReady?.enabled) {
-      setDetailTab('files');
-    }
-  }, [detailTab, aiReady?.enabled]);
-
-  useEffect(() => {
-    setSourceTab('diff');
-    setDiffPatch(null);
-    setBlobContent(null);
-    setContentError(null);
-  }, [selectedEntry?.path, selectedEntry?.old_path, effectiveBase, effectiveTarget]);
-
-  useEffect(() => {
-    if (!selectedEntry || !effectiveTarget || !surfaceVisible || effectiveDetailTab !== 'files') {
-      setContentLoading(false);
-      return;
-    }
-    const reqId = ++contentReqRef.current;
-    const ctrl = new AbortController();
-    setContentLoading(true);
-    setContentError(null);
-
-    if (sourceTab === 'diff') {
-      api
-        .getGitCompareDiff(
-          effectiveBase,
-          effectiveTarget,
-          selectedEntry.path,
-          selectedEntry.old_path,
-          ctrl.signal
-        )
-        .then((res) => {
-          if (reqId !== contentReqRef.current) return;
-          setDiffPatch(res);
-          setContentLoading(false);
-        })
-        .catch((err: unknown) => {
-          if (err instanceof Error && err.name === 'AbortError') return;
-          if (reqId !== contentReqRef.current) return;
-          setContentError(err instanceof Error ? err.message : 'Failed to load diff');
-          setContentLoading(false);
-        });
-    } else {
-      const targetRev = sourceTab === 'base' ? effectiveBase : effectiveTarget;
-      const targetPath =
-        sourceTab === 'base' ? selectedEntry.old_path || selectedEntry.path : selectedEntry.path;
-      if (!targetRev) {
-        setBlobContent(null);
-        setContentLoading(false);
-        return;
-      }
-      api
-        .getSource(targetPath, ctrl.signal, targetRev)
-        .then((res) => {
-          if (reqId !== contentReqRef.current) return;
-          setBlobContent(res.content);
-          setContentLoading(false);
-        })
-        .catch((err: unknown) => {
-          if (err instanceof Error && err.name === 'AbortError') return;
-          if (reqId !== contentReqRef.current) return;
-          setContentError(err instanceof Error ? err.message : 'File not present in revision');
-          setContentLoading(false);
-        });
-    }
-
-    return () => ctrl.abort();
-  }, [selectedEntry, sourceTab, effectiveBase, effectiveTarget, surfaceVisible, effectiveDetailTab]);
 
   const commitOptions: RevisionSelectOption[] = useMemo(() => {
     const opts: RevisionSelectOption[] = loadedCommits.map((c) => ({
@@ -402,28 +300,28 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
     [mergeBases]
   );
 
+  const hasAiTab = Boolean(comparison && aiReady?.enabled);
+  const effectiveDetailTab: RightDetailTab =
+    detailTab === 'summary' && !hasAiTab ? 'files' : detailTab;
+
   const availableTabKeys = useMemo(() => {
-    const keys: Array<'files' | 'graph' | 'similarity' | 'architecture' | 'summary'> = [
-      'files',
-      'graph',
-      'similarity',
-      'architecture',
-    ];
-    if (aiPrepareArgs && aiReady?.enabled) {
+    const keys: RightDetailTab[] = ['files', 'graph', 'similarity', 'architecture'];
+    if (hasAiTab) {
       keys.push('summary');
     }
     return keys;
-  }, [aiPrepareArgs, aiReady?.enabled]);
+  }, [hasAiTab]);
 
   const handleTabKeyDown = (
     e: React.KeyboardEvent<HTMLButtonElement>,
-    currentKey: 'files' | 'graph' | 'similarity' | 'architecture' | 'summary'
+    currentKey: RightDetailTab
   ) => {
     const idx = availableTabKeys.indexOf(currentKey);
     if (idx < 0) return;
     let nextIdx: number | null = null;
     if (e.key === 'ArrowRight') nextIdx = (idx + 1) % availableTabKeys.length;
-    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + availableTabKeys.length) % availableTabKeys.length;
+    else if (e.key === 'ArrowLeft')
+      nextIdx = (idx - 1 + availableTabKeys.length) % availableTabKeys.length;
     else if (e.key === 'Home') nextIdx = 0;
     else if (e.key === 'End') nextIdx = availableTabKeys.length - 1;
     if (nextIdx !== null) {
@@ -437,10 +335,7 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
     ? Boolean(comparison?.selectedCommit)
     : Boolean(pendingBaseCommit && pendingTargetCommit);
 
-  const tabMeta: Record<
-    'files' | 'graph' | 'similarity' | 'architecture' | 'summary',
-    { label: string; shortLabel: string }
-  > = {
+  const tabMeta: Record<RightDetailTab, { label: string; shortLabel: string }> = {
     files: { label: `Changed files (${activeFiles.length})`, shortLabel: `Files (${activeFiles.length})` },
     graph: { label: 'Changes graph', shortLabel: 'Graph' },
     similarity: { label: 'Similarity', shortLabel: 'Similarity' },
@@ -457,6 +352,18 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
             <span>{isParentMode ? 'Commit vs. parent' : 'Compare commits'}</span>
           </div>
           <div className="history-compare-actions">
+            {comparison && onDetachToFloating && graphPlacement !== 'floating' && (
+              <button
+                type="button"
+                className="comparison-action-btn history-icon-action-btn"
+                onClick={onDetachToFloating}
+                disabled={loading}
+                title="Open comparison graph in floating window"
+                aria-label="Open comparison graph in floating window"
+              >
+                <MoveUpRight size={13} aria-hidden="true" />
+              </button>
+            )}
             {comparison && (
               <button
                 type="button"
@@ -611,7 +518,11 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
                 </button>
               )}
               {onDismissSameCommitPrompt && (
-                <button type="button" className="comparison-action-btn" onClick={onDismissSameCommitPrompt}>
+                <button
+                  type="button"
+                  className="comparison-action-btn"
+                  onClick={onDismissSameCommitPrompt}
+                >
                   Keep
                 </button>
               )}
@@ -646,7 +557,11 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
                 className="comparison-action-btn history-ask-btn"
                 onClick={onAskAboutComparison}
                 disabled={loading || !comparison}
-                title={!comparison ? 'Select Base A and Target B first' : 'Ask PreBase about these changes'}
+                title={
+                  !comparison
+                    ? 'Select Base A and Target B first'
+                    : 'Ask PreBase about these changes'
+                }
               >
                 <MessageSquare size={12} aria-hidden="true" />
                 <span>Ask changes</span>
@@ -753,7 +668,9 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
 
           {!isParentMode && !comparison.result.same_commit && comparison.result.same_tree && (
             <div className="comp-empty-note" role="status">
-              Net tree snapshots are identical despite {comparison.result.unique_to_base_count + comparison.result.unique_to_target_count} unique commit(s) across histories.
+              Net tree snapshots are identical despite{' '}
+              {comparison.result.unique_to_base_count + comparison.result.unique_to_target_count}{' '}
+              unique commit(s) across histories.
             </div>
           )}
 
@@ -765,29 +682,43 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
                 { key: 'graph', icon: <GitBranch size={13} aria-hidden="true" /> },
                 { key: 'similarity', icon: <Share2 size={13} aria-hidden="true" /> },
                 { key: 'architecture', icon: <Layers size={13} aria-hidden="true" /> },
-                ...(aiPrepareArgs && aiReady?.enabled
+                ...(hasAiTab
                   ? [{ key: 'summary' as const, icon: <Sparkles size={13} aria-hidden="true" /> }]
                   : []),
               ] as const
             ).map(({ key, icon }) => {
-              const isSelected = effectiveDetailTab === key;
+              const isOwnedByLeft = key !== 'graph' && leftOwnedTab === key;
+              const isSelected = effectiveDetailTab === key && !isOwnedByLeft;
               const meta = tabMeta[key];
+              const isFloatingGraph = key === 'graph' && graphPlacement === 'floating';
               return (
                 <button
                   key={key}
                   ref={(el) => {
                     tabRefs.current[key] = el;
                   }}
-                  id={`history-tab-${key}`}
+                  id={`right-tab-${key}`}
                   type="button"
                   role="tab"
                   tabIndex={isSelected ? 0 : -1}
                   aria-selected={isSelected}
-                  aria-controls={`history-tabpanel-${key}`}
+                  aria-controls={`right-tabpanel-${key}`}
                   aria-label={meta.label}
-                  title={meta.label}
-                  className={`comp-tab-btn ${isSelected ? 'active' : ''}`}
-                  onClick={() => setDetailTab(key)}
+                  title={
+                    isOwnedByLeft
+                      ? `${meta.label} (open in left sidebar — click to move here)`
+                      : isFloatingGraph
+                        ? `${meta.label} (open in floating window — click to focus)`
+                        : meta.label
+                  }
+                  className={`comp-tab-btn ${isSelected ? 'active' : ''} ${isOwnedByLeft ? 'owned-elsewhere' : ''}`}
+                  onClick={() => {
+                    if (isFloatingGraph) {
+                      onFocusFloating?.();
+                      return;
+                    }
+                    setDetailTab(key);
+                  }}
                   onKeyDown={(e) => handleTabKeyDown(e, key)}
                 >
                   {icon}
@@ -801,299 +732,113 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
             {tabMeta[effectiveDetailTab].label}
           </div>
 
-          {aiPrepareArgs && aiReady?.enabled && (
+          {effectiveDetailTab === 'graph' ? (
             <div
-              id="history-tabpanel-summary"
+              id="right-tabpanel-graph"
               role="tabpanel"
-              aria-labelledby="history-tab-summary"
-              className="history-compare-scroll"
-              style={{ display: effectiveDetailTab === 'summary' ? 'flex' : 'none' }}
-            >
-              <AiTaskPanel
-                taskKey={aiTaskKey}
-                buttonLabel={isParentMode ? 'Summarize this commit' : 'Summarize comparison'}
-                prepareArgs={aiPrepareArgs}
-                aiReady={aiReady}
-                autoEligible
-                surfaceActive={Boolean(surfaceVisible && effectiveDetailTab === 'summary' && pairComplete)}
-                onOpenAiSettings={onOpenAiSettings}
-                onInspectPath={(p) => {
-                  const found = activeFiles.find((f) => f.path === p || f.old_path === p);
-                  if (found) {
-                    setDetailTab('files');
-                    onSelectEntry(found);
-                  }
-                }}
-              />
-            </div>
-          )}
-
-          {effectiveDetailTab === 'summary' ? null : effectiveDetailTab === 'graph' ? (
-            <div
-              id="history-tabpanel-graph"
-              role="tabpanel"
-              aria-labelledby="history-tab-graph"
+              aria-labelledby="right-tab-graph"
               className="history-compare-graph-pane"
             >
-              <HistoryEmbeddedNetworkGraph
-                comparison={comparison}
-                statusFilter={statusFilter}
-                onChangeStatusFilter={onChangeStatusFilter}
-                selectedEntry={selectedEntry}
-                onInspectEntryInFiles={(entry) => {
-                  onSelectEntry(entry);
-                  setDetailTab('files');
-                }}
-                onSelectCommitHash={onSelectCommitHash}
-                onOpenRevision={onOpenRevision}
-                architectureData={architectureData}
-                theme={theme}
-                isVisible={Boolean(surfaceVisible && effectiveDetailTab === 'graph' && pairComplete)}
-              />
-            </div>
-          ) : effectiveDetailTab === 'similarity' ? (
-            <div
-              id="history-tabpanel-similarity"
-              role="tabpanel"
-              aria-labelledby="history-tab-similarity"
-              className="history-compare-scroll"
-            >
-              <SnapshotSimilarityLens
-                baseCommit={
-                  isParentMode
-                    ? comparison.selectedCommit?.selected_parent_hash ?? null
-                    : comparison.baseCommitId
-                }
-                targetCommit={comparison.targetCommitId}
-                baseLabel={
-                  isParentMode
-                    ? comparison.selectedCommit?.selected_parent_hash?.slice(0, 7) ?? 'Root'
-                    : (comparison.baseName || comparison.baseCommitId.slice(0, 7))
-                }
-                targetLabel={
-                  isParentMode
-                    ? comparison.targetCommitId.slice(0, 7)
-                    : (comparison.targetName || comparison.targetCommitId.slice(0, 7))
-                }
-                loadedCommits={loadedCommits}
-                availableBranches={availableBranches}
-                onSetComparisonEndpoints={onSetComparisonPair}
-                onOpenRevision={onOpenRevision}
-              />
-            </div>
-          ) : effectiveDetailTab === 'architecture' ? (
-            <div
-              id="history-tabpanel-architecture"
-              role="tabpanel"
-              aria-labelledby="history-tab-architecture"
-              className="history-compare-scroll"
-            >
-              <ArchitectureComparison
-                comparison={comparison}
-                lens={architectureLens}
-                selection={architectureSelection}
-                showUnchanged={architectureShowUnchanged}
-                onData={onArchitectureLoaded}
-                onLensChange={onArchitectureLensChange}
-                onSelectionChange={onArchitectureSelectionChange}
-                onShowUnchangedChange={onArchitectureShowUnchangedChange}
-                onOpenRevision={onOpenRevision}
-              />
-            </div>
-          ) : selectedEntry ? (
-            <div
-              id="history-tabpanel-files"
-              role="tabpanel"
-              aria-labelledby="history-tab-files"
-              className="history-compare-scroll history-diff-detail"
-            >
-              <button
-                type="button"
-                className="folder-back-btn"
-                onClick={() => onSelectEntry(null)}
-              >
-                <ArrowLeft size={13} />
-                <span>Back to changed files</span>
-              </button>
-
-              <div className="comp-file-header">
-                <span className={`comp-status-badge ${selectedEntry.status.toLowerCase()}`}>
-                  {selectedEntry.status}
-                </span>
-                <span className="comp-stat-mono mono">
-                  {selectedEntry.is_binary ? (
-                    'Binary'
-                  ) : (
-                    <>
-                      <span className="comp-add-text">+{selectedEntry.additions ?? '—'}</span>
-                      {' / '}
-                      <span className="comp-del-text">-{selectedEntry.deletions ?? '—'}</span>
-                    </>
-                  )}
-                </span>
-              </div>
-
-              <div className="file-path-mono mono">{selectedEntry.path}</div>
-              {selectedEntry.old_path && (
-                <div className="comp-rename-from mono">from {selectedEntry.old_path}</div>
-              )}
-
-              <div className="comp-source-tabs" role="tablist">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={sourceTab === 'diff'}
-                  className={`comp-tab-btn ${sourceTab === 'diff' ? 'active' : ''}`}
-                  onClick={() => setSourceTab('diff')}
-                >
-                  Diff
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={sourceTab === 'base'}
-                  className={`comp-tab-btn ${sourceTab === 'base' ? 'active' : ''}`}
-                  disabled={!effectiveBase || selectedEntry.status === 'Added'}
-                  onClick={() => setSourceTab('base')}
-                >
-                  Base ({effectiveBase ? effectiveBase.slice(0, 7) : 'empty'})
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={sourceTab === 'target'}
-                  className={`comp-tab-btn ${sourceTab === 'target' ? 'active' : ''}`}
-                  disabled={selectedEntry.status === 'Removed'}
-                  onClick={() => setSourceTab('target')}
-                >
-                  Target ({effectiveTarget.slice(0, 7)})
-                </button>
-              </div>
-
-              {contentLoading && (
-                <div className="inspector-loading">
-                  <Loader2 size={15} className="spinner" /> Loading {sourceTab}…
+              {graphPlacement === 'floating' ? (
+                <div className="history-embedded-graph-empty" role="status">
+                  <MoveUpRight size={20} aria-hidden="true" />
+                  <p>Comparison graph is open in the floating window.</p>
+                  <div className="history-incomplete-slot-btns">
+                    {onFocusFloating && (
+                      <button
+                        type="button"
+                        className="comparison-action-btn"
+                        onClick={onFocusFloating}
+                      >
+                        Focus window
+                      </button>
+                    )}
+                    {onDockFromFloating && (
+                      <button
+                        type="button"
+                        className="comparison-action-btn"
+                        onClick={onDockFromFloating}
+                      >
+                        <PanelRight size={12} aria-hidden="true" />
+                        <span>Dock here</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
-              )}
-              {contentError && <div className="inspector-error">{contentError}</div>}
-
-              {!contentLoading && !contentError && sourceTab === 'diff' && diffPatch && (
-                <div className="comp-diff-box">
-                  {diffPatch.truncated && (
-                    <div className="comp-diff-truncated">Diff truncated at safety limit.</div>
-                  )}
-                  {diffPatch.is_binary ? (
-                    <div className="comp-binary-note">Binary file changed.</div>
-                  ) : (
-                    <pre className="comp-diff-viewer history-diff-viewer mono">
-                      {diffPatch.patch.split(/\r?\n/).map((line, i) => {
-                        const cls =
-                          line.startsWith('+') && !line.startsWith('+++')
-                            ? 'diff-line add'
-                            : line.startsWith('-') && !line.startsWith('---')
-                              ? 'diff-line del'
-                              : line.startsWith('@@')
-                                ? 'diff-line hunk'
-                                : 'diff-line';
-                        return (
-                          <div key={i} className={cls}>
-                            {line}
-                          </div>
-                        );
-                      })}
-                    </pre>
-                  )}
+              ) : graphPlacement === 'closed' ? (
+                <div className="history-embedded-graph-empty" role="status">
+                  <GitBranch size={20} aria-hidden="true" />
+                  <p>Comparison graph is hidden.</p>
+                  <div className="history-incomplete-slot-btns">
+                    {onDockFromFloating && (
+                      <button
+                        type="button"
+                        className="comparison-action-btn"
+                        onClick={onDockFromFloating}
+                      >
+                        Dock here
+                      </button>
+                    )}
+                    {onReopenFloating && (
+                      <button
+                        type="button"
+                        className="comparison-action-btn"
+                        onClick={onReopenFloating}
+                      >
+                        Open floating
+                      </button>
+                    )}
+                  </div>
                 </div>
-              )}
-
-              {!contentLoading && !contentError && sourceTab !== 'diff' && (
-                <pre className="comp-diff-viewer history-diff-viewer mono">
-                  {blobContent ?? ''}
-                </pre>
+              ) : (
+                <HistoryEmbeddedNetworkGraph
+                  comparison={comparison}
+                  graphMode={graphMode}
+                  onChangeGraphMode={onChangeGraphMode}
+                  statusFilter={statusFilter}
+                  onChangeStatusFilter={onChangeStatusFilter}
+                  selectedEntry={selectedEntry}
+                  onInspectEntryInFiles={(entry) => {
+                    onSelectEntry(entry);
+                    setDetailTab('files');
+                  }}
+                  onInspectArchitecture={() => setDetailTab('architecture')}
+                  onSelectCommitHash={onSelectCommitHash}
+                  onOpenRevision={onOpenRevision}
+                  architectureData={architectureData}
+                  onArchitectureLoaded={onArchitectureLoaded}
+                  theme={theme}
+                  isVisible={Boolean(surfaceVisible && effectiveDetailTab === 'graph' && pairComplete)}
+                  onDetachToFloating={onDetachToFloating}
+                />
               )}
             </div>
           ) : (
-            <div
-              id="history-tabpanel-files"
-              role="tabpanel"
-              aria-labelledby="history-tab-files"
-              className="history-compare-scroll"
-            >
-              {/* Filter & Search Row */}
-              <div className="history-files-toolbar">
-                <div className="comparison-filters" role="group" aria-label="Filter changed files">
-                  {(
-                    [
-                      ['all', 'All'],
-                      ['Added', `+${activeSummary.added_files}`],
-                      ['Removed', `-${activeSummary.removed_files}`],
-                      ['Modified', `~${activeSummary.modified_files + activeSummary.mode_changed_files + activeSummary.type_changed_files}`],
-                      ['Renamed', `→${activeSummary.renamed_files}`],
-                    ] as const
-                  ).map(([val, label]) => (
-                    <button
-                      key={val}
-                      type="button"
-                      className={`comp-filter-pill ${val !== 'all' ? val.toLowerCase() : ''} ${statusFilter === val ? 'active' : ''}`}
-                      onClick={() => onChangeStatusFilter(val)}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-                <div className="history-file-search-wrap">
-                  <Search size={12} className="rev-select-search-icon" aria-hidden="true" />
-                  <input
-                    type="text"
-                    className="history-file-search-input"
-                    placeholder="Filter changed paths…"
-                    aria-label="Filter changed paths"
-                    value={pathQuery}
-                    onChange={(e) => setPathQuery(e.target.value)}
-                  />
-                </div>
-              </div>
-
-              {filteredFiles.length === 0 ? (
-                <div className="history-files-empty" role="status">
-                  {activeFiles.length === 0
-                    ? 'No file differences between these revisions.'
-                    : 'No changed files match the active filter.'}
-                </div>
-              ) : (
-                <ul className="history-changed-file-list">
-                  {filteredFiles.map((file) => (
-                    <li key={`${file.status}:${file.path}:${file.old_path ?? ''}`}>
-                      <button
-                        type="button"
-                        className="history-changed-file-row"
-                        onClick={() => onSelectEntry(file)}
-                      >
-                        <span className={`status-badge ${file.status.toLowerCase()}`}>
-                          {file.status === 'ModeChanged' ? 'M' : file.status === 'TypeChanged' ? 'T' : file.status[0]}
-                        </span>
-                        <span className="history-file-paths">
-                          <span className="mono">{file.path}</span>
-                          {file.old_path && (
-                            <span className="history-file-old-path mono">from {file.old_path}</span>
-                          )}
-                        </span>
-                        <span className="history-file-stats mono">
-                          {file.is_binary ? (
-                            'bin'
-                          ) : (
-                            <>
-                              <span className="comp-add-text">+{file.additions ?? 0}</span>{' '}
-                              <span className="comp-del-text">-{file.deletions ?? 0}</span>
-                            </>
-                          )}
-                        </span>
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
+            <HistoryComparisonTabContent
+              hostPrefix="right"
+              activeTab={effectiveDetailTab}
+              surfaceVisible={Boolean(surfaceVisible && pairComplete)}
+              comparison={comparison}
+              loadedCommits={loadedCommits}
+              availableBranches={availableBranches}
+              statusFilter={statusFilter}
+              selectedEntry={selectedEntry}
+              onSelectEntry={onSelectEntry}
+              onChangeStatusFilter={onChangeStatusFilter}
+              onSwitchToFilesTab={() => setDetailTab('files')}
+              onSelectCommitHash={onSelectCommitHash}
+              onSetComparisonPair={onSetComparisonPair}
+              onOpenRevision={onOpenRevision}
+              architectureLens={architectureLens}
+              architectureSelection={architectureSelection}
+              architectureShowUnchanged={architectureShowUnchanged}
+              onArchitectureLensChange={onArchitectureLensChange}
+              onArchitectureSelectionChange={onArchitectureSelectionChange}
+              onArchitectureShowUnchangedChange={onArchitectureShowUnchangedChange}
+              onArchitectureLoaded={onArchitectureLoaded}
+              aiReady={aiReady}
+              onOpenAiSettings={onOpenAiSettings}
+            />
           )}
         </div>
       )}

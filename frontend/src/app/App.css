@@ -7512,10 +7512,6 @@ button:focus-visible,
   border-color: var(--border-subtle);
 }
 
-line-height: 1.5;
-color: var(--text-secondary);
-}
-
 .chat-composer-dock {
   border-top: 1px solid var(--border-subtle);
   background: var(--bg-secondary);
@@ -9028,9 +9024,11 @@ color: var(--text-secondary);
     min-width: 32px;
     padding: 4px 6px;
   }
+
   .history-detail-tabs .comp-tab-label {
     display: none;
   }
+
   .history-active-panel-heading {
     display: block;
   }
@@ -10977,4 +10975,179 @@ color: var(--text-secondary);
   padding: 10px 12px;
   background: var(--bg-primary);
   flex-shrink: 0;
+}
+
+/* ===== Campaign 24: Floating Comparison Window, Left/Right Tab Ownership & 2D Graph ===== */
+
+.comparison-floating-window {
+  position: fixed;
+  z-index: 950;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-primary);
+  border: 1px solid var(--border-strong, var(--border-subtle));
+  border-radius: var(--radius-md, 8px);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.48);
+  overflow: hidden;
+  min-width: 320px;
+  min-height: 240px;
+}
+
+[data-theme='light'] .comparison-floating-window {
+  box-shadow: 0 12px 28px rgba(15, 23, 42, 0.18);
+}
+
+.comparison-floating-titlebar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  background: var(--bg-secondary);
+  border-bottom: 1px solid var(--border-subtle);
+  cursor: move;
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.comparison-floating-titlebar:focus-visible {
+  outline: 2px solid var(--accent-indigo, #6366f1);
+  outline-offset: -2px;
+}
+
+.comparison-floating-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.comparison-floating-pair {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.comparison-floating-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.comparison-floating-body {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.comparison-floating-resize-handle {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 16px;
+  height: 16px;
+  cursor: nwse-resize;
+  z-index: 8;
+}
+
+.comparison-floating-resize-handle::after {
+  content: '';
+  position: absolute;
+  right: 3px;
+  bottom: 3px;
+  width: 8px;
+  height: 8px;
+  border-right: 2px solid var(--text-muted);
+  border-bottom: 2px solid var(--text-muted);
+  opacity: 0.65;
+}
+
+.left-compare-tab-strip {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 6px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-secondary);
+  overflow-x: auto;
+  scrollbar-width: none;
+  flex-shrink: 0;
+}
+
+.left-compare-tab-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.left-compare-tab-btn {
+  flex: 1 1 auto;
+  justify-content: center;
+  min-height: 24px;
+  padding: 3px 5px;
+  gap: 3px;
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.left-compare-tab-body {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.left-compare-pinned-banner {
+  padding: 4px 10px;
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-subtle);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex-shrink: 0;
+}
+
+.comp-tab-btn.owned-elsewhere {
+  opacity: 0.72;
+}
+
+.history-graph-mode-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding-right: 4px;
+  border-right: 1px solid var(--border-subtle);
+}
+
+.history-graph-search-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 6px;
+  height: 24px;
+  border-radius: var(--radius-sm, 4px);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-primary);
+  min-width: 105px;
+  max-width: 150px;
+}
+
+.history-graph-search-input {
+  width: 100%;
+  min-width: 0;
+  background: transparent;
+  border: none;
+  outline: none;
+  color: var(--text-primary);
+  font-size: 11px;
 }

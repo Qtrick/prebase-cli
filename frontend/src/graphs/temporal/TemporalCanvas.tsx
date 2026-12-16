@@ -417,8 +417,10 @@ export const TemporalCanvas: React.FC<TemporalCanvasProps> = ({
   }, [totalContentHeight, viewportSize.height, onScrollTopChange, requestDraw]);
 
   // Reveal requested commit (works cleanly in both Commits and Evolution modes!)
+  const lastHandledRevealTsRef = useRef<number>(0);
   useEffect(() => {
     if (!revealCommitRequest?.hash) return;
+    if (revealCommitRequest.timestamp === lastHandledRevealTsRef.current) return;
     const targetNorm = revealCommitRequest.hash.toLowerCase();
     let targetYValue: number | null = null;
     if (viewMode === 'evolution' && evolution) {
@@ -431,6 +433,7 @@ export const TemporalCanvas: React.FC<TemporalCanvasProps> = ({
       if (targetNode) targetYValue = targetNode.y;
     }
     if (targetYValue !== null && scrollContainerRef.current) {
+      lastHandledRevealTsRef.current = revealCommitRequest.timestamp;
       const height = scrollContainerRef.current.clientHeight || viewportSize.height || 600;
       const maxScroll = Math.max(0, totalContentHeight - height);
       const targetY = Math.max(0, Math.min(maxScroll, targetYValue - height / 2));
@@ -1136,31 +1139,58 @@ export const TemporalCanvas: React.FC<TemporalCanvasProps> = ({
         : r.commit?.hash === selectedCommitHash,
     );
 
+    const navigateRow = (row: DisplayRow) => {
+      if (isPairSelecting) {
+        const key =
+          row.kind === 'segment' && row.evolutionItem?.kind === 'segment'
+            ? row.evolutionItem.segmentId
+            : row.commit?.hash ?? null;
+        setHoveredKey(key);
+        scrollRowIntoView(row);
+        return;
+      }
+      selectDisplayRow(row);
+    };
+
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       if (currentIndex === -1) {
-        selectDisplayRow(navigableRows[0]);
+        navigateRow(navigableRows[0]);
       } else if (currentIndex < navigableRows.length - 1) {
-        selectDisplayRow(navigableRows[currentIndex + 1]);
+        navigateRow(navigableRows[currentIndex + 1]);
       }
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
       if (currentIndex === -1) {
-        selectDisplayRow(navigableRows[navigableRows.length - 1]);
+        navigateRow(navigableRows[navigableRows.length - 1]);
       } else if (currentIndex > 0) {
-        selectDisplayRow(navigableRows[currentIndex - 1]);
+        navigateRow(navigableRows[currentIndex - 1]);
       }
     } else if (e.key === 'Home') {
       e.preventDefault();
-      selectDisplayRow(navigableRows[0]);
+      if (isPairSelecting && scrollContainerRef.current) {
+        scrollContainerRef.current.scrollTop = 0;
+        transformRef.current = { ...transformRef.current, y: 0 };
+        requestDraw();
+        setHoveredKey(
+          navigableRows[0].kind === 'segment' && navigableRows[0].evolutionItem?.kind === 'segment'
+            ? navigableRows[0].evolutionItem.segmentId
+            : navigableRows[0].commit?.hash ?? null
+        );
+      } else {
+        navigateRow(navigableRows[0]);
+      }
     } else if (e.key === 'End') {
       e.preventDefault();
-      selectDisplayRow(navigableRows[navigableRows.length - 1]);
+      navigateRow(navigableRows[navigableRows.length - 1]);
     } else if ((e.key === 'Enter' || e.key === ' ') && currentIndex >= 0) {
       const activeRow = navigableRows[currentIndex];
       if (activeRow.kind === 'segment' && activeRow.evolutionItem?.kind === 'segment') {
         e.preventDefault();
         triggerToggleWithAnchor(activeRow.evolutionItem.segmentId, activeRow.y);
+      } else if (activeRow.commit && isPairSelecting) {
+        e.preventDefault();
+        selectDisplayRow(activeRow);
       }
     } else if (e.key === 'Escape') {
       if (selectedCommitHash || selectedSegmentId) {

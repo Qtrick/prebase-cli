@@ -48,18 +48,27 @@ terminate_prebase_process() {
     fi
 
     if kill -0 "$pid" 2>/dev/null; then
+        pkill -TERM -P "$pid" 2>/dev/null || true
         kill -15 "$pid" 2>/dev/null || true
-        # Poll up to grace period in 0.05s increments (e.g. 40 * 0.05s = 2.0s)
+        # Poll up to grace period in 0.05s increments; break immediately if process exits or becomes zombie (Z)
         local poll_count
-        poll_count=$(python3 -c "import math; print(max(1, int(float('$grace_s') / 0.05)))" 2>/dev/null || echo 40)
-        for _ in $(seq 1 "$poll_count"); do
+        poll_count=$(awk -v g="$grace_s" 'BEGIN { c = int(g / 0.05); print (c < 1 ? 1 : c) }' 2>/dev/null || echo 20)
+        local i=0
+        while [ "$i" -lt "$poll_count" ]; do
             if ! kill -0 "$pid" 2>/dev/null; then
                 break
             fi
+            local st
+            st=$(ps -o stat= -p "$pid" 2>/dev/null | tr -d ' ' || true)
+            case "$st" in
+                ""|Z*) break ;;
+            esac
             sleep 0.05
+            i=$((i + 1))
         done
 
         if kill -0 "$pid" 2>/dev/null; then
+            pkill -KILL -P "$pid" 2>/dev/null || true
             kill -9 "$pid" 2>/dev/null || true
         fi
         wait "$pid" 2>/dev/null || true

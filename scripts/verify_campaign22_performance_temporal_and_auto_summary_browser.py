@@ -343,7 +343,7 @@ def main() -> None:
 
                     # Set comparison pair directly via History Search/Branch: compare main_tip (Base A) vs feat_tip (Target B) via Similarity endpoint or Compare Graph!
                     # First switch to Similarity tab to pick feat/temporal-graph branch into Target B so we exercise a TRUE diverged comparison!
-                    page.locator("button[role='tab']", has_text="Similarity").click()
+                    page.locator(".history-detail-tabs button[role='tab']", has_text="Similarity").click()
                     page.wait_for_selector("[data-testid='snapshot-similarity-panel']", timeout=10000)
                     wait_py(lambda: len(similarity_calls) >= 1, timeout_s=8.0, description="initial similarity call", page=page)
                     first_sim_req = similarity_calls[-1]
@@ -482,15 +482,15 @@ def main() -> None:
                     ok("Gate D: Hidden Summary tab fired 0 prepare requests while Changes graph was active")
 
                     # Click Summary and leave within 100ms (< 320ms dwell) -> must cancel dwell cleanly!
-                    page.locator("button[role='tab'][aria-label='Summary']").click()
+                    page.locator(".history-detail-tabs button[role='tab'][aria-label='Summary']").click()
                     page.wait_for_timeout(80)
-                    page.locator("button[role='tab'][aria-label^='Changed files']").click()
+                    page.locator(".history-detail-tabs button[role='tab'][aria-label^='Changed files']").click()
                     page.wait_for_timeout(450)
                     assert len(prepare_calls) == 0, f"Dwell < 320ms should cancel automatic summary: {prepare_calls}"
                     ok("Gate D: Sub-320ms tab visit cleanly cancelled automatic summary dwell timer")
 
                     # Click Summary and dwell >= 400ms -> triggers ONCE with trigger_mode='automatic_summary' & stays on Preview (never auto-dispatches without repo approval!)
-                    page.locator("button[role='tab']", has_text="Summary").click()
+                    page.locator(".history-detail-tabs button[role='tab']", has_text="Summary").click()
                     wait_py(lambda: len(prepare_calls) == 1, timeout_s=5.0, description="auto summary prepare after dwell", page=page)
                     assert prepare_calls[0].get("trigger_mode") == "automatic_summary", f"Wrong trigger_mode: {prepare_calls[0]}"
                     page.wait_for_selector(".ai-preview-box", timeout=5000)

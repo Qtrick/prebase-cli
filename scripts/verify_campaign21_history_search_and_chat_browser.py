@@ -184,18 +184,37 @@ def main() -> None:
                     # 3. Open two-commit comparison & verify redesigned header + Files-first tabs
                     # Commit #10 (ce10725) is Base A; jump to top (Home) and pick HEAD (index 0) as Target B.
                     page.get_by_role("button", name="Compare commits", exact=True).click()
-                    canvas_loc = page.locator("canvas.temporal-canvas")
-                    canvas_loc.press("Home")
-                    page.wait_for_timeout(300)
-                    canvas_box = canvas_loc.bounding_box()
-                    assert canvas_box is not None
-                    pos0 = page.evaluate("() => window.__prebaseTemporalDebug.getScreenPosition(0)")
-                    assert pos0 is not None
-                    page.mouse.click(canvas_box["x"] + pos0["x"], canvas_box["y"] + pos0["y"])
                     compare_pane = page.locator(".history-compare-pane")
                     expect(compare_pane).to_be_visible(timeout=15000)
-                    expect(compare_pane.locator(".history-compare-endpoint-grid")).to_be_visible()
-                    expect(compare_pane.get_by_role("tab", name=re.compile(r"Changed files"))).to_have_attribute("aria-selected", "true")
+                    canvas_loc = page.locator("canvas.temporal-canvas")
+                    canvas_loc.focus()
+                    page.keyboard.press("Home")
+                    pos0 = poll_until(
+                        page,
+                        """() => {
+                            const c = document.querySelector('canvas.temporal-canvas');
+                            const sc = document.querySelector('.temporal-scroll-container');
+                            const p = window.__prebaseTemporalDebug?.getScreenPosition?.(0);
+                            if (!c || !p) return null;
+                            const r = c.getBoundingClientRect();
+                            if (r.width <= 0 || r.height <= 0) return null;
+                            if (p.y < 0 || p.y > r.height) return { ready: false, py: p.y, h: r.height, st: sc ? sc.scrollTop : -1 };
+                            return { ready: true, x: r.left + p.x, y: r.top + p.y };
+                        }""",
+                        predicate=lambda v: isinstance(v, dict) and v.get("ready") is True,
+                        timeout_s=10.0,
+                        description="row 0 visible in temporal canvas after Home",
+                    )
+                    page.mouse.click(pos0["x"], pos0["y"])
+                    poll_until(
+                        page,
+                        "() => Boolean(window.__prebaseTemporalDebug?.getComparisonState?.()?.targetHash)",
+                        timeout_s=10.0,
+                        description="Target B endpoint selected from canvas click",
+                    )
+                    expect(compare_pane.locator(".history-compare-endpoint-grid")).to_be_visible(timeout=15000)
+                    expect(compare_pane.locator(".history-detail-tabs [role='tab']").first).to_be_visible(timeout=15000)
+                    expect(compare_pane.get_by_role("tab", name=re.compile(r"Changed files"))).to_have_attribute("aria-selected", "true", timeout=10000)
                     page.screenshot(path=str(OUT_DIR / "03-comparison-redesigned-dark-1280.png"))
 
                     # Switch to Light mode and capture

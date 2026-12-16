@@ -311,9 +311,10 @@ def main() -> None:
                     expect(page.locator(".history-compare-pane-shell")).to_be_visible()
                     ok(f"Gate C: Compact header/tabs ({geom['tabsBottomFromTop']}px) and splitter/expand/hide/reopen verified")
 
-                    # Gate D: Embedded Network Graph inside History
+                    # Gate D: Embedded Network Graph inside History (switch from 2D default to 3D for 3D debug verification)
                     page.locator("button[role='tab'][aria-label='Changes graph']").click()
                     page.wait_for_selector("[data-testid='history-embedded-network-graph']", timeout=8000)
+                    page.locator("[data-testid='history-embedded-network-graph']").get_by_role("button", name="3D", exact=True).click()
                     poll_until(
                         page,
                         "() => !!window.__prebaseHistoryCompareNetworkDebug && window.__prebaseHistoryCompareNetworkDebug.getProjectedNodes().length > 0",

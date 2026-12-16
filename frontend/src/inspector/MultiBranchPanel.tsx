@@ -20,6 +20,7 @@ interface MultiBranchPanelProps {
     sendOnRequestedAction?: boolean;
     repoId?: string;
   } | null;
+  surfaceActive?: boolean;
   onOpenAiSettings?: () => void;
   onOpenCandidate: (branchRef: string, commitId: string, label: string) => void;
   onInspectPath?: (path: string) => void;
@@ -30,6 +31,7 @@ export const MultiBranchPanel: React.FC<MultiBranchPanelProps> = ({
   referenceRef,
   mode,
   aiReady = null,
+  surfaceActive = true,
   onOpenAiSettings,
   onOpenCandidate,
   onInspectPath,
@@ -302,6 +304,7 @@ export const MultiBranchPanel: React.FC<MultiBranchPanelProps> = ({
                     semantics: result.semantics,
                   }}
                   aiReady={aiReady}
+                  surfaceActive={surfaceActive && open}
                   onOpenAiSettings={onOpenAiSettings}
                   onInspectPath={onInspectPath}
                 />

@@ -27,6 +27,13 @@ import {
   makeFileRef,
 } from './graphContextRefs';
 
+export interface FloatingCompareRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface WorkspaceLayoutPrefs {
   leftPaneOpen: boolean;
   leftPaneWidth: number;
@@ -34,6 +41,8 @@ export interface WorkspaceLayoutPrefs {
   agentPaneMode: 'closed' | 'docked' | 'expanded';
   historyComparePaneWidth: number;
   historyComparePaneMode: 'docked' | 'expanded' | 'hidden';
+  floatingCompareRect: FloatingCompareRect | null;
+  comparisonGraphMode: '2d' | '3d';
 }
 
 const LAYOUT_PREFS_KEY = 'prebase_workspace_layout_v1';
@@ -47,10 +56,50 @@ export const MIN_HISTORY_TIMELINE_WIDTH = 280;
 export const MIN_HISTORY_COMPARE_WIDTH = 320;
 export const MAX_HISTORY_COMPARE_WIDTH = 960;
 export const DEFAULT_HISTORY_COMPARE_WIDTH = 480;
+export const MIN_FLOATING_COMPARE_WIDTH = 360;
+export const MIN_FLOATING_COMPARE_HEIGHT = 280;
+export const DEFAULT_FLOATING_COMPARE_WIDTH = 760;
+export const DEFAULT_FLOATING_COMPARE_HEIGHT = 540;
 
 export function clampPaneWidth(val: unknown, min: number, max: number, fallback: number): number {
   if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
   return Math.round(Math.max(min, Math.min(max, val)));
+}
+
+export function clampFloatingRect(
+  raw: unknown,
+  viewportW = typeof window !== 'undefined' ? window.innerWidth : 1280,
+  viewportH = typeof window !== 'undefined' ? window.innerHeight : 800
+): FloatingCompareRect {
+  const safeW = Math.max(320, Number.isFinite(viewportW) ? viewportW : 1280);
+  const safeH = Math.max(240, Number.isFinite(viewportH) ? viewportH : 800);
+  const topMargin = 48;
+  const bottomMargin = 48;
+  const sideMargin = 12;
+  const maxAvailW = Math.max(280, safeW - sideMargin * 2);
+  const maxAvailH = Math.max(220, safeH - topMargin - bottomMargin);
+  const minW = Math.min(MIN_FLOATING_COMPARE_WIDTH, maxAvailW);
+  const minH = Math.min(MIN_FLOATING_COMPARE_HEIGHT, maxAvailH);
+  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const width = clampPaneWidth(
+    obj.width,
+    minW,
+    maxAvailW,
+    Math.min(DEFAULT_FLOATING_COMPARE_WIDTH, maxAvailW)
+  );
+  const height = clampPaneWidth(
+    obj.height,
+    minH,
+    maxAvailH,
+    Math.min(DEFAULT_FLOATING_COMPARE_HEIGHT, maxAvailH)
+  );
+  const defaultX = Math.max(sideMargin, Math.round((safeW - width) / 2));
+  const defaultY = Math.max(topMargin, Math.round((safeH - height) / 2));
+  const maxX = Math.max(sideMargin, safeW - width - sideMargin);
+  const maxY = Math.max(topMargin, safeH - height - bottomMargin);
+  const x = clampPaneWidth(obj.x, sideMargin, maxX, defaultX);
+  const y = clampPaneWidth(obj.y, topMargin, maxY, defaultY);
+  return { x, y, width, height };
 }
 
 export function readLayoutPrefs(): WorkspaceLayoutPrefs {
@@ -61,6 +110,8 @@ export function readLayoutPrefs(): WorkspaceLayoutPrefs {
     agentPaneMode: 'closed',
     historyComparePaneWidth: DEFAULT_HISTORY_COMPARE_WIDTH,
     historyComparePaneMode: 'docked',
+    floatingCompareRect: null,
+    comparisonGraphMode: '2d',
   };
   try {
     const raw = localStorage.getItem(LAYOUT_PREFS_KEY);
@@ -69,6 +120,8 @@ export function readLayoutPrefs(): WorkspaceLayoutPrefs {
     if (!parsed || typeof parsed !== 'object') return defaults;
     const mode = parsed.agentPaneMode;
     const historyMode = parsed.historyComparePaneMode;
+    const graphMode = parsed.comparisonGraphMode;
+    const rawFloat = parsed.floatingCompareRect;
     return {
       leftPaneOpen: typeof parsed.leftPaneOpen === 'boolean' ? parsed.leftPaneOpen : true,
       leftPaneWidth: clampPaneWidth(
@@ -95,6 +148,9 @@ export function readLayoutPrefs(): WorkspaceLayoutPrefs {
         historyMode === 'docked' || historyMode === 'expanded' || historyMode === 'hidden'
           ? historyMode
           : 'docked',
+      floatingCompareRect:
+        rawFloat && typeof rawFloat === 'object' ? clampFloatingRect(rawFloat) : null,
+      comparisonGraphMode: graphMode === '3d' ? '3d' : '2d',
     };
   } catch {
     return defaults;

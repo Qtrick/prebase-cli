@@ -53,6 +53,7 @@ interface ComparisonInspectorProps {
     sendOnRequestedAction?: boolean;
     repoId?: string;
   } | null;
+  surfaceActive?: boolean;
   onOpenAiSettings?: () => void;
   onExit: () => void;
 }
@@ -80,6 +81,7 @@ export const ComparisonInspector: React.FC<ComparisonInspectorProps> = ({
   activeHotspotId = null,
   onSelectHotspotFilter,
   aiReady = null,
+  surfaceActive = true,
   onOpenAiSettings = () => {},
   onExit,
 }) => {
@@ -685,6 +687,7 @@ export const ComparisonInspector: React.FC<ComparisonInspectorProps> = ({
               autoEligible
               prepareArgs={aiPrepareArgs}
               aiReady={aiReady}
+              surfaceActive={surfaceActive}
               onOpenAiSettings={onOpenAiSettings}
               onInspectPath={(path) => {
                 const match = activeFiles.find((f) => f.path === path || f.old_path === path);
@@ -951,6 +954,7 @@ export const ComparisonInspector: React.FC<ComparisonInspectorProps> = ({
             referenceRef={comparison.baseRef}
             mode={comparison.mode}
             aiReady={aiReady}
+            surfaceActive={surfaceActive}
             onOpenAiSettings={onOpenAiSettings}
             onOpenCandidate={(_branchRef, commitId, label) => onOpenRevision(commitId, label)}
             onInspectPath={(path) => {
