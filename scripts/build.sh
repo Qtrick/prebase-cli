@@ -229,6 +229,10 @@ compute_deps_hash() {
 }
 
 compute_frontend_hash() {
+  local hash_cmd="shasum -a 256"
+  if command -v sha256sum >/dev/null 2>&1; then
+    hash_cmd="sha256sum"
+  fi
   {
     for cfg in index.html package.json package-lock.json tsconfig.json vite.config.ts; do
       if [[ -f "$FRONTEND_DIR/$cfg" ]]; then
@@ -237,9 +241,7 @@ compute_frontend_hash() {
     done
     for sub in src public; do
       if [[ -d "$FRONTEND_DIR/$sub" ]]; then
-        while IFS= read -r rel_file; do
-          printf '%s:%s\n' "$rel_file" "$(sha256_file "$FRONTEND_DIR/$rel_file")"
-        done < <(cd "$FRONTEND_DIR" && find "$sub" -type f ! -name '.DS_Store' | LC_ALL=C sort)
+        (cd "$FRONTEND_DIR" && find "$sub" -type f ! -name '.DS_Store' -print0 | LC_ALL=C sort -z | xargs -0 $hash_cmd)
       fi
     done
   } | sha256_stdin
@@ -339,7 +341,7 @@ if [[ "$BUILD_FRONTEND" == "true" ]]; then
       rm -f "$DIST_DIR"
     fi
     if [[ -d "$DIST_DIR" ]]; then
-      OLD_DIST_DIR="$ROOT_DIR/crates/prebase-server/.dist.old.$$"
+      OLD_DIST_DIR="$(mktemp -d "$ROOT_DIR/crates/prebase-server/.dist.old.XXXXXX")"
       mv "$DIST_DIR" "$OLD_DIST_DIR"
       mv "$STAGING_DIR" "$DIST_DIR"
       rm -rf "$OLD_DIST_DIR"
@@ -412,7 +414,7 @@ fi
 
 if [[ "$MODE" == "install" ]]; then
   echo "==> Installing prebase executable to $DEST_DIR..."
-  TMP_FILE="$DEST_DIR/.prebase.tmp.$$"
+  TMP_FILE="$(mktemp "$DEST_DIR/.prebase.tmp.XXXXXX")"
   cp "$BIN_SRC" "$TMP_FILE"
   chmod 755 "$TMP_FILE"
 
@@ -425,7 +427,7 @@ if [[ "$MODE" == "install" ]]; then
 
 elif [[ "$MODE" == "link" ]]; then
   echo "==> Creating symlink in $DEST_DIR..."
-  TMP_LINK="$DEST_DIR/.prebase.link.tmp.$$"
+  TMP_LINK="$(mktemp -u "$DEST_DIR/.prebase.link.tmp.XXXXXX")"
   ln -s "$BIN_SRC" "$TMP_LINK"
 
   if [[ -L "$TARGET_BIN" ]]; then

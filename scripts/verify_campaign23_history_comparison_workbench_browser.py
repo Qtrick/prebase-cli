@@ -311,25 +311,26 @@ def main() -> None:
                     expect(page.locator(".history-compare-pane-shell")).to_be_visible()
                     ok(f"Gate C: Compact header/tabs ({geom['tabsBottomFromTop']}px) and splitter/expand/hide/reopen verified")
 
-                    # Gate D: Embedded Network Graph inside History (switch from 2D default to 3D for 3D debug verification)
+                    # Gate D: Embedded 2D Comparison Graph inside History (Compact default + Detailed toggle, no 3D)
                     page.locator("button[role='tab'][aria-label='Changes graph']").click()
                     page.wait_for_selector("[data-testid='history-embedded-network-graph']", timeout=8000)
-                    page.locator("[data-testid='history-embedded-network-graph']").get_by_role("button", name="3D", exact=True).click()
+                    expect(page.locator("[data-testid='history-embedded-network-graph']").get_by_role("button", name="3D", exact=True)).to_have_count(0)
+                    expect(page.locator("[data-testid='history-embedded-network-graph']").get_by_role("button", name="Compact", exact=True)).to_have_attribute("aria-pressed", "true")
                     poll_until(
                         page,
-                        "() => !!window.__prebaseHistoryCompareNetworkDebug && window.__prebaseHistoryCompareNetworkDebug.getProjectedNodes().length > 0",
-                        description="embedded network graph painted",
+                        "() => !!window.__prebaseHistoryCompare2DDebug && window.__prebaseHistoryCompare2DDebug.getProjectedNodes().length > 0",
+                        description="embedded 2D comparison graph painted",
                     )
                     assert len(history_graph_calls) == 0, f"Commit ancestry should not auto-fetch: {history_graph_calls}"
                     assert len(patch_match_calls) == 0, f"Patch matches should not auto-fetch: {patch_match_calls}"
                     page.screenshot(path=str(OUT_DIR / "c23-embedded-graph-dark-1280.png"))
 
-                    # Click a node in embedded graph -> View diff navigates to Changed files within History
+                    # Click a node in embedded 2D graph -> selection card -> View diff navigates to Changed files
                     node_pt = page.evaluate("""() => {
-                        const nodes = window.__prebaseHistoryCompareNetworkDebug.getProjectedNodes();
+                        const nodes = window.__prebaseHistoryCompare2DDebug.getProjectedNodes();
                         return nodes.length > 0 ? { x: nodes[0].screenX, y: nodes[0].screenY } : null;
                     }""")
-                    gbox = page.locator("[data-testid='history-embedded-network-graph'] canvas.network-canvas").bounding_box()
+                    gbox = page.locator("[data-testid='history-embedded-network-graph'] canvas.history-2d-canvas").bounding_box()
                     assert node_pt and gbox and gbox["width"] > 200 and gbox["height"] > 150
                     page.mouse.click(gbox["x"] + node_pt["x"], gbox["y"] + node_pt["y"])
                     page.wait_for_selector(".history-graph-selection-card", timeout=5000)

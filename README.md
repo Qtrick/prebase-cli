@@ -81,7 +81,11 @@ AI features are **disabled by default** and **off unless you configure your own 
 ```
 
 ### Windows (x86_64)
-> **Platform status**: Native Windows x86_64 support (handle-based path containment, Windows ACLs, `LockFileEx` startup locking, process liveness checks, PowerShell build/install scripts, and Windows CI/release workflows) has been implemented and is pending native `windows-latest` CI runner verification.
+> **Platform status**: Native Windows x86_64 support (handle-based path containment, Windows ACLs, `LockFileEx` startup locking, process liveness checks, PowerShell build/install scripts, and Windows CI/release workflows) is verified on `windows-latest` CI.
+
+### Prebuilt Release Artifacts vs. Source Builds
+- **Prebuilt binaries** (published on `v*` release tags): Download the platform archive and `.sha256` checksum from GitHub Releases, verify the checksum, and extract the single `prebase` executable to a directory on your `PATH` (no Rust or Node.js toolchain required).
+- **Source build & fast developer iteration**: Use `./scripts/install.sh` (or `./scripts/build.sh --install`) for a full optimized release build, or `./scripts/build.sh --dev` / `./scripts/dev.sh` during active frontend development to skip Rust recompilation on frontend edits.
 
 ```powershell
 # Build & install to %LOCALAPPDATA%\PreBase\bin\prebase.exe

@@ -172,7 +172,7 @@ def main() -> int:
                     # 1. Atomic tab ownership: left starts on Inspector, right starts on Files
                     left_strip = page.locator(".left-compare-tab-strip")
                     expect(left_strip).to_be_visible(timeout=10000)
-                    left_files_btn = left_strip.get_by_role("tab", name="Files")
+                    left_files_btn = left_strip.locator("#left-tab-files")
                     left_files_btn.click()
                     expect(left_files_btn).to_have_attribute("aria-selected", "true")
                     # Right dock must have switched away from Files -> Graph (not duplicating Files!)
@@ -183,13 +183,14 @@ def main() -> int:
                     ), "Expected exactly 1 comparison graph instance"
                     ok("Atomic last-selection-wins tab ownership verified without duplication")
 
-                    # 2. 2D comparison graph default + debug metrics
+                    # 2. 2D comparison graph default (Compact) + absence of removed 3D/floating controls
                     graph_wrap = page.locator("[data-testid='history-embedded-network-graph']")
                     expect(graph_wrap).to_be_visible(timeout=10000)
-                    btn_2d = graph_wrap.get_by_role("button", name="2D", exact=True)
-                    btn_3d = graph_wrap.get_by_role("button", name="3D", exact=True)
-                    expect(btn_2d).to_have_attribute("aria-pressed", "true")
-                    page.wait_for_selector("[data-testid='comparison-2d-canvas-wrap']", timeout=10000)
+                    expect(graph_wrap.get_by_role("button", name="Compact", exact=True)).to_have_attribute("aria-pressed", "true")
+                    expect(graph_wrap.get_by_role("button", name="3D", exact=True)).to_have_count(0)
+                    expect(page.locator("[data-testid='comparison-floating-window']")).to_have_count(0)
+                    expect(page.locator("[aria-label*='floating comparison' i], [title*='floating window' i]")).to_have_count(0)
+                    page.wait_for_selector(".history-2d-canvas", timeout=10000)
                     poll_until(
                         page,
                         "() => Boolean(window.__prebaseHistoryCompare2DDebug && window.__prebaseHistoryCompare2DDebug.getMetrics().valid)",
@@ -197,58 +198,18 @@ def main() -> int:
                         description="2D comparison canvas metrics",
                     )
                     page.screenshot(path=str(OUT_DIR / "c24_dark_docked_2d.png"))
-                    ok("Readable 2D comparison graph active by default with valid canvas backing store")
+                    ok("Readable 2D comparison graph active by default with 3D/floating absent")
 
-                    # Toggle 3D -> 2D
-                    btn_3d.click()
-                    expect(btn_3d).to_have_attribute("aria-pressed", "true")
-                    btn_2d.click()
-                    expect(btn_2d).to_have_attribute("aria-pressed", "true")
-                    ok("2D | 3D graph mode toggle works cleanly")
+                    # Toggle Detailed -> Compact
+                    graph_wrap.get_by_role("button", name="Detailed", exact=True).click()
+                    expect(graph_wrap.get_by_role("button", name="Detailed", exact=True)).to_have_attribute("aria-pressed", "true")
+                    graph_wrap.get_by_role("button", name="Compact", exact=True).click()
+                    expect(graph_wrap.get_by_role("button", name="Compact", exact=True)).to_have_attribute("aria-pressed", "true")
+                    ok("Compact | Detailed appearance toggle works cleanly")
 
-                    # 3. Detach to modeless floating window
-                    graph_wrap.get_by_role("button", name="Open comparison graph in floating window").click()
-                    float_win = page.locator("[data-testid='comparison-floating-window']")
-                    expect(float_win).to_be_visible(timeout=10000)
-                    expect(float_win).to_have_attribute("aria-modal", "false")
-                    assert (
-                        page.locator("[data-testid='history-embedded-network-graph']").count() == 1
-                    ), "Floating graph must not duplicate docked graph"
-                    ok("Modeless floating comparison window opened with single graph authority")
-
-                    # Drag floating header and resize SE handle
-                    box_before = float_win.bounding_box()
-                    assert box_before is not None
-                    hdr = float_win.locator(".comparison-floating-titlebar")
-                    hdr_box = hdr.bounding_box()
-                    assert hdr_box is not None
-                    page.mouse.move(hdr_box["x"] + 60, hdr_box["y"] + hdr_box["height"] / 2)
-                    page.mouse.down()
-                    page.mouse.move(hdr_box["x"] + 120, hdr_box["y"] + hdr_box["height"] / 2 + 25)
-                    page.mouse.up()
-                    box_after_drag = float_win.bounding_box()
-                    assert box_after_drag is not None
-                    assert box_after_drag["x"] > box_before["x"] + 20, "Floating window did not drag"
-
-                    se = float_win.locator(".comparison-floating-resize-handle")
-                    se_box = se.bounding_box()
-                    assert se_box is not None
-                    page.mouse.move(se_box["x"] + 4, se_box["y"] + 4)
-                    page.mouse.down()
-                    page.mouse.move(se_box["x"] + 44, se_box["y"] + 34)
-                    page.mouse.up()
-                    box_after_resize = float_win.bounding_box()
-                    assert box_after_resize is not None
-                    assert box_after_resize["width"] >= box_after_drag["width"] + 20, "Floating window did not resize"
-                    page.screenshot(path=str(OUT_DIR / "c24_dark_floating_2d.png"))
-                    ok("Floating window pointer drag and SE corner resize verified")
-
-                    # Navigate to Network while floating window stays open; workspace stays interactive
+                    # 3. Navigate to Network and warm return to History: 0 redundant commit fetches, 0 loading overlays
                     page.get_by_role("button", name="Network", exact=True).click()
-                    expect(float_win).to_be_visible(timeout=5000)
-                    ok("Floating window persists across Network view navigation")
-
-                    # Warm return to History: 0 redundant commit fetches, 0 loading overlays
+                    page.wait_for_timeout(150)
                     fetches_before_warm = len(commit_requests)
                     page.get_by_role("button", name="History", exact=True).click()
                     page.wait_for_timeout(450)
@@ -258,43 +219,28 @@ def main() -> int:
                     assert page.locator(".temporal-loading-overlay").count() == 0, (
                         "Unexpected foreground .temporal-loading-overlay on warm return"
                     )
-                    ok("Warm History <-> Network navigation caused 0 redundant fetches and 0 loading overlays")
+                    expect(graph_wrap).to_be_visible(timeout=5000)
+                    ok("Warm History <-> Network navigation caused 0 redundant fetches and preserved docked graph")
 
-                    # Close floating window -> Show comparison graph reopen button appears
-                    float_win.get_by_role("button", name="Close floating comparison window").click()
-                    expect(float_win).to_be_hidden(timeout=5000)
-                    reopen_btn = page.get_by_role("button", name="Show comparison graph")
-                    expect(reopen_btn).to_be_visible(timeout=5000)
-                    reopen_btn.click()
-                    expect(float_win).to_be_visible(timeout=5000)
-                    ok("Close and persistent 'Show comparison graph' reopen flow verified")
+                    # 4. Dock expand/restore/hide/reopen + light theme
+                    page.locator("button[aria-label='Expand comparison']").click()
+                    expect(page.locator(".history-timeline-pane")).to_be_hidden()
+                    page.locator("button[aria-label='Restore comparison size']").click()
+                    expect(page.locator(".history-timeline-pane")).to_be_visible()
 
-                    # Capture light theme + narrow 980px viewport
                     theme_btn = page.locator("button.theme-toggle-btn").first
                     expect(theme_btn).to_be_visible(timeout=5000)
                     theme_btn.click()
                     page.wait_for_timeout(200)
-                    page.screenshot(path=str(OUT_DIR / "c24_light_floating_2d.png"))
+                    page.screenshot(path=str(OUT_DIR / "c24_light_docked_2d.png"))
                     theme_btn.click()
                     page.wait_for_timeout(150)
 
-                    page.set_viewport_size({"width": 980, "height": 760})
-                    page.wait_for_timeout(250)
-                    narrow_box = float_win.bounding_box()
-                    assert narrow_box is not None
-                    assert narrow_box["x"] + narrow_box["width"] <= 980, (
-                        f"Floating window overflowed narrow viewport: {narrow_box}"
-                    )
-                    page.screenshot(path=str(OUT_DIR / "c24_narrow_floating_2d.png"))
-                    ok("Narrow viewport clamping and light theme screenshot verified")
-
-                    # Dock back into History
-                    float_win.get_by_role("button", name="Dock comparison graph").click()
-                    expect(float_win).to_be_hidden(timeout=5000)
-                    expect(page.locator(".history-detail-tabs [role='tab']", has_text="Graph")).to_have_attribute(
-                        "aria-selected", "true"
-                    )
-                    ok("Dock comparison graph returns graph to right History workbench")
+                    page.locator("button[aria-label='Hide comparison']").click()
+                    expect(page.locator(".history-compare-pane-shell")).to_be_hidden()
+                    page.locator("button.history-show-compare-btn").click()
+                    expect(page.locator(".history-compare-pane-shell")).to_be_visible()
+                    ok("Docked comparison expand/restore/hide/show and light theme verified")
 
                     browser.close()
             finally:

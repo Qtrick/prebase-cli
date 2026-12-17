@@ -218,6 +218,9 @@ jobs:
       - name: Run Campaign 24 Floating Comparison, 2D Graph & Workspace Stability Verification
         run: python3 scripts/verify_campaign24_floating_comparison_workspace_browser.py
 
+      - name: Run Campaign 25 Comparison Graph & Design Verification
+        run: python3 scripts/verify_campaign25_comparison_graph_and_design_browser.py
+
       - name: Run Performance Benchmarks
         run: ./scripts/benchmark.sh
 
@@ -343,6 +346,8 @@ jobs:
           python scripts/verify_campaign23_history_comparison_workbench_browser.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/verify_campaign24_floating_comparison_workspace_browser.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/verify_campaign25_comparison_graph_and_design_browser.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload browser failure artifacts on failure

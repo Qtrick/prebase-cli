@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { buildComparison2DLayout, hitTestComparison2D } from '../comparison2DLayout';
+import {
+  buildComparison2DLayout,
+  formatLineStatsLabel,
+  hitTestComparison2D,
+  intersectShapeBoundary,
+} from '../comparison2DLayout';
 import { ComparisonGraphModel } from '../comparisonGraph';
 import { GraphSnapshot } from '../../types/graph';
 import { ArchitectureComparison } from '../../types/architecture';
@@ -143,5 +148,100 @@ describe('comparison2DLayout', () => {
     expect(layout.edges).toHaveLength(1);
     expect(layout.edges[0].status).toBe('removed');
     expect(layout.edges[0].uncertain).toBe(true);
+  });
+
+  it('preserves world centers across Compact <-> Detailed and supports area focus & disjoint hit targets', () => {
+    const model = makeModel();
+    const compact = buildComparison2DLayout({
+      model,
+      appearance: 'compact',
+      focusedAreaId: 'src/a',
+    });
+    const detailed = buildComparison2DLayout({
+      model,
+      appearance: 'detailed',
+      focusedAreaId: 'src/a',
+    });
+    expect(compact.nodes).toHaveLength(1);
+    expect(detailed.nodes).toHaveLength(1);
+    expect(compact.nodes[0].cx).toBe(detailed.nodes[0].cx);
+    expect(compact.nodes[0].cy).toBe(detailed.nodes[0].cy);
+
+    // Overview area hit target is disjoint from node hit target
+    const overview = buildComparison2DLayout({ model, appearance: 'compact' });
+    const area0 = overview.areas[0];
+    const areaHit = hitTestComparison2D(overview, area0.x + 16, area0.y + 12);
+    expect(areaHit?.kind).toBe('area');
+  });
+
+  it('formats line stats truthfully for counts, zero, null/unknown, and binary', () => {
+    expect(
+      formatLineStatsLabel({
+        path: 'a.ts',
+        status: 'Modified',
+        is_binary: false,
+        content_changed: true,
+        mode_changed: false,
+        additions: 12,
+        deletions: 3,
+      })
+    ).toEqual({ kind: 'counts', additions: 12, deletions: 3, text: '+12 −3' });
+
+    expect(
+      formatLineStatsLabel({
+        path: 'b.ts',
+        status: 'Renamed',
+        is_binary: false,
+        content_changed: false,
+        mode_changed: false,
+        additions: 0,
+        deletions: 0,
+      })
+    ).toEqual({ kind: 'counts', additions: 0, deletions: 0, text: '+0 −0' });
+
+    expect(
+      formatLineStatsLabel({
+        path: 'c.ts',
+        status: 'Modified',
+        is_binary: false,
+        content_changed: true,
+        mode_changed: false,
+        additions: null,
+        deletions: null,
+      })
+    ).toEqual({ kind: 'unavailable', additions: null, deletions: null, text: '—' });
+
+    expect(
+      formatLineStatsLabel({
+        path: 'logo.png',
+        status: 'Added',
+        is_binary: true,
+        content_changed: true,
+        mode_changed: false,
+        additions: null,
+        deletions: null,
+      })
+    ).toEqual({ kind: 'binary', additions: null, deletions: null, text: 'Binary' });
+
+    expect(formatLineStatsLabel(null)).toEqual({
+      kind: 'none',
+      additions: null,
+      deletions: null,
+      text: '',
+    });
+  });
+
+  it('computes exact boundary intersections for circles and rectangles', () => {
+    const cPt = intersectShapeBoundary(100, 100, 200, 100, { kind: 'circle', radius: 13 });
+    expect(cPt.x).toBeCloseTo(113, 4);
+    expect(cPt.y).toBeCloseTo(100, 4);
+
+    const rPt = intersectShapeBoundary(100, 100, 100, 200, {
+      kind: 'rect',
+      width: 166,
+      height: 44,
+    });
+    expect(rPt.x).toBeCloseTo(100, 4);
+    expect(rPt.y).toBeCloseTo(122, 4);
   });
 });

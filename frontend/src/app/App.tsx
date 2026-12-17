@@ -57,7 +57,6 @@ import { BranchSelector, RepositoryViewContext } from '../components/BranchSelec
 import { ComparisonBar } from '../components/ComparisonBar';
 import { HistoryComparisonDetail } from '../components/HistoryComparisonDetail';
 import { HistoryComparisonTabContent } from '../components/HistoryComparisonTabContent';
-import { ComparisonFloatingWindow } from '../components/ComparisonFloatingWindow';
 import { HistorySearchBar } from '../components/HistorySearchBar';
 import { HistoryActivityStrip } from '../components/HistoryActivityStrip';
 import { SegmentInspector } from '../inspector/SegmentInspector';
@@ -104,6 +103,8 @@ import {
   Filter,
   SlidersHorizontal,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   Check,
   ZoomIn,
   ZoomOut,
@@ -151,17 +152,13 @@ import {
 import {
   ComparisonPresentationState,
   LeftDetailTab,
-  closeFloatingGraph,
   createInitialComparisonPresentation,
-  detachGraphToFloating,
-  dockFloatingGraph,
   reconcilePresentationAiEnabled,
-  reopenFloatingGraph,
   resetPresentationOnExit,
   selectLeftTab,
   selectRightTab,
-  setComparisonGraphMode,
 } from '../utils/comparisonPresentation';
+import { useHorizontalTabDrag } from '../utils/useHorizontalTabDrag';
 import { AiSettingsResponse } from '../types/ai';
 const ChatPage = lazy(() =>
   import('../components/ChatPage').then((m) => ({ default: m.ChatPage }))
@@ -509,9 +506,8 @@ export const App: React.FC = () => {
   const [historyStageWidth, setHistoryStageWidth] = useState<number>(0);
   const [comparisonPresentation, setComparisonPresentation] =
     useState<ComparisonPresentationState>(() =>
-      createInitialComparisonPresentation(layoutPrefs.comparisonGraphMode)
+      createInitialComparisonPresentation()
     );
-  const [floatingFocusNonce, setFloatingFocusNonce] = useState(0);
   const loadedHistoryKeyRef = useRef<string>('');
   const commitsRef = useRef<CommitSummary[]>(commits);
   commitsRef.current = commits;
@@ -2152,7 +2148,7 @@ return () => window.removeEventListener('keydown', handleKeyDown);
     clearHistoryCompareResults();
     setSameCommitPromptOpen(false);
     setHistoryCompareDraft((prev) => exitComparisonSession(prev));
-    setComparisonPresentation((prev) => resetPresentationOnExit(prev));
+    setComparisonPresentation(resetPresentationOnExit());
     setAnnouncement('Exited History commit comparison');
   }, [clearHistoryCompareResults]);
 
@@ -3146,6 +3142,15 @@ return () => window.removeEventListener('keydown', handleKeyDown);
   }, [setIsAiSettingsOpen]);
 
   const aiEnabled = Boolean(aiReady?.enabled);
+  const leftTabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const leftTabKeys = useMemo<LeftDetailTab[]>(
+    () =>
+      aiEnabled
+        ? ['inspector', 'files', 'similarity', 'architecture', 'summary']
+        : ['inspector', 'files', 'similarity', 'architecture'],
+    [aiEnabled]
+  );
+  const leftTabDrag = useHorizontalTabDrag(leftTabKeys, leftTabRefs);
   useEffect(() => {
     setComparisonPresentation((prev) => reconcilePresentationAiEnabled(prev, aiEnabled));
   }, [aiEnabled]);
@@ -3412,47 +3417,82 @@ return () => window.removeEventListener('keydown', handleKeyDown);
 
                 <div className="left-inspector-body" data-testid="left-contextual-inspector">
                   {(historyCompareDraft.sessionActive && historyComparison) && (
-                    <div className="left-compare-tab-strip" role="tablist" aria-label="Left sidebar comparison views">
-                      {(
-                        [
-                          { key: 'inspector' as LeftDetailTab, label: 'Inspector', icon: <Compass size={12} aria-hidden="true" /> },
-                          { key: 'files' as LeftDetailTab, label: 'Files', icon: <FileCode size={12} aria-hidden="true" /> },
-                          { key: 'similarity' as LeftDetailTab, label: 'Similarity', icon: <Share2 size={12} aria-hidden="true" /> },
-                          { key: 'architecture' as LeftDetailTab, label: 'Architecture', icon: <Layers size={12} aria-hidden="true" /> },
-                          ...(aiEnabled
-                            ? [{ key: 'summary' as LeftDetailTab, label: 'Summary', icon: <Sparkles size={12} aria-hidden="true" /> }]
-                            : []),
-                        ] as const
-                      ).map(({ key, label, icon }) => {
-                        const isSelected = comparisonPresentation.leftTab === key;
-                        const ownedByRight = key !== 'inspector' && comparisonPresentation.rightTab === key;
-                        return (
-                          <button
-                            key={key}
-                            id={`left-tab-${key}`}
-                            type="button"
-                            role="tab"
-                            tabIndex={isSelected ? 0 : -1}
-                            aria-selected={isSelected}
-                            aria-controls={key === 'inspector' ? undefined : `left-tabpanel-${key}`}
-                            aria-label={label}
-                            title={
-                              ownedByRight
-                                ? `${label} (open in right pane — click to move to left)`
-                                : label
-                            }
-                            className={`comp-tab-btn left-compare-tab-btn ${isSelected ? 'active' : ''} ${ownedByRight ? 'owned-elsewhere' : ''}`}
-                            onClick={() =>
-                              setComparisonPresentation((prev) =>
-                                selectLeftTab(prev, key, aiEnabled)
-                              )
-                            }
-                          >
-                            {icon}
-                            <span className="left-compare-tab-label">{label}</span>
-                          </button>
-                        );
-                      })}
+                    <div className="left-compare-tab-strip-wrap">
+                      {leftTabDrag.overflow.left && (
+                        <button
+                          type="button"
+                          className="tab-strip-scroll-btn"
+                          onClick={() => leftTabDrag.scrollByStep(-84)}
+                          aria-label="Scroll left sidebar tabs left"
+                          tabIndex={-1}
+                        >
+                          <ChevronLeft size={12} aria-hidden="true" />
+                        </button>
+                      )}
+                      <div
+                        ref={leftTabDrag.stripRef}
+                        className="left-compare-tab-strip"
+                        role="tablist"
+                        aria-label="Left sidebar comparison views"
+                        {...leftTabDrag.stripProps}
+                      >
+                        {(
+                          [
+                            { key: 'inspector' as LeftDetailTab, shortLabel: 'Inspect', label: 'Inspector', icon: <Compass size={12} aria-hidden="true" /> },
+                            { key: 'files' as LeftDetailTab, shortLabel: 'Files', label: 'Changed files', icon: <FileCode size={12} aria-hidden="true" /> },
+                            { key: 'similarity' as LeftDetailTab, shortLabel: 'Similar', label: 'Snapshot similarity', icon: <Share2 size={12} aria-hidden="true" /> },
+                            { key: 'architecture' as LeftDetailTab, shortLabel: 'Arch', label: 'Architecture', icon: <Layers size={12} aria-hidden="true" /> },
+                            ...(aiEnabled
+                              ? [{ key: 'summary' as LeftDetailTab, shortLabel: 'Summary', label: 'Summary', icon: <Sparkles size={12} aria-hidden="true" /> }]
+                              : []),
+                          ] as const
+                        ).map(({ key, shortLabel, label, icon }) => {
+                          const isSelected = comparisonPresentation.leftTab === key;
+                          const ownedByRight = key !== 'inspector' && comparisonPresentation.rightTab === key;
+                          return (
+                            <button
+                              key={key}
+                              ref={(el) => {
+                                leftTabRefs.current[key] = el;
+                              }}
+                              id={`left-tab-${key}`}
+                              type="button"
+                              role="tab"
+                              tabIndex={isSelected ? 0 : -1}
+                              aria-selected={isSelected}
+                              aria-controls={`left-tabpanel-${key}`}
+                              aria-label={label}
+                              title={
+                                ownedByRight
+                                  ? `${label} (open in right pane — click to move to left)`
+                                  : label
+                              }
+                              className={`comp-tab-btn left-compare-tab-btn ${isSelected ? 'active' : ''} ${ownedByRight ? 'owned-elsewhere' : ''}`}
+                              onClick={() => {
+                                setComparisonPresentation((prev) =>
+                                  selectLeftTab(prev, key, aiEnabled)
+                                );
+                                leftTabDrag.scrollTabIntoView(key);
+                              }}
+                              onKeyDown={(e) => leftTabDrag.handleKeyDown(e, key)}
+                            >
+                              {icon}
+                              <span className="left-compare-tab-label">{shortLabel}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                      {leftTabDrag.overflow.right && (
+                        <button
+                          type="button"
+                          className="tab-strip-scroll-btn"
+                          onClick={() => leftTabDrag.scrollByStep(84)}
+                          aria-label="Scroll left sidebar tabs right"
+                          tabIndex={-1}
+                        >
+                          <ChevronRight size={12} aria-hidden="true" />
+                        </button>
+                      )}
                     </div>
                   )}
 
@@ -3515,7 +3555,14 @@ return () => window.removeEventListener('keydown', handleKeyDown);
                         onOpenAiSettings={openAiSettings}
                       />
                     </div>
-                  ) : activeTab === 'temporal' ? (
+                  ) : (
+                    <div
+                      id={historyCompareDraft.sessionActive && historyComparison ? 'left-tabpanel-inspector' : undefined}
+                      role={historyCompareDraft.sessionActive && historyComparison ? 'tabpanel' : undefined}
+                      aria-labelledby={historyCompareDraft.sessionActive && historyComparison ? 'left-tab-inspector' : undefined}
+                      className="left-inspector-tabpanel"
+                    >
+                    {activeTab === 'temporal' ? (
                     selectedHistorySegment && !selectedCommit ? (
                       <SegmentInspector
                         segment={selectedHistorySegment}
@@ -3705,6 +3752,8 @@ return () => window.removeEventListener('keydown', handleKeyDown);
                         !isAnalysisOpen
                       }
                     />
+                  )}
+                    </div>
                   )}
 
                 </div>
@@ -4653,25 +4702,6 @@ return () => window.removeEventListener('keydown', handleKeyDown);
                         )}
 
                         <div className="history-workspace-actions">
-                          <button
-                            type="button"
-                            className={`comparison-action-btn history-fold-toggle-btn ${historyViewMode === 'evolution' ? 'active' : ''}`}
-                            aria-pressed={historyViewMode === 'evolution'}
-                            title="Fold linear history to shorten the timeline. Expand a group to see individual commits."
-                            onClick={() => {
-                              setHistoryViewMode((prev) => {
-                                const next = prev === 'evolution' ? 'commits' : 'evolution';
-                                if (next === 'commits') {
-                                  setSelectedHistorySegment(null);
-                                }
-                                return next;
-                              });
-                            }}
-                          >
-                            <Layers size={13} aria-hidden="true" />
-                            <span>Fold history</span>
-                          </button>
-
                           {historyCompareDraft.sessionActive ||
                           historyComparison ||
                           historyComparisonLoading ||
@@ -4806,16 +4836,36 @@ return () => window.removeEventListener('keydown', handleKeyDown);
                               : undefined
                           }
                         >
-                          <HistorySearchBar
-                            anchorCommit={
-                              viewContext.kind === 'committed' ? viewContext.commitId : null
-                            }
-                            fileFilter={temporalFilterPath}
-                            hasCommits={commits.length > 0}
-                            onSelectAndRevealCommit={handleSelectAndRevealSearchCommit}
-                            onSetComparisonBase={(hash) => applyHistoryEndpointRole('base', hash)}
-                            onSetComparisonTarget={(hash) => applyHistoryEndpointRole('target', hash)}
-                          />
+                          <div className="history-timeline-toolbar">
+                            <HistorySearchBar
+                              anchorCommit={
+                                viewContext.kind === 'committed' ? viewContext.commitId : null
+                              }
+                              fileFilter={temporalFilterPath}
+                              hasCommits={commits.length > 0}
+                              onSelectAndRevealCommit={handleSelectAndRevealSearchCommit}
+                              onSetComparisonBase={(hash) => applyHistoryEndpointRole('base', hash)}
+                              onSetComparisonTarget={(hash) => applyHistoryEndpointRole('target', hash)}
+                            />
+                            <button
+                              type="button"
+                              className={`comparison-action-btn history-fold-toggle-btn ${historyViewMode === 'evolution' ? 'active' : ''}`}
+                              aria-pressed={historyViewMode === 'evolution'}
+                              title="Fold linear history to shorten the timeline. Expand a group to see individual commits."
+                              onClick={() => {
+                                setHistoryViewMode((prev) => {
+                                  const next = prev === 'evolution' ? 'commits' : 'evolution';
+                                  if (next === 'commits') {
+                                    setSelectedHistorySegment(null);
+                                  }
+                                  return next;
+                                });
+                              }}
+                            >
+                              <Layers size={13} aria-hidden="true" />
+                              <span>Fold history</span>
+                            </button>
+                          </div>
                           <HistoryGroupingPanel
                             commits={commits}
                             totalCommits={totalCommits}
@@ -5145,32 +5195,6 @@ return () => window.removeEventListener('keydown', handleKeyDown);
                                       )
                                     }
                                     leftOwnedTab={comparisonPresentation.leftTab}
-                                    graphPlacement={comparisonPresentation.graphPlacement}
-                                    graphMode={comparisonPresentation.graphMode}
-                                    onChangeGraphMode={(mode) => {
-                                      setComparisonPresentation((prev) =>
-                                        setComparisonGraphMode(prev, mode)
-                                      );
-                                      updateLayoutPrefs((prev) => ({
-                                        ...prev,
-                                        comparisonGraphMode: mode,
-                                      }));
-                                    }}
-                                    onDetachToFloating={() => {
-                                      setComparisonPresentation((prev) =>
-                                        detachGraphToFloating(prev, aiEnabled)
-                                      );
-                                      setFloatingFocusNonce((n) => n + 1);
-                                    }}
-                                    onFocusFloating={() => setFloatingFocusNonce((n) => n + 1)}
-                                    onDockFromFloating={() => {
-                                      setComparisonPresentation((prev) => dockFloatingGraph(prev));
-                                      ensureHistoryPaneVisible();
-                                    }}
-                                    onReopenFloating={() => {
-                                      setComparisonPresentation((prev) => reopenFloatingGraph(prev));
-                                      setFloatingFocusNonce((n) => n + 1);
-                                    }}
                                     paneMode={paneMode}
                                     onToggleExpandPane={() =>
                                       updateLayoutPrefs((prev) => ({
@@ -5365,22 +5389,6 @@ return () => window.removeEventListener('keydown', handleKeyDown);
                 <span>Inspector</span>
               </button>
             )}
-            {(historyCompareDraft.sessionActive || historyComparison) &&
-              comparisonPresentation.graphPlacement === 'closed' && (
-                <button
-                  type="button"
-                  className="bottom-utility-btn"
-                  onClick={() => {
-                    setComparisonPresentation((prev) => reopenFloatingGraph(prev));
-                    setFloatingFocusNonce((n) => n + 1);
-                  }}
-                  aria-label="Show comparison graph"
-                  title="Reopen floating comparison graph"
-                >
-                  <GitCompare size={14} />
-                  <span>Show comparison graph</span>
-                </button>
-              )}
           </div>
           <div className="bottom-nav-destinations">
             <button
@@ -5457,74 +5465,6 @@ return () => window.removeEventListener('keydown', handleKeyDown);
             )}
           </div>
         </nav>
-
-        <ComparisonFloatingWindow
-          open={Boolean(
-            (historyCompareDraft.sessionActive || historyComparison) &&
-              comparisonPresentation.graphPlacement === 'floating'
-          )}
-          modalObscured={isAiSettingsOpen || isAnalysisOpen}
-          rect={layoutPrefs.floatingCompareRect}
-          onChangeRect={(nextRect, persist) =>
-            updateLayoutPrefs((prev) => ({ ...prev, floatingCompareRect: nextRect }), persist)
-          }
-          onClose={() => setComparisonPresentation((prev) => closeFloatingGraph(prev))}
-          onDock={() => {
-            setComparisonPresentation((prev) => dockFloatingGraph(prev));
-            setMainView('history');
-            previousCenterViewRef.current = 'history';
-            ensureHistoryPaneVisible();
-          }}
-          comparison={historyComparison}
-          loading={historyComparisonLoading}
-          error={historyComparisonError}
-          graphMode={comparisonPresentation.graphMode}
-          onChangeGraphMode={(mode) => {
-            setComparisonPresentation((prev) => setComparisonGraphMode(prev, mode));
-            updateLayoutPrefs((prev) => ({ ...prev, comparisonGraphMode: mode }));
-          }}
-          statusFilter={historyCompareFilter}
-          onChangeStatusFilter={setHistoryCompareFilter}
-          selectedEntry={historySelectedEntry}
-          onInspectEntryInFiles={(entry) => {
-            setHistorySelectedEntry(entry);
-            if (comparisonPresentation.leftTab === 'files') {
-              updateLayoutPrefs((prev) => ({ ...prev, leftPaneOpen: true }));
-              return;
-            }
-            if (mainView === 'history' && layoutPrefs.historyComparePaneMode !== 'hidden') {
-              setComparisonPresentation((prev) => selectRightTab(prev, 'files', aiEnabled));
-            } else {
-              setComparisonPresentation((prev) => selectLeftTab(prev, 'files', aiEnabled));
-              updateLayoutPrefs((prev) => ({ ...prev, leftPaneOpen: true }));
-            }
-          }}
-          onInspectArchitecture={() => {
-            if (mainView === 'history' && layoutPrefs.historyComparePaneMode !== 'hidden') {
-              setComparisonPresentation((prev) => selectRightTab(prev, 'architecture', aiEnabled));
-            } else {
-              setComparisonPresentation((prev) => selectLeftTab(prev, 'architecture', aiEnabled));
-              updateLayoutPrefs((prev) => ({ ...prev, leftPaneOpen: true }));
-            }
-          }}
-          onSelectCommitHash={(hash) => {
-            const found = commits.find((c) => c.hash.toLowerCase() === hash.toLowerCase());
-            if (found) {
-              setSelectedHistorySegment(null);
-              setSelectedCommit(found);
-              setRevealCommitRequest({ hash: found.hash, timestamp: Date.now() });
-            }
-          }}
-          onOpenRevision={(commitId, label) => {
-            void openCommittedRevision(commitId, label).then(() => {
-              setMainView('network');
-            });
-          }}
-          architectureData={architectureData}
-          onArchitectureLoaded={setArchitectureData}
-          theme={theme}
-          focusNonce={floatingFocusNonce}
-        />
       </div></AiTaskSessionProvider>
   );
 };

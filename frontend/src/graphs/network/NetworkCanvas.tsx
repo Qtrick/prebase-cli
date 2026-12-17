@@ -169,7 +169,7 @@ interface NetworkCanvasProps {
   persistedCameraRef?: React.MutableRefObject<{ repoId: string; camera: NetworkCamera } | null>;
   onDrillDownIntent?: (intent: SpatialActivationIntent) => void;
   captureOverviewRef?: React.MutableRefObject<(() => SpatialSourceFrame) | null>;
-  debugKey?: '__prebaseNetworkDebug' | '__prebaseHistoryCompareNetworkDebug';
+  debugKey?: '__prebaseNetworkDebug';
 }
 
 interface CameraAnimation {

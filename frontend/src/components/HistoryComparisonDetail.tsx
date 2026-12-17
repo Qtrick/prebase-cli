@@ -1,6 +1,8 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
   ArrowLeftRight,
+  ChevronLeft,
+  ChevronRight,
   ExternalLink,
   FileCode,
   GitBranch,
@@ -11,8 +13,6 @@ import {
   Maximize2,
   MessageSquare,
   Minimize2,
-  MoveUpRight,
-  PanelRight,
   PanelRightClose,
   RefreshCw,
   Share2,
@@ -34,11 +34,10 @@ import {
   ArchitectureSelection,
 } from '../types/architecture';
 import {
-  ComparisonGraphMode,
-  GraphPlacement,
   LeftDetailTab,
   RightDetailTab,
 } from '../utils/comparisonPresentation';
+import { useHorizontalTabDrag } from '../utils/useHorizontalTabDrag';
 import { HistoryComparisonTabContent } from './HistoryComparisonTabContent';
 import { HistoryEmbeddedNetworkGraph } from './HistoryEmbeddedNetworkGraph';
 import { RevisionSelect, RevisionSelectOption } from './RevisionSelect';
@@ -100,17 +99,10 @@ interface HistoryComparisonDetailProps {
   availableBranches?: readonly BranchInfo[];
   onSelectCommitHash?: (commitHash: string) => void;
   onSetComparisonPair?: (baseHash: string, targetHash: string) => void;
-  // Campaign 24 controlled ownership & floating graph props
+  // Campaign 24/25 controlled ownership props
   activeDetailTab?: RightDetailTab;
   onSelectDetailTab?: (tab: RightDetailTab) => void;
   leftOwnedTab?: LeftDetailTab;
-  graphPlacement?: GraphPlacement;
-  graphMode?: ComparisonGraphMode;
-  onChangeGraphMode?: (mode: ComparisonGraphMode) => void;
-  onDetachToFloating?: () => void;
-  onFocusFloating?: () => void;
-  onDockFromFloating?: () => void;
-  onReopenFloating?: () => void;
 }
 
 function formatRelationLabel(relation: AncestryRelation | undefined, mergeBases: string[]): string {
@@ -186,13 +178,6 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
   activeDetailTab,
   onSelectDetailTab,
   leftOwnedTab = 'inspector',
-  graphPlacement = 'docked',
-  graphMode = '2d',
-  onChangeGraphMode,
-  onDetachToFloating,
-  onFocusFloating,
-  onDockFromFloating,
-  onReopenFloating,
 }) => {
   const [uncontrolledTab, setUncontrolledTab] = useState<RightDetailTab>('files');
   const detailTab = activeDetailTab ?? uncontrolledTab;
@@ -312,23 +297,13 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
     return keys;
   }, [hasAiTab]);
 
+  const rightTabDrag = useHorizontalTabDrag(availableTabKeys, tabRefs);
+
   const handleTabKeyDown = (
     e: React.KeyboardEvent<HTMLButtonElement>,
     currentKey: RightDetailTab
   ) => {
-    const idx = availableTabKeys.indexOf(currentKey);
-    if (idx < 0) return;
-    let nextIdx: number | null = null;
-    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % availableTabKeys.length;
-    else if (e.key === 'ArrowLeft')
-      nextIdx = (idx - 1 + availableTabKeys.length) % availableTabKeys.length;
-    else if (e.key === 'Home') nextIdx = 0;
-    else if (e.key === 'End') nextIdx = availableTabKeys.length - 1;
-    if (nextIdx !== null) {
-      e.preventDefault();
-      const targetKey = availableTabKeys[nextIdx];
-      tabRefs.current[targetKey]?.focus();
-    }
+    rightTabDrag.handleKeyDown(e, currentKey);
   };
 
   const pairComplete = isParentMode
@@ -352,18 +327,6 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
             <span>{isParentMode ? 'Commit vs. parent' : 'Compare commits'}</span>
           </div>
           <div className="history-compare-actions">
-            {comparison && onDetachToFloating && graphPlacement !== 'floating' && (
-              <button
-                type="button"
-                className="comparison-action-btn history-icon-action-btn"
-                onClick={onDetachToFloating}
-                disabled={loading}
-                title="Open comparison graph in floating window"
-                aria-label="Open comparison graph in floating window"
-              >
-                <MoveUpRight size={13} aria-hidden="true" />
-              </button>
-            )}
             {comparison && (
               <button
                 type="button"
@@ -675,57 +638,81 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
           )}
 
           {/* One-line Segmented Detail Tabs */}
-          <div className="history-detail-tabs" role="tablist" aria-label="Comparison detail views">
-            {(
-              [
-                { key: 'files', icon: <FileCode size={13} aria-hidden="true" /> },
-                { key: 'graph', icon: <GitBranch size={13} aria-hidden="true" /> },
-                { key: 'similarity', icon: <Share2 size={13} aria-hidden="true" /> },
-                { key: 'architecture', icon: <Layers size={13} aria-hidden="true" /> },
-                ...(hasAiTab
-                  ? [{ key: 'summary' as const, icon: <Sparkles size={13} aria-hidden="true" /> }]
-                  : []),
-              ] as const
-            ).map(({ key, icon }) => {
-              const isOwnedByLeft = key !== 'graph' && leftOwnedTab === key;
-              const isSelected = effectiveDetailTab === key && !isOwnedByLeft;
-              const meta = tabMeta[key];
-              const isFloatingGraph = key === 'graph' && graphPlacement === 'floating';
-              return (
-                <button
-                  key={key}
-                  ref={(el) => {
-                    tabRefs.current[key] = el;
-                  }}
-                  id={`right-tab-${key}`}
-                  type="button"
-                  role="tab"
-                  tabIndex={isSelected ? 0 : -1}
-                  aria-selected={isSelected}
-                  aria-controls={`right-tabpanel-${key}`}
-                  aria-label={meta.label}
-                  title={
-                    isOwnedByLeft
-                      ? `${meta.label} (open in left sidebar — click to move here)`
-                      : isFloatingGraph
-                        ? `${meta.label} (open in floating window — click to focus)`
+          <div className="history-detail-tabs-wrap">
+            {rightTabDrag.overflow.left && (
+              <button
+                type="button"
+                className="tab-strip-scroll-btn"
+                onClick={() => rightTabDrag.scrollByStep(-84)}
+                aria-label="Scroll comparison tabs left"
+                tabIndex={-1}
+              >
+                <ChevronLeft size={12} aria-hidden="true" />
+              </button>
+            )}
+            <div
+              ref={rightTabDrag.stripRef}
+              className="history-detail-tabs"
+              role="tablist"
+              aria-label="Comparison detail views"
+              {...rightTabDrag.stripProps}
+            >
+              {(
+                [
+                  { key: 'files', icon: <FileCode size={13} aria-hidden="true" /> },
+                  { key: 'graph', icon: <GitBranch size={13} aria-hidden="true" /> },
+                  { key: 'similarity', icon: <Share2 size={13} aria-hidden="true" /> },
+                  { key: 'architecture', icon: <Layers size={13} aria-hidden="true" /> },
+                  ...(hasAiTab
+                    ? [{ key: 'summary' as const, icon: <Sparkles size={13} aria-hidden="true" /> }]
+                    : []),
+                ] as const
+              ).map(({ key, icon }) => {
+                const isOwnedByLeft = key !== 'graph' && leftOwnedTab === key;
+                const isSelected = effectiveDetailTab === key && !isOwnedByLeft;
+                const meta = tabMeta[key];
+                return (
+                  <button
+                    key={key}
+                    ref={(el) => {
+                      tabRefs.current[key] = el;
+                    }}
+                    id={`right-tab-${key}`}
+                    type="button"
+                    role="tab"
+                    tabIndex={isSelected ? 0 : -1}
+                    aria-selected={isSelected}
+                    aria-controls={`right-tabpanel-${key}`}
+                    aria-label={meta.label}
+                    title={
+                      isOwnedByLeft
+                        ? `${meta.label} (open in left sidebar — click to move here)`
                         : meta.label
-                  }
-                  className={`comp-tab-btn ${isSelected ? 'active' : ''} ${isOwnedByLeft ? 'owned-elsewhere' : ''}`}
-                  onClick={() => {
-                    if (isFloatingGraph) {
-                      onFocusFloating?.();
-                      return;
                     }
-                    setDetailTab(key);
-                  }}
-                  onKeyDown={(e) => handleTabKeyDown(e, key)}
-                >
-                  {icon}
-                  <span className="comp-tab-label">{meta.shortLabel}</span>
-                </button>
-              );
-            })}
+                    className={`comp-tab-btn ${isSelected ? 'active' : ''} ${isOwnedByLeft ? 'owned-elsewhere' : ''}`}
+                    onClick={() => {
+                      setDetailTab(key);
+                      rightTabDrag.scrollTabIntoView(key);
+                    }}
+                    onKeyDown={(e) => handleTabKeyDown(e, key)}
+                  >
+                    {icon}
+                    <span className="comp-tab-label">{meta.shortLabel}</span>
+                  </button>
+                );
+              })}
+            </div>
+            {rightTabDrag.overflow.right && (
+              <button
+                type="button"
+                className="tab-strip-scroll-btn"
+                onClick={() => rightTabDrag.scrollByStep(84)}
+                aria-label="Scroll comparison tabs right"
+                tabIndex={-1}
+              >
+                <ChevronRight size={12} aria-hidden="true" />
+              </button>
+            )}
           </div>
 
           <div className="history-active-panel-heading" aria-live="polite">
@@ -739,79 +726,23 @@ export const HistoryComparisonDetail: React.FC<HistoryComparisonDetailProps> = (
               aria-labelledby="right-tab-graph"
               className="history-compare-graph-pane"
             >
-              {graphPlacement === 'floating' ? (
-                <div className="history-embedded-graph-empty" role="status">
-                  <MoveUpRight size={20} aria-hidden="true" />
-                  <p>Comparison graph is open in the floating window.</p>
-                  <div className="history-incomplete-slot-btns">
-                    {onFocusFloating && (
-                      <button
-                        type="button"
-                        className="comparison-action-btn"
-                        onClick={onFocusFloating}
-                      >
-                        Focus window
-                      </button>
-                    )}
-                    {onDockFromFloating && (
-                      <button
-                        type="button"
-                        className="comparison-action-btn"
-                        onClick={onDockFromFloating}
-                      >
-                        <PanelRight size={12} aria-hidden="true" />
-                        <span>Dock here</span>
-                      </button>
-                    )}
-                  </div>
-                </div>
-              ) : graphPlacement === 'closed' ? (
-                <div className="history-embedded-graph-empty" role="status">
-                  <GitBranch size={20} aria-hidden="true" />
-                  <p>Comparison graph is hidden.</p>
-                  <div className="history-incomplete-slot-btns">
-                    {onDockFromFloating && (
-                      <button
-                        type="button"
-                        className="comparison-action-btn"
-                        onClick={onDockFromFloating}
-                      >
-                        Dock here
-                      </button>
-                    )}
-                    {onReopenFloating && (
-                      <button
-                        type="button"
-                        className="comparison-action-btn"
-                        onClick={onReopenFloating}
-                      >
-                        Open floating
-                      </button>
-                    )}
-                  </div>
-                </div>
-              ) : (
-                <HistoryEmbeddedNetworkGraph
-                  comparison={comparison}
-                  graphMode={graphMode}
-                  onChangeGraphMode={onChangeGraphMode}
-                  statusFilter={statusFilter}
-                  onChangeStatusFilter={onChangeStatusFilter}
-                  selectedEntry={selectedEntry}
-                  onInspectEntryInFiles={(entry) => {
-                    onSelectEntry(entry);
-                    setDetailTab('files');
-                  }}
-                  onInspectArchitecture={() => setDetailTab('architecture')}
-                  onSelectCommitHash={onSelectCommitHash}
-                  onOpenRevision={onOpenRevision}
-                  architectureData={architectureData}
-                  onArchitectureLoaded={onArchitectureLoaded}
-                  theme={theme}
-                  isVisible={Boolean(surfaceVisible && effectiveDetailTab === 'graph' && pairComplete)}
-                  onDetachToFloating={onDetachToFloating}
-                />
-              )}
+              <HistoryEmbeddedNetworkGraph
+                comparison={comparison}
+                statusFilter={statusFilter}
+                onChangeStatusFilter={onChangeStatusFilter}
+                selectedEntry={selectedEntry}
+                onInspectEntryInFiles={(entry) => {
+                  onSelectEntry(entry);
+                  setDetailTab('files');
+                }}
+                onInspectArchitecture={() => setDetailTab('architecture')}
+                onSelectCommitHash={onSelectCommitHash}
+                onOpenRevision={onOpenRevision}
+                architectureData={architectureData}
+                onArchitectureLoaded={onArchitectureLoaded}
+                theme={theme}
+                isVisible={Boolean(surfaceVisible && effectiveDetailTab === 'graph' && pairComplete)}
+              />
             </div>
           ) : (
             <HistoryComparisonTabContent

@@ -1,15 +1,11 @@
 export type SharedDetailTab = 'files' | 'similarity' | 'architecture' | 'summary';
 export type LeftDetailTab = 'inspector' | SharedDetailTab;
 export type RightDetailTab = SharedDetailTab | 'graph';
-export type GraphPlacement = 'docked' | 'floating' | 'closed';
-export type ComparisonGraphMode = '2d' | '3d';
 
 export interface ComparisonPresentationState {
   leftTab: LeftDetailTab;
   rightTab: RightDetailTab;
   lastRightNonGraphTab: SharedDetailTab;
-  graphPlacement: GraphPlacement;
-  graphMode: ComparisonGraphMode;
 }
 
 const FALLBACK_SHARED_ORDER: readonly SharedDetailTab[] = [
@@ -39,15 +35,11 @@ function firstEligibleSharedTab(
   return 'files';
 }
 
-export function createInitialComparisonPresentation(
-  graphMode: ComparisonGraphMode = '2d'
-): ComparisonPresentationState {
+export function createInitialComparisonPresentation(): ComparisonPresentationState {
   return {
     leftTab: 'inspector',
     rightTab: 'files',
     lastRightNonGraphTab: 'files',
-    graphPlacement: 'docked',
-    graphMode,
   };
 }
 
@@ -66,15 +58,9 @@ export function selectLeftTab(
     };
   }
 
-  // Atomic last-selection-wins: if right currently owns `tab`, move right to deterministic fallback
-  let nextRightTab: RightDetailTab = state.rightTab;
-  if (state.rightTab === tab) {
-    if (state.graphPlacement === 'docked') {
-      nextRightTab = 'graph';
-    } else {
-      nextRightTab = firstEligibleSharedTab(tab, aiEnabled, state.lastRightNonGraphTab);
-    }
-  }
+  // Atomic last-selection-wins: if right currently owns `tab`, move right to Graph.
+  const nextRightTab: RightDetailTab =
+    state.rightTab === tab ? 'graph' : state.rightTab;
 
   return {
     ...state,
@@ -93,17 +79,12 @@ export function selectRightTab(
   if (tab === 'summary' && !aiEnabled) return state;
 
   if (tab === 'graph') {
-    // Never open a second graph when floating; caller focuses floating window instead.
-    if (state.graphPlacement === 'floating') {
-      return state;
-    }
-    if (state.rightTab === 'graph' && state.graphPlacement === 'docked') {
+    if (state.rightTab === 'graph') {
       return state;
     }
     return {
       ...state,
       rightTab: 'graph',
-      graphPlacement: 'docked',
     };
   }
 
@@ -111,71 +92,15 @@ export function selectRightTab(
     return state;
   }
 
-  // Atomic last-selection-wins: if left currently owns `tab`, return left to 'inspector'
-  const nextLeftTab: LeftDetailTab = state.leftTab === tab ? 'inspector' : state.leftTab;
+  // Atomic last-selection-wins: if left currently owns `tab`, return left to 'inspector'.
+  const nextLeftTab: LeftDetailTab =
+    state.leftTab === tab ? 'inspector' : state.leftTab;
 
   return {
     ...state,
     leftTab: nextLeftTab,
     rightTab: tab,
     lastRightNonGraphTab: tab,
-  };
-}
-
-export function detachGraphToFloating(
-  state: ComparisonPresentationState,
-  aiEnabled: boolean
-): ComparisonPresentationState {
-  if (state.graphPlacement === 'floating') return state;
-  const nextRightTab =
-    state.rightTab === 'graph'
-      ? firstEligibleSharedTab(state.leftTab, aiEnabled, state.lastRightNonGraphTab)
-      : state.rightTab;
-  return {
-    ...state,
-    graphPlacement: 'floating',
-    rightTab: nextRightTab,
-    lastRightNonGraphTab: nextRightTab,
-  };
-}
-
-export function dockFloatingGraph(
-  state: ComparisonPresentationState
-): ComparisonPresentationState {
-  return {
-    ...state,
-    graphPlacement: 'docked',
-    rightTab: 'graph',
-  };
-}
-
-export function closeFloatingGraph(
-  state: ComparisonPresentationState
-): ComparisonPresentationState {
-  if (state.graphPlacement !== 'floating') return state;
-  return {
-    ...state,
-    graphPlacement: 'closed',
-  };
-}
-
-export function reopenFloatingGraph(
-  state: ComparisonPresentationState
-): ComparisonPresentationState {
-  return {
-    ...state,
-    graphPlacement: 'floating',
-  };
-}
-
-export function setComparisonGraphMode(
-  state: ComparisonPresentationState,
-  mode: ComparisonGraphMode
-): ComparisonPresentationState {
-  if (state.graphMode === mode) return state;
-  return {
-    ...state,
-    graphMode: mode,
   };
 }
 
@@ -196,7 +121,11 @@ export function reconcilePresentationAiEnabled(
   if (nextRight === 'summary') {
     nextRight = firstEligibleSharedTab(nextLeft, false, nextLast);
   }
-  if (nextLeft === state.leftTab && nextRight === state.rightTab && nextLast === state.lastRightNonGraphTab) {
+  if (
+    nextLeft === state.leftTab &&
+    nextRight === state.rightTab &&
+    nextLast === state.lastRightNonGraphTab
+  ) {
     return state;
   }
   return {
@@ -207,8 +136,6 @@ export function reconcilePresentationAiEnabled(
   };
 }
 
-export function resetPresentationOnExit(
-  state: ComparisonPresentationState
-): ComparisonPresentationState {
-  return createInitialComparisonPresentation(state.graphMode);
+export function resetPresentationOnExit(): ComparisonPresentationState {
+  return createInitialComparisonPresentation();
 }
