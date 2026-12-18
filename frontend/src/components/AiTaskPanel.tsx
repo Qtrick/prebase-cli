@@ -4,6 +4,7 @@ import {
   AiContextSelector,
   AiRequestResult,
   AiTaskKind,
+  AnalysisIssueSpec,
   AreaScopeInput,
   ClaimType,
   CommitGroupingScopeKind,
@@ -48,6 +49,7 @@ export interface AiTaskPrepareArgs {
   anchor_commit?: string;
   file_filter?: string | null;
   commit_ids?: string[];
+  issue?: AnalysisIssueSpec;
 }
 
 export const AUTO_SUMMARY_DWELL_MS = 320;
@@ -85,6 +87,7 @@ const TASK_TITLES: Record<AiTaskKind, string> = {
   multi_branch_overview: 'Multi-branch summary',
   repository_chat: 'Ask PreBase',
   commit_grouping: 'Commit theme grouping',
+  analysis_issue_advice: 'Issue investigation',
 };
 
 const CLAIM_BADGE: Record<ClaimType, { label: string; cls: string }> = {
@@ -121,6 +124,9 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
   const [expandedEvidence, setExpandedEvidence] = useState<Record<string, boolean>>({});
   const [activeEvidenceId, setActiveEvidenceId] = useState<string | null>(null);
   const [showDetails, setShowDetails] = useState(true);
+  const [showAllClaims, setShowAllClaims] = useState<Record<string, boolean>>({});
+  const [showInspectNext, setShowInspectNext] = useState(false);
+  const [showLimits, setShowLimits] = useState(false);
   const [elapsed, setElapsed] = useState(0);
   const [documentVisible, setDocumentVisible] = useState(
     () => typeof document === 'undefined' || document.visibilityState !== 'hidden'
@@ -223,6 +229,12 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
     setActiveEvidenceId(null);
     setExpandedEvidence({});
   }, [operation, preview?.preparation_id]);
+
+  useEffect(() => {
+    setShowAllClaims({});
+    setShowInspectNext(false);
+    setShowLimits(false);
+  }, [result?.request_id]);
   useEffect(() => {
     if (!preparing && !executing) return;
     const tick = () => setElapsed(Math.floor((Date.now() - (state.startedAt ?? Date.now())) / 1000));
@@ -253,42 +265,66 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
     }
   }
 
-  const renderCitations = (ids: string[]) => (
-    <span className="ai-cite-group">
-      {ids.map((id) => {
-        const item = evidenceById.get(id);
-        const formatted = formatCitationLabel(id, item, result?.cited_items ?? []);
-        return (
-          <button
-            key={id}
-            type="button"
-            className={`ai-cite-chip mono ${activeEvidenceId === id ? 'active' : ''}`}
-            aria-pressed={activeEvidenceId === id}
-            onClick={() => setActiveEvidenceId((prev) => (prev === id ? null : id))}
-            title={formatted.title}
-            aria-label={`Source: ${formatted.title}`}
-          >
-            {formatted.label}
-          </button>
-        );
-      })}
-    </span>
-  );
+  const renderCitations = (ids: string[]) => {
+    const uniqueIds = Array.from(new Set(ids));
+    return (
+      <span className="ai-cite-group">
+        {uniqueIds.map((id) => {
+          const item = evidenceById.get(id);
+          const formatted = formatCitationLabel(id, item, result?.cited_items ?? []);
+          return (
+            <button
+              key={id}
+              type="button"
+              className={`ai-cite-chip mono ${activeEvidenceId === id ? 'active' : ''}`}
+              aria-pressed={activeEvidenceId === id}
+              onClick={() => setActiveEvidenceId((prev) => (prev === id ? null : id))}
+              title={formatted.title}
+              aria-label={`Source: ${formatted.title}`}
+            >
+              {formatted.label}
+            </button>
+          );
+        })}
+      </span>
+    );
+  };
 
-  const renderClaims = (claims: GroundedClaim[]) => (
-    <ul className="ai-claim-list">
-      {claims.map((c, idx) => {
-        const badge = CLAIM_BADGE[c.claim_type];
-        return (
-          <li key={idx} className="ai-claim-item">
-            <span className={`ai-claim-badge ${badge.cls}`}>{badge.label}</span>
-            <span className="ai-claim-text">{c.claim}</span>
-            {renderCitations(c.evidence_ids)}
-          </li>
-        );
-      })}
-    </ul>
-  );
+  const renderClaims = (claims: GroundedClaim[], sectionKey?: string, defaultLimit?: number) => {
+    const expanded = !sectionKey || !defaultLimit || Boolean(showAllClaims[sectionKey]);
+    const visible = expanded ? claims : claims.slice(0, defaultLimit);
+    const hiddenCount = claims.length - visible.length;
+    return (
+      <>
+        <ul className="ai-claim-list">
+          {visible.map((c, idx) => {
+            const badge = CLAIM_BADGE[c.claim_type];
+            return (
+              <li key={idx} className="ai-claim-item">
+                {c.claim_type !== 'observed_implementation' && (
+                  <span className={`ai-claim-badge ${badge.cls}`}>{badge.label}</span>
+                )}
+                <span className="ai-claim-text">{c.claim}</span>
+                {renderCitations(c.evidence_ids)}
+              </li>
+            );
+          })}
+        </ul>
+        {sectionKey && defaultLimit && claims.length > defaultLimit && (
+          <button
+            type="button"
+            className="ai-disclosure-btn"
+            aria-expanded={expanded}
+            onClick={() =>
+              setShowAllClaims((prev) => ({ ...prev, [sectionKey]: !prev[sectionKey] }))
+            }
+          >
+            {expanded ? 'Show fewer' : `+ ${hiddenCount} more`}
+          </button>
+        )}
+      </>
+    );
+  };
 
   const renderStartingPoints = (points: StartingPointSuggestion[], heading: string) => {
     if (points.length === 0) return null;
@@ -327,6 +363,7 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
     result.output.task_kind === 'relationship_overview' || result.output.task_kind === 'multi_branch_overview' ? result.output.summary.claim :
     result.output.task_kind === 'repository_chat' ? result.output.summary :
     result.output.task_kind === 'commit_grouping' ? `${result.output.groups.length} commit theme group${result.output.groups.length === 1 ? '' : 's'}` :
+    result.output.task_kind === 'analysis_issue_advice' ? result.output.likely_cause :
     result.output.task_kind === 'branch_comparison_summary' || result.output.task_kind === 'commit_comparison_summary' ? result.output.headline :
     result.output.task_kind === 'diagnostic' ? result.output.brief_observation : result.output.summary) : '';
 
@@ -607,7 +644,6 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
           {capturedRevision !== null && currentRevision !== null && capturedRevision !== currentRevision && (
             <p className="ai-captured-context" role="status">From working tree r{capturedRevision}; current r{currentRevision}. Refresh to explain the latest context.</p>
           )}
-          <p className="ai-micro-note">Captured context: {result.provenance.context_label}</p>
           <p className="ai-result-obs">{resultSummary}</p>
           <div hidden={!showDetails}>
               {result.output.task_kind === 'repository_overview' && (
@@ -616,7 +652,7 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
                   {result.output.capabilities.length > 0 && (
                     <div className="ai-subblock">
                       <div className="ai-subblock-title">Capabilities &amp; Intent</div>
-                      {renderClaims(result.output.capabilities)}
+                      {renderClaims(result.output.capabilities, 'repo_caps', 3)}
                     </div>
                   )}
                   {result.output.components.length > 0 && (
@@ -710,17 +746,86 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
 
                   {result.output.notable_changes.length > 0 && (
                     <div className="ai-subblock">
-                      <div className="ai-subblock-title">Notable Changes</div>
-                      {renderClaims(result.output.notable_changes)}
+                      <div className="ai-subblock-title">What changed</div>
+                      {renderClaims(result.output.notable_changes, 'comp_changes', 3)}
                     </div>
                   )}
                   {result.output.functional_significance.length > 0 && (
                     <div className="ai-subblock">
-                      <div className="ai-subblock-title">Potential Significance</div>
-                      {renderClaims(result.output.functional_significance)}
+                      <div className="ai-subblock-title">Potential impact</div>
+                      {renderClaims(result.output.functional_significance, 'comp_impact', 2)}
                     </div>
                   )}
-                  {renderStartingPoints(result.output.inspect_next, 'Inspect Next')}
+                  {(result.output.inspect_next.length > 0 || result.output.limitations.length > 0) && (
+                    <div className="ai-disclosure-row">
+                      {result.output.inspect_next.length > 0 && (
+                        <button
+                          type="button"
+                          className="ai-disclosure-btn"
+                          aria-expanded={showInspectNext}
+                          onClick={() => setShowInspectNext((v) => !v)}
+                        >
+                          Inspect next ({result.output.inspect_next.length})
+                        </button>
+                      )}
+                      {result.output.limitations.length > 0 && (
+                        <button
+                          type="button"
+                          className="ai-disclosure-btn"
+                          aria-expanded={showLimits}
+                          onClick={() => setShowLimits((v) => !v)}
+                        >
+                          Limitations ({result.output.limitations.length})
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  {showInspectNext && renderStartingPoints(result.output.inspect_next, 'Inspect Next')}
+                  {showLimits && result.output.limitations.length > 0 && (
+                    <ul className="ai-result-limits">
+                      {result.output.limitations.map((l, i) => (
+                        <li key={i}>{l}</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+
+              {result.output.task_kind === 'analysis_issue_advice' && (
+                <div className="ai-structured-body">
+                  <p className="ai-micro-note">AI suggestion, not verified — read-only guidance.</p>
+                  {result.output.insufficient_evidence && (
+                    <p className="ai-warn-note" role="status">
+                      Insufficient local source evidence to propose specific changes.
+                    </p>
+                  )}
+                  {result.output.suggestions.length > 0 && (
+                    <div className="ai-subblock">
+                      <div className="ai-subblock-title">Possible fixes</div>
+                      <ul className="ai-claim-list">
+                        {result.output.suggestions.map((sug, i) => (
+                          <li key={i} className="ai-claim-item">
+                            <strong>{sug.title}:</strong>{' '}
+                            <span className="ai-claim-text">{sug.rationale}</span>
+                            {renderCitations(sug.evidence_ids)}
+                            {sug.suggested_change && (
+                              <pre className="ai-evidence-pre mono">{sug.suggested_change}</pre>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  {result.output.how_to_verify.length > 0 && (
+                    <div className="ai-subblock">
+                      <div className="ai-subblock-title">How to verify</div>
+                      <ul className="ai-verify-list">
+                        {result.output.how_to_verify.map((v, i) => (
+                          <li key={i}>{v}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
                   {result.output.limitations.length > 0 && (
                     <ul className="ai-result-limits">
                       {result.output.limitations.map((l, i) => (
@@ -942,18 +1047,21 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
                 </div>
               )}
 
-              <div className="ai-result-meta mono">
-                <span>{result.provenance.context_label}</span>
-                {result.provenance.trigger_mode === 'automatic_summary' && <span>Auto</span>}
-                <span>{result.manifest.analysis_coverage_summary}</span>
-                <span>
-                  Usage: in={result.usage.prompt_token_count ?? 'unknown'} · out=
-                  {result.usage.candidates_token_count ?? 'unknown'}
-                  {result.usage.attempts_used && result.usage.attempts_used > 1
-                    ? ` · attempts=${result.usage.attempts_used}`
-                    : ''}
-                </span>
-              </div>
+              <details className="ai-tech-details ai-compact-footer">
+                <summary>Sources, context &amp; model details</summary>
+                <div className="ai-result-meta mono">
+                  <span>{result.provenance.context_label}</span>
+                  {result.provenance.trigger_mode === 'automatic_summary' && <span>Auto</span>}
+                  <span>{result.manifest.analysis_coverage_summary}</span>
+                  <span>
+                    Usage: in={result.usage.prompt_token_count ?? 'unknown'} · out=
+                    {result.usage.candidates_token_count ?? 'unknown'}
+                    {result.usage.attempts_used && result.usage.attempts_used > 1
+                      ? ` · attempts=${result.usage.attempts_used}`
+                      : ''}
+                  </span>
+                </div>
+              </details>
           </div>
         </div>
       )}

@@ -29,12 +29,13 @@ fn visit_dist_dir(dir: &Path) {
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 
-    // In release builds, track dist/ recursively so updated/added/removed frontend
-    // assets always invalidate and re-embed into prebase-server, and reject symlinks.
-    // In debug/dev builds, rust-embed reads dist/ from disk at runtime, so we
-    // intentionally do NOT watch dist/ to avoid recompiling Rust on frontend edits.
+    // In release builds, track ../prebase-server/dist/ recursively so updated/added/removed
+    // frontend assets invalidate only this narrow leaf crate and prebase-cli, without
+    // forcing recompilation of prebase-server.
+    // In debug/dev builds, rust-embed reads dist/ from disk at runtime, so we intentionally
+    // do NOT watch dist/ to avoid recompiling Rust on frontend edits.
     if std::env::var("PROFILE").as_deref() == Ok("release") {
-        let dist_dir = Path::new("dist");
+        let dist_dir = Path::new("../prebase-server/dist");
         let index_html = dist_dir.join("index.html");
         if !index_html.is_file() {
             panic!(

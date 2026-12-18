@@ -4,11 +4,13 @@ import { ComparisonFileEntry, ComparisonFileStatus } from '../types/temporal';
 import { ComparisonGraphModel } from './comparisonGraph';
 import { computeDisambiguatedLabels } from './pathDisambiguation';
 import { getAreaIdForPath } from './repositoryAreas';
+import { placeAreaHubs, placeSatellitesAroundHub } from './areaHubTopology';
+import { Bounds2D, disambiguateAreaTitles } from './viewport2DMath';
 
 export const MAX_2D_COMPARISON_NODES = 160;
 export const MAX_2D_COMPARISON_EDGES = 320;
 export const OVERVIEW_FULL_NODE_THRESHOLD = 42;
-export const OVERVIEW_MAX_PREVIEW_PER_AREA = 6;
+export const OVERVIEW_MAX_PREVIEW_PER_AREA = 5;
 
 export type Comparison2DAppearance = 'compact' | 'detailed';
 
@@ -50,12 +52,12 @@ export interface Comparison2DAreaSummary {
   hasBinary: boolean;
 }
 
-export interface Comparison2DAreaBox extends Comparison2DAreaSummary {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-  headerHeight: number;
+export interface Comparison2DAreaHub extends Comparison2DAreaSummary {
+  id: string;
+  cx: number;
+  cy: number;
+  radius: number;
+  orbitRadius: number;
   visibleNodeCount: number;
   collapsedCount: number;
   isFocused: boolean;
@@ -66,7 +68,7 @@ export type Comparison2DEdgeStatus = ArchitectureStatus | 'context';
 
 export interface Comparison2DEdge {
   id: string;
-  kind: 'file' | 'area_aggregate';
+  kind: 'membership' | 'file' | 'area_aggregate';
   sourceId: string;
   targetId: string;
   sourceAreaId: string;
@@ -78,6 +80,7 @@ export interface Comparison2DEdge {
   status: Comparison2DEdgeStatus;
   uncertain: boolean;
   count: number;
+  isBidirectional?: boolean;
   label: string;
 }
 
@@ -85,10 +88,10 @@ export interface Comparison2DLayout {
   appearance: Comparison2DAppearance;
   focusedAreaId: string | null;
   allAreas: Comparison2DAreaSummary[];
-  areas: Comparison2DAreaBox[];
+  areas: Comparison2DAreaHub[];
   nodes: Comparison2DNode[];
   edges: Comparison2DEdge[];
-  bounds: { minX: number; minY: number; maxX: number; maxY: number; width: number; height: number };
+  bounds: Bounds2D;
   counts: {
     totalNodes: number;
     totalChanged: number;
@@ -105,8 +108,9 @@ export interface Comparison2DLayout {
 }
 
 export function areaTitle(areaId: string): string {
+  if (areaId === '(root)') return 'Root';
   const parts = areaId.split('/').filter(Boolean);
-  return parts.length > 0 ? parts.slice(-2).join('/') : areaId;
+  return parts.length > 0 ? parts[parts.length - 1] : areaId;
 }
 
 export function formatLineStatsLabel(entry: ComparisonFileEntry | null): {
@@ -176,9 +180,10 @@ export function buildComparison2DLayout(params: {
     appearance = 'compact',
     focusedAreaId = null,
     showUnchanged = false,
+    showLineChanges = false,
     selectedNodeId = null,
     searchQuery = '',
-    viewportAspect = 1.1,
+    viewportAspect = 1.25,
   } = params;
 
   const { snapshot, nodeStatusMap, entryByNodeId, matchingIds, filterActive } = model;
@@ -186,7 +191,6 @@ export function buildComparison2DLayout(params: {
 
   // 1. Full-scope indexing before any display cap
   const changedIds = new Set<string>();
-  const neighborIds = new Set<string>();
   const areaAccMap = new Map<
     string,
     Comparison2DAreaSummary & { eligibleNodes: FileNode[] }
@@ -224,11 +228,6 @@ export function buildComparison2DLayout(params: {
     if (st !== 'unchanged') {
       changedIds.add(node.id);
     }
-  }
-
-  for (const edge of snapshot.edges) {
-    if (changedIds.has(edge.source_file_id)) neighborIds.add(edge.target_file_id);
-    if (changedIds.has(edge.target_file_id)) neighborIds.add(edge.source_file_id);
   }
 
   const allMatchingCandidates: FileNode[] = [];
@@ -287,13 +286,20 @@ export function buildComparison2DLayout(params: {
     allMatchingCandidates.push(node);
   }
 
+  // Disambiguate area titles across all active areas
+  const activeAccs = Array.from(areaAccMap.values()).filter(
+    (a) => a.matchingCount > 0 || a.changedCount > 0
+  );
+  const disambiguatedTitles = disambiguateAreaTitles(activeAccs.map((a) => a.areaId));
+  for (const acc of activeAccs) {
+    acc.title = disambiguatedTitles.get(acc.areaId) ?? acc.title;
+  }
+
   // Deterministic area ordering (changed prominence, then alphabetical areaId)
-  const sortedAreaAccs = Array.from(areaAccMap.values())
-    .filter((a) => a.matchingCount > 0 || a.changedCount > 0)
-    .sort((a, b) => {
-      if (a.changedCount !== b.changedCount) return b.changedCount - a.changedCount;
-      return a.areaId.localeCompare(b.areaId);
-    });
+  const sortedAreaAccs = activeAccs.sort((a, b) => {
+    if (a.changedCount !== b.changedCount) return b.changedCount - a.changedCount;
+    return a.areaId.localeCompare(b.areaId);
+  });
 
   const allAreas: Comparison2DAreaSummary[] = sortedAreaAccs.map(
     ({ eligibleNodes: _unused, ...summary }) => summary
@@ -322,211 +328,230 @@ export function buildComparison2DLayout(params: {
   }
 
   const validFocusedArea =
-    focusedAreaId && areaAccMap.has(focusedAreaId) ? focusedAreaId : null;
+    focusedAreaId && sortedAreaAccs.some((a) => a.areaId === focusedAreaId)
+      ? focusedAreaId
+      : null;
 
-  // Shared cell extents so Compact <-> Detailed preserves world centers (cx, cy)
-  const COMPACT_RADIUS = 13;
-  const DETAILED_W = 166;
-  const DETAILED_H = 44;
-  const CELL_W = appearance === 'detailed' || validFocusedArea ? 182 : 96;
-  const CELL_H = appearance === 'detailed' || validFocusedArea ? 78 : 66;
-  const AREA_PAD_X = 16;
-  const AREA_HEADER_H = 32;
-  const AREA_PAD_BOTTOM = 16;
-  const AREA_GAP_X = 28;
-  const AREA_GAP_Y = 26;
+  // 2. Determine visible nodes per area (semantic satellite cap in overview; full up to cap in focused)
+  const compactRadius = 11;
+  const detailedWidth = 148;
+  const detailedHeight = 38;
 
-  const areaBoxes: Comparison2DAreaBox[] = [];
-  const laidOutNodes: Comparison2DNode[] = [];
-  const nodeById = new Map<string, Comparison2DNode>();
-  const nodeByPath = new Map<string, Comparison2DNode>();
-  const areaBoxById = new Map<string, Comparison2DAreaBox>();
-
+  const visibleNodesByArea = new Map<string, FileNode[]>();
+  const externalNeighborAreas = new Set<string>();
   let collapsedInAreas = 0;
   let omittedNodes = 0;
 
-  if (validFocusedArea) {
-    // FOCUSED AREA VIEW: show all eligible files in this area (up to MAX_2D_COMPARISON_NODES)
-    const acc = areaAccMap.get(validFocusedArea)!;
-    const totalMatchingInArea = acc.eligibleNodes.length;
-    const cappedNodes = acc.eligibleNodes.slice(0, MAX_2D_COMPARISON_NODES);
-    omittedNodes = Math.max(0, totalMatchingInArea - cappedNodes.length);
-    const labels = computeDisambiguatedLabels(cappedNodes);
-
-    const innerCols =
-      cappedNodes.length <= 1
-        ? 1
-        : cappedNodes.length <= 4
-          ? 2
-          : cappedNodes.length <= 18
-            ? 3
-            : 4;
-    const innerRows = Math.max(1, Math.ceil(cappedNodes.length / innerCols));
-    const width = Math.max(240, AREA_PAD_X * 2 + innerCols * CELL_W);
-    const height = AREA_HEADER_H + 14 + innerRows * CELL_H + AREA_PAD_BOTTOM;
-    const ax = 24;
-    const ay = 24;
-
-    const { eligibleNodes: _unused, ...summary } = acc;
-    const focusedBox: Comparison2DAreaBox = {
-      ...summary,
-      x: ax,
-      y: ay,
-      width,
-      height,
-      headerHeight: AREA_HEADER_H,
-      visibleNodeCount: cappedNodes.length,
-      collapsedCount: omittedNodes,
-      isFocused: true,
-      isExternalContext: false,
-    };
-    areaBoxes.push(focusedBox);
-    areaBoxById.set(focusedBox.areaId, focusedBox);
-
-    cappedNodes.forEach((n, idx) => {
-      const col = idx % innerCols;
-      const row = Math.floor(idx / innerCols);
-      const cx = ax + AREA_PAD_X + col * CELL_W + CELL_W / 2;
-      const cy = ay + AREA_HEADER_H + 14 + row * CELL_H + CELL_H / 2 + 4;
-      const w = appearance === 'compact' ? COMPACT_RADIUS * 2 : DETAILED_W;
-      const h = appearance === 'compact' ? COMPACT_RADIUS * 2 : DETAILED_H;
-      const laid: Comparison2DNode = {
-        id: n.id,
-        node: n,
-        label: labels.get(n.id) ?? n.filename,
-        relativePath: n.relative_path,
-        areaId: acc.areaId,
-        status: nodeStatusMap.get(n.id) ?? 'unchanged',
-        entry: entryByNodeId.get(n.id) ?? null,
-        cx,
-        cy,
-        radius: COMPACT_RADIUS,
-        x: cx - w / 2,
-        y: cy - h / 2,
-        width: w,
-        height: h,
-        isSelected: n.id === selectedNodeId,
-      };
-      laidOutNodes.push(laid);
-      nodeById.set(n.id, laid);
-      nodeByPath.set(n.relative_path, laid);
-      if (laid.entry?.old_path) nodeByPath.set(laid.entry.old_path, laid);
-    });
-  } else {
-    // OVERVIEW: all matching areas, progressive disclosure per area when dense
-    const activeAreas = sortedAreaAccs.filter((a) => a.matchingCount > 0);
-    const totalEligible = allMatchingCandidates.length;
-    const isDenseOverview =
-      totalEligible > OVERVIEW_FULL_NODE_THRESHOLD || activeAreas.length > 9;
-
-    const previewPerArea = isDenseOverview ? OVERVIEW_MAX_PREVIEW_PER_AREA : MAX_2D_COMPARISON_NODES;
-    const allDisplayedNodes: FileNode[] = [];
-    const areaSlices = activeAreas.map((acc) => {
-      const shown = acc.eligibleNodes.slice(0, previewPerArea);
-      const collapsed = Math.max(0, acc.eligibleNodes.length - shown.length);
-      collapsedInAreas += collapsed;
-      for (const n of shown) allDisplayedNodes.push(n);
-      return { acc, shown, collapsed };
-    });
-
-    // Global render cap protection
-    if (allDisplayedNodes.length > MAX_2D_COMPARISON_NODES) {
-      omittedNodes = allDisplayedNodes.length - MAX_2D_COMPARISON_NODES;
+  // Collect canonical inter-area edge weights for dependency-aware hub placement
+  const interAreaWeights = new Map<string, number>();
+  const addAreaWeight = (src: string, tgt: string) => {
+    if (src === tgt) return;
+    const key = `${src}->${tgt}`;
+    interAreaWeights.set(key, (interAreaWeights.get(key) ?? 0) + 1);
+    if (validFocusedArea) {
+      if (src === validFocusedArea) externalNeighborAreas.add(tgt);
+      if (tgt === validFocusedArea) externalNeighborAreas.add(src);
     }
+  };
 
-    const labels = computeDisambiguatedLabels(allDisplayedNodes);
-    const gridCols =
-      activeAreas.length <= 1
-        ? 1
-        : viewportAspect < 0.95
-          ? 2
-          : Math.min(3, Math.max(2, Math.ceil(Math.sqrt(activeAreas.length))));
+  const areaOfPath = (p: string | null | undefined) => (p ? getAreaIdForPath(p) : null);
+  const snapshotNodeById = new Map(snapshot.nodes.map((n) => [n.id, n]));
 
-    const sizedAreas = areaSlices.map(({ acc, shown, collapsed }) => {
-      const innerCols =
-        shown.length <= 1 ? 1 : appearance === 'detailed' ? Math.min(2, shown.length) : Math.min(3, shown.length);
-      const innerRows = Math.max(1, Math.ceil(shown.length / innerCols));
-      const minW = collapsed > 0 ? 220 : 184;
-      const width = Math.max(minW, AREA_PAD_X * 2 + innerCols * CELL_W);
-      const footerH = collapsed > 0 ? 20 : 0;
-      const height = AREA_HEADER_H + 10 + innerRows * CELL_H + footerH + AREA_PAD_BOTTOM;
-      return { acc, shown, collapsed, innerCols, width, height };
-    });
-
-    let curY = 24;
-    let remainingBudget = MAX_2D_COMPARISON_NODES;
-    for (let i = 0; i < sizedAreas.length; i += gridCols) {
-      const rowSlice = sizedAreas.slice(i, i + gridCols);
-      let curX = 24;
-      let rowMaxH = 0;
-      for (const item of rowSlice) {
-        const { acc, shown, collapsed, innerCols, width, height } = item;
-        const ax = curX;
-        const ay = curY;
-        const actualShown = shown.slice(0, remainingBudget);
-        remainingBudget = Math.max(0, remainingBudget - actualShown.length);
-        const { eligibleNodes: _unused, ...summary } = acc;
-        const box: Comparison2DAreaBox = {
-          ...summary,
-          x: ax,
-          y: ay,
-          width,
-          height,
-          headerHeight: AREA_HEADER_H,
-          visibleNodeCount: actualShown.length,
-          collapsedCount: collapsed + (shown.length - actualShown.length),
-          isFocused: false,
-          isExternalContext: false,
-        };
-        areaBoxes.push(box);
-        areaBoxById.set(box.areaId, box);
-
-        actualShown.forEach((n, idx) => {
-          const col = idx % innerCols;
-          const row = Math.floor(idx / innerCols);
-          const cx = ax + AREA_PAD_X + col * CELL_W + CELL_W / 2;
-          const cy = ay + AREA_HEADER_H + 10 + row * CELL_H + CELL_H / 2 + 2;
-          const w = appearance === 'compact' ? COMPACT_RADIUS * 2 : DETAILED_W;
-          const h = appearance === 'compact' ? COMPACT_RADIUS * 2 : DETAILED_H;
-          const laid: Comparison2DNode = {
-            id: n.id,
-            node: n,
-            label: labels.get(n.id) ?? n.filename,
-            relativePath: n.relative_path,
-            areaId: acc.areaId,
-            status: nodeStatusMap.get(n.id) ?? 'unchanged',
-            entry: entryByNodeId.get(n.id) ?? null,
-            cx,
-            cy,
-            radius: COMPACT_RADIUS,
-            x: cx - w / 2,
-            y: cy - h / 2,
-            width: w,
-            height: h,
-            isSelected: n.id === selectedNodeId,
-          };
-          laidOutNodes.push(laid);
-          nodeById.set(n.id, laid);
-          nodeByPath.set(n.relative_path, laid);
-          if (laid.entry?.old_path) nodeByPath.set(laid.entry.old_path, laid);
-        });
-
-        curX += width + AREA_GAP_X;
-        rowMaxH = Math.max(rowMaxH, height);
+  if (architectureData?.delta) {
+    const fileById = new Map<number, { base: string | null; target: string | null }>();
+    for (const f of architectureData.delta.files) {
+      fileById.set(f.id, { base: f.base_path, target: f.target_path });
+    }
+    for (const rel of architectureData.delta.relationships) {
+      const sf = fileById.get(rel.source);
+      const tf = fileById.get(rel.target);
+      const sArea = areaOfPath(sf?.target ?? sf?.base);
+      const tArea = areaOfPath(tf?.target ?? tf?.base);
+      if (sArea && tArea) addAreaWeight(sArea, tArea);
+    }
+  } else {
+    for (const e of snapshot.edges) {
+      const sRaw = snapshotNodeById.get(e.source_file_id);
+      const tRaw = snapshotNodeById.get(e.target_file_id);
+      if (sRaw && tRaw) {
+        addAreaWeight(getAreaIdForPath(sRaw.relative_path), getAreaIdForPath(tRaw.relative_path));
       }
-      curY += rowMaxH + AREA_GAP_Y;
     }
   }
 
-  // 3. Canonical & context edges with boundary intersection
+  let totalVisibleFiles = 0;
+  const displayedAreas: typeof sortedAreaAccs = [];
+
+  if (validFocusedArea) {
+    const focusedAcc = sortedAreaAccs.find((a) => a.areaId === validFocusedArea)!;
+    const kept = focusedAcc.eligibleNodes.slice(0, MAX_2D_COMPARISON_NODES);
+    omittedNodes = Math.max(0, focusedAcc.eligibleNodes.length - kept.length);
+    visibleNodesByArea.set(focusedAcc.areaId, kept);
+    totalVisibleFiles = kept.length;
+    displayedAreas.push(focusedAcc);
+
+    for (const acc of sortedAreaAccs) {
+      if (acc.areaId !== validFocusedArea && externalNeighborAreas.has(acc.areaId)) {
+        visibleNodesByArea.set(acc.areaId, []);
+        collapsedInAreas += acc.eligibleNodes.length;
+        displayedAreas.push(acc);
+      }
+    }
+  } else {
+    const usePreviewCap = allMatchingCandidates.length > OVERVIEW_FULL_NODE_THRESHOLD;
+    for (const acc of sortedAreaAccs) {
+      const maxPerArea = usePreviewCap ? OVERVIEW_MAX_PREVIEW_PER_AREA : acc.eligibleNodes.length;
+      const budget = Math.max(0, MAX_2D_COMPARISON_NODES - totalVisibleFiles);
+      const takeCount = Math.min(acc.eligibleNodes.length, maxPerArea, budget);
+      const kept = acc.eligibleNodes.slice(0, takeCount);
+      const collapsed = acc.eligibleNodes.length - kept.length;
+      if (usePreviewCap && collapsed > 0) {
+        collapsedInAreas += collapsed;
+      } else if (collapsed > 0) {
+        omittedNodes += collapsed;
+      }
+      visibleNodesByArea.set(acc.areaId, kept);
+      totalVisibleFiles += kept.length;
+      displayedAreas.push(acc);
+    }
+  }
+
+  // 3. Place Area Hubs deterministically
+  const hubEdgesInput = Array.from(interAreaWeights.entries()).map(([k, weight]) => {
+    const [sourceAreaId, targetAreaId] = k.split('->');
+    return { sourceAreaId, targetAreaId, weight };
+  });
+
+  const { hubs: placedHubs } = placeAreaHubs({
+    areas: displayedAreas.map((acc) => ({
+      areaId: acc.areaId,
+      totalCount: acc.matchingCount,
+      visibleFileCount: (visibleNodesByArea.get(acc.areaId) ?? []).length,
+      isFocused: acc.areaId === validFocusedArea,
+    })),
+    edges: hubEdgesInput,
+    viewportAspect,
+  });
+
+  const accByAreaId = new Map(displayedAreas.map((a) => [a.areaId, a]));
+  const areaHubs: Comparison2DAreaHub[] = [];
+  const hubByAreaId = new Map<string, Comparison2DAreaHub>();
+
+  for (const ph of placedHubs) {
+    const acc = accByAreaId.get(ph.areaId)!;
+    const isExt = Boolean(validFocusedArea && ph.areaId !== validFocusedArea);
+    const hub: Comparison2DAreaHub = {
+      id: ph.id,
+      areaId: acc.areaId,
+      title: acc.title,
+      totalCount: acc.totalCount,
+      changedCount: acc.changedCount,
+      matchingCount: acc.matchingCount,
+      addedCount: acc.addedCount,
+      removedCount: acc.removedCount,
+      modifiedCount: acc.modifiedCount,
+      renamedCount: acc.renamedCount,
+      knownAdditions: acc.knownAdditions,
+      knownDeletions: acc.knownDeletions,
+      hasUnknownStats: acc.hasUnknownStats,
+      hasBinary: acc.hasBinary,
+      cx: ph.cx,
+      cy: ph.cy,
+      radius: ph.radius,
+      orbitRadius: ph.orbitRadius,
+      visibleNodeCount: ph.visibleFileCount,
+      collapsedCount: isExt ? acc.eligibleNodes.length : Math.max(0, acc.eligibleNodes.length - ph.visibleFileCount),
+      isFocused: ph.isFocused,
+      isExternalContext: isExt,
+    };
+    areaHubs.push(hub);
+    hubByAreaId.set(hub.areaId, hub);
+  }
+
+  // 4. Place File Satellites around their owning Area Hub & emit membership spokes
+  const allVisibleFileNodes = displayedAreas.flatMap((a) => visibleNodesByArea.get(a.areaId) ?? []);
+  const labelsMap = computeDisambiguatedLabels(allVisibleFileNodes);
+
+  const laidOutNodes: Comparison2DNode[] = [];
   const laidOutEdges: Comparison2DEdge[] = [];
-  let omittedEdges = 0;
+  const nodeById = new Map<string, Comparison2DNode>();
+  const nodeByPath = new Map<string, Comparison2DNode>();
+
+  for (const hub of areaHubs) {
+    const files = visibleNodesByArea.get(hub.areaId) ?? [];
+    const slots = placeSatellitesAroundHub(
+      hub.cx,
+      hub.cy,
+      hub.orbitRadius,
+      files.length,
+      84
+    );
+
+    files.forEach((file, idx) => {
+      const slot = slots[idx];
+      const w = appearance === 'compact' ? compactRadius * 2 : detailedWidth;
+      const h = appearance === 'compact' ? compactRadius * 2 : detailedHeight;
+      const placed: Comparison2DNode = {
+        id: file.id,
+        node: file,
+        label: labelsMap.get(file.id) ?? file.filename,
+        relativePath: file.relative_path,
+        areaId: hub.areaId,
+        status: nodeStatusMap.get(file.id) ?? 'unchanged',
+        entry: entryByNodeId.get(file.id) ?? null,
+        cx: slot.cx,
+        cy: slot.cy,
+        radius: compactRadius,
+        x: slot.cx - w / 2,
+        y: slot.cy - h / 2,
+        width: w,
+        height: h,
+        isSelected: file.id === selectedNodeId,
+      };
+      laidOutNodes.push(placed);
+      nodeById.set(placed.id, placed);
+      nodeByPath.set(placed.relativePath, placed);
+
+      // Subordinate membership spoke (hub -> file)
+      const startPt = intersectShapeBoundary(hub.cx, hub.cy, placed.cx, placed.cy, {
+        kind: 'circle',
+        radius: hub.radius,
+      });
+      const endPt = intersectShapeBoundary(
+        placed.cx,
+        placed.cy,
+        hub.cx,
+        hub.cy,
+        appearance === 'compact'
+          ? { kind: 'circle', radius: placed.radius }
+          : { kind: 'rect', width: placed.width, height: placed.height }
+      );
+      laidOutEdges.push({
+        id: `spoke:${hub.areaId}->${placed.id}`,
+        kind: 'membership',
+        sourceId: hub.id,
+        targetId: placed.id,
+        sourceAreaId: hub.areaId,
+        targetAreaId: hub.areaId,
+        sourceX: startPt.x,
+        sourceY: startPt.y,
+        targetX: endPt.x,
+        targetY: endPt.y,
+        status: 'context',
+        uncertain: false,
+        count: 1,
+        label: `${hub.title} contains ${placed.label}`,
+      });
+    });
+  }
+
+  // 5. Dependency Edges (Area-to-Area aggregate in overview; File-to-File + external hub in focus)
   const edgeDeltaAvailable = Boolean(architectureData?.delta);
-
-  const areaOfPath = (p: string | null | undefined) => (p ? getAreaIdForPath(p) : null);
   const aggMap = new Map<string, Comparison2DEdge>();
+  let omittedEdges = 0;
+  let depEdgeCount = 0;
 
-  const pushFileOrAggregateEdge = (
+  const pushDependencyEdge = (
     id: string,
     srcNode: Comparison2DNode | undefined,
     tgtNode: Comparison2DNode | undefined,
@@ -535,21 +560,30 @@ export function buildComparison2DLayout(params: {
     status: Comparison2DEdgeStatus,
     uncertain: boolean
   ) => {
-    if (srcNode && tgtNode && srcNode.id !== tgtNode.id) {
-      if (laidOutEdges.length >= MAX_2D_COMPARISON_EDGES) {
+    // In area focus: draw file-to-file edges within focused area or to selected node
+    if (validFocusedArea && srcNode && tgtNode) {
+      if (depEdgeCount >= MAX_2D_COMPARISON_EDGES) {
         omittedEdges += 1;
         return;
       }
-      const srcShape =
+      const start = intersectShapeBoundary(
+        srcNode.cx,
+        srcNode.cy,
+        tgtNode.cx,
+        tgtNode.cy,
         appearance === 'compact'
-          ? ({ kind: 'circle', radius: srcNode.radius } as const)
-          : ({ kind: 'rect', width: srcNode.width, height: srcNode.height } as const);
-      const tgtShape =
+          ? { kind: 'circle', radius: srcNode.radius }
+          : { kind: 'rect', width: srcNode.width, height: srcNode.height }
+      );
+      const end = intersectShapeBoundary(
+        tgtNode.cx,
+        tgtNode.cy,
+        srcNode.cx,
+        srcNode.cy,
         appearance === 'compact'
-          ? ({ kind: 'circle', radius: tgtNode.radius } as const)
-          : ({ kind: 'rect', width: tgtNode.width, height: tgtNode.height } as const);
-      const start = intersectShapeBoundary(srcNode.cx, srcNode.cy, tgtNode.cx, tgtNode.cy, srcShape);
-      const end = intersectShapeBoundary(tgtNode.cx, tgtNode.cy, srcNode.cx, srcNode.cy, tgtShape);
+          ? { kind: 'circle', radius: tgtNode.radius }
+          : { kind: 'rect', width: tgtNode.width, height: tgtNode.height }
+      );
       laidOutEdges.push({
         id,
         kind: 'file',
@@ -566,39 +600,36 @@ export function buildComparison2DLayout(params: {
         count: 1,
         label: `${srcNode.label} → ${tgtNode.label}`,
       });
+      depEdgeCount += 1;
       return;
     }
 
-    // Overview cross-area aggregate when endpoints are in different areas and not both visible
-    if (!validFocusedArea && srcAreaId && tgtAreaId && srcAreaId !== tgtAreaId) {
-      const srcBox = areaBoxById.get(srcAreaId);
-      const tgtBox = areaBoxById.get(tgtAreaId);
-      if (!srcBox || !tgtBox) return;
-      const key = `${srcAreaId}->${tgtAreaId}:${status}:${uncertain ? 1 : 0}`;
-      const existing = aggMap.get(key);
+    // Cross-area aggregate edge between area hubs
+    if (srcAreaId && tgtAreaId && srcAreaId !== tgtAreaId) {
+      const srcHub = hubByAreaId.get(srcAreaId);
+      const tgtHub = hubByAreaId.get(tgtAreaId);
+      if (!srcHub || !tgtHub) return;
+      const aggKey = `${srcAreaId}->${tgtAreaId}`;
+      const existing = aggMap.get(aggKey);
       if (existing) {
         existing.count += 1;
-        existing.label = `${srcBox.title} → ${tgtBox.title} (${existing.count} ${status})`;
+        if (uncertain) existing.uncertain = true;
+        if (status !== existing.status) existing.status = 'context';
+        existing.label = `${srcHub.title} → ${tgtHub.title} (${existing.count})`;
       } else {
-        const scx = srcBox.x + srcBox.width / 2;
-        const scy = srcBox.y + srcBox.height / 2;
-        const tcx = tgtBox.x + tgtBox.width / 2;
-        const tcy = tgtBox.y + tgtBox.height / 2;
-        const start = intersectShapeBoundary(scx, scy, tcx, tcy, {
-          kind: 'rect',
-          width: srcBox.width,
-          height: srcBox.height,
+        const start = intersectShapeBoundary(srcHub.cx, srcHub.cy, tgtHub.cx, tgtHub.cy, {
+          kind: 'circle',
+          radius: srcHub.radius,
         });
-        const end = intersectShapeBoundary(tcx, tcy, scx, scy, {
-          kind: 'rect',
-          width: tgtBox.width,
-          height: tgtBox.height,
+        const end = intersectShapeBoundary(tgtHub.cx, tgtHub.cy, srcHub.cx, srcHub.cy, {
+          kind: 'circle',
+          radius: tgtHub.radius,
         });
-        aggMap.set(key, {
-          id: `agg:${key}`,
+        aggMap.set(aggKey, {
+          id: `agg:${aggKey}`,
           kind: 'area_aggregate',
-          sourceId: srcAreaId,
-          targetId: tgtAreaId,
+          sourceId: srcHub.id,
+          targetId: tgtHub.id,
           sourceAreaId: srcAreaId,
           targetAreaId: tgtAreaId,
           sourceX: start.x,
@@ -608,7 +639,7 @@ export function buildComparison2DLayout(params: {
           status,
           uncertain,
           count: 1,
-          label: `${srcBox.title} → ${tgtBox.title} (1 ${status})`,
+          label: `${srcHub.title} → ${tgtHub.title} (1)`,
         });
       }
     }
@@ -620,7 +651,6 @@ export function buildComparison2DLayout(params: {
       fileById.set(f.id, { base: f.base_path, target: f.target_path });
     }
     for (const rel of architectureData.delta.relationships) {
-      if (rel.status === 'unchanged' && !showUnchanged) continue;
       const sf = fileById.get(rel.source);
       const tf = fileById.get(rel.target);
       if (!sf || !tf) continue;
@@ -632,24 +662,30 @@ export function buildComparison2DLayout(params: {
         (tf.base ? nodeByPath.get(tf.base) ?? nodeById.get(tf.base) : undefined);
       const srcArea = srcNode?.areaId ?? areaOfPath(sf.target ?? sf.base);
       const tgtArea = tgtNode?.areaId ?? areaOfPath(tf.target ?? tf.base);
-      pushFileOrAggregateEdge(
+      if (rel.status === 'unchanged' && !showUnchanged) {
+        // Still show genuine cross-area connectivity between displayed hubs in overview
+        // and between visible changed files in focus
+        const bothVisibleInFocus = Boolean(validFocusedArea && srcNode && tgtNode);
+        const bothHubsVisible = Boolean(!validFocusedArea && srcArea && tgtArea && srcArea !== tgtArea && hubByAreaId.has(srcArea) && hubByAreaId.has(tgtArea));
+        if (!bothVisibleInFocus && !bothHubsVisible) continue;
+      }
+      pushDependencyEdge(
         `arch:${rel.id}`,
         srcNode,
         tgtNode,
         srcArea,
         tgtArea,
-        rel.status,
+        rel.status === 'unchanged' ? 'context' : rel.status,
         Boolean(rel.uncertain)
       );
     }
   } else {
-    const nodeMapAll = new Map(snapshot.nodes.map((n) => [n.id, n]));
     for (const e of snapshot.edges) {
       const srcNode = nodeById.get(e.source_file_id);
       const tgtNode = nodeById.get(e.target_file_id);
-      const srcRaw = nodeMapAll.get(e.source_file_id);
-      const tgtRaw = nodeMapAll.get(e.target_file_id);
-      pushFileOrAggregateEdge(
+      const srcRaw = snapshotNodeById.get(e.source_file_id);
+      const tgtRaw = snapshotNodeById.get(e.target_file_id);
+      pushDependencyEdge(
         e.id,
         srcNode,
         tgtNode,
@@ -661,36 +697,57 @@ export function buildComparison2DLayout(params: {
     }
   }
 
+  // Mark bidirectional area pairs so Canvas curves them cleanly without overlap
   for (const agg of aggMap.values()) {
-    if (laidOutEdges.length >= MAX_2D_COMPARISON_EDGES) {
+    if (aggMap.has(`${agg.targetAreaId}->${agg.sourceAreaId}`)) {
+      agg.isBidirectional = true;
+    }
+    if (depEdgeCount >= MAX_2D_COMPARISON_EDGES) {
       omittedEdges += 1;
       continue;
     }
     laidOutEdges.push(agg);
+    depEdgeCount += 1;
   }
 
+  // 6. Compute strict world bounds including hub labels and satellite labels/line-stats
   let minX = Infinity;
   let minY = Infinity;
   let maxX = -Infinity;
   let maxY = -Infinity;
-  for (const box of areaBoxes) {
-    minX = Math.min(minX, box.x);
-    minY = Math.min(minY, box.y);
-    maxX = Math.max(maxX, box.x + box.width);
-    maxY = Math.max(maxY, box.y + box.height);
+
+  for (const hub of areaHubs) {
+    const labelMarginX = Math.max(hub.radius + 36, Math.min(90, hub.title.length * 4 + 24));
+    const labelMarginBottom = hub.radius + 34;
+    const labelMarginTop = hub.radius + 16;
+    minX = Math.min(minX, hub.cx - labelMarginX);
+    maxX = Math.max(maxX, hub.cx + labelMarginX);
+    minY = Math.min(minY, hub.cy - labelMarginTop);
+    maxY = Math.max(maxY, hub.cy + labelMarginBottom);
   }
+
+  for (const node of laidOutNodes) {
+    const halfW = appearance === 'compact' ? Math.max(node.radius + 36, 48) : node.width / 2 + 12;
+    const topPad = (appearance === 'compact' ? node.radius : node.height / 2) + (showLineChanges ? 22 : 8);
+    const bottomPad = appearance === 'compact' ? node.radius + 24 : node.height / 2 + 10;
+    minX = Math.min(minX, node.cx - halfW);
+    maxX = Math.max(maxX, node.cx + halfW);
+    minY = Math.min(minY, node.cy - topPad);
+    maxY = Math.max(maxY, node.cy + bottomPad);
+  }
+
   if (!Number.isFinite(minX)) {
-    minX = 0;
-    minY = 0;
-    maxX = 400;
-    maxY = 240;
+    minX = -160;
+    minY = -120;
+    maxX = 160;
+    maxY = 120;
   }
 
   return {
     appearance,
     focusedAreaId: validFocusedArea,
     allAreas,
-    areas: areaBoxes,
+    areas: areaHubs,
     nodes: laidOutNodes,
     edges: laidOutEdges,
     bounds: {
@@ -710,7 +767,7 @@ export function buildComparison2DLayout(params: {
       hiddenUnchanged,
       filteredOut,
       omittedNodes,
-      edgeCount: laidOutEdges.length,
+      edgeCount: depEdgeCount,
       omittedEdges,
       edgeDeltaAvailable,
     },
@@ -740,10 +797,10 @@ export function hitTestComparison2D(
   scale = 1
 ):
   | { kind: 'node'; node: Comparison2DNode }
-  | { kind: 'area'; area: Comparison2DAreaBox }
+  | { kind: 'area'; area: Comparison2DAreaHub }
   | { kind: 'edge'; edge: Comparison2DEdge }
   | null {
-  const minHitRadius = Math.max(14, 14 / Math.max(0.4, scale));
+  const minHitRadius = Math.max(13, 13 / Math.max(0.35, scale));
   for (let i = layout.nodes.length - 1; i >= 0; i--) {
     const n = layout.nodes[i];
     if (layout.appearance === 'compact') {
@@ -761,28 +818,18 @@ export function hitTestComparison2D(
     }
   }
 
-  // Area headers (and area contour in overview when not focused)
   for (let i = layout.areas.length - 1; i >= 0; i--) {
     const a = layout.areas[i];
-    const inHeader =
-      worldX >= a.x &&
-      worldX <= a.x + a.width &&
-      worldY >= a.y &&
-      worldY <= a.y + a.headerHeight;
-    const inBody =
-      !a.isFocused &&
-      worldX >= a.x &&
-      worldX <= a.x + a.width &&
-      worldY >= a.y &&
-      worldY <= a.y + a.height;
-    if (inHeader || inBody) {
+    const r = Math.max(a.radius, minHitRadius + 4);
+    if (Math.hypot(worldX - a.cx, worldY - a.cy) <= r) {
       return { kind: 'area', area: a };
     }
   }
 
   let bestEdge: Comparison2DEdge | null = null;
-  let bestDist = 7 / Math.max(0.4, scale);
+  let bestDist = 8 / Math.max(0.35, scale);
   for (const edge of layout.edges) {
+    if (edge.kind === 'membership') continue;
     const d = pointToSegmentDist(
       worldX,
       worldY,

@@ -18,7 +18,9 @@ use crate::auth::{
 };
 use crate::routes::*;
 use crate::state::AppState;
-use crate::static_assets::serve_static_asset;
+use crate::static_assets::{
+    has_frontend_assets_with_provider, serve_static_asset_with_provider, StaticAssetProvider,
+};
 use crate::watcher::{start_repo_watcher, RepoWatcherHandle};
 
 pub struct RunningServer {
@@ -110,10 +112,14 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         )
         .fallback(|| async { (StatusCode::NOT_FOUND, "Endpoint not found") });
 
+    let asset_provider = state.asset_provider.clone();
     Router::new()
         .nest("/api/v1", api_router)
-        .fallback(|req: axum::extract::Request| async move {
-            serve_static_asset(req.uri().path()).await
+        .fallback(move |req: axum::extract::Request| {
+            let asset_provider = asset_provider.clone();
+            async move {
+                serve_static_asset_with_provider(req.uri().path(), asset_provider.as_ref()).await
+            }
         })
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -130,7 +136,19 @@ pub async fn start_server(
     port: Option<u16>,
     watch_filesystem: bool,
 ) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
-    if !crate::static_assets::has_frontend_assets() {
+    start_server_with_assets(root_path, repo_name, repo_id, port, watch_filesystem, None).await
+}
+
+pub async fn start_server_with_assets(
+    root_path: PathBuf,
+    repo_name: String,
+    repo_id: String,
+    port: Option<u16>,
+    watch_filesystem: bool,
+    asset_provider: Option<Arc<dyn StaticAssetProvider>>,
+) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
+    let provider = asset_provider.unwrap_or_else(crate::static_assets::default_asset_provider);
+    if !has_frontend_assets_with_provider(provider.as_ref()) {
         return Err(
             "PreBase frontend assets are missing (crates/prebase-server/dist/index.html not found). Run ./scripts/build.sh --dev from the PreBase checkout."
                 .into(),
@@ -144,15 +162,18 @@ pub async fn start_server(
 
     let session_token = generate_session_token();
     let bootstrap_token = generate_bootstrap_token();
-    let state = Arc::new(AppState::new(
-        root_path.clone(),
-        repo_name,
-        repo_id,
-        session_token.clone(),
-        Some(bootstrap_token.clone()),
-        allocated_port,
-        watch_filesystem,
-    ));
+    let state = Arc::new(
+        AppState::new(
+            root_path.clone(),
+            repo_name,
+            repo_id,
+            session_token.clone(),
+            Some(bootstrap_token.clone()),
+            allocated_port,
+            watch_filesystem,
+        )
+        .with_asset_provider(provider),
+    );
 
     info!("PreBase server listening on http://127.0.0.1:{allocated_port}");
 

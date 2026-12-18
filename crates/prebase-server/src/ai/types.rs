@@ -25,6 +25,8 @@ pub const AI_REPO_CHAT_SCHEMA_VERSION: &str = "prebase.repo_chat.v1";
 pub const AI_REPO_CHAT_PROMPT_VERSION: &str = "repo_chat.v2";
 pub const AI_COMMIT_GROUPING_SCHEMA_VERSION: &str = "prebase.commit_grouping.v1";
 pub const AI_COMMIT_GROUPING_PROMPT_VERSION: &str = "commit_grouping.v1";
+pub const AI_ANALYSIS_ISSUE_ADVICE_SCHEMA_VERSION: &str = "prebase.analysis_issue_advice.v1";
+pub const AI_ANALYSIS_ISSUE_ADVICE_PROMPT_VERSION: &str = "analysis_issue_advice.v1";
 pub const MAX_GROUPING_COMMITS: usize = 60;
 pub const MAX_GROUPING_GROUPS: usize = 8;
 pub const MAX_GROUPING_FILES_PER_COMMIT: usize = 12;
@@ -424,6 +426,7 @@ pub enum AiTaskKind {
     MultiBranchOverview,
     RepositoryChat,
     CommitGrouping,
+    AnalysisIssueAdvice,
 }
 
 impl AiTaskKind {
@@ -453,6 +456,7 @@ impl AiTaskKind {
             AiTaskKind::MultiBranchOverview => AI_MULTI_BRANCH_OVERVIEW_SCHEMA_VERSION,
             AiTaskKind::RepositoryChat => AI_REPO_CHAT_SCHEMA_VERSION,
             AiTaskKind::CommitGrouping => AI_COMMIT_GROUPING_SCHEMA_VERSION,
+            AiTaskKind::AnalysisIssueAdvice => AI_ANALYSIS_ISSUE_ADVICE_SCHEMA_VERSION,
         }
     }
 
@@ -469,6 +473,7 @@ impl AiTaskKind {
             AiTaskKind::MultiBranchOverview => AI_MULTI_BRANCH_OVERVIEW_PROMPT_VERSION,
             AiTaskKind::RepositoryChat => AI_REPO_CHAT_PROMPT_VERSION,
             AiTaskKind::CommitGrouping => AI_COMMIT_GROUPING_PROMPT_VERSION,
+            AiTaskKind::AnalysisIssueAdvice => AI_ANALYSIS_ISSUE_ADVICE_PROMPT_VERSION,
         }
     }
 }
@@ -888,6 +893,45 @@ pub struct CommitGroupingResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AnalysisIssueSpec {
+    pub file_path: String,
+    pub issue_kind: String,
+    #[serde(default)]
+    pub line: Option<usize>,
+    #[serde(default)]
+    pub column: Option<usize>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct IssueFixSuggestion {
+    pub title: String,
+    pub rationale: String,
+    #[serde(default)]
+    pub suggested_change: Option<String>,
+    #[serde(default)]
+    pub evidence_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AnalysisIssueAdviceResponse {
+    pub schema_version: String,
+    pub likely_cause: String,
+    #[serde(default)]
+    pub suggestions: Vec<IssueFixSuggestion>,
+    #[serde(default)]
+    pub how_to_verify: Vec<String>,
+    #[serde(default)]
+    pub limitations: Vec<String>,
+    #[serde(default)]
+    pub insufficient_evidence: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "task_kind", rename_all = "snake_case")]
 pub enum AiTaskOutput {
     Diagnostic(DiagnosticResponse),
@@ -900,6 +944,7 @@ pub enum AiTaskOutput {
     MultiBranchOverview(MultiBranchOverviewResponse),
     RepositoryChat(RepositoryChatResponse),
     CommitGrouping(CommitGroupingResponse),
+    AnalysisIssueAdvice(AnalysisIssueAdviceResponse),
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

@@ -13,6 +13,12 @@ import {
   syncCanvasBackingStore,
 } from '../utils/canvasFrameMetrics';
 import { ComparisonFileStatus } from '../types/temporal';
+import {
+  ABS_MIN_FIT_ZOOM_2D,
+  computeNormalizedWheelZoom,
+  DEFAULT_MAX_ZOOM_2D,
+  fitBoundsToViewport,
+} from '../utils/viewport2DMath';
 
 interface Comparison2DCanvasProps {
   layout: Comparison2DLayout;
@@ -127,6 +133,7 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
     valid: false,
   });
   const viewportRef = useRef<{ x: number; y: number; k: number }>({ x: 0, y: 0, k: 1 });
+  const fitZoomRef = useRef<number>(1);
   const hasFittedRef = useRef(false);
   const prevFocusedAreaRef = useRef<string | null>(layout.focusedAreaId);
   const frameGenRef = useRef(0);
@@ -165,37 +172,20 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
     });
   }, []);
 
-  const computeTargetViewport = useCallback(
-    (allowReadableFloor: boolean) => {
-      const m = metricsRef.current;
-      const w = m.valid ? m.cssWidth : 480;
-      const h = m.valid ? m.cssHeight : 360;
-      const pad = 24;
-      const bw = Math.max(1, layout.bounds.width);
-      const bh = Math.max(1, layout.bounds.height);
-      const fitK = Math.max(0.28, Math.min(1.25, Math.min((w - pad * 2) / bw, (h - pad * 2) / bh)));
-
-      if (allowReadableFloor && !layout.focusedAreaId && fitK < 0.76) {
-        // Keep area titles legible on entry when there are many areas; user can pan or click Fit.
-        const entryK = Math.min(1.0, Math.max(0.78, (w - pad * 2) / bw));
-        const xOffset =
-          bw * entryK <= w - pad * 2
-            ? (w - bw * entryK) / 2
-            : pad;
-        return {
-          x: xOffset - layout.bounds.minX * entryK,
-          y: pad - layout.bounds.minY * entryK,
-          k: entryK,
-        };
-      }
-      return {
-        x: (w - bw * fitK) / 2 - layout.bounds.minX * fitK,
-        y: (h - bh * fitK) / 2 - layout.bounds.minY * fitK,
-        k: fitK,
-      };
-    },
-    [layout.bounds, layout.focusedAreaId]
-  );
+  const computeTargetViewport = useCallback(() => {
+    const m = metricsRef.current;
+    if (!m.valid) return { x: 0, y: 0, k: 1 };
+    const cam = fitBoundsToViewport(
+      layout.bounds,
+      m.cssWidth,
+      m.cssHeight,
+      { top: 12, right: 12, bottom: 12, left: 12 },
+      layout.focusedAreaId ? 1.35 : 1.15,
+      ABS_MIN_FIT_ZOOM_2D
+    );
+    fitZoomRef.current = cam.k;
+    return cam;
+  }, [layout.bounds, layout.focusedAreaId]);
 
   const animateToViewport = useCallback(
     (target: { x: number; y: number; k: number }, immediate = false) => {
@@ -207,7 +197,7 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
         return;
       }
       const start = { ...viewportRef.current };
-      const durationMs = 240;
+      const durationMs = 220;
       const t0 = performance.now();
       const step = (now: number) => {
         if (!isVisibleRef.current || document.hidden) {
@@ -236,8 +226,8 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
   );
 
   const fitToBounds = useCallback(
-    (allowReadableFloor = false, immediate = false) => {
-      const target = computeTargetViewport(allowReadableFloor);
+    (immediate = false) => {
+      const target = computeTargetViewport();
       animateToViewport(target, immediate);
     },
     [animateToViewport, computeTargetViewport]
@@ -260,7 +250,7 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
     if (!syncCanvasBackingStore(canvas, ctx, live)) return;
 
     if (!hasFittedRef.current) {
-      viewportRef.current = computeTargetViewport(true);
+      viewportRef.current = computeTargetViewport();
       hasFittedRef.current = true;
     }
 
@@ -272,187 +262,249 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
     ctx.translate(vp.x, vp.y);
     ctx.scale(vp.k, vp.k);
 
-    const showLabelsAtZoom = vp.k >= 0.56 || Boolean(layout.focusedAreaId);
+    const showFileLabels = vp.k >= 0.54 || Boolean(layout.focusedAreaId);
     const hoveredNodeId = hoveredTarget?.kind === 'node' ? hoveredTarget.id : null;
     const hoveredEdgeId = hoveredTarget?.kind === 'edge' ? hoveredTarget.id : null;
     const hoveredAreaId = hoveredTarget?.kind === 'area' ? hoveredTarget.id : null;
 
-    // 1. Area contours and headers
-    for (const area of layout.areas) {
-      const isAreaHovered = !area.isFocused && hoveredAreaId === area.areaId;
-      ctx.save();
-      ctx.fillStyle = area.isFocused
-        ? (isLight ? 'rgba(248, 250, 252, 0.92)' : 'rgba(17, 24, 43, 0.82)')
-        : isAreaHovered
-          ? (isLight ? 'rgba(224, 231, 255, 0.65)' : 'rgba(30, 41, 74, 0.82)')
-          : (isLight ? 'rgba(241, 245, 249, 0.85)' : 'rgba(20, 29, 51, 0.72)');
-      ctx.strokeStyle = isAreaHovered
-        ? (isLight ? '#4f46e5' : '#818cf8')
-        : (isLight ? '#cbd5e1' : '#26334d');
-      ctx.lineWidth = (isAreaHovered ? 1.5 : 1) / Math.max(0.5, vp.k);
-      roundRect2D(ctx, area.x, area.y, area.width, area.height, 10);
-      ctx.fill();
-      ctx.stroke();
-
-      // Header divider
-      ctx.beginPath();
-      ctx.moveTo(area.x, area.y + area.headerHeight);
-      ctx.lineTo(area.x + area.width, area.y + area.headerHeight);
-      ctx.strokeStyle = isLight ? 'rgba(203, 213, 225, 0.6)' : 'rgba(51, 65, 85, 0.5)';
-      ctx.lineWidth = 1 / Math.max(0.5, vp.k);
-      ctx.stroke();
-
-      ctx.font = '600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
-      ctx.fillStyle = isLight ? '#0f172a' : '#f1f5f9';
-      ctx.textBaseline = 'middle';
-      ctx.textAlign = 'left';
-      const title = fitTextMiddle(
-        area.title,
-        Math.max(48, area.width - 82),
-        (s: string) => ctx.measureText(s).width,
-        ctx.font
-      );
-      ctx.fillText(title, area.x + 12, area.y + area.headerHeight / 2);
-
-      ctx.font = '500 10.5px ui-monospace, SFMono-Regular, Menlo, monospace';
-      ctx.fillStyle = isLight ? '#475569' : '#94a3b8';
-      ctx.textAlign = 'right';
-      ctx.fillText(
-        `${area.changedCount}/${area.totalCount}`,
-        area.x + area.width - 10,
-        area.y + area.headerHeight / 2
-      );
-
-      if (area.collapsedCount > 0) {
-        ctx.font = '500 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
-        ctx.fillStyle = isLight ? '#4f46e5' : '#93c5fd';
-        ctx.textAlign = 'center';
-        ctx.fillText(
-          `+${area.collapsedCount} more · click area to inspect`,
-          area.x + area.width / 2,
-          area.y + area.height - 12
-        );
-      }
-      ctx.restore();
-    }
-
-    // 2. Edges terminating at actual shape boundaries
+    // 1. Dependency edges (area-to-area aggregates and focused file-to-file edges) behind hubs & spokes
     for (const edge of layout.edges) {
-      const isSel = edge.id === selectedEdgeId || edge.id === hoveredEdgeId;
-      const isRelatedToSelectedNode =
-        selectedNodeId &&
-        edge.kind === 'file' &&
+      if (edge.kind === 'membership') continue;
+      const isEdgeSel = selectedEdgeId === edge.id;
+      const isEdgeHov = hoveredEdgeId === edge.id;
+      const isIncidentToSel =
+        selectedNodeId !== null &&
         (edge.sourceId === selectedNodeId || edge.targetId === selectedNodeId);
-      const col = edgeColor(edge.status, isLight);
+      const col = isEdgeSel || isEdgeHov
+        ? (isLight ? '#4f46e5' : '#818cf8')
+        : edgeColor(edge.status, isLight);
+
       ctx.save();
       ctx.strokeStyle = col;
       ctx.fillStyle = col;
-      ctx.lineWidth = isSel || isRelatedToSelectedNode ? 2.2 : edge.kind === 'area_aggregate' ? 1.6 : 1.25;
+      const baseWidth = edge.kind === 'area_aggregate' ? Math.min(2.8, 1.3 + Math.log2(edge.count + 1) * 0.45) : 1.3;
+      ctx.lineWidth = (isEdgeSel || isEdgeHov ? baseWidth + 1.1 : baseWidth) / Math.max(0.55, vp.k);
       ctx.globalAlpha =
-        selectedNodeId && !isRelatedToSelectedNode && !isSel
-          ? 0.22
-          : edge.status === 'context' || edge.status === 'unchanged'
-            ? 0.58
-            : 0.9;
-      if (edge.status === 'removed' || edge.uncertain) {
-        ctx.setLineDash([4, 3]);
+        isEdgeSel || isEdgeHov || isIncidentToSel
+          ? 0.96
+          : edge.kind === 'area_aggregate'
+            ? 0.62
+            : 0.72;
+      if (edge.uncertain || edge.status === 'removed') {
+        ctx.setLineDash([5 / Math.max(0.6, vp.k), 4 / Math.max(0.6, vp.k)]);
       }
 
       const dx = edge.targetX - edge.sourceX;
       const dy = edge.targetY - edge.sourceY;
-      const len = Math.hypot(dx, dy);
-      if (len > 4) {
-        ctx.beginPath();
-        ctx.moveTo(edge.sourceX, edge.sourceY);
+      const len = Math.hypot(dx, dy) || 1;
+      const nx = -dy / len;
+      const ny = dx / len;
+      const curveOffset = edge.isBidirectional ? Math.min(26, len * 0.14) : 0;
+      const ctrlX = (edge.sourceX + edge.targetX) / 2 + nx * curveOffset;
+      const ctrlY = (edge.sourceY + edge.targetY) / 2 + ny * curveOffset;
+
+      ctx.beginPath();
+      ctx.moveTo(edge.sourceX, edge.sourceY);
+      if (curveOffset > 0) {
+        ctx.quadraticCurveTo(ctrlX, ctrlY, edge.targetX, edge.targetY);
+      } else {
         ctx.lineTo(edge.targetX, edge.targetY);
-        ctx.stroke();
-
-        // Arrowhead terminates cleanly at target shape boundary
-        const arrowLen = 7;
-        const angle = Math.atan2(dy, dx);
-        ctx.setLineDash([]);
-        ctx.beginPath();
-        ctx.moveTo(edge.targetX, edge.targetY);
-        ctx.lineTo(
-          edge.targetX - arrowLen * Math.cos(angle - Math.PI / 6),
-          edge.targetY - arrowLen * Math.sin(angle - Math.PI / 6)
-        );
-        ctx.lineTo(
-          edge.targetX - arrowLen * Math.cos(angle + Math.PI / 6),
-          edge.targetY - arrowLen * Math.sin(angle + Math.PI / 6)
-        );
-        ctx.closePath();
-        ctx.fill();
-
-        if (edge.kind === 'area_aggregate' && edge.count > 1 && (isSel || layout.edges.length <= 18)) {
-          const mx = (edge.sourceX + edge.targetX) / 2;
-          const my = (edge.sourceY + edge.targetY) / 2;
-          ctx.font = '600 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
-          const badge = `${edge.count}`;
-          const bw = ctx.measureText(badge).width + 8;
-          ctx.fillStyle = isLight ? '#ffffff' : '#0f172a';
-          roundRect2D(ctx, mx - bw / 2, my - 7, bw, 14, 4);
-          ctx.fill();
-          ctx.stroke();
-          ctx.fillStyle = col;
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'middle';
-          ctx.fillText(badge, mx, my);
-        }
       }
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Arrowhead at target boundary
+      const angle = curveOffset > 0
+        ? Math.atan2(edge.targetY - ctrlY, edge.targetX - ctrlX)
+        : Math.atan2(dy, dx);
+      const headLen = (edge.kind === 'area_aggregate' ? 8 : 6.5) / Math.max(0.6, vp.k);
+      ctx.beginPath();
+      ctx.moveTo(edge.targetX, edge.targetY);
+      ctx.lineTo(
+        edge.targetX - headLen * Math.cos(angle - Math.PI / 6),
+        edge.targetY - headLen * Math.sin(angle - Math.PI / 6)
+      );
+      ctx.lineTo(
+        edge.targetX - headLen * Math.cos(angle + Math.PI / 6),
+        edge.targetY - headLen * Math.sin(angle + Math.PI / 6)
+      );
+      ctx.closePath();
+      ctx.fill();
+
+      // Restrained count pill on selected/hovered aggregate edge
+      if (edge.kind === 'area_aggregate' && (isEdgeSel || isEdgeHov)) {
+        const lx = curveOffset > 0 ? (edge.sourceX + 2 * ctrlX + edge.targetX) / 4 : (edge.sourceX + edge.targetX) / 2;
+        const ly = curveOffset > 0 ? (edge.sourceY + 2 * ctrlY + edge.targetY) / 4 : (edge.sourceY + edge.targetY) / 2;
+        const invScale = 1 / Math.max(0.45, vp.k);
+        ctx.save();
+        ctx.translate(lx, ly);
+        ctx.scale(invScale, invScale);
+        ctx.font = '600 11px ui-monospace, SFMono-Regular, Menlo, monospace';
+        const txt = `${edge.count}`;
+        const tw = Math.max(18, ctx.measureText(txt).width + 10);
+        ctx.fillStyle = isLight ? '#ffffff' : '#0f172a';
+        ctx.strokeStyle = col;
+        ctx.lineWidth = 1;
+        roundRect2D(ctx, -tw / 2, -9, tw, 18, 9);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = isLight ? '#0f172a' : '#f8fafc';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(txt, 0, 0);
+        ctx.restore();
+      }
+
       ctx.restore();
     }
 
-    // 3. File nodes (Compact circular or Detailed card at shared world center)
+    // 2. Subordinate membership spokes (hub -> file)
+    ctx.save();
+    ctx.strokeStyle = isLight ? 'rgba(100, 116, 139, 0.28)' : 'rgba(148, 163, 184, 0.24)';
+    ctx.lineWidth = 1 / Math.max(0.6, vp.k);
+    ctx.beginPath();
+    for (const edge of layout.edges) {
+      if (edge.kind !== 'membership') continue;
+      ctx.moveTo(edge.sourceX, edge.sourceY);
+      ctx.lineTo(edge.targetX, edge.targetY);
+    }
+    ctx.stroke();
+    ctx.restore();
+
+    // 3. Area Hub Nodes (circular hubs — never rectangular boxes)
+    const hubLabelScale = Math.max(1, 11.5 / Math.max(0.2, 12 * vp.k));
+    for (const hub of layout.areas) {
+      const isAreaHovered = !hub.isFocused && hoveredAreaId === hub.areaId;
+      const dominantStatusColor =
+        hub.addedCount > 0 && hub.removedCount === 0 && hub.modifiedCount === 0
+          ? statusColor('Added', isLight)
+          : hub.removedCount > 0 && hub.addedCount === 0 && hub.modifiedCount === 0
+            ? statusColor('Removed', isLight)
+            : hub.changedCount > 0
+              ? (isLight ? '#4f46e5' : '#818cf8')
+              : (isLight ? '#64748b' : '#94a3b8');
+
+      ctx.save();
+      // Outer subtle ring when focused or hovered
+      if (hub.isFocused || isAreaHovered) {
+        ctx.beginPath();
+        ctx.arc(hub.cx, hub.cy, hub.radius + 5, 0, Math.PI * 2);
+        ctx.strokeStyle = isLight ? 'rgba(79, 70, 229, 0.45)' : 'rgba(129, 140, 248, 0.45)';
+        ctx.lineWidth = 2 / Math.max(0.6, vp.k);
+        ctx.stroke();
+      }
+
+      // Main hub circle
+      ctx.beginPath();
+      ctx.arc(hub.cx, hub.cy, hub.radius, 0, Math.PI * 2);
+      ctx.fillStyle = hub.isFocused
+        ? (isLight ? '#eef2ff' : '#1e2b4d')
+        : isAreaHovered
+          ? (isLight ? '#e0e7ff' : '#233154')
+          : hub.isExternalContext
+            ? (isLight ? '#f1f5f9' : '#141d31')
+            : (isLight ? '#ffffff' : '#111a2e');
+      ctx.fill();
+      ctx.strokeStyle = dominantStatusColor;
+      ctx.lineWidth = (hub.isFocused || isAreaHovered ? 2.4 : 1.8) / Math.max(0.6, vp.k);
+      ctx.stroke();
+
+      // Count inside hub
+      ctx.font = '600 11px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.fillStyle = isLight ? '#0f172a' : '#f1f5f9';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(String(hub.changedCount || hub.totalCount), hub.cx, hub.cy);
+
+      // Collapsed satellite indicator (+N) at top-right of hub
+      if (hub.collapsedCount > 0) {
+        const badgeText = `+${hub.collapsedCount}`;
+        ctx.font = '600 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+        const bw = Math.max(20, ctx.measureText(badgeText).width + 8);
+        const bx = hub.cx + hub.radius * 0.65;
+        const by = hub.cy - hub.radius * 0.78;
+        ctx.fillStyle = isLight ? '#eef2ff' : '#1e293b';
+        ctx.strokeStyle = isLight ? '#a5b4fc' : '#475569';
+        ctx.lineWidth = 1;
+        roundRect2D(ctx, bx - bw / 2, by - 8, bw, 16, 8);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = isLight ? '#4338ca' : '#c7d2fe';
+        ctx.fillText(badgeText, bx, by);
+      }
+
+      // Concise area hub label below hub at readable screen-space size
+      ctx.save();
+      ctx.translate(hub.cx, hub.cy + hub.radius + 6);
+      const effectiveScale = Math.min(3.2, hubLabelScale);
+      ctx.scale(effectiveScale, effectiveScale);
+      ctx.font = '600 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+      const title = fitTextMiddle(
+        hub.title,
+        120,
+        (s: string) => ctx.measureText(s).width,
+        ctx.font
+      );
+      const tw = ctx.measureText(title).width;
+      ctx.fillStyle = isLight ? 'rgba(248, 250, 252, 0.86)' : 'rgba(11, 17, 32, 0.82)';
+      roundRect2D(ctx, -tw / 2 - 4, 0, tw + 8, 16, 4);
+      ctx.fill();
+      ctx.fillStyle = isLight ? '#0f172a' : '#f1f5f9';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      ctx.fillText(title, 0, 2);
+      ctx.restore();
+
+      ctx.restore();
+    }
+
+    // 4. File Satellite Nodes
     for (const item of layout.nodes) {
-      const isSel = item.id === selectedNodeId;
-      const isHov = item.id === hoveredNodeId;
+      const isSel = selectedNodeId === item.id;
+      const isHov = hoveredNodeId === item.id;
       const col = statusColor(item.status, isLight);
       const glyph = statusGlyph(item.status);
       const stats = showLineChanges ? formatLineStatsLabel(item.entry) : null;
 
       ctx.save();
-
       if (layout.appearance === 'compact') {
-        // High-contrast selection/hover halo
         if (isSel || isHov) {
           ctx.beginPath();
           ctx.arc(item.cx, item.cy, item.radius + 4, 0, Math.PI * 2);
-          ctx.strokeStyle = isSel ? (isLight ? '#4f46e5' : '#818cf8') : col;
-          ctx.lineWidth = isSel ? 2.2 : 1.5;
+          ctx.strokeStyle = isSel
+            ? (isLight ? '#4f46e5' : '#818cf8')
+            : (isLight ? 'rgba(79,70,229,0.4)' : 'rgba(129,140,248,0.4)');
+          ctx.lineWidth = 2;
           ctx.stroke();
         }
-
-        // Circular node body
         ctx.beginPath();
         ctx.arc(item.cx, item.cy, item.radius, 0, Math.PI * 2);
         ctx.fillStyle = isSel
           ? (isLight ? '#e0e7ff' : '#1e2b4d')
-          : (isLight ? '#ffffff' : '#0f172a');
+          : isHov
+            ? (isLight ? '#f8fafc' : '#1b2640')
+            : (isLight ? '#ffffff' : '#0f172a');
         ctx.fill();
-
         ctx.strokeStyle = col;
-        ctx.lineWidth = item.status !== 'unchanged' ? 2.2 : 1.4;
+        ctx.lineWidth = isSel ? 2.2 : 1.5;
         if (item.status === 'Removed') {
           ctx.setLineDash([3, 2]);
         }
         ctx.stroke();
         ctx.setLineDash([]);
 
-        // Center status glyph
-        ctx.font = '700 11px ui-monospace, SFMono-Regular, Menlo, monospace';
+        ctx.font = '700 10.5px ui-monospace, SFMono-Regular, Menlo, monospace';
         ctx.fillStyle = col;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.fillText(glyph, item.cx, item.cy + 0.5);
 
-        // Filename below circle (semantic zoom)
-        if (showLabelsAtZoom || isSel || isHov) {
-          ctx.font = `${item.status !== 'unchanged' ? '600' : '400'} 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
-          ctx.fillStyle = isLight ? '#0f172a' : '#f1f5f9';
+        if (showFileLabels || isSel || isHov) {
+          ctx.font = `${item.status !== 'unchanged' ? '600' : '400'} 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+          ctx.fillStyle = isLight ? '#0f172a' : '#e2e8f0';
           ctx.textAlign = 'center';
           ctx.textBaseline = 'top';
-          const maxLabelW = layout.focusedAreaId ? 156 : 86;
+          const maxLabelW = layout.focusedAreaId ? 148 : 88;
           const label = fitTextMiddle(
             item.label,
             maxLabelW,
@@ -462,7 +514,7 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
           ctx.fillText(label, item.cx, item.cy + item.radius + 4);
         }
       } else {
-        // Detailed card centered at same (cx, cy)
+        // Detailed file card centered at same (cx, cy)
         ctx.fillStyle = isSel
           ? (isLight ? '#e0e7ff' : '#1e2b4d')
           : isHov
@@ -492,7 +544,7 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
         ctx.textBaseline = 'middle';
         ctx.fillText(glyph, item.x + 15, item.cy);
 
-        if (showLabelsAtZoom || isSel || isHov) {
+        if (showFileLabels || isSel || isHov) {
           ctx.font = `${item.status !== 'unchanged' ? '600' : '400'} 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
           ctx.fillStyle = isLight ? '#0f172a' : '#f1f5f9';
           ctx.textAlign = 'left';
@@ -518,8 +570,8 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
       }
 
       // Line-change annotations above node when enabled
-      if (stats && stats.kind !== 'none' && (showLabelsAtZoom || isSel || isHov)) {
-        const topY = layout.appearance === 'compact' ? item.cy - item.radius - 13 : item.y - 12;
+      if (stats && stats.kind !== 'none' && (showFileLabels || isSel || isHov)) {
+        const topY = layout.appearance === 'compact' ? item.cy - item.radius - 12 : item.y - 11;
         ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
         ctx.textBaseline = 'middle';
         if (stats.kind === 'counts' && stats.additions !== null && stats.deletions !== null) {
@@ -557,7 +609,12 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
     const measureAndDraw = () => {
       const next = measureCanvasFrameMetrics(container);
       if (next.valid) {
+        const prevValid = metricsRef.current.valid;
         metricsRef.current = next;
+        if (!prevValid || !hasFittedRef.current) {
+          viewportRef.current = computeTargetViewport();
+          hasFittedRef.current = true;
+        }
         requestDraw();
       }
     };
@@ -581,24 +638,24 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
         rafIdRef.current = null;
       }
     };
-  }, [cancelAnimation, requestDraw]);
+  }, [cancelAnimation, computeTargetViewport, requestDraw]);
 
   // Animate on area focus transitions; otherwise keep camera stable on appearance/annotation toggle
   useEffect(() => {
     if (prevFocusedAreaRef.current !== layout.focusedAreaId) {
       prevFocusedAreaRef.current = layout.focusedAreaId;
-      fitToBounds(true, false);
+      fitToBounds(false);
     } else {
       requestDraw();
     }
   }, [layout, selectedNodeId, selectedEdgeId, showLineChanges, theme, isVisible, fitToBounds, requestDraw]);
 
   useEffect(() => {
-    if (fitViewTrigger > 0) fitToBounds(false, false);
+    if (fitViewTrigger > 0) fitToBounds(false);
   }, [fitViewTrigger, fitToBounds]);
 
   useEffect(() => {
-    if (resetViewTrigger > 0) fitToBounds(true, false);
+    if (resetViewTrigger > 0) fitToBounds(false);
   }, [resetViewTrigger, fitToBounds]);
 
   const applyZoomFactor = useCallback(
@@ -610,7 +667,8 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
       const ax = anchorX ?? w / 2;
       const ay = anchorY ?? h / 2;
       const vp = viewportRef.current;
-      const nextK = Math.max(0.24, Math.min(3.5, vp.k * factor));
+      const minK = Math.min(0.12, fitZoomRef.current * 0.65);
+      const nextK = Math.max(minK, Math.min(DEFAULT_MAX_ZOOM_2D, vp.k * factor));
       const worldX = (ax - vp.x) / vp.k;
       const worldY = (ay - vp.y) / vp.k;
       viewportRef.current = {
@@ -624,11 +682,11 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
   );
 
   useEffect(() => {
-    if (zoomInTrigger > 0) applyZoomFactor(1.22);
+    if (zoomInTrigger > 0) applyZoomFactor(1.14);
   }, [zoomInTrigger, applyZoomFactor]);
 
   useEffect(() => {
-    if (zoomOutTrigger > 0) applyZoomFactor(0.82);
+    if (zoomOutTrigger > 0) applyZoomFactor(1 / 1.14);
   }, [zoomOutTrigger, applyZoomFactor]);
 
   useEffect(() => {
@@ -636,14 +694,28 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
     if (!canvas) return;
     const onWheel = (e: WheelEvent) => {
       if (!isVisibleRef.current) return;
-      if (e.cancelable) e.preventDefault();
+      const m = metricsRef.current;
       const rect = canvas.getBoundingClientRect();
-      const factor = e.deltaY < 0 ? 1.12 : 0.89;
-      applyZoomFactor(factor, e.clientX - rect.left, e.clientY - rect.top);
+      const nextVp = computeNormalizedWheelZoom({
+        deltaY: e.deltaY,
+        deltaX: e.deltaX,
+        deltaMode: e.deltaMode,
+        viewportHeight: m.valid ? m.cssHeight : rect.height || 360,
+        camera: viewportRef.current,
+        anchorX: e.clientX - rect.left,
+        anchorY: e.clientY - rect.top,
+        minZoom: Math.min(0.12, fitZoomRef.current * 0.65),
+        maxZoom: DEFAULT_MAX_ZOOM_2D,
+      });
+      if (!nextVp) return;
+      if (e.cancelable) e.preventDefault();
+      cancelAnimation();
+      viewportRef.current = nextVp;
+      requestDraw();
     };
     canvas.addEventListener('wheel', onWheel, { passive: false });
     return () => canvas.removeEventListener('wheel', onWheel);
-  }, [applyZoomFactor]);
+  }, [cancelAnimation, requestDraw]);
 
   useEffect(() => {
     if (typeof window !== 'undefined') {
@@ -653,6 +725,8 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
         getMetrics: () => ({
           ...metricsRef.current,
           counts: layout.counts,
+          bounds: layout.bounds,
+          fitZoom: fitZoomRef.current,
           appearance: layout.appearance,
           focusedAreaId: layout.focusedAreaId,
           showLineChanges,
@@ -664,9 +738,24 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
             changedCount: a.changedCount,
             totalCount: a.totalCount,
             collapsedCount: a.collapsedCount,
-            screenX: viewportRef.current.x + (a.x + a.width / 2) * viewportRef.current.k,
-            screenY: viewportRef.current.y + (a.y + a.headerHeight / 2) * viewportRef.current.k,
+            cx: a.cx,
+            cy: a.cy,
+            radius: a.radius,
+            screenX: viewportRef.current.x + a.cx * viewportRef.current.k,
+            screenY: viewportRef.current.y + a.cy * viewportRef.current.k,
           })),
+        getEdges: () =>
+          layout.edges
+            .filter((e) => e.kind !== 'membership')
+            .map((e) => ({
+              id: e.id,
+              kind: e.kind,
+              sourceAreaId: e.sourceAreaId,
+              targetAreaId: e.targetAreaId,
+              count: e.count,
+              screenMidX: viewportRef.current.x + ((e.sourceX + e.targetX) / 2) * viewportRef.current.k,
+              screenMidY: viewportRef.current.y + ((e.sourceY + e.targetY) / 2) * viewportRef.current.k,
+            })),
         getProjectedNodes: () => {
           const vp = viewportRef.current;
           return layout.nodes.map((n) => ({

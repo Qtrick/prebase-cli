@@ -4,7 +4,7 @@ use tracing::{error, Level};
 use tracing_subscriber::FmtSubscriber;
 
 use prebase_parser::RepositoryAnalyzer;
-use prebase_server::start_server;
+use prebase_server::start_server_with_assets;
 
 use crate::commands::daemon::{
     acquire_startup_lock, mint_bootstrap_token, navigate_existing_workspace, open_secure_log_file,
@@ -128,7 +128,7 @@ pub async fn run_server(
     view: &str,
     focus: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    if !prebase_server::has_frontend_assets() {
+    if !prebase_assets::has_frontend_assets() {
         return Err(
             "PreBase frontend assets are missing (crates/prebase-server/dist/index.html not found). Run ./scripts/build.sh --dev from the PreBase checkout."
                 .into(),
@@ -193,12 +193,13 @@ pub async fn run_server(
     }
 
     let watch_filesystem = !no_watch;
-    let server = start_server(
+    let server = start_server_with_assets(
         canonical_root.clone(),
         repo_name.clone(),
         repo_id.clone(),
         port,
         watch_filesystem,
+        Some(prebase_assets::embedded_asset_provider()),
     )
     .await?;
 

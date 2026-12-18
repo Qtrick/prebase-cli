@@ -29,6 +29,7 @@ BIN_DIR=""
 PREFIX=""
 BUILD_FRONTEND=true
 FORCE_FRONTEND=false
+FRONTEND_ONLY=false
 
 usage() {
   cat <<'EOF'
@@ -144,6 +145,10 @@ while [[ $# -gt 0 ]]; do
       FORCE_FRONTEND=true
       shift 1
       ;;
+    --frontend-only)
+      FRONTEND_ONLY=true
+      shift 1
+      ;;
     -h|--help)
       usage
       ;;
@@ -247,6 +252,18 @@ compute_frontend_hash() {
   } | sha256_stdin
 }
 
+compute_dir_manifest_hash() {
+  local dir="$1"
+  if [[ ! -d "$dir" ]]; then
+    return 1
+  fi
+  local hash_cmd="shasum -a 256"
+  if command -v sha256sum >/dev/null 2>&1; then
+    hash_cmd="sha256sum"
+  fi
+  (cd "$dir" && find . -type f ! -name '.DS_Store' -print0 | LC_ALL=C sort -z | xargs -0 $hash_cmd) | sha256_stdin
+}
+
 validate_dist_dir() {
   local dir="$1"
   if [[ -L "$dir" || ! -d "$dir" ]]; then
@@ -337,21 +354,37 @@ if [[ "$BUILD_FRONTEND" == "true" ]]; then
       exit 1
     fi
 
-    if [[ -L "$DIST_DIR" ]]; then
-      rm -f "$DIST_DIR"
+    STAGING_OUT_HASH=""
+    EXISTING_OUT_HASH=""
+    STAGING_OUT_HASH="$(compute_dir_manifest_hash "$STAGING_DIR" || true)"
+    if validate_dist_dir "$DIST_DIR"; then
+      EXISTING_OUT_HASH="$(compute_dir_manifest_hash "$DIST_DIR" || true)"
     fi
-    if [[ -d "$DIST_DIR" ]]; then
-      OLD_DIST_DIR="$(mktemp -d "$ROOT_DIR/crates/prebase-server/.dist.old.XXXXXX")"
-      mv "$DIST_DIR" "$OLD_DIST_DIR"
-      mv "$STAGING_DIR" "$DIST_DIR"
-      rm -rf "$OLD_DIST_DIR"
-      OLD_DIST_DIR=""
+
+    if [[ -n "$STAGING_OUT_HASH" && "$STAGING_OUT_HASH" == "$EXISTING_OUT_HASH" ]]; then
+      echo "--> Frontend bundle output identical; preserving existing dist/ timestamps"
+      rm -rf "$STAGING_DIR"
+      STAGING_DIR=""
     else
-      mv "$STAGING_DIR" "$DIST_DIR"
+      if [[ -L "$DIST_DIR" ]]; then
+        rm -f "$DIST_DIR"
+      fi
+      if [[ -d "$DIST_DIR" ]]; then
+        OLD_DIST_DIR="$(mktemp -d "$ROOT_DIR/crates/prebase-server/.dist.old.XXXXXX")"
+        mv "$DIST_DIR" "$OLD_DIST_DIR"
+        mv "$STAGING_DIR" "$DIST_DIR"
+        rm -rf "$OLD_DIST_DIR"
+        OLD_DIST_DIR=""
+      else
+        mv "$STAGING_DIR" "$DIST_DIR"
+      fi
+      STAGING_DIR=""
     fi
-    STAGING_DIR=""
 
     printf '%s\n' "$EXPECTED_FE_HASH" > "$FRONTEND_STAMP"
+  fi
+  if [[ "$FRONTEND_ONLY" == "true" ]]; then
+    exit 0
   fi
 else
   echo "--> Frontend assets: skipped (--skip-frontend)"

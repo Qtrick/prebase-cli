@@ -109,7 +109,32 @@ export type AiTaskKind =
   | 'relationship_overview'
   | 'multi_branch_overview'
   | 'repository_chat'
-  | 'commit_grouping';
+  | 'commit_grouping'
+  | 'analysis_issue_advice';
+
+export interface AnalysisIssueSpec {
+  file_path: string;
+  issue_kind: string;
+  line?: number | null;
+  column?: number | null;
+  message?: string | null;
+}
+
+export interface IssueFixSuggestion {
+  title: string;
+  rationale: string;
+  suggested_change?: string | null;
+  evidence_ids: string[];
+}
+
+export interface AnalysisIssueAdviceResponse {
+  schema_version: string;
+  likely_cause: string;
+  suggestions: IssueFixSuggestion[];
+  how_to_verify: string[];
+  limitations: string[];
+  insufficient_evidence: boolean;
+}
 
 export interface AreaScopeInput {
   area_id: string;
@@ -464,7 +489,8 @@ export type AiTaskOutput =
   | ({ task_kind: 'relationship_overview' } & RelationshipOverviewResponse)
   | ({ task_kind: 'multi_branch_overview' } & MultiBranchOverviewResponse)
   | ({ task_kind: 'repository_chat' } & RepositoryChatResponse)
-  | ({ task_kind: 'commit_grouping' } & CommitGroupingResponse);
+  | ({ task_kind: 'commit_grouping' } & CommitGroupingResponse)
+  | ({ task_kind: 'analysis_issue_advice' } & AnalysisIssueAdviceResponse);
 
 export interface AiUsageMetadata {
   prompt_token_count?: number | null;

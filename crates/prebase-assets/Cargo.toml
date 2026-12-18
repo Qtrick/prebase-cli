@@ -1,0 +1,10 @@
+[package]
+name = "prebase-assets"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+prebase-server = { path = "../prebase-server" }
+rust-embed = { workspace = true }

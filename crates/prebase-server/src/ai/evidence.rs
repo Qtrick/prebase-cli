@@ -1160,6 +1160,160 @@ pub async fn prepare_file_overview_bundle(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub async fn prepare_analysis_issue_advice_bundle(
+    state: &Arc<AppState>,
+    context: &AiContextSelector,
+    issue: &super::types::AnalysisIssueSpec,
+    input_token_budget: u32,
+    output_token_budget: u32,
+    active_key_canary: Option<&str>,
+) -> Result<BuiltEvidenceBundle, AiError> {
+    let trimmed_path = issue.file_path.trim();
+    if trimmed_path.is_empty()
+        || !is_safe_relative_path(trimmed_path)
+        || RepositoryScanner::is_excluded_relative_path(trimmed_path)
+    {
+        return Err(AiError::new(
+            AiErrorCode::NoEligibleEvidence,
+            "Selected issue file path is invalid or excluded from analysis.",
+            false,
+            "Select an analyzed repository issue.",
+        ));
+    }
+
+    let resolved = resolve_single_context(state, context).await?;
+    let is_wt = matches!(resolved.context, AiContextSelector::WorkingTree { .. });
+
+    // Server-side authority: verify the requested issue actually exists in this exact snapshot.
+    let matched_issue = resolved
+        .snapshot
+        .issues
+        .iter()
+        .find(|cand| {
+            cand.file_path == trimmed_path
+                && cand
+                    .issue_kind
+                    .replace('_', "")
+                    .eq_ignore_ascii_case(&issue.issue_kind.trim().replace('_', ""))
+                && cand.line == issue.line
+                && cand.column == issue.column
+        })
+        .ok_or_else(|| {
+            AiError::new(
+                AiErrorCode::ContextStale,
+                "Selected analysis issue was not found in the specified revision.",
+                false,
+                "Refresh Analysis to view current diagnostics.",
+            )
+        })?;
+
+    let mut items: Vec<EvidenceItem> = Vec::new();
+    let mut omissions: Vec<EvidenceOmission> = Vec::new();
+    let mut working_tree_file_digests = Vec::new();
+    let mut total_bytes: usize = 0;
+    let mut source_bytes: usize = 0;
+    let mut source_file_count: usize = 0;
+
+    let node_meta = resolved.index.get_file_by_path(trimmed_path);
+    let coverage_summary = format!(
+        "Issue `{:?}` at `{}` line {:?} col {:?} in {}",
+        matched_issue.issue_kind,
+        matched_issue.file_path,
+        matched_issue.line,
+        matched_issue.column,
+        resolved.label
+    );
+
+    let issue_record = format!(
+        "issue_kind: {:?}\nfile_path: {}\nline: {:?}\ncolumn: {:?}\nmessage: {}\nnode_language: {}\nnode_status: {}",
+        matched_issue.issue_kind,
+        matched_issue.file_path,
+        matched_issue.line,
+        matched_issue.column,
+        matched_issue.message,
+        node_meta.map(|n| n.language.as_str()).unwrap_or("unknown"),
+        node_meta
+            .map(|n| format!("{:?}", n.analysis_status))
+            .unwrap_or_else(|| "unavailable".to_string()),
+    );
+
+    push_screened_text_item(
+        &mut items,
+        &mut omissions,
+        &mut total_bytes,
+        active_key_canary,
+        EvidenceItemKind::AnalysisCoverage,
+        Some(trimmed_path.to_string()),
+        matched_issue.line.map(|l| l as u32),
+        matched_issue.line.map(|l| l as u32),
+        None,
+        issue_record,
+        "Authoritative analysis issue record",
+    );
+
+    if node_meta.is_some() {
+        match read_context_file(state, &resolved, trimmed_path).await {
+            Ok((full_text, digest)) => {
+                let all_lines: Vec<&str> = full_text.lines().collect();
+                let target_line = matched_issue.line.unwrap_or(1).max(1);
+                let start_idx = target_line.saturating_sub(16).min(all_lines.len());
+                let end_idx = target_line.saturating_add(15).min(all_lines.len());
+                let mut windowed = String::new();
+                for (offset, line_str) in all_lines[start_idx..end_idx].iter().enumerate() {
+                    let line_no = start_idx + offset + 1;
+                    let formatted = format!("{line_no}: {line_str}\n");
+                    if windowed.len() + formatted.len() > 4096 {
+                        break;
+                    }
+                    windowed.push_str(&formatted);
+                }
+                if !windowed.is_empty() {
+                    push_screened_excerpt(
+                        &mut items,
+                        &mut omissions,
+                        &mut working_tree_file_digests,
+                        &mut total_bytes,
+                        &mut source_bytes,
+                        &mut source_file_count,
+                        is_wt,
+                        active_key_canary,
+                        EvidenceItemKind::SourceExcerpt,
+                        trimmed_path,
+                        &windowed,
+                        digest,
+                        "Bounded local source excerpt around reported issue line",
+                    );
+                }
+            }
+            Err(_) => {
+                omissions.push(EvidenceOmission {
+                    label: Some(trimmed_path.to_string()),
+                    reason: "Local source could not be read safely (binary, oversized, symlink, or missing).".to_string(),
+                });
+            }
+        }
+    }
+
+    finalize_bundle(
+        AiTaskKind::AnalysisIssueAdvice,
+        DiagnosticMode::Evidence,
+        resolved.context,
+        resolved.label,
+        Some(trimmed_path.to_string()),
+        resolved.tree_id,
+        items,
+        omissions,
+        source_bytes,
+        source_file_count,
+        total_bytes,
+        coverage_summary,
+        input_token_budget,
+        output_token_budget,
+        working_tree_file_digests,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn prepare_relationship_overview_bundle(
     state: &Arc<AppState>,
     context: &AiContextSelector,

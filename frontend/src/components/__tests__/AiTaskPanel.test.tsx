@@ -566,4 +566,89 @@ describe('AiTaskPanel RelationshipOverview rendering', () => {
     expect(html).toContain('aria-label="Toggle AI summary details"');
     expect(html).toContain('aria-label="Dismiss AI summary"');
   });
+
+  it('renders branch_comparison_summary in compact progressive disclosure by default', () => {
+    const compResult: AiRequestResult = {
+      request_id: 'req-comp-compact',
+      cached: true,
+      ai_generated: true,
+      output: {
+        task_kind: 'branch_comparison_summary',
+        schema_version: '1.0.0',
+        headline: 'Introduces area-hub 2D topology and compact summary formatting.',
+        notable_changes: [
+          { claim: 'Change 1: Area hubs.', claim_type: 'observed_implementation', evidence_ids: ['e1', 'e1'] },
+          { claim: 'Change 2: Wheel zoom.', claim_type: 'observed_implementation', evidence_ids: ['e1'] },
+          { claim: 'Change 3: Compact AI.', claim_type: 'observed_implementation', evidence_ids: ['e1'] },
+          { claim: 'Change 4: Hidden initially.', claim_type: 'observed_implementation', evidence_ids: ['e1'] },
+          { claim: 'Change 5: Hidden initially.', claim_type: 'inferred', evidence_ids: ['e1'] },
+        ],
+        functional_significance: [
+          { claim: 'Impact 1: Improves overview fit.', claim_type: 'inferred', evidence_ids: ['e1'] },
+          { claim: 'Impact 2: Reduces summary scroll.', claim_type: 'inferred', evidence_ids: ['e1'] },
+          { claim: 'Impact 3: Hidden initially.', claim_type: 'inferred', evidence_ids: ['e1'] },
+        ],
+        inspect_next: [
+          { target: 'src/utils/viewport2DMath.ts', reason: 'Verify wheel normalization.', evidence_ids: ['e1'] },
+          { target: 'src/components/AiTaskPanel.tsx', reason: 'Verify compact layout.', evidence_ids: ['e1'] },
+        ],
+        limitations: ['Runtime tests not executed by model.', 'Second limitation hidden initially.'],
+      },
+      provenance: {
+        repo_id: 'repo-test',
+        provider: 'gemini',
+        model_id: 'gemini-3.5-flash-lite',
+        context: { kind: 'branch_comparison', base_commit: 'abc123', target_commit: 'def456', effective_base_commit: 'abc123', effective_target_commit: 'def456', mode: 'tip' },
+        context_label: 'Branch tips: abc123 -> def456',
+        mode: 'evidence',
+        task_kind: 'branch_comparison_summary',
+        schema_version: '1.0.0',
+        payload_digest: 'sha256:comp1',
+        captured_at_unix: 1700000000,
+      },
+      usage: { prompt_token_count: 400, candidates_token_count: 150, total_token_count: 550, estimated_input_tokens: 390 },
+      cited_items: [
+        { id: 'e1', kind: 'source_excerpt', path: 'src/utils/viewport2DMath.ts', side: 'target', start_line: 1, end_line: 10, text: 'export function fitBoundsToViewport() {}', reason: 'Fit math' },
+      ],
+      manifest: {
+        context: { kind: 'branch_comparison', base_commit: 'abc123', target_commit: 'def456', effective_base_commit: 'abc123', effective_target_commit: 'def456', mode: 'tip' },
+        context_label: 'Branch tips: abc123 -> def456',
+        mode: 'evidence',
+        item_count: 1,
+        source_file_count: 1,
+        source_bytes: 256,
+        estimated_input_tokens: 390,
+        max_output_tokens: 2048,
+        omitted_count: 0,
+        omissions: [],
+        analysis_coverage_summary: '2/2 files analyzed',
+      },
+    };
+
+    const html = renderToStaticMarkup(
+      <AiTaskPanel
+        taskKey="comp:abc123:def456"
+        buttonLabel="Summarize changes"
+        prepareArgs={{ task_kind: 'branch_comparison_summary', base_commit: 'abc123', target_commit: 'def456' }}
+        aiReady={{ enabled: true, configured: true }}
+        onOpenAiSettings={() => {}}
+        initialResult={compResult}
+      />
+    );
+
+    expect(html).toContain('What changed');
+    expect(html).toContain('Change 1: Area hubs.');
+    expect(html).toContain('Change 3: Compact AI.');
+    expect(html).not.toContain('Change 4: Hidden initially.');
+    expect(html).toContain('+ 2 more');
+    expect(html).toContain('Potential impact');
+    expect(html).toContain('+ 1 more');
+    expect(html).toContain('Inspect next (2)');
+    expect(html).toContain('Limitations (2)');
+    expect(html).not.toContain('Second limitation hidden initially.');
+    expect(html).toContain('Sources, context &amp; model details');
+    // Observed claims do not render noisy Code pill badge, while inferred claims still show Inferred
+    expect(html).not.toContain('ai-claim-badge code');
+    expect(html).toContain('ai-claim-badge inferred');
+  });
 });

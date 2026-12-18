@@ -71,6 +71,8 @@ import {
 } from 'lucide-react';
 import type { SpatialSourceFrame, SpatialSourceMark } from './spatialTransition';
 import { fitTextEnd, fitTextPrefix, fitTextMiddle } from '../../utils/textFitting';
+import { computeNormalizedWheelZoom } from '../../utils/viewport2DMath';
+import { Normal2DOverview } from './Normal2DOverview';
 import './RelationshipCanvas.css';
 
 export type { Viewport2D } from './relationshipViewport';
@@ -156,6 +158,10 @@ interface RelationshipCanvasProps {
   onResetNetworkLayout?: () => void;
   onExit2D?: () => void;
   captureFrameRef?: React.MutableRefObject<(() => SpatialSourceFrame | null) | null>;
+  network2DView?: 'areas' | 'relationships';
+  onSelectNetwork2DView?: (next: 'areas' | 'relationships') => void;
+  areaMapFocusedAreaId?: string | null;
+  onAreaMapFocusedAreaChange?: (areaId: string | null) => void;
 }
 
 function intersectCardBoundary(
@@ -212,6 +218,10 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
   onResetNetworkLayout,
   onExit2D,
   captureFrameRef,
+  network2DView = 'areas',
+  onSelectNetwork2DView,
+  areaMapFocusedAreaId,
+  onAreaMapFocusedAreaChange,
 }) => {
   const effectiveFocus: RelationshipFocus = useMemo(
     () => focus ?? (focusNodeId ? { kind: 'file', nodeId: focusNodeId } : null),
@@ -305,7 +315,9 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
     });
   }, []);
 
-  const hasActiveCanvas = Boolean(focusKey && (graphData.focusNode || graphData.focusArea));
+  const hasActiveCanvas =
+    network2DView === 'relationships' &&
+    Boolean(focusKey && (graphData.focusNode || graphData.focusArea));
 
   useEffect(() => {
     const el = containerRef.current;
@@ -609,8 +621,9 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
         edgeSelected: '#0d9488',
         edgeHovered: '#0284c7',
         edgeConnectedSelected: '#6366f1',
-        edgeExport: '#8b5cf6',
-        edgeDefault: 'rgba(100, 116, 139, 0.45)',
+        edgeExport: '#7c3aed',
+        edgeHop2: 'rgba(109, 40, 217, 0.52)',
+        edgeDefault: 'rgba(37, 99, 235, 0.66)',
       };
     }
     return {
@@ -636,7 +649,8 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
       edgeHovered: '#38bdf8',
       edgeConnectedSelected: '#818cf8',
       edgeExport: '#a78bfa',
-      edgeDefault: 'rgba(100, 116, 139, 0.55)',
+      edgeHop2: 'rgba(167, 139, 250, 0.58)',
+      edgeDefault: 'rgba(96, 165, 250, 0.70)',
     };
   }, [isLight]);
 
@@ -689,12 +703,61 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
           simLastTimeRef.current = null;
         }
 
-        // 0. Draw subtle dashed 'Contains' guides for Area focus (non-dependency visual grouping)
+        // 0. Draw concentric hop-ring guides so 1st-hop and 2nd-hop jumps are visually structured
+        const hop1Radii: number[] = [];
+        const hop2Radii: number[] = [];
+        for (const sNode of sim.nodes) {
+          if (sNode.role === 'dependent-1' || sNode.role === 'dependency-1') {
+            hop1Radii.push(Math.hypot(sNode.x - sim.rootX, sNode.y - sim.rootY));
+          } else if (sNode.role === 'dependent-2' || sNode.role === 'dependency-2') {
+            hop2Radii.push(Math.hypot(sNode.x - sim.rootX, sNode.y - sim.rootY));
+          }
+        }
+        const drawHopGuideRing = (radii: number[], label: string, color: string) => {
+          if (radii.length === 0) return;
+          const avgR = radii.reduce((a, b) => a + b, 0) / radii.length;
+          if (avgR < 40) return;
+          ctx.save();
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 1;
+          ctx.setLineDash([6, 6]);
+          ctx.beginPath();
+          ctx.arc(sim.rootX, sim.rootY, avgR, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          if (zoom >= 0.4) {
+            ctx.font = '600 9.5px system-ui, -apple-system, sans-serif';
+            const tw = ctx.measureText(label).width + 12;
+            const lx = sim.rootX;
+            const ly = sim.rootY - avgR;
+            ctx.fillStyle = isLight ? 'rgba(248, 250, 252, 0.9)' : 'rgba(13, 17, 23, 0.9)';
+            ctx.beginPath();
+            ctx.roundRect(lx - tw / 2, ly - 8, tw, 16, 4);
+            ctx.fill();
+            ctx.fillStyle = color;
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(label, lx, ly);
+          }
+          ctx.restore();
+        };
+        drawHopGuideRing(
+          hop1Radii,
+          '1st hop',
+          isLight ? 'rgba(2, 132, 199, 0.38)' : 'rgba(56, 189, 248, 0.38)'
+        );
+        drawHopGuideRing(
+          hop2Radii,
+          '2nd hop',
+          isLight ? 'rgba(109, 40, 217, 0.34)' : 'rgba(167, 139, 250, 0.34)'
+        );
+
+        // 0b. Draw crisp dashed 'Contains' guides for Area focus (non-dependency visual grouping)
         if (graphData.focusKind === 'area' && graphData.focusArea) {
           ctx.save();
-          ctx.strokeStyle = isLight ? 'rgba(13, 148, 136, 0.25)' : 'rgba(45, 212, 191, 0.22)';
-          ctx.lineWidth = 1;
-          ctx.setLineDash([4, 5]);
+          ctx.strokeStyle = isLight ? 'rgba(13, 148, 136, 0.58)' : 'rgba(45, 212, 191, 0.62)';
+          ctx.lineWidth = 1.6;
+          ctx.setLineDash([5, 4]);
           for (const sNode of sim.nodes) {
             if (sNode.role !== 'area-member') continue;
             ctx.beginPath();
@@ -720,24 +783,30 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
             curHoveredNode === sEdge.sourceId ||
             curHoveredNode === sEdge.targetId;
           const isExport = sEdge.edge.relationship_kind === 'Export';
+          const isSecondHopEdge =
+            src.role.endsWith('-2') || tgt.role.endsWith('-2');
 
           ctx.save();
           if (isSelected) {
             ctx.strokeStyle = palette.edgeSelected;
-            ctx.lineWidth = 2.6;
+            ctx.lineWidth = 2.8;
             ctx.globalAlpha = 1;
           } else if (isHovered) {
             ctx.strokeStyle = palette.edgeHovered;
-            ctx.lineWidth = 2.2;
-            ctx.globalAlpha = 0.95;
+            ctx.lineWidth = 2.4;
+            ctx.globalAlpha = 0.98;
           } else if (isConnected) {
             ctx.strokeStyle = palette.edgeConnectedSelected;
-            ctx.lineWidth = 1.8;
-            ctx.globalAlpha = 0.85;
+            ctx.lineWidth = 2.0;
+            ctx.globalAlpha = 0.92;
+          } else if (isSecondHopEdge) {
+            ctx.strokeStyle = isExport ? palette.edgeExport : palette.edgeHop2;
+            ctx.lineWidth = 1.4;
+            ctx.globalAlpha = sim.nodes.length > 32 ? 0.56 : 0.78;
           } else {
             ctx.strokeStyle = isExport ? palette.edgeExport : palette.edgeDefault;
-            ctx.lineWidth = 1.25;
-            ctx.globalAlpha = sim.nodes.length > 32 ? 0.35 : 0.72;
+            ctx.lineWidth = 1.75;
+            ctx.globalAlpha = sim.nodes.length > 32 ? 0.68 : 0.88;
           }
 
           if (sEdge.edge.relationship_kind === 'DynamicImport' || sEdge.edge.relationship_kind === 'TypeOnly') {
@@ -801,7 +870,7 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
           ctx.setLineDash([]);
 
           const angle = Math.atan2(ey - my, ex - mx);
-          const arrowLen = isSelected || isHovered ? 7.5 : 6;
+          const arrowLen = isSelected || isHovered ? 9.5 : 8;
           ctx.fillStyle = ctx.strokeStyle;
           ctx.beginPath();
           ctx.moveTo(ex, ey);
@@ -874,7 +943,17 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
             ctx.fill();
 
             const textX = left + 22;
+            const hopLabel = isFocus
+              ? null
+              : sNode.role === 'area-member'
+                ? 'area'
+                : sNode.role.endsWith('-2')
+                  ? '2 hop'
+                  : '1 hop';
+            const showHopBadge = Boolean(hopLabel) && zoom >= 0.5;
+            const badgeReserveW = showHopBadge ? 42 : 0;
             const maxTextW = Math.max(24, cw - 30);
+            const maxTitleW = Math.max(24, cw - 30 - badgeReserveW);
             const nameFont = isFocus
               ? '600 12.5px system-ui, -apple-system, sans-serif'
               : '500 11.5px system-ui, -apple-system, sans-serif';
@@ -889,11 +968,37 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
             const showSub = zoom >= 0.45 || isFocus || isSelected || isHovered;
             const dispName = fitTextMiddle(
               sNode.node.filename,
-              maxTextW,
+              maxTitleW,
               (s) => ctx.measureText(s).width,
               nameFont
             );
             ctx.fillText(dispName, textX, top + (showSub ? (isFocus ? 18 : 16) : ch / 2 + 4));
+            if (showHopBadge && hopLabel) {
+              ctx.save();
+              ctx.font = '600 8.5px system-ui, -apple-system, sans-serif';
+              const bw = ctx.measureText(hopLabel).width + 8;
+              const bx = left + cw - bw - 6;
+              const by = top + 5;
+              const isAreaMem = hopLabel === 'area';
+              const isHop2 = hopLabel === '2 hop';
+              ctx.fillStyle = isAreaMem
+                ? (isLight ? 'rgba(13, 148, 136, 0.14)' : 'rgba(45, 212, 191, 0.16)')
+                : isHop2
+                  ? (isLight ? 'rgba(109, 40, 217, 0.13)' : 'rgba(167, 139, 250, 0.18)')
+                  : (isLight ? 'rgba(2, 132, 199, 0.13)' : 'rgba(56, 189, 248, 0.18)');
+              ctx.beginPath();
+              ctx.roundRect(bx, by, bw, 13, 3.5);
+              ctx.fill();
+              ctx.fillStyle = isAreaMem
+                ? (isLight ? '#0f766e' : '#5eead4')
+                : isHop2
+                  ? (isLight ? '#6d28d9' : '#c4b5fd')
+                  : (isLight ? '#0369a1' : '#7dd3fc');
+              ctx.textAlign = 'center';
+              ctx.textBaseline = 'middle';
+              ctx.fillText(hopLabel, bx + bw / 2, by + 6.5);
+              ctx.restore();
+            }
             if (showSub) {
               const pathFont = '400 10px monospace';
               ctx.font = pathFont;
@@ -1672,7 +1777,7 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
       cancelAnimationFrame(rafIdRef.current);
       rafIdRef.current = null;
     }
-  }, [isVisible]);
+  }, [isVisible, hasActiveCanvas]);
 
   useEffect(() => {
     return () => {
@@ -2062,27 +2167,33 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
   );
 
   const applyWheelZoom = useCallback(
-    (e: { clientX: number; clientY: number; deltaY: number }) => {
+    (e: { clientX: number; clientY: number; deltaY: number; deltaX?: number; deltaMode?: number }) => {
       const canvas = canvasRef.current;
       if (!canvas) return;
       const rect = canvas.getBoundingClientRect();
       const mouseX = e.clientX - rect.left;
       const mouseY = e.clientY - rect.top;
-
-      const zoomFactor = Math.exp(-e.deltaY * 0.0018);
       const cur = viewportRef.current;
-      const nextZoom = Math.min(2.5, Math.max(0.15, cur.zoom * zoomFactor));
+      const nextCam = computeNormalizedWheelZoom({
+        deltaY: e.deltaY,
+        deltaX: e.deltaX ?? 0,
+        deltaMode: e.deltaMode ?? 0,
+        viewportHeight: rect.height || dimensions.height || 600,
+        camera: { x: cur.panX, y: cur.panY, k: cur.zoom },
+        anchorX: mouseX,
+        anchorY: mouseY,
+        minZoom: 0.15,
+        maxZoom: 2.5,
+      });
+      if (!nextCam) return;
 
-      const nextPanX = mouseX - (mouseX - cur.panX) * (nextZoom / cur.zoom);
-      const nextPanY = mouseY - (mouseY - cur.panY) * (nextZoom / cur.zoom);
-
-      const next = { panX: nextPanX, panY: nextPanY, zoom: nextZoom };
+      const next = { panX: nextCam.x, panY: nextCam.y, zoom: nextCam.k };
       hasUserAdjustedViewRef.current = true;
       setViewport(next);
       onViewportChange?.(next);
       requestRender();
     },
-    [onViewportChange, requestRender]
+    [dimensions.height, onViewportChange, requestRender]
   );
 
   useEffect(() => {
@@ -2090,6 +2201,20 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
     if (!canvas) return;
 
     const onNativeWheel = (e: WheelEvent) => {
+      const cur = viewportRef.current;
+      const rect = canvas.getBoundingClientRect();
+      const testCam = computeNormalizedWheelZoom({
+        deltaY: e.deltaY,
+        deltaX: e.deltaX,
+        deltaMode: e.deltaMode,
+        viewportHeight: rect.height || dimensions.height || 600,
+        camera: { x: cur.panX, y: cur.panY, k: cur.zoom },
+        anchorX: e.clientX - rect.left,
+        anchorY: e.clientY - rect.top,
+        minZoom: 0.15,
+        maxZoom: 2.5,
+      });
+      if (!testCam) return;
       if (e.cancelable) {
         e.preventDefault();
       }
@@ -2100,7 +2225,7 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
     return () => {
       canvas.removeEventListener('wheel', onNativeWheel);
     };
-  }, [applyWheelZoom]);
+  }, [applyWheelZoom, hasActiveCanvas]);
 
   useEffect(() => {
     if (zoomInTrigger && zoomInTrigger > 0 && containerRef.current) {
@@ -2268,6 +2393,37 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
   // ---------------------------------------------------------------------------
   // PURPOSEFUL EMPTY & MISSING STATES
   // ---------------------------------------------------------------------------
+  if (network2DView === 'areas' && !missingFocusPath && snapshot) {
+    return (
+      <Normal2DOverview
+        snapshot={snapshot}
+        repoStructure={repoStructure}
+        selectedNodeId={selectedNodeId}
+        selectedAreaId={selectedAreaId}
+        selectedEdgeId={selectedEdgeId}
+        focusedAreaId={areaMapFocusedAreaId}
+        onFocusedAreaChange={onAreaMapFocusedAreaChange}
+        languageFilter={languageFilter}
+        nodeAppearance={nodeAppearance}
+        onNodeAppearanceChange={onNodeAppearanceChange}
+        onSelectNode={onSelectNode}
+        onSelectArea={onSelectArea}
+        onSelectEdge={onSelectEdge}
+        onRefocusNodeInRelationships={(node) => {
+          onSelectNetwork2DView?.('relationships');
+          onRefocusNode(node.id);
+        }}
+        fitViewTrigger={fitViewTrigger ?? 0}
+        resetViewTrigger={resetViewTrigger ?? 0}
+        zoomInTrigger={zoomInTrigger ?? 0}
+        zoomOutTrigger={zoomOutTrigger ?? 0}
+        theme={theme}
+        isVisible={isVisible}
+        onExit2D={onExit2D}
+      />
+    );
+  }
+
   if (!focusKey || (!graphData.focusNode && !graphData.focusArea)) {
     return (
       <div className="relationship-empty-state" tabIndex={0} onKeyDown={handleKeyDown}>
@@ -2300,6 +2456,16 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
               <p className="empty-desc">
                 Select a file to examine its directed dependencies and dependents in a clean 2D layout.
               </p>
+              {onSelectNetwork2DView && (
+                <button
+                  type="button"
+                  className="workspace-button"
+                  style={{ marginBottom: 10 }}
+                  onClick={() => onSelectNetwork2DView('areas')}
+                >
+                  Browse repository Area map
+                </button>
+              )}
             </>
           )}
 

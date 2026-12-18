@@ -9,9 +9,9 @@ pub mod static_assets;
 pub mod watcher;
 
 pub use auth::generate_session_token;
-pub use server::{create_router, start_server, RunningServer};
+pub use server::{create_router, start_server, start_server_with_assets, RunningServer};
 pub use state::{AppState, PublishedNetworkState, ServerEvent};
-pub use static_assets::has_frontend_assets;
+pub use static_assets::{has_frontend_assets, StaticAssetProvider};
 
 #[cfg(test)]
 mod tests {

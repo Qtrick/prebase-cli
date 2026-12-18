@@ -6536,23 +6536,52 @@ button:focus-visible,
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 3px;
 }
 
 .ai-claim-item {
   display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 6px 8px;
-  border-radius: 7px;
-  border: 1px solid var(--border-subtle);
-  background: rgba(255, 255, 255, 0.02);
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 5px;
+  padding: 2px 0;
+  border: none;
+  background: transparent;
   font-size: 12px;
-  line-height: 1.4;
+  line-height: 1.42;
 }
 
 [data-theme='light'] .ai-claim-item {
-  background: rgba(15, 23, 42, 0.025);
+  background: transparent;
+}
+
+.ai-disclosure-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.ai-disclosure-btn {
+  border: none;
+  background: transparent;
+  padding: 1px 0;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--accent-sky, #38bdf8);
+  cursor: pointer;
+}
+
+.ai-disclosure-btn:hover {
+  text-decoration: underline;
+}
+
+[data-theme='light'] .ai-disclosure-btn {
+  color: #0369a1;
+}
+
+.ai-compact-footer {
+  margin-top: 4px;
 }
 
 .ai-claim-top {
@@ -8640,13 +8669,13 @@ button:focus-visible,
   flex-shrink: 0;
 }
 
-.history-timeline-toolbar > .history-search-bar {
+.history-timeline-toolbar>.history-search-bar {
   flex: 1 1 auto;
   min-width: 0;
   border-bottom: none;
 }
 
-.history-timeline-toolbar > .history-fold-toggle-btn {
+.history-timeline-toolbar>.history-fold-toggle-btn {
   flex: 0 0 auto;
 }
 
@@ -11254,4 +11283,267 @@ button:focus-visible,
   outline: none;
   color: var(--text-primary);
   font-size: 11px;
+}
+
+/* Campaign 26: Actionable Analysis Workspace */
+.analysis-coverage-compact {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-secondary);
+  margin-bottom: 12px;
+}
+
+.analysis-coverage-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 14px;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.analysis-cov-stat strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.analysis-cov-total {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.analysis-cov-bar {
+  display: flex;
+  height: 6px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: rgba(148, 163, 184, 0.14);
+}
+
+.analysis-cov-seg.full {
+  background: #2dd4bf;
+}
+
+.analysis-cov-seg.partial {
+  background: #f59e0b;
+}
+
+.analysis-cov-seg.unsupported {
+  background: rgba(148, 163, 184, 0.35);
+}
+
+.analysis-cov-seg.failed {
+  background: #f87171;
+}
+
+.analysis-what-analyzed summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--text-muted);
+  user-select: none;
+}
+
+.analysis-issues {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.analysis-issue-row {
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-secondary);
+}
+
+.analysis-issue-header-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+}
+
+.analysis-issue-toggle {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: transparent;
+  border: none;
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  padding: 4px 2px;
+  font-size: 13px;
+}
+
+.analysis-issue-kind {
+  font-weight: 600;
+  color: #fbbf24;
+  flex-shrink: 0;
+}
+
+[data-theme='light'] .analysis-issue-kind {
+  color: #b45309;
+}
+
+.analysis-issue-loc {
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.analysis-inspect-btn {
+  flex-shrink: 0;
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.analysis-inspect-btn:hover {
+  border-color: var(--accent-sky, #38bdf8);
+}
+
+.analysis-issue-detail {
+  padding: 8px 12px 12px 32px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 12.5px;
+  line-height: 1.48;
+  color: var(--text-secondary);
+}
+
+.analysis-detail-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.analysis-detail-grid strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.analysis-detail-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.analysis-source-excerpt {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-primary);
+  overflow-x: auto;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.analysis-excerpt-line {
+  display: flex;
+  gap: 10px;
+  white-space: pre;
+}
+
+.analysis-excerpt-line.target {
+  background: rgba(245, 158, 11, 0.14);
+}
+
+.analysis-excerpt-ln {
+  min-width: 34px;
+  text-align: right;
+  color: var(--text-muted);
+  user-select: none;
+}
+
+.analysis-ai-advice-wrap {
+  margin-top: 2px;
+}
+
+.relationship-hud-top-left .relationship-scope-pill {
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+}
+
+.relationship-hud-top-left .comparison-segmented {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-secondary);
+}
+
+.relationship-hud-top-left .comparison-seg-btn {
+  padding: 3px 8px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.relationship-hud-top-left .comparison-seg-btn.active {
+  background: var(--accent-brand, #4f46e5);
+  color: #ffffff;
+}
+
+/* Campaign 26B: Dual 2D Mode Selector */
+.network-2d-mode-bar {
+  position: absolute;
+  top: 48px;
+  left: 12px;
+  z-index: 22;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-secondary);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.22);
+}
+
+.network-2d-mode-btn {
+  padding: 4px 11px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.network-2d-mode-btn:hover {
+  color: var(--text-primary);
+}
+
+.network-2d-mode-btn.active {
+  background: var(--accent-brand, #4f46e5);
+  color: #ffffff;
 }

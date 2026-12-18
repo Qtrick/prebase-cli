@@ -207,10 +207,21 @@ def main() -> int:
                     expect(page.locator("[data-testid='comparison-floating-window']")).to_have_count(0)
                     expect(graph_wrap.get_by_role("button", name="Compact", exact=True)).to_have_attribute("aria-pressed", "true")
 
-                    vp = page.evaluate("() => window.__prebaseHistoryCompare2DDebug.getViewport()")
-                    assert vp["k"] >= 0.70, f"Overview entry zoom too small/unreadable: {vp}"
+                    fit_check = page.evaluate("""() => {
+                        const dbg = window.__prebaseHistoryCompare2DDebug;
+                        const m = dbg.getMetrics();
+                        const vp = dbg.getViewport();
+                        const areas = dbg.getAreas();
+                        const allContained = areas.every(a =>
+                            a.screenX >= 0 && a.screenX <= m.cssWidth &&
+                            a.screenY >= 0 && a.screenY <= m.cssHeight
+                        );
+                        return { k: vp.k, areaCount: areas.length, allContained, cssWidth: m.cssWidth, cssHeight: m.cssHeight };
+                    }""")
+                    assert fit_check["areaCount"] >= 20, f"Expected 20 area hubs, got {fit_check}"
+                    assert fit_check["allContained"], f"Overview did not fit all area hubs inside canvas: {fit_check}"
                     page.screenshot(path=str(OUT_DIR / "c25_overview_compact_dark_1500.png"))
-                    ok(f"Overview Compact readable at k={vp['k']:.2f} with no 3D/floating")
+                    ok(f"Overview Compact fits all {fit_check['areaCount']} area hubs at k={fit_check['k']:.3f} with no 3D/floating")
 
                     # 4. Left compare tab strip: short labels, no clipped Arch, drag scroll
                     left_strip = page.locator(".left-compare-tab-strip")

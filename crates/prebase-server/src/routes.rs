@@ -1709,6 +1709,7 @@ pub struct PrepareAiRequest {
     pub file_filter: Option<String>,
     pub commit_ids: Option<Vec<String>>,
     pub execution_options: Option<crate::ai::ExecutionOptions>,
+    pub issue: Option<crate::ai::types::AnalysisIssueSpec>,
     #[serde(default)]
     pub trigger_mode: crate::ai::AiTriggerMode,
 }
@@ -1915,6 +1916,23 @@ pub async fn handle_ai_prepare(
                 target_commit: req.target_commit,
                 file_filter: req.file_filter,
                 commit_ids,
+            }
+        }
+        AiTaskKind::AnalysisIssueAdvice => {
+            let (Some(ctx), Some(issue)) = (req.context, req.issue) else {
+                return ai_no_store_json(
+                    StatusCode::BAD_REQUEST,
+                    &AiError::new(
+                        AiErrorCode::ContextUnavailable,
+                        "Issue investigation requires context and selected issue.",
+                        false,
+                        "Select an analysis issue and retry.",
+                    ),
+                );
+            };
+            AiPrepareTaskRequest::AnalysisIssueAdvice {
+                context: ctx,
+                issue,
             }
         }
     };

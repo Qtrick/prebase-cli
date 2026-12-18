@@ -42,8 +42,8 @@ echo "--> Verifying Frontend TypeScript types..."
 npm run typecheck
 
 echo "--> Building Frontend bundle..."
-npm run build:bundle
 cd "$ROOT_DIR"
+./scripts/build.sh --force-frontend --frontend-only
 
 # 3. Rust formatting, lints, and tests
 echo "--> Checking Rust code format..."

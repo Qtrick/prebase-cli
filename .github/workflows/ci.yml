@@ -221,6 +221,12 @@ jobs:
       - name: Run Campaign 25 Comparison Graph & Design Verification
         run: python3 scripts/verify_campaign25_comparison_graph_and_design_browser.py
 
+      - name: Run Campaign 26 Area Hubs, Analysis & Compact AI Verification
+        run: python3 scripts/verify_campaign26_area_hubs_analysis_and_compact_ai_browser.py
+
+      - name: Run Campaign 26B Dual 2D Views & Area-Map Parity Verification
+        run: python3 scripts/verify_campaign26b_dual_2d_views_browser.py
+
       - name: Run Performance Benchmarks
         run: ./scripts/benchmark.sh
 
@@ -348,6 +354,8 @@ jobs:
           python scripts/verify_campaign24_floating_comparison_workspace_browser.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/verify_campaign25_comparison_graph_and_design_browser.py
+          python scripts/verify_campaign26_area_hubs_analysis_and_compact_ai_browser.py
+          python scripts/verify_campaign26b_dual_2d_views_browser.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload browser failure artifacts on failure

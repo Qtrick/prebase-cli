@@ -1,11 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, Settings } from 'lucide-react';
 
+export type Network2DView = 'areas' | 'relationships';
+
 export interface WorkspacePreferences {
   showAnalysisIndicators: boolean;
   showGraphTips: boolean;
   showLiveNotices: boolean;
   disableTransitionalAnimations: boolean;
+  network2dView?: Network2DView;
 }
 const preferenceKey = 'prebase_workspace_preferences_v1';
 const defaults: WorkspacePreferences = {
@@ -23,12 +26,26 @@ export function readWorkspacePreferences(): WorkspacePreferences {
       stored && typeof stored === 'object' && !Array.isArray(stored)
         ? (stored as Record<string, unknown>)
         : {};
-    return Object.fromEntries(
-      Object.entries(defaults).map(([key, fallback]) => [
-        key,
-        typeof value[key] === 'boolean' ? value[key] : fallback,
-      ])
-    ) as unknown as WorkspacePreferences;
+    const result: WorkspacePreferences = {
+      showAnalysisIndicators:
+        typeof value.showAnalysisIndicators === 'boolean'
+          ? value.showAnalysisIndicators
+          : defaults.showAnalysisIndicators,
+      showGraphTips:
+        typeof value.showGraphTips === 'boolean' ? value.showGraphTips : defaults.showGraphTips,
+      showLiveNotices:
+        typeof value.showLiveNotices === 'boolean'
+          ? value.showLiveNotices
+          : defaults.showLiveNotices,
+      disableTransitionalAnimations:
+        typeof value.disableTransitionalAnimations === 'boolean'
+          ? value.disableTransitionalAnimations
+          : defaults.disableTransitionalAnimations,
+    };
+    if (value.network2dView === 'relationships' || value.network2dView === 'areas') {
+      result.network2dView = value.network2dView;
+    }
+    return result;
   } catch {
     return { ...defaults };
   }

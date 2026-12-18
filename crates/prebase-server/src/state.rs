@@ -9,6 +9,7 @@ use crate::revision::{
     analyze_committed_revision_with_cache, CachedRevisionAnalysis, ComparisonCache, RevisionCache,
     MAX_CACHED_COMPARISONS, MAX_CACHED_REVISIONS, MAX_CACHED_REVISION_BYTES,
 };
+use crate::static_assets::{default_asset_provider, StaticAssetProvider};
 use axum::http::StatusCode;
 use prebase_core::index::GraphIndex;
 use prebase_core::model::{GraphSnapshot, IndexingStatus, RepositoryInfo, WatcherHealth};
@@ -134,6 +135,7 @@ pub struct AppState {
     pub extraction_cache: Arc<ExtractionCache>,
     pub committed_extraction_cache: Arc<ExtractionCache>,
     pub ai: Arc<AiService>,
+    pub asset_provider: Arc<dyn StaticAssetProvider>,
 }
 
 impl AppState {
@@ -201,11 +203,17 @@ impl AppState {
             extraction_cache: Arc::new(ExtractionCache::default()),
             committed_extraction_cache: Arc::new(ExtractionCache::default()),
             ai: Arc::new(AiService::production()),
+            asset_provider: default_asset_provider(),
         }
     }
 
     pub fn with_ai_service(mut self, ai: Arc<AiService>) -> Self {
         self.ai = ai;
+        self
+    }
+
+    pub fn with_asset_provider(mut self, provider: Arc<dyn StaticAssetProvider>) -> Self {
+        self.asset_provider = provider;
         self
     }
 

@@ -145,9 +145,12 @@ describe('comparison2DLayout', () => {
     const layout = buildComparison2DLayout({ model, architectureData: arch, showUnchanged: true });
     expect(layout.counts.visibleNodes).toBe(3);
     expect(layout.counts.edgeDeltaAvailable).toBe(true);
-    expect(layout.edges).toHaveLength(1);
-    expect(layout.edges[0].status).toBe('removed');
-    expect(layout.edges[0].uncertain).toBe(true);
+    const depEdges = layout.edges.filter((e) => e.kind !== 'membership');
+    const spokeEdges = layout.edges.filter((e) => e.kind === 'membership');
+    expect(spokeEdges).toHaveLength(3);
+    expect(depEdges).toHaveLength(1);
+    expect(depEdges[0].status).toBe('removed');
+    expect(depEdges[0].uncertain).toBe(true);
   });
 
   it('preserves world centers across Compact <-> Detailed and supports area focus & disjoint hit targets', () => {
@@ -170,7 +173,7 @@ describe('comparison2DLayout', () => {
     // Overview area hit target is disjoint from node hit target
     const overview = buildComparison2DLayout({ model, appearance: 'compact' });
     const area0 = overview.areas[0];
-    const areaHit = hitTestComparison2D(overview, area0.x + 16, area0.y + 12);
+    const areaHit = hitTestComparison2D(overview, area0.cx, area0.cy);
     expect(areaHit?.kind).toBe('area');
   });
 

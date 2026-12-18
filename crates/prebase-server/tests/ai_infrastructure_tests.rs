@@ -642,6 +642,22 @@ impl GeminiTransport for FakeGeminiTransport {
                         limitations: vec!["Synthetic test transport.".to_string()],
                     })
                 }
+                AiTaskKind::AnalysisIssueAdvice => {
+                    AiTaskOutput::AnalysisIssueAdvice(prebase_server::ai::AnalysisIssueAdviceResponse {
+                        schema_version: prebase_server::ai::AI_ANALYSIS_ISSUE_ADVICE_SCHEMA_VERSION
+                            .to_string(),
+                        likely_cause: "Parser recovered over an unsupported syntax construct or recovery span.".to_string(),
+                        suggestions: vec![prebase_server::ai::IssueFixSuggestion {
+                            title: "Verify with project compiler".to_string(),
+                            rationale: "If the compiler accepts the syntax, this is a parser grammar limitation.".to_string(),
+                            suggested_change: None,
+                            evidence_ids: vec![first_id],
+                        }],
+                        how_to_verify: vec!["Run the project typechecker or build.".to_string()],
+                        limitations: vec!["Synthetic test transport.".to_string()],
+                        insufficient_evidence: false,
+                    })
+                }
             };
 
             Ok(GeminiGenerationOutput {
@@ -8084,4 +8100,155 @@ async fn test_campaign22_master_kill_switch_mid_flight_barrier_prevents_provider
         err.code
     );
     assert_eq!(transport.generate_call_count(), 0);
+}
+
+#[tokio::test]
+async fn test_campaign26_analysis_issue_advice_binding_and_security() {
+    use prebase_core::model::AnalysisIssue;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("src/typed.ts"),
+        "export type X = import('./other').Foo[];\nexport const ok = 1;\n",
+    )
+    .unwrap();
+    std::fs::write(root.join(".env"), "API_KEY=secret123\n").unwrap();
+    let prefs_path = dir.path().join("prefs.json");
+
+    let transport = Arc::new(FakeGeminiTransport::new());
+    let cred_store = Arc::new(InMemoryTestCredentialStore::default());
+    let ai = Arc::new(AiService::new(
+        cred_store,
+        transport.clone(),
+        AiPreferencesStore::with_path(Some(prefs_path)),
+    ));
+    ai.set_credential(
+        "AIzaSyTestKey1234567890".to_string(),
+        CredentialPersistenceMode::Session,
+    )
+    .await
+    .unwrap();
+    ai.update_settings(Some(true), None, None, None, None, None)
+        .unwrap();
+
+    let state = Arc::new(
+        AppState::new(
+            root.clone(),
+            "repo-issue-test".to_string(),
+            "repo-issue-test".to_string(),
+            "tok".to_string(),
+            None,
+            0,
+            false,
+        )
+        .with_ai_service(ai.clone()),
+    );
+
+    let analyzer = prebase_parser::RepositoryAnalyzer::default();
+    let mut analyzed = analyzer.analyze_path(&root).unwrap();
+    analyzed.snapshot.issues.push(AnalysisIssue {
+        file_path: "src/typed.ts".to_string(),
+        issue_kind: "SyntaxWarning".to_string(),
+        message: "Parser recovered over type import".to_string(),
+        line: Some(1),
+        column: Some(17),
+    });
+    state
+        .publish_network(analyzed.snapshot, analyzed.index, vec![], None)
+        .unwrap();
+
+    // 1. Valid issue prepares & executes with bounded local excerpt
+    let prep = ai
+        .prepare_task_with_options_and_trigger(
+            &state,
+            "client-1",
+            AiPrepareTaskRequest::AnalysisIssueAdvice {
+                context: AiContextSelector::WorkingTree {
+                    published_revision: 1,
+                },
+                issue: prebase_server::ai::AnalysisIssueSpec {
+                    file_path: "src/typed.ts".to_string(),
+                    issue_kind: "syntax_warning".to_string(),
+                    line: Some(1),
+                    column: Some(17),
+                    message: None,
+                },
+            },
+            None,
+            prebase_server::ai::AiTriggerMode::Manual,
+        )
+        .await
+        .unwrap();
+    assert!(prep
+        .items
+        .iter()
+        .any(|i| i.path.as_deref() == Some("src/typed.ts")));
+
+    let exec = ai
+        .execute_preparation(
+            &state,
+            "client-1",
+            &prep.preparation_id,
+            &prep.payload_digest,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    match exec.output {
+        AiTaskOutput::AnalysisIssueAdvice(advice) => {
+            assert!(!advice.likely_cause.is_empty());
+            assert!(!advice.suggestions.is_empty());
+        }
+        other => panic!("unexpected output: {:?}", other),
+    }
+
+    // 2. Forged/non-existent issue fails closed with ContextStale
+    let forged_err = ai
+        .prepare_task_with_options_and_trigger(
+            &state,
+            "client-1",
+            AiPrepareTaskRequest::AnalysisIssueAdvice {
+                context: AiContextSelector::WorkingTree {
+                    published_revision: 1,
+                },
+                issue: prebase_server::ai::AnalysisIssueSpec {
+                    file_path: "src/typed.ts".to_string(),
+                    issue_kind: "syntax_warning".to_string(),
+                    line: Some(99),
+                    column: Some(1),
+                    message: None,
+                },
+            },
+            None,
+            prebase_server::ai::AiTriggerMode::Manual,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(forged_err.code, AiErrorCode::ContextStale);
+
+    // 3. Excluded secret path fails closed with NoEligibleEvidence
+    let secret_err = ai
+        .prepare_task_with_options_and_trigger(
+            &state,
+            "client-1",
+            AiPrepareTaskRequest::AnalysisIssueAdvice {
+                context: AiContextSelector::WorkingTree {
+                    published_revision: 1,
+                },
+                issue: prebase_server::ai::AnalysisIssueSpec {
+                    file_path: ".env".to_string(),
+                    issue_kind: "syntax_warning".to_string(),
+                    line: Some(1),
+                    column: Some(1),
+                    message: None,
+                },
+            },
+            None,
+            prebase_server::ai::AiTriggerMode::Manual,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(secret_err.code, AiErrorCode::NoEligibleEvidence);
 }

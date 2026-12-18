@@ -1701,12 +1701,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "prebase-assets"
+version = "0.1.0"
+dependencies = [
+ "prebase-server",
+ "rust-embed",
+]
+
+[[package]]
 name = "prebase-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
  "libc",
  "open",
+ "prebase-assets",
  "prebase-core",
  "prebase-git",
  "prebase-parser",
@@ -1784,7 +1793,6 @@ dependencies = [
  "prebase-parser",
  "rand 0.8.8",
  "reqwest",
- "rust-embed",
  "serde",
  "serde_json",
  "sha2 0.10.9",

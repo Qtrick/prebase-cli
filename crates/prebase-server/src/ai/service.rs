@@ -14,10 +14,11 @@ use crate::ai::credentials::{
     CredentialStoreError, KeyringCredentialStore, SecretString,
 };
 use crate::ai::evidence::{
-    prepare_area_overview_bundle, prepare_branch_comparison_bundle,
-    prepare_commit_comparison_bundle, prepare_commit_grouping_bundle, prepare_file_overview_bundle,
-    prepare_multi_branch_bundle, prepare_relationship_overview_bundle,
-    prepare_repository_chat_bundle, prepare_repository_overview_bundle, resolve_chat_context,
+    prepare_analysis_issue_advice_bundle, prepare_area_overview_bundle,
+    prepare_branch_comparison_bundle, prepare_commit_comparison_bundle,
+    prepare_commit_grouping_bundle, prepare_file_overview_bundle, prepare_multi_branch_bundle,
+    prepare_relationship_overview_bundle, prepare_repository_chat_bundle,
+    prepare_repository_overview_bundle, resolve_chat_context,
 };
 use crate::ai::gemini::{
     build_generate_request_body, build_repository_chat_step_body,
@@ -121,6 +122,10 @@ pub enum AiPrepareTaskRequest {
         file_filter: Option<String>,
         commit_ids: Vec<String>,
     },
+    AnalysisIssueAdvice {
+        context: AiContextSelector,
+        issue: super::types::AnalysisIssueSpec,
+    },
 }
 
 impl AiPrepareTaskRequest {
@@ -136,6 +141,7 @@ impl AiPrepareTaskRequest {
             Self::MultiBranchOverview { .. } => AiTaskKind::MultiBranchOverview,
             Self::RepositoryChat { .. } => AiTaskKind::RepositoryChat,
             Self::CommitGrouping { .. } => AiTaskKind::CommitGrouping,
+            Self::AnalysisIssueAdvice { .. } => AiTaskKind::AnalysisIssueAdvice,
         }
     }
 
@@ -1588,6 +1594,17 @@ impl AiService {
                     app_state,
                     &context,
                     &target_file,
+                    input_budget,
+                    output_budget,
+                    canary,
+                )
+                .await?
+            }
+            AiPrepareTaskRequest::AnalysisIssueAdvice { context, issue } => {
+                prepare_analysis_issue_advice_bundle(
+                    app_state,
+                    &context,
+                    &issue,
                     input_budget,
                     output_budget,
                     canary,
@@ -3113,6 +3130,11 @@ fn collect_cited_ids(output: &AiTaskOutput) -> HashSet<String> {
                 for member in &group.members {
                     ids.extend(member.evidence_ids.iter().cloned());
                 }
+            }
+        }
+        AiTaskOutput::AnalysisIssueAdvice(a) => {
+            for s in &a.suggestions {
+                ids.extend(s.evidence_ids.iter().cloned());
             }
         }
     }

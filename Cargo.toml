@@ -4,6 +4,7 @@ members = [
     "crates/prebase-core",
     "crates/prebase-parser",
     "crates/prebase-git",
+    "crates/prebase-assets",
     "crates/prebase-server",
     "crates/prebase-cli",
 ]

@@ -32,18 +32,19 @@ describe('Analysis destination coverage and revision authority', () => {
     expect(html).toContain('<option value="ParseError">Parse Error (2)</option>');
     expect(html).toContain('<option value="FutureDiagnosticKind">Future Diagnostic Kind (1)</option>');
     expect(html).toContain('3 of 3 issues');
-    expect(html).toContain('src/problem.tsx:5:8');
-    expect(html).toContain('&lt;script&gt;unsafe()&lt;/script&gt;');
+    expect(html).toContain('problem.tsx:5:8');
+    expect(html).toContain('aria-expanded="false"');
     expect(html).not.toContain('<script>unsafe()');
-    expect(html).toContain('File unavailable in this analyzed revision.');
+    expect(html).toContain('Inspect file');
     expect(html).not.toContain('<button type="button">missing/generated.ts');
   });
 
   it('explains overlapping partial/analyzed counts and keeps unsupported representation truthful even with zero issues', () => {
     const html = render(snapshot());
-    expect(html).toContain('<dt>Analyzed</dt><dd>2</dd>');
-    expect(html).toContain('<dt>Fully analyzed</dt><dd>1</dd>');
-    expect(html).toContain('<dt>Partial</dt><dd>1</dd>');
+    expect(html).toContain('<strong>1</strong> full');
+    expect(html).toContain('<strong>1</strong> partial');
+    expect(html).toContain('<strong>1</strong> unsupported');
+    expect(html).toContain('3 discovered');
     expect(html).toContain('Partial files count toward analyzed');
     expect(html).toContain('Unsupported files remain represented without dependency analysis');
     expect(html).toContain('No analysis issues in this revision.');
@@ -63,7 +64,7 @@ describe('Analysis destination coverage and revision authority', () => {
     const html = renderToStaticMarkup(<AnalysisPage snapshot={live} contextLabel="Live" onClose={() => {}} onInspect={() => {}}
       sides={{ base: null, target, baseLabel: 'Base empty tree', targetLabel: 'Target immutable abc123' }} />);
     expect(html).toContain('Target immutable abc123');
-    expect(html).toContain('Pinned target issue');
+    expect(html).toContain('Parse Error');
     expect(html).not.toContain('Never show this as branch target');
     expect(html).not.toContain('Live Only');
   });
@@ -73,7 +74,7 @@ describe('Analysis destination coverage and revision authority', () => {
     const html = render(snapshot(issues));
     expect(html).toContain('123 of 123 issues');
     expect(html).toContain('Show next 100 issues');
-    expect((html.match(/class="analysis-issue-title"/g) ?? []).length).toBe(100);
+    expect((html.match(/class="analysis-issue-row/g) ?? []).length).toBe(100);
     expect(html).not.toContain('Recovery 122');
   });
 });

@@ -168,7 +168,7 @@ import {
   readHideGroupLabelsPreference,
   writeHideGroupLabelsPreference,
 } from '../utils/graphPreferences';
-import { SettingsPage, readWorkspacePreferences, writeWorkspacePreferences, WorkspacePreferences, SettingsCategory } from '../components/SettingsPage';
+import { SettingsPage, readWorkspacePreferences, writeWorkspacePreferences, WorkspacePreferences, SettingsCategory, Network2DView } from '../components/SettingsPage';
 import { AiTaskSessionProvider, AiTaskSessionStatus } from '../components/AiTaskSession';
 import { HistoryGroupingPanel } from '../components/HistoryGroupingPanel';
 import { ArchitectureComparison, ArchitectureLens, ArchitectureSelection } from '../types/architecture';
@@ -180,6 +180,7 @@ import './Workspace.css';
 export interface InitialUrlParams {
   activeTab: 'network' | 'temporal' | 'chat';
   networkViewMode: '2d' | '3d';
+  network2dView: Network2DView | null;
   initialFocusPath: string | null;
 }
 
@@ -187,16 +188,19 @@ export function parseInitialUrlParams(search: string): InitialUrlParams {
   try {
     const params = new URLSearchParams(search);
     const view = params.get('view');
+    const layout = params.get('layout');
     const focus = params.get('focus');
     return {
       activeTab: view === 'temporal' ? ('temporal' as const) : ('network' as const),
       networkViewMode: view === '2d' ? ('2d' as const) : ('3d' as const),
+      network2dView: layout === 'relationships' || layout === 'areas' ? layout : null,
       initialFocusPath: focus || null,
     };
   } catch {
     return {
       activeTab: 'network' as const,
       networkViewMode: '3d' as const,
+      network2dView: null,
       initialFocusPath: null,
     };
   }
@@ -430,6 +434,14 @@ export const App: React.FC = () => {
   const [settingsKeyResetToken, setSettingsKeyResetToken] = useState(0);
   const [settingsCategory, setSettingsCategory] = useState<SettingsCategory>('ai');
   const [workspacePreferences, setWorkspacePreferences] = useState(readWorkspacePreferences);
+  const [network2DView, setNetwork2DView] = useState<Network2DView>(() => {
+    if (initialParams.network2dView) return initialParams.network2dView;
+    if (initialParams.networkViewMode === '2d' && initialParams.initialFocusPath) {
+      return 'relationships';
+    }
+    return readWorkspacePreferences().network2dView ?? 'areas';
+  });
+  const [areaMapFocusedAreaId, setAreaMapFocusedAreaId] = useState<string | null>(null);
   const workspacePreferencesRef = useRef(workspacePreferences);
   workspacePreferencesRef.current = workspacePreferences;
   const [preferencePersistenceError, setPreferencePersistenceError] = useState(false);
@@ -1384,6 +1396,37 @@ return () => window.removeEventListener('keydown', handleKeyDown);
     [networkViewMode, selectedNode, selectedAreaId]
   );
 
+  const handleSelectNetwork2DView = useCallback(
+    (next: Network2DView) => {
+      if (next === network2DView) return;
+      if (next === 'relationships') {
+        if (selectedNode) {
+          setRelationshipFocus({ kind: 'file', nodeId: selectedNode.id });
+          setMissingFocusPath(null);
+        } else if (selectedAreaId ?? areaMapFocusedAreaId) {
+          setRelationshipFocus({ kind: 'area', areaId: (selectedAreaId ?? areaMapFocusedAreaId)! });
+          setMissingFocusPath(null);
+        } else {
+          setRelationshipFocus(null);
+        }
+      } else {
+        if (relationshipFocus?.kind === 'area') {
+          setAreaMapFocusedAreaId(relationshipFocus.areaId);
+        }
+      }
+      setNetwork2DView(next);
+      updateWorkspacePreferences((prev) => ({ ...prev, network2dView: next }));
+    },
+    [
+      network2DView,
+      selectedNode,
+      selectedAreaId,
+      areaMapFocusedAreaId,
+      relationshipFocus,
+      updateWorkspacePreferences,
+    ]
+  );
+
   const comparisonModel = useMemo(
     () => (isCompareOpen && comparison ? buildComparisonGraphModel(comparison, compareFilter) : null),
     [isCompareOpen, comparison, compareFilter]
@@ -1746,6 +1789,9 @@ return () => window.removeEventListener('keydown', handleKeyDown);
     setSelectedFolderPath(null);
     setSelectedAreaIds([]);
     setSelectedAreaEdge(null);
+    setRelationshipFocus(null);
+    setAreaMapFocusedAreaId(null);
+    setFocusHistory([]);
 
     try {
       const cat = await api.getGitBranches(controller.signal);
@@ -1796,6 +1842,9 @@ return () => window.removeEventListener('keydown', handleKeyDown);
     setArchitectureData(null);
     setArchitectureLens('files');
     setArchitectureSelection(null);
+    setRelationshipFocus(null);
+    setAreaMapFocusedAreaId(null);
+    setFocusHistory([]);
   }, []);
 
   // Refresh branch catalog metadata for History & Compare views without mutating pinned comparison results.
@@ -2344,6 +2393,9 @@ return () => window.removeEventListener('keydown', handleKeyDown);
   const handleClearAreas = useCallback(() => {
     setSelectedAreaIds([]);
     setSelectedAreaEdge(null);
+    setRelationshipFocus(null);
+    setAreaMapFocusedAreaId(null);
+    setFocusHistory([]);
   }, []);
 
   const [spatialMorphActive, setSpatialMorphActive] = useState(false);
@@ -2392,6 +2444,7 @@ return () => window.removeEventListener('keydown', handleKeyDown);
         setSelectedCycleGroup(null);
         setSelectedFolderPath(null);
         setRelationshipFocus({ kind: 'file', nodeId: intent.target.node.id });
+        setNetwork2DView('relationships');
         setMissingFocusPath(null);
       } else {
         setSelectedAreaIds([intent.target.areaId]);
@@ -2401,6 +2454,7 @@ return () => window.removeEventListener('keydown', handleKeyDown);
         setSelectedCycleGroup(null);
         setSelectedFolderPath(null);
         setRelationshipFocus({ kind: 'area', areaId: intent.target.areaId });
+        setAreaMapFocusedAreaId(intent.target.areaId);
         setMissingFocusPath(null);
       }
       setNetworkViewMode('2d');
@@ -2597,6 +2651,9 @@ return () => window.removeEventListener('keydown', handleKeyDown);
     setSelectedEdge(null);
     setSelectedAreaIds([]);
     setSelectedAreaEdge(null);
+    setRelationshipFocus(null);
+    setAreaMapFocusedAreaId(null);
+    setFocusHistory([]);
     setSelectedFolderPath(null);
     setSelectedCycleGroup(null);
     setActiveDependencyPath(null);
@@ -2823,6 +2880,9 @@ return () => window.removeEventListener('keydown', handleKeyDown);
     setSelectedFolderPath(null);
     setSelectedAreaIds([]);
     setSelectedAreaEdge(null);
+    setRelationshipFocus(null);
+    setAreaMapFocusedAreaId(null);
+    setFocusHistory([]);
     setSelectedCycleGroup(null);
     setRevealRequest({
       nodeId: node.id,
@@ -3728,6 +3788,11 @@ return () => window.removeEventListener('keydown', handleKeyDown);
                       focusNodeId={focusNodeId}
                       onExplore2D={(node) => {
                         handleSwitchNetworkMode('2d');
+                        setNetwork2DView('relationships');
+                        updateWorkspacePreferences((prev) => ({
+                          ...prev,
+                          network2dView: 'relationships',
+                        }));
                         setFocusNodeId(node.id);
                         setSelectedNode(node);
                       }}
@@ -3869,10 +3934,42 @@ return () => window.removeEventListener('keydown', handleKeyDown);
               <AnalysisPage
                 snapshot={viewContext.kind === 'committed' ? committedSnapshot : snapshot}
                 contextLabel={viewContext.kind === 'committed' ? `Committed ${viewContext.commitId}` : `Working tree r${snapshot?.revision ?? 0}`}
+                aiContext={
+                  viewContext.kind === 'committed'
+                    ? { kind: 'committed', commit_id: viewContext.commitId }
+                    : snapshot
+                      ? { kind: 'working_tree', published_revision: snapshot.revision }
+                      : null
+                }
                 onClose={() => setIsAnalysisOpen(false)}
                 onInspect={node => { setIsAnalysisOpen(false); setActiveTab('network'); handleSelectNode(node); }}
-                sides={comparison ? { base: (comparison.selectedCommit ? comparison.commitBaseSnapshot : comparison.baseSnapshot) ?? null, target: (comparison.selectedCommit ? comparison.commitTargetSnapshot : comparison.targetSnapshot) ?? comparison.targetSnapshot, baseLabel: `Base ${comparison.selectedCommit ? comparison.selectedCommit.selected_parent_hash ?? 'empty root tree' : comparison.result.effective_base_commit}`, targetLabel: `Target ${comparison.selectedCommit ? comparison.selectedCommit.commit_hash : comparison.result.effective_target_commit}` } : undefined}
-                onInspectSide={(node, side) => { const commit = comparison?.selectedCommit ? (side === 'base' ? comparison.selectedCommit.selected_parent_hash : comparison.selectedCommit.commit_hash) : (side === 'base' ? comparison?.result.effective_base_commit : comparison?.result.effective_target_commit); if (commit) { void openCommittedRevision(commit, commit.slice(0, 8)).then(() => { setIsAnalysisOpen(false); setActiveTab('network'); handleSelectNode(node); }); } }}
+                sides={comparison ? {
+                  base: (comparison.selectedCommit ? comparison.commitBaseSnapshot : comparison.baseSnapshot) ?? null,
+                  target: (comparison.selectedCommit ? comparison.commitTargetSnapshot : comparison.targetSnapshot) ?? comparison.targetSnapshot,
+                  baseLabel: `Base ${comparison.selectedCommit ? comparison.selectedCommit.selected_parent_hash ?? 'empty root tree' : comparison.result.effective_base_commit}`,
+                  targetLabel: `Target ${comparison.selectedCommit ? comparison.selectedCommit.commit_hash : comparison.result.effective_target_commit}`,
+                  baseCommit: comparison.selectedCommit ? comparison.selectedCommit.selected_parent_hash ?? null : comparison.result.effective_base_commit,
+                  targetCommit: comparison.selectedCommit ? comparison.selectedCommit.commit_hash : comparison.result.effective_target_commit,
+                } : undefined}
+                onInspectSide={(node, side) => {
+                  const commit = comparison?.selectedCommit
+                    ? (side === 'base' ? comparison.selectedCommit.selected_parent_hash : comparison.selectedCommit.commit_hash)
+                    : (side === 'base' ? comparison?.result.effective_base_commit : comparison?.result.effective_target_commit);
+                  if (commit) {
+                    void openCommittedRevision(commit, commit.slice(0, 8)).then(() => {
+                      setIsAnalysisOpen(false);
+                      setActiveTab('network');
+                      handleSelectNode(node);
+                    }).catch(() => {});
+                  }
+                }}
+                aiReady={aiReady ? {
+                  enabled: aiReady.enabled,
+                  configured: aiReady.configured,
+                  sendOnRequestedAction: aiReady.sendOnRequestedAction,
+                  repoId: snapshot?.repository_id,
+                } : null}
+                onOpenAiSettings={() => { setIsAnalysisOpen(false); setIsAiSettingsOpen(true); }}
               />
             ) : mainView === 'settings' ? (
               <Suspense fallback={null}>
@@ -4602,12 +4699,44 @@ return () => window.removeEventListener('keydown', handleKeyDown);
                             ref={(el) => { if (el) el.inert = networkViewMode !== '2d'; }}
                             style={spatialMorphActive ? { opacity: 0, pointerEvents: 'none' } : undefined}
                           >
+                            <div
+                              className="network-2d-mode-bar"
+                              role="radiogroup"
+                              aria-label="2D graph view"
+                              onKeyDown={(e) => {
+                                if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+                                  e.preventDefault();
+                                  handleSelectNetwork2DView(network2DView === 'areas' ? 'relationships' : 'areas');
+                                }
+                              }}
+                            >
+                              <button
+                                type="button"
+                                role="radio"
+                                aria-checked={network2DView === 'areas'}
+                                className={`network-2d-mode-btn ${network2DView === 'areas' ? 'active' : ''}`}
+                                title="Area map: explore boundaries across repository"
+                                onClick={() => handleSelectNetwork2DView('areas')}
+                              >
+                                Area map
+                              </button>
+                              <button
+                                type="button"
+                                role="radio"
+                                aria-checked={network2DView === 'relationships'}
+                                className={`network-2d-mode-btn ${network2DView === 'relationships' ? 'active' : ''}`}
+                                title="Relationships: inspect dependencies around selected file or area"
+                                onClick={() => handleSelectNetwork2DView('relationships')}
+                              >
+                                Relationships
+                              </button>
+                            </div>
                             {comparison && <div className="comparison-side-picker"><span>Canonical relationships:</span><button type="button" className="workspace-button" disabled={!comparisonCanonical?.base} aria-pressed={comparisonSide === 'base'} onClick={() => setComparisonSide('base')}>Base</button><button type="button" className="workspace-button" aria-pressed={comparisonSide === 'target'} onClick={() => setComparisonSide('target')}>Target</button></div>}
                             <RelationshipCanvas
                               snapshot={comparison ? comparisonSideSnapshot ?? comparisonCanonical!.target : activeSnapshot}
                               focus={relationshipFocus}
                               focusNodeId={focusNodeId}
-                              repoStructure={repoStructure}
+                              repoStructure={comparison ? null : repoStructure}
                               selectedNodeId={selectedNode?.id || null}
                               selectedAreaId={selectedAreaId}
                               selectedEdgeId={selectedEdge?.id || null}
@@ -4623,7 +4752,13 @@ return () => window.removeEventListener('keydown', handleKeyDown);
                               onRefocusNode={handleRefocusNode2D}
                               onBackFocus={handleBackFocus2D}
                               canGoBack={focusHistory.length > 0}
-                              backTargetName={resolveBackTargetName(focusHistory, activeSnapshot.nodes)}
+                              backTargetName={resolveBackTargetName(
+                                focusHistory,
+                                (comparison
+                                  ? comparisonSideSnapshot ?? comparisonCanonical!.target
+                                  : activeSnapshot
+                                ).nodes
+                              )}
                               fitViewTrigger={fitViewCounter}
                               resetViewTrigger={resetViewCounter}
                               zoomInTrigger={zoomInCounter}
@@ -4642,6 +4777,10 @@ return () => window.removeEventListener('keydown', handleKeyDown);
                               onResetNetworkLayout={() => setRelationshipLayoutResetCounter((c) => c + 1)}
                               onExit2D={handleExit2DTo3DOverview}
                               captureFrameRef={relationshipCaptureRef}
+                              network2DView={network2DView}
+                              onSelectNetwork2DView={handleSelectNetwork2DView}
+                              areaMapFocusedAreaId={areaMapFocusedAreaId}
+                              onAreaMapFocusedAreaChange={setAreaMapFocusedAreaId}
                             />
                           </div>
                           {spatialMorphActive && (

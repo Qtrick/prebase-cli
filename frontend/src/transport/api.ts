@@ -570,6 +570,7 @@ export const api = {
       file_filter?: string | null;
       commit_ids?: string[];
       execution_options?: import('../types/ai').ExecutionOptions;
+      issue?: import('../types/ai').AnalysisIssueSpec;
       trigger_mode?: import('../types/ai').AiTriggerMode;
     },
     signal?: AbortSignal
