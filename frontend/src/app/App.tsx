@@ -1273,6 +1273,9 @@ export const App: React.FC = () => {
       } else {
         setActiveTab('network');
         setNetworkViewMode(view);
+        if (view === '2d' && focus) {
+          setNetwork2DView('relationships');
+        }
       }
 
       if (focus) {
@@ -1368,7 +1371,7 @@ export const App: React.FC = () => {
     };
 
     window.addEventListener('keydown', handleKeyDown);
-return () => window.removeEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
 
   const exit2DTo3DRef = useRef<(() => void) | null>(null);
@@ -1861,7 +1864,7 @@ return () => window.removeEventListener('keydown', handleKeyDown);
           setCompareCurrentRef(cat.current_ref ?? null);
         }
       })
-      .catch(() => {});
+      .catch(() => { });
     return () => ctrl.abort();
   }, [hasSnapshot, isCompareOpen, activeTab, standaloneCommitComparison, gitEventVersion]);
 
@@ -1979,8 +1982,8 @@ return () => window.removeEventListener('keydown', handleKeyDown);
             : api.getNetwork(controller.signal, result.effective_target_commit),
           batchIds.length > 0
             ? api
-                .getGitCompareMembership(baseHash, targetHash, batchIds, controller.signal)
-                .catch(() => null)
+              .getGitCompareMembership(baseHash, targetHash, batchIds, controller.signal)
+              .catch(() => null)
             : Promise.resolve(null),
         ]);
         if (gen !== historyCompareGenRef.current) return;
@@ -2189,7 +2192,7 @@ return () => window.removeEventListener('keydown', handleKeyDown);
           return next;
         });
       })
-      .catch(() => {});
+      .catch(() => { });
     return () => ctrl.abort();
   }, [commits, historyComparison, historyMembershipMap]);
 
@@ -3066,9 +3069,9 @@ return () => window.removeEventListener('keydown', handleKeyDown);
       const stageMaxCompare =
         historyStageWidth > 0
           ? Math.min(
-              MAX_HISTORY_COMPARE_WIDTH,
-              Math.max(MIN_HISTORY_COMPARE_WIDTH, historyStageWidth - MIN_HISTORY_TIMELINE_WIDTH - 6)
-            )
+            MAX_HISTORY_COMPARE_WIDTH,
+            Math.max(MIN_HISTORY_COMPARE_WIDTH, historyStageWidth - MIN_HISTORY_TIMELINE_WIDTH - 6)
+          )
           : MAX_HISTORY_COMPARE_WIDTH;
 
       const onMove = (ev: PointerEvent) => {
@@ -3146,9 +3149,9 @@ return () => window.removeEventListener('keydown', handleKeyDown);
             ? MAX_RIGHT_PANE_WIDTH
             : historyStageWidth > 0
               ? Math.min(
-                  MAX_HISTORY_COMPARE_WIDTH,
-                  Math.max(MIN_HISTORY_COMPARE_WIDTH, historyStageWidth - MIN_HISTORY_TIMELINE_WIDTH - 6)
-                )
+                MAX_HISTORY_COMPARE_WIDTH,
+                Math.max(MIN_HISTORY_COMPARE_WIDTH, historyStageWidth - MIN_HISTORY_TIMELINE_WIDTH - 6)
+              )
               : MAX_HISTORY_COMPARE_WIDTH;
       const cur =
         side === 'left'
@@ -3343,7 +3346,7 @@ return () => window.removeEventListener('keydown', handleKeyDown);
       const rafId = window.requestAnimationFrame(() => {
         (document.querySelector('button[aria-label="Show repository inspector"]') as HTMLElement | null)?.focus();
       });
-  return () => window.cancelAnimationFrame(rafId);
+      return () => window.cancelAnimationFrame(rafId);
     }
   }, [leftPresence.mounted, isLeftClosing]);
 
@@ -3356,7 +3359,7 @@ return () => window.removeEventListener('keydown', handleKeyDown);
       const rafId = window.requestAnimationFrame(() => {
         (document.querySelector('button[aria-label="Toggle Ask PreBase"]') as HTMLElement | null)?.focus();
       });
-  return () => window.cancelAnimationFrame(rafId);
+      return () => window.cancelAnimationFrame(rafId);
     }
   }, [agentPresence.mounted, isAgentClosing]);
   const attachablePaths = useMemo(() => {
@@ -3557,8 +3560,8 @@ return () => window.removeEventListener('keydown', handleKeyDown);
                   )}
 
                   {historyCompareDraft.sessionActive &&
-                  historyComparison &&
-                  comparisonPresentation.leftTab !== 'inspector' ? (
+                    historyComparison &&
+                    comparisonPresentation.leftTab !== 'inspector' ? (
                     <div className="left-compare-tab-body">
                       <div className="left-compare-pinned-banner" role="status">
                         <span className="mono">
@@ -3622,202 +3625,202 @@ return () => window.removeEventListener('keydown', handleKeyDown);
                       aria-labelledby={historyCompareDraft.sessionActive && historyComparison ? 'left-tab-inspector' : undefined}
                       className="left-inspector-tabpanel"
                     >
-                    {activeTab === 'temporal' ? (
-                    selectedHistorySegment && !selectedCommit ? (
-                      <SegmentInspector
-                        segment={selectedHistorySegment}
-                        isExpanded={expandedSegmentIds.has(selectedHistorySegment.segmentId)}
-                        activeThemeMemberHashes={activeThemeMemberHashes}
-                        onExpandToggle={(segId) => {
-                          setExpandedSegmentIds((prev) => {
-                            const next = new Set(prev);
-                            if (next.has(segId)) next.delete(segId);
-                            else next.add(segId);
-                            return next;
-                          });
-                        }}
-                        onSelectCommit={(c) => {
-                          setSelectedHistorySegment(null);
-                          setSelectedCommit(c);
-                          setRevealCommitRequest({ hash: c.hash, timestamp: Date.now() });
-                        }}
-                        onCompareRange={(baseHash, targetHash) => {
-                          void runHistoryCommitPairComparison(baseHash, targetHash, 'tip');
-                        }}
-                        onClose={() => setSelectedHistorySegment(null)}
-                      />
-                    ) : (
-                      <Suspense fallback={null}>
-                        <CommitInspector
-                          selectedCommit={selectedCommit}
+                      {activeTab === 'temporal' ? (
+                        selectedHistorySegment && !selectedCommit ? (
+                          <SegmentInspector
+                            segment={selectedHistorySegment}
+                            isExpanded={expandedSegmentIds.has(selectedHistorySegment.segmentId)}
+                            activeThemeMemberHashes={activeThemeMemberHashes}
+                            onExpandToggle={(segId) => {
+                              setExpandedSegmentIds((prev) => {
+                                const next = new Set(prev);
+                                if (next.has(segId)) next.delete(segId);
+                                else next.add(segId);
+                                return next;
+                              });
+                            }}
+                            onSelectCommit={(c) => {
+                              setSelectedHistorySegment(null);
+                              setSelectedCommit(c);
+                              setRevealCommitRequest({ hash: c.hash, timestamp: Date.now() });
+                            }}
+                            onCompareRange={(baseHash, targetHash) => {
+                              void runHistoryCommitPairComparison(baseHash, targetHash, 'tip');
+                            }}
+                            onClose={() => setSelectedHistorySegment(null)}
+                          />
+                        ) : (
+                          <Suspense fallback={null}>
+                            <CommitInspector
+                              selectedCommit={selectedCommit}
+                              snapshot={activeSnapshot}
+                              onClose={() => setSelectedCommit(null)}
+                              onNavigateToNetwork={handleNavigateToNetwork}
+                              onCompareCommit={(commit) => void handleCompareHistoryCommit(commit)}
+                              onStartPairCompareWithBase={(commit) => handleStartHistoryPairCompare(commit)}
+                              onStartHistoryCompare={() => handleStartHistoryPairCompare(null)}
+                              gitStatus={gitStatus}
+                              totalCommits={totalCommits}
+                              loadedCommitsCount={commits.length}
+                              temporalFilterPath={temporalFilterPath}
+                              onClearFilter={() => setTemporalFilterPath(null)}
+                              hasMoreCommits={hasMoreCommits}
+                              isLoadingMore={isLoadingMore}
+                              onLoadMore={handleLoadMoreCommits}
+                              viewContext={viewContext}
+                              aiReady={aiReady}
+                              onOpenAiSettings={openAiSettings}
+                              surfaceActive={
+                                activeTab === 'temporal' &&
+                                layoutPrefs.leftPaneOpen &&
+                                !isAiSettingsOpen &&
+                                !isAnalysisOpen
+                              }
+                            />
+                          </Suspense>
+                        )
+                      ) : isCompareOpen && comparison ? (
+                        <Suspense fallback={null}>
+                          <ComparisonInspector
+                            standalone={standaloneCommitComparison}
+                            comparison={comparison}
+                            architectureLens={architectureLens}
+                            architectureSelection={architectureSelection}
+                            architectureShowUnchanged={architectureShowUnchanged}
+                            onArchitectureLoaded={setArchitectureData}
+                            onArchitectureLensChange={lens => { setArchitectureLens(lens); setArchitectureSelection(null); setSelectedComparisonEntry(null); setSelectedNode(null); setSelectedEdge(null); }}
+                            onArchitectureSelectionChange={selection => { setArchitectureSelection(selection); if (selection) setArchitectureLens(selection.kind === 'relationship' ? 'relationships' : selection.kind === 'cycle' ? 'cycles' : 'areas'); setSelectedComparisonEntry(null); }}
+                            onArchitectureShowUnchangedChange={setArchitectureShowUnchanged}
+                            selectedEntry={selectedComparisonEntry}
+                            onSelectEntry={(entry) => {
+                              setSelectedComparisonEntry(entry);
+                              if (entry && activeSnapshot) {
+                                const matched = activeSnapshot.nodes.find((n) => n.relative_path === entry.path) ?? null;
+                                setSelectedNode(matched);
+                              } else {
+                                setSelectedNode(null);
+                              }
+                            }}
+                            onSelectCommit={(c) => void handleSelectComparisonCommit(c, 0)}
+                            onBackToBranchTips={handleBackToBranchTips}
+                            onOpenRevision={(commitId, label) => { setSuspendedComparison(comparison); void openCommittedRevision(commitId, label); }}
+                            statusFilter={compareFilter}
+                            onChangeStatusFilter={setCompareFilter}
+                            graphVisibleCount={graphVisibleCount}
+                            activeHotspotId={activeHotspotId}
+                            onSelectHotspotFilter={(id, paths) => {
+                              setActiveHotspotId(id);
+                              setHotspotPaths(paths);
+                            }}
+                            aiReady={aiReady}
+                            surfaceActive={
+                              activeTab === 'network' &&
+                              layoutPrefs.leftPaneOpen &&
+                              !isAiSettingsOpen &&
+                              !isAnalysisOpen
+                            }
+                            onOpenAiSettings={openAiSettings}
+                            onExit={handleExitCompare}
+                          />
+                        </Suspense>
+                      ) : !selectedNode &&
+                        !selectedEdge &&
+                        !selectedAreaEdge &&
+                        selectedAreaIds.length === 0 &&
+                        selectedFolderPath &&
+                        folderIndex &&
+                        repoStructure ? (
+                        <FolderInspector
+                          folderPath={selectedFolderPath}
+                          folderIndex={folderIndex}
+                          edges={activeSnapshot?.edges || []}
+                          fileToAreaId={repoStructure.fileToAreaId}
+                          areaMap={repoStructure.areaMap}
+                          onClose={() => setSelectedFolderPath(null)}
+                          onSelectFolder={(path) => handleSelectFolder(path)}
+                          onSelectNode={(node) => {
+                            handleSelectNode(node, { preserveFolder: true });
+                            if (networkViewMode === '2d') {
+                              setFocusNodeId(node.id);
+                              setMissingFocusPath(null);
+                            }
+                          }}
+                          onSelectArea={(areaId) => handleSelectArea(areaId)}
+                          networkViewMode={networkViewMode}
+                          onSwitchTo3D={() => handleSwitchNetworkMode('3d')}
+                          aiEnabled={Boolean(aiReady?.enabled)}
+                        />
+                      ) : (
+                        <Inspector
+                          selectedNode={selectedNode}
+                          selectedEdge={selectedEdge}
+                          selectedAreaId={selectedAreaId}
+                          selectedAreaIds={selectedAreaIds}
+                          selectedAreaEdge={selectedAreaEdge}
+                          onSelectAreaEdge={handleSelectAreaEdge}
+                          onSelectArea={handleSelectArea}
+                          onToggleArea={handleToggleArea}
+                          onClearAreas={() => {
+                            if (networkViewMode === '2d') {
+                              handleExit2DTo3DOverview();
+                            } else {
+                              handleClearAreas();
+                            }
+                          }}
                           snapshot={activeSnapshot}
-                          onClose={() => setSelectedCommit(null)}
-                          onNavigateToNetwork={handleNavigateToNetwork}
-                          onCompareCommit={(commit) => void handleCompareHistoryCommit(commit)}
-                          onStartPairCompareWithBase={(commit) => handleStartHistoryPairCompare(commit)}
-                          onStartHistoryCompare={() => handleStartHistoryPairCompare(null)}
-                          gitStatus={gitStatus}
-                          totalCommits={totalCommits}
-                          loadedCommitsCount={commits.length}
-                          temporalFilterPath={temporalFilterPath}
-                          onClearFilter={() => setTemporalFilterPath(null)}
-                          hasMoreCommits={hasMoreCommits}
-                          isLoadingMore={isLoadingMore}
-                          onLoadMore={handleLoadMoreCommits}
-                          viewContext={viewContext}
+                          activeRev={activeRev}
+                          workingTreeRevision={snapshot?.revision ?? 0}
                           aiReady={aiReady}
-                          onOpenAiSettings={openAiSettings}
+                          onOpenAiSettings={() => setIsAiSettingsOpen(true)}
+                          onSelectNode={handleSelectNode}
+                          onClose={() => {
+                            setSelectedNode(null);
+                            setSelectedEdge(null);
+                            setSelectedAreaIds([]);
+                            setSelectedAreaEdge(null);
+                            setSelectedCycleGroup(null);
+                            setActiveDependencyPath(null);
+                          }}
+                          onViewFileHistory={handleViewFileHistory}
+                          onRevealNode={handleExplicitRevealNode}
+                          networkViewMode={networkViewMode}
+                          relationshipArrangement={effective2DArrangement}
+                          relationshipNetworkPreset={relationshipNetworkPreset}
+                          onSelectRelationshipNetworkPreset={setRelationshipNetworkPreset}
+                          onResetRelationshipNetworkLayout={() => setRelationshipLayoutResetCounter((c) => c + 1)}
+                          focusNodeId={focusNodeId}
+                          onExplore2D={(node) => {
+                            handleSwitchNetworkMode('2d');
+                            setNetwork2DView('relationships');
+                            updateWorkspacePreferences((prev) => ({
+                              ...prev,
+                              network2dView: 'relationships',
+                            }));
+                            setFocusNodeId(node.id);
+                            setSelectedNode(node);
+                          }}
+                          onRefocus2D={handleRefocusNode2D}
+                          onSwitchTo3D={() => handleSwitchNetworkMode('3d')}
+                          selectedCycleGroup={selectedCycleGroup}
+                          onSelectCycleGroup={setSelectedCycleGroup}
+                          isPathExplorerOpen={isPathExplorerOpen}
+                          onTogglePathExplorer={setIsPathExplorerOpen}
+                          pathExplorerSourceNode={pathExplorerSourceNode}
+                          activeDependencyPath={activeDependencyPath}
+                          onActivePathChange={setActiveDependencyPath}
+                          onOpenPathExplorer={(node) => {
+                            setPathExplorerSourceNode(node);
+                            setIsPathExplorerOpen(true);
+                          }}
+                          theme={theme}
                           surfaceActive={
-                            activeTab === 'temporal' &&
+                            activeTab === 'network' &&
                             layoutPrefs.leftPaneOpen &&
                             !isAiSettingsOpen &&
                             !isAnalysisOpen
                           }
                         />
-                      </Suspense>
-                    )
-                  ) : isCompareOpen && comparison ? (
-                    <Suspense fallback={null}>
-                      <ComparisonInspector
-                        standalone={standaloneCommitComparison}
-                        comparison={comparison}
-                        architectureLens={architectureLens}
-                        architectureSelection={architectureSelection}
-                        architectureShowUnchanged={architectureShowUnchanged}
-                        onArchitectureLoaded={setArchitectureData}
-                        onArchitectureLensChange={lens => { setArchitectureLens(lens); setArchitectureSelection(null); setSelectedComparisonEntry(null); setSelectedNode(null); setSelectedEdge(null); }}
-                        onArchitectureSelectionChange={selection => { setArchitectureSelection(selection); if (selection) setArchitectureLens(selection.kind === 'relationship' ? 'relationships' : selection.kind === 'cycle' ? 'cycles' : 'areas'); setSelectedComparisonEntry(null); }}
-                        onArchitectureShowUnchangedChange={setArchitectureShowUnchanged}
-                        selectedEntry={selectedComparisonEntry}
-                        onSelectEntry={(entry) => {
-                          setSelectedComparisonEntry(entry);
-                          if (entry && activeSnapshot) {
-                            const matched = activeSnapshot.nodes.find((n) => n.relative_path === entry.path) ?? null;
-                            setSelectedNode(matched);
-                          } else {
-                            setSelectedNode(null);
-                          }
-                        }}
-                        onSelectCommit={(c) => void handleSelectComparisonCommit(c, 0)}
-                        onBackToBranchTips={handleBackToBranchTips}
-                        onOpenRevision={(commitId, label) => { setSuspendedComparison(comparison); void openCommittedRevision(commitId, label); }}
-                        statusFilter={compareFilter}
-                        onChangeStatusFilter={setCompareFilter}
-                        graphVisibleCount={graphVisibleCount}
-                        activeHotspotId={activeHotspotId}
-                        onSelectHotspotFilter={(id, paths) => {
-                          setActiveHotspotId(id);
-                          setHotspotPaths(paths);
-                        }}
-                        aiReady={aiReady}
-                        surfaceActive={
-                          activeTab === 'network' &&
-                          layoutPrefs.leftPaneOpen &&
-                          !isAiSettingsOpen &&
-                          !isAnalysisOpen
-                        }
-                        onOpenAiSettings={openAiSettings}
-                        onExit={handleExitCompare}
-                      />
-                    </Suspense>
-                  ) : !selectedNode &&
-                    !selectedEdge &&
-                    !selectedAreaEdge &&
-                    selectedAreaIds.length === 0 &&
-                    selectedFolderPath &&
-                    folderIndex &&
-                    repoStructure ? (
-                    <FolderInspector
-                      folderPath={selectedFolderPath}
-                      folderIndex={folderIndex}
-                      edges={activeSnapshot?.edges || []}
-                      fileToAreaId={repoStructure.fileToAreaId}
-                      areaMap={repoStructure.areaMap}
-                      onClose={() => setSelectedFolderPath(null)}
-                      onSelectFolder={(path) => handleSelectFolder(path)}
-                      onSelectNode={(node) => {
-                        handleSelectNode(node, { preserveFolder: true });
-                        if (networkViewMode === '2d') {
-                          setFocusNodeId(node.id);
-                          setMissingFocusPath(null);
-                        }
-                      }}
-                      onSelectArea={(areaId) => handleSelectArea(areaId)}
-                      networkViewMode={networkViewMode}
-                      onSwitchTo3D={() => handleSwitchNetworkMode('3d')}
-                      aiEnabled={Boolean(aiReady?.enabled)}
-                    />
-                  ) : (
-                    <Inspector
-                      selectedNode={selectedNode}
-                      selectedEdge={selectedEdge}
-                      selectedAreaId={selectedAreaId}
-                      selectedAreaIds={selectedAreaIds}
-                      selectedAreaEdge={selectedAreaEdge}
-                      onSelectAreaEdge={handleSelectAreaEdge}
-                      onSelectArea={handleSelectArea}
-                      onToggleArea={handleToggleArea}
-                      onClearAreas={() => {
-                        if (networkViewMode === '2d') {
-                          handleExit2DTo3DOverview();
-                        } else {
-                          handleClearAreas();
-                        }
-                      }}
-                      snapshot={activeSnapshot}
-                      activeRev={activeRev}
-                      workingTreeRevision={snapshot?.revision ?? 0}
-                      aiReady={aiReady}
-                      onOpenAiSettings={() => setIsAiSettingsOpen(true)}
-                      onSelectNode={handleSelectNode}
-                      onClose={() => {
-                        setSelectedNode(null);
-                        setSelectedEdge(null);
-                        setSelectedAreaIds([]);
-                        setSelectedAreaEdge(null);
-                        setSelectedCycleGroup(null);
-                        setActiveDependencyPath(null);
-                      }}
-                      onViewFileHistory={handleViewFileHistory}
-                      onRevealNode={handleExplicitRevealNode}
-                      networkViewMode={networkViewMode}
-                      relationshipArrangement={effective2DArrangement}
-                      relationshipNetworkPreset={relationshipNetworkPreset}
-                      onSelectRelationshipNetworkPreset={setRelationshipNetworkPreset}
-                      onResetRelationshipNetworkLayout={() => setRelationshipLayoutResetCounter((c) => c + 1)}
-                      focusNodeId={focusNodeId}
-                      onExplore2D={(node) => {
-                        handleSwitchNetworkMode('2d');
-                        setNetwork2DView('relationships');
-                        updateWorkspacePreferences((prev) => ({
-                          ...prev,
-                          network2dView: 'relationships',
-                        }));
-                        setFocusNodeId(node.id);
-                        setSelectedNode(node);
-                      }}
-                      onRefocus2D={handleRefocusNode2D}
-                      onSwitchTo3D={() => handleSwitchNetworkMode('3d')}
-                      selectedCycleGroup={selectedCycleGroup}
-                      onSelectCycleGroup={setSelectedCycleGroup}
-                      isPathExplorerOpen={isPathExplorerOpen}
-                      onTogglePathExplorer={setIsPathExplorerOpen}
-                      pathExplorerSourceNode={pathExplorerSourceNode}
-                      activeDependencyPath={activeDependencyPath}
-                      onActivePathChange={setActiveDependencyPath}
-                      onOpenPathExplorer={(node) => {
-                        setPathExplorerSourceNode(node);
-                        setIsPathExplorerOpen(true);
-                      }}
-                      theme={theme}
-                      surfaceActive={
-                        activeTab === 'network' &&
-                        layoutPrefs.leftPaneOpen &&
-                        !isAiSettingsOpen &&
-                        !isAnalysisOpen
-                      }
-                    />
-                  )}
+                      )}
                     </div>
                   )}
 
@@ -3871,7 +3874,7 @@ return () => window.removeEventListener('keydown', handleKeyDown);
                         ? `Working tree: ${statusInfo.text}`
                         : statusInfo.text;
 
-                return (
+                    return (
                       <div
                         className={`live-watcher-badge ${reconciliationFailed ? 'interactive-retry' : ''}`}
                         title={reconciliationFailed ? 'Click to retry synchronization' : displayWatcherText}
@@ -3960,7 +3963,7 @@ return () => window.removeEventListener('keydown', handleKeyDown);
                       setIsAnalysisOpen(false);
                       setActiveTab('network');
                       handleSelectNode(node);
-                    }).catch(() => {});
+                    }).catch(() => { });
                   }
                 }}
                 aiReady={aiReady ? {
@@ -4364,7 +4367,7 @@ return () => window.removeEventListener('keydown', handleKeyDown);
                         {selectedFolderPath && (() => {
                           const segments = selectedFolderPath.split('/').filter(Boolean);
                           const visibleStart = segments.length > 3 ? segments.length - 3 : 0;
-                      return (
+                          return (
                             <>
                               {visibleStart > 0 && (
                                 <>
@@ -4382,7 +4385,7 @@ return () => window.removeEventListener('keydown', handleKeyDown);
                               {segments.slice(visibleStart).map((seg, idx) => {
                                 const fullSegPath = segments.slice(0, visibleStart + idx + 1).join('/');
                                 const isLast = fullSegPath === selectedFolderPath;
-                            return (
+                                return (
                                   <React.Fragment key={fullSegPath}>
                                     <span className="crumb-sep" aria-hidden="true">/</span>
                                     <button
@@ -4548,8 +4551,8 @@ return () => window.removeEventListener('keydown', handleKeyDown);
                           setCompareTargetRef(nextTarget);
                           const matchesPending = Boolean(
                             comparison &&
-                              comparison.baseRef === compareBaseRef &&
-                              comparison.targetRef === compareTargetRef
+                            comparison.baseRef === compareBaseRef &&
+                            comparison.targetRef === compareTargetRef
                           );
                           void runComparison(
                             nextBase,
@@ -4564,8 +4567,8 @@ return () => window.removeEventListener('keydown', handleKeyDown);
                           setCompareMode(newMode);
                           const matchesPending = Boolean(
                             comparison &&
-                              comparison.baseRef === compareBaseRef &&
-                              comparison.targetRef === compareTargetRef
+                            comparison.baseRef === compareBaseRef &&
+                            comparison.targetRef === compareTargetRef
                           );
                           void runComparison(
                             compareBaseRef,
@@ -4579,8 +4582,8 @@ return () => window.removeEventListener('keydown', handleKeyDown);
                         onSelectMergeBase={(mergeBase) => {
                           const matchesPending = Boolean(
                             comparison &&
-                              comparison.baseRef === compareBaseRef &&
-                              comparison.targetRef === compareTargetRef
+                            comparison.baseRef === compareBaseRef &&
+                            comparison.targetRef === compareTargetRef
                           );
                           void runComparison(
                             compareBaseRef,
@@ -4842,9 +4845,9 @@ return () => window.removeEventListener('keydown', handleKeyDown);
 
                         <div className="history-workspace-actions">
                           {historyCompareDraft.sessionActive ||
-                          historyComparison ||
-                          historyComparisonLoading ||
-                          historyComparisonError ? (
+                            historyComparison ||
+                            historyComparisonLoading ||
+                            historyComparisonError ? (
                             <>
                               {layoutPrefs.historyComparePaneMode === 'hidden' && (
                                 <button
@@ -4892,15 +4895,15 @@ return () => window.removeEventListener('keydown', handleKeyDown);
                               </div>
                               {(historyMobilePane === 'timeline' ||
                                 layoutPrefs.historyComparePaneMode === 'hidden') && (
-                                <button
-                                  type="button"
-                                  className="comparison-exit-btn history-workspace-exit-btn"
-                                  onClick={handleExitHistoryCompare}
-                                >
-                                  <X size={13} aria-hidden="true" />
-                                  <span>Exit compare</span>
-                                </button>
-                              )}
+                                  <button
+                                    type="button"
+                                    className="comparison-exit-btn history-workspace-exit-btn"
+                                    onClick={handleExitHistoryCompare}
+                                  >
+                                    <X size={13} aria-hidden="true" />
+                                    <span>Exit compare</span>
+                                  </button>
+                                )}
                             </>
                           ) : (
                             <button
@@ -4954,14 +4957,13 @@ return () => window.removeEventListener('keydown', handleKeyDown);
                     ) : (
                       <div
                         ref={historyStageRef}
-                        className={`history-stage ${
-                          historyCompareDraft.sessionActive ||
+                        className={`history-stage ${historyCompareDraft.sessionActive ||
                           historyComparison ||
                           historyComparisonLoading ||
                           historyComparisonError
-                            ? `split-active pane-${historyMobilePane} compare-mode-${layoutPrefs.historyComparePaneMode}`
-                            : ''
-                        }`}
+                          ? `split-active pane-${historyMobilePane} compare-mode-${layoutPrefs.historyComparePaneMode}`
+                          : ''
+                          }`}
                       >
                         <div
                           className="history-timeline-pane"
@@ -4970,7 +4972,7 @@ return () => window.removeEventListener('keydown', handleKeyDown);
                               Boolean(historyComparison) ||
                               historyComparisonLoading ||
                               Boolean(historyComparisonError)) &&
-                            layoutPrefs.historyComparePaneMode === 'expanded'
+                              layoutPrefs.historyComparePaneMode === 'expanded'
                               ? true
                               : undefined
                           }
@@ -5017,10 +5019,10 @@ return () => window.removeEventListener('keydown', handleKeyDown);
                             historyComparison={
                               historyComparison
                                 ? {
-                                    scopeKind: historyComparison.scopeKind,
-                                    baseCommitId: historyComparison.baseCommitId,
-                                    targetCommitId: historyComparison.targetCommitId,
-                                  }
+                                  scopeKind: historyComparison.scopeKind,
+                                  baseCommitId: historyComparison.baseCommitId,
+                                  targetCommitId: historyComparison.targetCommitId,
+                                }
                                 : null
                             }
                             membershipByHash={historyMembershipStatusMap}
@@ -5165,12 +5167,12 @@ return () => window.removeEventListener('keydown', handleKeyDown);
                             const maxCompareWidth =
                               historyStageWidth > 0
                                 ? Math.min(
-                                    MAX_HISTORY_COMPARE_WIDTH,
-                                    Math.max(
-                                      MIN_HISTORY_COMPARE_WIDTH,
-                                      historyStageWidth - MIN_HISTORY_TIMELINE_WIDTH - 6
-                                    )
+                                  MAX_HISTORY_COMPARE_WIDTH,
+                                  Math.max(
+                                    MIN_HISTORY_COMPARE_WIDTH,
+                                    historyStageWidth - MIN_HISTORY_TIMELINE_WIDTH - 6
                                   )
+                                )
                                 : MAX_HISTORY_COMPARE_WIDTH;
                             const clampedCompareWidth = Math.max(
                               MIN_HISTORY_COMPARE_WIDTH,
@@ -5206,9 +5208,9 @@ return () => window.removeEventListener('keydown', handleKeyDown);
                                   style={
                                     paneMode === 'docked' && !isStageNarrow
                                       ? {
-                                          width: `${clampedCompareWidth}px`,
-                                          flex: `0 0 ${clampedCompareWidth}px`,
-                                        }
+                                        width: `${clampedCompareWidth}px`,
+                                        flex: `0 0 ${clampedCompareWidth}px`,
+                                      }
                                       : undefined
                                   }
                                 >
@@ -5257,8 +5259,8 @@ return () => window.removeEventListener('keydown', handleKeyDown);
                                       if (!historyCompareBaseCommit || !historyCompareTargetCommit) return;
                                       const matchesPending = Boolean(
                                         historyComparison &&
-                                          historyComparison.baseCommitId === historyCompareBaseCommit &&
-                                          historyComparison.targetCommitId === historyCompareTargetCommit
+                                        historyComparison.baseCommitId === historyCompareBaseCommit &&
+                                        historyComparison.targetCommitId === historyCompareTargetCommit
                                       );
                                       void runHistoryCommitPairComparison(
                                         historyCompareBaseCommit,

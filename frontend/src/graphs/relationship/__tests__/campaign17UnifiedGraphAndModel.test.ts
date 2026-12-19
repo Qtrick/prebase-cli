@@ -293,6 +293,39 @@ describe('selectEffectiveArrangement', () => {
     expect(selectEffectiveArrangement(graph, tightViewport)).toBe('dense');
     expect(selectEffectiveArrangement(graph, desktopViewport)).toBe('network');
   });
+
+  it('selects dense for congested mixed in/out area neighborhoods while keeping sparse areas in network', () => {
+    const sparseNodes = [makeNode('m1', 'docs/README.md'), makeNode('x1', 'src/app.ts')];
+    const sparseStruct = deriveRepositoryStructure(sparseNodes, []);
+    const sparseAreaId = sparseStruct.fileToAreaId.get('m1')!;
+    const sparseGraph = deriveFocusedRelationshipGraph(
+      makeSnapshot(sparseNodes, []),
+      { kind: 'area', areaId: sparseAreaId },
+      sparseStruct,
+      { depth: 1, direction: 'both' }
+    );
+    expect(selectEffectiveArrangement(sparseGraph, desktopViewport)).toBe('network');
+
+    const parserMembers = Array.from({ length: 10 }, (_, i) => makeNode(`p${i}`, `crates/parser/f${i}.ts`));
+    const extDepsIn = Array.from({ length: 8 }, (_, i) => makeNode(`in${i}`, `crates/cli/c${i}.ts`));
+    const extDepsOut = Array.from({ length: 8 }, (_, i) => makeNode(`out${i}`, `crates/core/k${i}.ts`));
+    const congestedEdges = [
+      ...extDepsIn.map((d, i) => makeEdge(d.id, parserMembers[i % 10].id)),
+      ...extDepsOut.map((d, i) => makeEdge(parserMembers[i % 10].id, d.id)),
+      ...parserMembers.slice(1).map((m, i) => makeEdge(parserMembers[i].id, m.id)),
+    ];
+    const congestedNodes = [...parserMembers, ...extDepsIn, ...extDepsOut];
+    const congestedStruct = deriveRepositoryStructure(congestedNodes, congestedEdges);
+    const parserAreaId = congestedStruct.fileToAreaId.get('p0')!;
+    const congestedGraph = deriveFocusedRelationshipGraph(
+      makeSnapshot(congestedNodes, congestedEdges),
+      { kind: 'area', areaId: parserAreaId },
+      congestedStruct,
+      { depth: 1, direction: 'both' }
+    );
+    expect(selectEffectiveArrangement(congestedGraph, desktopViewport)).toBe('dense');
+    expect(selectEffectiveArrangement(congestedGraph, desktopViewport, 'dense')).toBe('dense');
+  });
 });
 
 describe('computeRelationshipLayout with area focus', () => {

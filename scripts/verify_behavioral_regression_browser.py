@@ -525,6 +525,7 @@ def main():
             # 4b. Switch to 2D Relationship view
             mode_2d_btn = page.locator(".mode-btn:has-text('2D Relationships')")
             mode_2d_btn.click()
+            page.locator(".network-2d-mode-bar").get_by_role("radio", name="Relationships", exact=True).click()
             page.wait_for_timeout(300)
 
             # If empty focus state is displayed, focus a suggested node

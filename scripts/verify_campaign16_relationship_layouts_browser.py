@@ -200,7 +200,9 @@ def main() -> int:
                 neighbor_id = next(n['id'] for n in net_dbg['simNodes'] if not n['isFocus'])
                 n_before = next(n for n in net_dbg['simNodes'] if n['id'] == neighbor_id)
 
+                before_gen = net_dbg['frameGeneration']
                 page.mouse.move(sx, sy)
+                page.wait_for_timeout(40)
                 page.mouse.down()
                 for step in range(1, 6):
                     page.mouse.move(sx + 24 * step, sy + 8 * step)
@@ -209,10 +211,12 @@ def main() -> int:
 
                 settled_after_drag = poll_until(
                     page,
-                    '''() => {
+                    f'''() => {{
                         const d = window.__prebaseRelationshipDebug;
-                        return d && d.mode === 'network' && d.simSettled ? d : null;
-                    }''',
+                        if (!d || d.mode !== 'network' || !d.simSettled || d.frameGeneration <= {before_gen}) return null;
+                        const r = d.simNodes && d.simNodes.find(n => n.isFocus);
+                        return r && r.x > 60 ? d : null;
+                    }}''',
                 )
                 root_after = next(n for n in settled_after_drag['simNodes'] if n['isFocus'])
                 n_after = next(n for n in settled_after_drag['simNodes'] if n['id'] == neighbor_id)

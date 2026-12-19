@@ -134,6 +134,7 @@ def main() -> int:
                 page.locator('[role="option"], .search-result-item').first.click()
                 page.wait_for_timeout(250)
                 page.get_by_role('radio', name=re.compile(r'2D')).click()
+                page.locator('.network-2d-mode-bar').get_by_role('radio', name='Relationships', exact=True).click()
                 poll_until(page, """() => {
                     const d = window.__prebaseRelationshipDebug;
                     return d && d.simSettled && d.nodes && d.nodes.length >= 2 ? d : null;

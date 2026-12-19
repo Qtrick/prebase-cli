@@ -322,8 +322,19 @@ def main() -> None:
                     page.locator(".theme-toggle-btn").click()
                 page.screenshot(path=os.path.join(SCREENSHOT_DIR, f"analysis-issues-{theme}.png"))
                 assert analysis.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
-            # Choosing an issue opens its actual current file, without changing graph modes.
-            analysis.locator(".analysis-issue-title button").first.click()
+            # Expand/collapse issue disclosure without leaving Analysis, then inspect its file.
+            problem_rows = analysis.locator("li.analysis-issue-row").filter(has_text="problem.tsx")
+            assert problem_rows.count() >= 1
+            problem_row = problem_rows.first
+            issue_toggle = problem_row.locator("button.analysis-issue-toggle")
+            expect(issue_toggle).to_have_attribute("aria-expanded", "false")
+            issue_toggle.click()
+            expect(issue_toggle).to_have_attribute("aria-expanded", "true")
+            expect(problem_row.locator(".analysis-issue-detail")).to_be_visible()
+            expect(analysis).to_be_visible()
+            issue_toggle.click()
+            expect(issue_toggle).to_have_attribute("aria-expanded", "false")
+            problem_row.get_by_role("button", name="Inspect file", exact=True).click()
             expect(analysis).to_be_hidden()
             expect(page.locator(".inspector-header")).to_contain_text("problem.tsx")
             page.get_by_role("button", name="Analysis", exact=True).click()

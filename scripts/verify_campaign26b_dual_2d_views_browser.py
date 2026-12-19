@@ -66,7 +66,7 @@ def build_c26b_fixture(repo: Path) -> None:
             imp = ""
             if a_idx > 0 and f_idx == 0:
                 prev_area = areas[a_idx - 1]
-                rel = os.path.relpath(repo / prev_area / f"mod_{a_idx-1}_0.ts", repo / area)
+                rel = os.path.relpath(repo / prev_area / f"mod_{a_idx-1}_0.ts", repo / area).replace(os.sep, "/")
                 imp = f"import {{ fn_{a_idx-1}_0 }} from '{rel.replace('.ts', '')}';\n"
             elif f_idx > 0:
                 imp = f"import {{ fn_{a_idx}_0 }} from './mod_{a_idx}_0';\n"

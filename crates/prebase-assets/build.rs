@@ -36,10 +36,26 @@ fn main() {
     // do NOT watch dist/ to avoid recompiling Rust on frontend edits.
     if std::env::var("PROFILE").as_deref() == Ok("release") {
         let dist_dir = Path::new("../prebase-server/dist");
-        let index_html = dist_dir.join("index.html");
-        if !index_html.is_file() {
+        let dist_meta = fs::symlink_metadata(dist_dir).unwrap_or_else(|_| {
             panic!(
                 "Release build requires frontend assets at crates/prebase-server/dist/index.html. Run ./scripts/build.sh or npm --prefix frontend run build first."
+            )
+        });
+        if dist_meta.file_type().is_symlink() || !dist_meta.is_dir() {
+            panic!(
+                "Refusing to embed non-directory or symlink dist root: {}",
+                dist_dir.display()
+            );
+        }
+        let index_html = dist_dir.join("index.html");
+        let index_meta = fs::symlink_metadata(&index_html).unwrap_or_else(|_| {
+            panic!(
+                "Release build requires frontend assets at crates/prebase-server/dist/index.html. Run ./scripts/build.sh or npm --prefix frontend run build first."
+            )
+        });
+        if index_meta.file_type().is_symlink() || !index_meta.is_file() || index_meta.len() == 0 {
+            panic!(
+                "Release build requires a non-empty regular file at crates/prebase-server/dist/index.html"
             );
         }
         visit_dist_dir(dist_dir);

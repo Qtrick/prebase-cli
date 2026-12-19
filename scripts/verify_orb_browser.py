@@ -535,8 +535,9 @@ def main():
             log("Testing 3D -> 2D Relationship Explorer -> 3D transition camera preservation...")
             cam_3d_saved = page.evaluate("() => window.__prebaseNetworkDebug.getCamera()")
 
-            # Click '2D Relationships' mode button
+            # Click '2D Relationships' mode button and select Relationships view
             page.locator("button.mode-btn:has-text('2D Relationships')").click()
+            page.locator(".network-2d-mode-bar").get_by_role("radio", name="Relationships", exact=True).click()
             time.sleep(0.5)
             page.screenshot(path=os.path.join(SCREENSHOT_DIR, "07_2d_relationships.png"))
             success("Saved 2D relationships screenshot -> docs/screenshots/07_2d_relationships.png")

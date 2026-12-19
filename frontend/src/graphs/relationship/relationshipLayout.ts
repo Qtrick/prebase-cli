@@ -636,9 +636,17 @@ export function selectEffectiveArrangement(
     viewport.height > 0 &&
     Math.min(viewport.width, viewport.height) < 520;
 
+  const isCongestedArea =
+    graphData.focusKind === 'area' &&
+    (omission.totalMembers ?? 0) >= 4 &&
+    omission.totalDirectDependents >= 3 &&
+    omission.totalDirectDependencies >= 3 &&
+    (totalVisible >= 22 || graphData.edges.length >= 28);
+
   if (previousArrangement === 'dense') {
     const canExitDense =
       !omission.isCapped &&
+      !isCongestedArea &&
       directCount <= 28 &&
       totalVisible <= 36 &&
       (!tightViewport || totalVisible <= 22);
@@ -647,6 +655,7 @@ export function selectEffectiveArrangement(
 
   if (
     omission.isCapped ||
+    isCongestedArea ||
     directCount > 40 ||
     totalVisible > 50 ||
     (tightViewport && totalVisible > 28 && directCount >= 25)

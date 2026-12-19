@@ -224,6 +224,7 @@ def test_repository_a_small_deps(p):
 
             # 4. Direct 2D Exploration
             page.locator("button.mode-btn:has-text('2D Relationships')").click()
+            page.locator(".network-2d-mode-bar").get_by_role("radio", name="Relationships", exact=True).click()
             expect(page.locator(".relationship-container")).to_be_visible(timeout=5000)
             success("Switched to 2D Relationship Explorer")
 

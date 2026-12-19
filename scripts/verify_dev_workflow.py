@@ -23,6 +23,7 @@ Verifies:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import http.client
 import json
 import os
@@ -393,22 +394,66 @@ def test_D_frontend_edit_decoupled_from_rust(ctx: VerifyContext) -> None:
     assert_ok(restore, "restore clean frontend after test D")
 
 
+def _dist_manifest(dist_dir: Path) -> list[tuple[str, str]]:
+    entries: list[tuple[str, str]] = []
+    for p in sorted(dist_dir.rglob("*")):
+        if p.is_file():
+            rel = p.relative_to(dist_dir).as_posix()
+            digest = hashlib.sha256(p.read_bytes()).hexdigest()
+            entries.append((rel, digest))
+    return entries
+
+
 def test_E_force_frontend_bypass(ctx: VerifyContext) -> None:
     ensure_dev_built(ctx)
     index_html = ctx.dist_dir / "index.html"
     before_mtime = index_html.stat().st_mtime_ns
-    time.sleep(0.02)
+    before_manifest = _dist_manifest(ctx.dist_dir)
+    before_bin_mtime = ctx.debug_bin.stat().st_mtime_ns
 
+    # 1. Forced rebuild with unchanged inputs must execute Vite build, yet preserve live mtimes when byte-identical.
     res = run_cmd(
         [str(ctx.build_sh), "--dev", "--force-frontend"],
         cwd=ctx.isolated_repo,
         env=ctx.base_env,
         timeout=300,
     )
-    assert_ok(res, "build.sh --dev --force-frontend")
+    assert_ok(res, "build.sh --dev --force-frontend (unchanged)")
     check("Frontend assets: building..." in res.stdout, f"Expected forced frontend rebuild, got:\n{res.stdout}")
     check("skipping rebuild" not in res.stdout, "--force-frontend should not skip rebuild")
-    check(index_html.stat().st_mtime_ns != before_mtime, "dist/index.html was not replaced on --force-frontend")
+    check(
+        _dist_manifest(ctx.dist_dir) == before_manifest,
+        "Expected byte-identical dist manifest on unchanged --force-frontend",
+    )
+    check(
+        index_html.stat().st_mtime_ns == before_mtime,
+        "Expected unchanged dist/index.html mtime to be preserved when staged output is byte-identical",
+    )
+    check(
+        ctx.debug_bin.stat().st_mtime_ns == before_bin_mtime,
+        "Expected dev binary not to recompile on unchanged --force-frontend",
+    )
+
+    # 2. Real content change must flow through --force-frontend into dist/index.html.
+    index_src = ctx.isolated_repo / "frontend" / "index.html"
+    original_html = index_src.read_text()
+    marker = "<!-- c27-force-frontend-marker -->"
+    try:
+        index_src.write_text(original_html.replace("</head>", f"  {marker}\n  </head>"))
+        res_changed = run_cmd(
+            [str(ctx.build_sh), "--dev", "--force-frontend"],
+            cwd=ctx.isolated_repo,
+            env=ctx.base_env,
+            timeout=300,
+        )
+        assert_ok(res_changed, "build.sh --dev --force-frontend (changed)")
+        check("Frontend assets: building..." in res_changed.stdout, "Expected frontend rebuild on content change")
+        check(marker in index_html.read_text(), "Expected forced rebuild to emit changed marker into dist/index.html")
+    finally:
+        index_src.write_text(original_html)
+
+    restore = run_cmd([str(ctx.build_sh), "--dev", "--force-frontend"], cwd=ctx.isolated_repo, env=ctx.base_env, timeout=300)
+    assert_ok(restore, "restore clean frontend after test E")
 
 
 def test_F_skip_frontend_success_and_failure(ctx: VerifyContext) -> None:
@@ -695,39 +740,77 @@ def test_L_dev_sh_forwarding_and_stale_restart(ctx: VerifyContext) -> None:
 
 def test_M_release_build_and_build_rs_enforcement(ctx: VerifyContext) -> None:
     ensure_dev_built(ctx)
-    # 1. Verify build.rs panics in release profile when dist/index.html is missing
+    # Warm release fingerprint on prebase-assets and prebase binary with valid dist/
+    res_warm_assets = run_cmd(
+        ["cargo", "check", "--release", "--locked", "-p", "prebase-assets"],
+        cwd=ctx.isolated_repo,
+        env=ctx.base_env,
+        timeout=300,
+    )
+    assert_ok(res_warm_assets, "warm release cargo check -p prebase-assets")
+    res_warm_bin = run_cmd(
+        ["cargo", "check", "--release", "--locked", "--bin", "prebase"],
+        cwd=ctx.isolated_repo,
+        env=ctx.base_env,
+        timeout=300,
+    )
+    assert_ok(res_warm_bin, "warm release cargo check --bin prebase")
+
+    # 1. Verify prebase-assets/build.rs panics in release profile when dist/index.html is missing
     index_html = ctx.dist_dir / "index.html"
     saved = index_html.read_bytes()
     try:
         index_html.unlink()
-        res_missing = run_cmd(
-            ["cargo", "check", "--release", "--locked", "-p", "prebase-server"],
+        res_missing_assets = run_cmd(
+            ["cargo", "check", "--release", "--locked", "-p", "prebase-assets"],
             cwd=ctx.isolated_repo,
             env=ctx.base_env,
             timeout=300,
         )
-        check(res_missing.returncode != 0, "Release cargo check must fail when dist/index.html is missing")
+        check(res_missing_assets.returncode != 0, "Release cargo check -p prebase-assets must fail when dist/index.html is missing")
         check(
-            "Release build requires frontend assets" in (res_missing.stderr + res_missing.stdout),
-            f"Unexpected build.rs error:\n{res_missing.stderr}",
+            "Release build requires frontend assets" in (res_missing_assets.stderr + res_missing_assets.stdout),
+            f"Unexpected prebase-assets build.rs error:\n{res_missing_assets.stderr}",
         )
+        res_missing_bin = run_cmd(
+            ["cargo", "check", "--release", "--locked", "--bin", "prebase"],
+            cwd=ctx.isolated_repo,
+            env=ctx.base_env,
+            timeout=300,
+        )
+        check(res_missing_bin.returncode != 0, "Release cargo check --bin prebase must fail when dist/index.html is missing")
+        check(
+            "Release build requires frontend assets" in (res_missing_bin.stderr + res_missing_bin.stdout),
+            f"Unexpected --bin prebase build.rs error:\n{res_missing_bin.stderr}",
+        )
+
+        # Empty index.html must also fail closed
+        index_html.write_bytes(b"")
+        res_empty = run_cmd(
+            ["cargo", "check", "--release", "--locked", "-p", "prebase-assets"],
+            cwd=ctx.isolated_repo,
+            env=ctx.base_env,
+            timeout=300,
+        )
+        check(res_empty.returncode != 0, "Release cargo check -p prebase-assets must fail when dist/index.html is empty")
     finally:
         index_html.write_bytes(saved)
 
-    # 2. Verify build.rs panics in release profile when a symlink is inside dist/
+    # 2. Verify prebase-assets/build.rs panics in release profile when a symlink is inside dist/
+    sentinel = ctx.isolated_repo / "Cargo.toml"
     evil_link = ctx.dist_dir / "release_evil_link"
     try:
-        evil_link.symlink_to("/etc/hosts")
+        evil_link.symlink_to(sentinel)
         res_sym = run_cmd(
-            ["cargo", "check", "--release", "--locked", "-p", "prebase-server"],
+            ["cargo", "check", "--release", "--locked", "-p", "prebase-assets"],
             cwd=ctx.isolated_repo,
             env=ctx.base_env,
             timeout=300,
         )
-        check(res_sym.returncode != 0, "Release cargo check must fail when symlink is in dist/")
+        check(res_sym.returncode != 0, "Release cargo check -p prebase-assets must fail when symlink is in dist/")
         check(
             "Refusing to embed symlink" in (res_sym.stderr + res_sym.stdout),
-            f"Unexpected build.rs symlink error:\n{res_sym.stderr}",
+            f"Unexpected prebase-assets build.rs symlink error:\n{res_sym.stderr}",
         )
     finally:
         if evil_link.is_symlink() or evil_link.exists():
