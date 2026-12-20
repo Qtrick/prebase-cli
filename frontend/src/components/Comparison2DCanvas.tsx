@@ -5,7 +5,9 @@ import {
   Comparison2DNode,
   formatLineStatsLabel,
   hitTestComparison2D,
+  projectComparisonPaint,
 } from '../utils/comparison2DLayout';
+import { chooseDetailLevel } from '../utils/graphPresentation';
 import { fitTextMiddle } from '../utils/textFitting';
 import {
   CanvasFrameMetrics,
@@ -133,6 +135,8 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
     valid: false,
   });
   const viewportRef = useRef<{ x: number; y: number; k: number }>({ x: 0, y: 0, k: 1 });
+  const detailRef = useRef(false);
+  const paintedLayoutRef = useRef<{source: Comparison2DLayout;painted:Comparison2DLayout;vp:{x:number;y:number;k:number}} | null>(null);
   const fitZoomRef = useRef<number>(1);
   const hasFittedRef = useRef(false);
   const prevFocusedAreaRef = useRef<string | null>(layout.focusedAreaId);
@@ -262,13 +266,15 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
     ctx.translate(vp.x, vp.y);
     ctx.scale(vp.k, vp.k);
 
+    detailRef.current = chooseDetailLevel(vp.k,detailRef.current?'detail':'overview') === 'detail';
+    const painted = projectComparisonPaint(layout,vp,live.cssWidth,live.cssHeight,detailRef.current);
     const showFileLabels = vp.k >= 0.54 || Boolean(layout.focusedAreaId);
     const hoveredNodeId = hoveredTarget?.kind === 'node' ? hoveredTarget.id : null;
     const hoveredEdgeId = hoveredTarget?.kind === 'edge' ? hoveredTarget.id : null;
     const hoveredAreaId = hoveredTarget?.kind === 'area' ? hoveredTarget.id : null;
 
     // 1. Dependency edges (area-to-area aggregates and focused file-to-file edges) behind hubs & spokes
-    for (const edge of layout.edges) {
+    for (const edge of painted.edges) {
       if (edge.kind === 'membership') continue;
       const isEdgeSel = selectedEdgeId === edge.id;
       const isEdgeHov = hoveredEdgeId === edge.id;
@@ -363,7 +369,7 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
     ctx.strokeStyle = isLight ? 'rgba(100, 116, 139, 0.28)' : 'rgba(148, 163, 184, 0.24)';
     ctx.lineWidth = 1 / Math.max(0.6, vp.k);
     ctx.beginPath();
-    for (const edge of layout.edges) {
+    for (const edge of painted.edges) {
       if (edge.kind !== 'membership') continue;
       ctx.moveTo(edge.sourceX, edge.sourceY);
       ctx.lineTo(edge.targetX, edge.targetY);
@@ -436,7 +442,7 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
       // Concise area hub label below hub at readable screen-space size
       ctx.save();
       ctx.translate(hub.cx, hub.cy + hub.radius + 6);
-      const effectiveScale = Math.min(3.2, hubLabelScale);
+      const effectiveScale = Math.max(hubLabelScale,12/(11.5*vp.k));
       ctx.scale(effectiveScale, effectiveScale);
       ctx.font = '600 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
       const title = fitTextMiddle(
@@ -459,7 +465,7 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
     }
 
     // 4. File Satellite Nodes
-    for (const item of layout.nodes) {
+    for (const item of painted.nodes) {
       const isSel = selectedNodeId === item.id;
       const isHov = hoveredNodeId === item.id;
       const col = statusColor(item.status, isLight);
@@ -500,7 +506,7 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
         ctx.fillText(glyph, item.cx, item.cy + 0.5);
 
         if (showFileLabels || isSel || isHov) {
-          ctx.font = `${item.status !== 'unchanged' ? '600' : '400'} 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+          ctx.font = `${item.status !== 'unchanged' ? '600' : '400'} 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
           ctx.fillStyle = isLight ? '#0f172a' : '#e2e8f0';
           ctx.textAlign = 'center';
           ctx.textBaseline = 'top';
@@ -557,7 +563,7 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
           );
           ctx.fillText(label, item.x + 24, item.cy - 6);
 
-          ctx.font = '400 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+          ctx.font = '400 11px ui-monospace, SFMono-Regular, Menlo, monospace';
           ctx.fillStyle = isLight ? '#64748b' : '#94a3b8';
           const sub = fitTextMiddle(
             item.status,
@@ -572,7 +578,7 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
       // Line-change annotations above node when enabled
       if (stats && stats.kind !== 'none' && (showFileLabels || isSel || isHov)) {
         const topY = layout.appearance === 'compact' ? item.cy - item.radius - 12 : item.y - 11;
-        ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
+        ctx.font = '600 11px ui-monospace, SFMono-Regular, Menlo, monospace';
         ctx.textBaseline = 'middle';
         if (stats.kind === 'counts' && stats.additions !== null && stats.deletions !== null) {
           const addText = `+${stats.additions}`;
@@ -598,6 +604,7 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
     }
 
     ctx.restore();
+    paintedLayoutRef.current = {source:layout,painted,vp:{...vp}};
   }, [computeTargetViewport, hoveredTarget, layout, selectedEdgeId, selectedNodeId, showLineChanges, theme]);
 
   drawRef.current = drawFrame;
@@ -650,12 +657,20 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
     }
   }, [layout, selectedNodeId, selectedEdgeId, showLineChanges, theme, isVisible, fitToBounds, requestDraw]);
 
+  const lastFitTriggerRef = useRef(fitViewTrigger);
   useEffect(() => {
-    if (fitViewTrigger > 0) fitToBounds(false);
+    if (fitViewTrigger > 0 && fitViewTrigger !== lastFitTriggerRef.current) {
+      lastFitTriggerRef.current = fitViewTrigger;
+      fitToBounds(false);
+    }
   }, [fitViewTrigger, fitToBounds]);
 
+  const lastResetTriggerRef = useRef(resetViewTrigger);
   useEffect(() => {
-    if (resetViewTrigger > 0) fitToBounds(false);
+    if (resetViewTrigger > 0 && resetViewTrigger !== lastResetTriggerRef.current) {
+      lastResetTriggerRef.current = resetViewTrigger;
+      fitToBounds(false);
+    }
   }, [resetViewTrigger, fitToBounds]);
 
   const applyZoomFactor = useCallback(
@@ -719,6 +734,11 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
 
   useEffect(() => {
     if (typeof window !== 'undefined') {
+      const ready = () => {
+        const frame = paintedLayoutRef.current, vp = viewportRef.current;
+        return frame && frame.source === layout && animRafRef.current === null &&
+          frame.vp.x === vp.x && frame.vp.y === vp.y && frame.vp.k === vp.k ? frame : null;
+      };
       (window as unknown as Record<string, unknown>).__prebaseHistoryCompare2DDebug = {
         getFrameGeneration: () => frameGenRef.current,
         getViewport: () => ({ ...viewportRef.current }),
@@ -732,7 +752,7 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
           showLineChanges,
         }),
         getAreas: () =>
-          layout.areas.map((a) => ({
+          (ready()?.painted.areas ?? []).map((a) => ({
             areaId: a.areaId,
             title: a.title,
             changedCount: a.changedCount,
@@ -741,11 +761,11 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
             cx: a.cx,
             cy: a.cy,
             radius: a.radius,
-            screenX: viewportRef.current.x + a.cx * viewportRef.current.k,
-            screenY: viewportRef.current.y + a.cy * viewportRef.current.k,
+            screenX: paintedLayoutRef.current!.vp.x + a.cx * paintedLayoutRef.current!.vp.k,
+            screenY: paintedLayoutRef.current!.vp.y + a.cy * paintedLayoutRef.current!.vp.k,
           })),
         getEdges: () =>
-          layout.edges
+          (ready()?.painted.edges ?? [])
             .filter((e) => e.kind !== 'membership')
             .map((e) => ({
               id: e.id,
@@ -758,7 +778,7 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
             })),
         getProjectedNodes: () => {
           const vp = viewportRef.current;
-          return layout.nodes.map((n) => ({
+          return (ready()?.painted.nodes ?? []).map((n) => ({
             id: n.id,
             relativePath: n.relativePath,
             status: n.status,
@@ -783,7 +803,7 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
     const rect = canvas.getBoundingClientRect();
     const sx = clientX - rect.left;
     const sy = clientY - rect.top;
-    const vp = viewportRef.current;
+    const vp = paintedLayoutRef.current?.vp ?? viewportRef.current;
     return { x: (sx - vp.x) / vp.k, y: (sy - vp.y) / vp.k };
   };
 
@@ -799,6 +819,7 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
             : 'grab',
       }}
     >
+      <span style={{position:'absolute',bottom:8,left:12,fontSize:12,pointerEvents:'none'}}>Zoom for file detail · {layout.counts.totalNodes} files available in the comparison list</span>
       <canvas
         ref={canvasRef}
         className="history-2d-canvas"
@@ -834,7 +855,7 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
             return;
           }
           const w = toWorld(e.clientX, e.clientY);
-          const hit = hitTestComparison2D(layout, w.x, w.y, viewportRef.current.k);
+          const hit = paintedLayoutRef.current?.source === layout && paintedLayoutRef.current.vp.x === viewportRef.current.x && paintedLayoutRef.current.vp.y === viewportRef.current.y && paintedLayoutRef.current.vp.k === viewportRef.current.k ? hitTestComparison2D(paintedLayoutRef.current.painted, w.x, w.y, paintedLayoutRef.current.vp.k) : null;
           const next =
             hit?.kind === 'node'
               ? { kind: 'node' as const, id: hit.node.id }
@@ -857,7 +878,7 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
           }
           if (!wasMoved) {
             const w = toWorld(e.clientX, e.clientY);
-            const hit = hitTestComparison2D(layout, w.x, w.y, viewportRef.current.k);
+            const hit = paintedLayoutRef.current?.source === layout && paintedLayoutRef.current.vp.x === viewportRef.current.x && paintedLayoutRef.current.vp.y === viewportRef.current.y && paintedLayoutRef.current.vp.k === viewportRef.current.k ? hitTestComparison2D(paintedLayoutRef.current.painted, w.x, w.y, paintedLayoutRef.current.vp.k) : null;
             if (hit?.kind === 'node') {
               onSelectNode(hit.node);
             } else if (hit?.kind === 'area' && !hit.area.isFocused && onFocusArea) {

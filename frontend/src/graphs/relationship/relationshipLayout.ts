@@ -1,3 +1,4 @@
+import { orderLaneSlots } from './laneOrdering';
 import { DependencyEdge, FileNode, RelationshipKind } from '../../types/graph';
 import {
   DENSE_CARD_FOCUS_H,
@@ -417,6 +418,20 @@ export function computeRelationshipLayout(
       const extent = placeVerticalBand(col, botCursor, false);
       botCursor = extent.maxY + BAND_GAP_Y;
     }
+  }
+
+  // Reuse fixed lane slots, preserving role constraints, header geometry and fit bounds.
+  const orderedPositions = orderLaneSlots(layoutNodes, graphData.edges.map(e => ({
+    source: e.edge.source_file_id, target: e.edge.target_file_id,
+  })), isVertical);
+  const slotRows = new Map(layoutNodes.map(n => [`${n.columnIndex}:${n.laneIndex ?? 0}:${n.x}:${n.y}`, n.rowIndex]));
+  for (const node of layoutNodes) {
+    const next = orderedPositions.get(node.id)!;
+    const dx = next.x - node.x, dy = next.y - node.y;
+    node.rowIndex = slotRows.get(`${node.columnIndex}:${node.laneIndex ?? 0}:${next.x}:${next.y}`) ?? node.rowIndex;
+    node.x = next.x; node.y = next.y;
+    node.inPort = { x: node.inPort.x + dx, y: node.inPort.y + dy };
+    node.outPort = { x: node.outPort.x + dx, y: node.outPort.y + dy };
   }
 
   // ---------------------------------------------------------------------------

@@ -4035,6 +4035,9 @@ export const App: React.FC = () => {
                           }}
                           onSelectArea={(areaId) => {
                             handleSelectArea(areaId);
+                            if (networkViewMode === '2d' && network2DView === 'relationships') {
+                              setRelationshipFocus({ kind: 'area', areaId });
+                            }
                           }}
                         />
                       ) : (
@@ -4746,6 +4749,7 @@ export const App: React.FC = () => {
                               languageFilter={selectedLanguageFilter}
                               onSelectNode={handleSelectNode}
                               onSelectArea={(areaId) => handleSelectArea(areaId)}
+                              onSelectAreaEdge={comparison ? undefined : edge => { setSelectedNode(null); setSelectedEdge(null); setSelectedAreaEdge(edge); }}
                               onSelectEdge={edge => {
                                 if (comparison && edge && architectureData) {
                                   const delta = architectureData.delta.relationships.find(r => (comparisonSide === 'base' ? r.base_edge_id : r.target_edge_id) === edge.id);

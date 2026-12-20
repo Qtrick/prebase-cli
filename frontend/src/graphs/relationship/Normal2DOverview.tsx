@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { DependencyEdge, FileNode, GraphSnapshot } from '../../types/graph';
-import { deriveRepositoryStructure, DerivedRepositoryStructure } from '../../utils/repositoryAreas';
-import { placeAreaHubs, placeSatellitesAroundHub } from '../../utils/areaHubTopology';
+import { deriveRepositoryStructure, DerivedRepositoryStructure, AreaEdge } from '../../utils/repositoryAreas';
+import { placeAreaHubs } from '../../utils/areaHubTopology';
 import {
   ABS_MIN_FIT_ZOOM_2D,
   Bounds2D,
@@ -21,6 +21,7 @@ import {
   syncCanvasBackingStore,
 } from '../../utils/canvasFrameMetrics';
 import { ArrowLeft, X } from 'lucide-react';
+import { chooseDetailLevel } from '../../utils/graphPresentation';
 import type { RelationshipNodeAppearance } from './relationshipTypes';
 
 interface Normal2DOverviewProps {
@@ -36,6 +37,7 @@ interface Normal2DOverviewProps {
   onNodeAppearanceChange?: (next: RelationshipNodeAppearance) => void;
   onSelectNode: (node: FileNode | null) => void;
   onSelectArea?: (areaId: string) => void;
+  onSelectAreaEdge?: (edge: AreaEdge) => void;
   onSelectEdge?: (edge: DependencyEdge | null) => void;
   onRefocusNodeInRelationships?: (node: FileNode) => void;
   fitViewTrigger: number;
@@ -87,6 +89,18 @@ interface OverviewEdge {
   count: number;
   isBidirectional?: boolean;
   rawEdge?: DependencyEdge;
+}
+
+function edgePoints(edge: OverviewEdge): Array<{x:number;y:number}> {
+  const dx=edge.targetX-edge.sourceX, dy=edge.targetY-edge.sourceY;
+  const len=Math.hypot(dx,dy)||1;
+  const offset=edge.isBidirectional?Math.min(26,len*0.14):0;
+  const cx=(edge.sourceX+edge.targetX)/2-dy/len*offset;
+  const cy=(edge.sourceY+edge.targetY)/2+dx/len*offset;
+  return Array.from({length:offset?17:2},(_,i)=>{
+    const t=i/(offset?16:1), u=1-t;
+    return {x:u*u*edge.sourceX+2*u*t*cx+t*t*edge.targetX,y:u*u*edge.sourceY+2*u*t*cy+t*t*edge.targetY};
+  });
 }
 
 const MAX_OVERVIEW_SATELLITES_PER_AREA = 5;
@@ -147,6 +161,7 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
   onNodeAppearanceChange,
   onSelectNode,
   onSelectArea,
+  onSelectAreaEdge,
   onSelectEdge,
   onRefocusNodeInRelationships,
   fitViewTrigger,
@@ -171,6 +186,10 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
     [controlledFocusedAreaId, onFocusedAreaChange]
   );
 
+  const [links, setLinks] = useState<'auto' | 'focused' | 'all'>('auto');
+  const [fileQuery, setFileQuery] = useState('');
+  const detailRef = useRef(false);
+  const paintedRef = useRef<{nodes: OverviewFileNode[]; edges: OverviewEdge[]; hubs: OverviewHub[]; model: unknown; vp: {x:number;y:number;k:number}} | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const metricsRef = useRef<CanvasFrameMetrics>({
@@ -244,9 +263,6 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
         continue;
       }
       const sorted = [...area.nodes].sort((a, b) => {
-        const aSel = a.id === selectedNodeId ? 1 : 0;
-        const bSel = b.id === selectedNodeId ? 1 : 0;
-        if (aSel !== bSel) return bSel - aSel;
         const aMatch = matchesLanguageFilter(a, languageFilter) ? 1 : 0;
         const bMatch = matchesLanguageFilter(b, languageFilter) ? 1 : 0;
         if (aMatch !== bMatch) return bMatch - aMatch;
@@ -311,7 +327,8 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
 
     for (const ph of placedHubs) {
       const files = visibleFilesByArea.get(ph.areaId) ?? [];
-      const slots = placeSatellitesAroundHub(ph.cx, ph.cy, ph.orbitRadius, files.length, 84);
+      const columns = Math.max(1, Math.ceil(Math.sqrt(files.length)));
+      const slots = files.map((_, i) => ({cx: ph.cx + (i % columns - (columns - 1) / 2) * 180, cy: ph.cy + 110 + Math.floor(i / columns) * 62}));
       files.forEach((file, idx) => {
         const slot = slots[idx];
         const placed: OverviewFileNode = {
@@ -322,8 +339,8 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
           cx: slot.cx,
           cy: slot.cy,
           radius: compactR,
-          width: nodeAppearance === 'compact' ? compactR * 2 : detW,
-          height: nodeAppearance === 'compact' ? compactR * 2 : detH,
+          width: detW,
+          height: detH,
         };
         nodes.push(placed);
         nodeById.set(placed.id, placed);
@@ -451,9 +468,9 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
       minY = Math.min(minY, hub.cy - hub.radius - 16);
       maxY = Math.max(maxY, hub.cy + hub.radius + 34);
     }
-    for (const n of nodes) {
-      const hw = nodeAppearance === 'compact' ? 44 : n.width / 2 + 10;
-      const hh = nodeAppearance === 'compact' ? 26 : n.height / 2 + 10;
+    for (const n of validFocusedAreaId ? nodes : []) {
+      const hw = n.width / 2 + 10;
+      const hh = n.height / 2 + 10;
       minX = Math.min(minX, n.cx - hw);
       maxX = Math.max(maxX, n.cx + hw);
       minY = Math.min(minY, n.cy - hh);
@@ -502,7 +519,7 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
       overview.bounds,
       m.cssWidth,
       m.cssHeight,
-      { top: 56, right: 16, bottom: 16, left: 16 },
+      { top: 104, right: 16, bottom: 16, left: 16 },
       validFocusedAreaId ? 1.25 : 1.15,
       ABS_MIN_FIT_ZOOM_2D
     );
@@ -584,10 +601,27 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
     ctx.translate(vp.x, vp.y);
     ctx.scale(vp.k, vp.k);
 
+    // Screen-space disclosure and collision acceptance are shared by paint and hits.
+    detailRef.current = chooseDetailLevel(vp.k, detailRef.current ? 'detail' : 'overview') === 'detail';
+    const paintedLabels: Array<{id:string;x:number;y:number;width:number;height:number;fontSize:number}> = [];
+    const occupied = overview.hubs.map(h => ({x:vp.x+h.cx*vp.k-90,y:vp.y+(h.cy-h.radius)*vp.k-8,w:180,h:(2*h.radius+40)*vp.k+12}));
+    const visibleNodes: OverviewFileNode[] = [];
+    if (detailRef.current) for (const n of overview.nodes) {
+      const r = {x:vp.x+(n.cx-n.width/2)*vp.k-5,y:vp.y+(n.cy-n.height/2)*vp.k-5,w:n.width*vp.k+10,h:(n.height+16)*vp.k+10};
+      if (r.x < 12 || r.y < 104 || r.x+r.w > live.cssWidth-12 || r.y+r.h > live.cssHeight-12) continue;
+      if (occupied.some(o=>r.x<o.x+o.w && r.x+r.w>o.x && r.y<o.y+o.h && r.y+r.h>o.y)) continue;
+      occupied.push(r); visibleNodes.push(n);
+    }
+    const visibleIds = new Set(visibleNodes.map(n=>n.id));
+    const visibleEdges = overview.edges.filter(e => {
+      if (e.kind === 'membership') return visibleIds.has(e.targetId);
+      if (e.kind === 'file') return visibleIds.has(e.sourceId) && visibleIds.has(e.targetId) && (links === 'all' || e.sourceId === selectedNodeId || e.targetId === selectedNodeId);
+      return links !== 'focused' || e.sourceAreaId === selectedAreaId || e.targetAreaId === selectedAreaId || Boolean(validFocusedAreaId);
+    });
     const activeEdgeId = selectedEdgeId ?? selectedAggEdgeId;
 
     // 1. Dependency edges (area-to-area aggregates and focused file-to-file edges)
-    for (const edge of overview.edges) {
+    for (const edge of visibleEdges) {
       if (edge.kind === 'membership') continue;
       const isEdgeSel = activeEdgeId === edge.id;
       const isEdgeHov = hovered?.kind === 'edge' && hovered.id === edge.id;
@@ -691,7 +725,7 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
     ctx.strokeStyle = isLight ? 'rgba(100, 116, 139, 0.30)' : 'rgba(148, 163, 184, 0.26)';
     ctx.lineWidth = 1 / Math.max(0.6, vp.k);
     ctx.beginPath();
-    for (const edge of overview.edges) {
+    for (const edge of visibleEdges) {
       if (edge.kind !== 'membership') continue;
       ctx.moveTo(edge.sourceX, edge.sourceY);
       ctx.lineTo(edge.targetX, edge.targetY);
@@ -700,7 +734,7 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
     ctx.restore();
 
     // 3. Area Hub Nodes (crisp parity with Comparison2DCanvas)
-    const hubLabelScale = Math.max(1, 11.5 / Math.max(0.2, 12 * vp.k));
+    const hubLabelScale = Math.max(1, 12 / (11.5 * vp.k));
     for (const hub of overview.hubs) {
       const isSel = selectedAreaId === hub.areaId || hub.isFocused;
       const isHov = hovered?.kind === 'area' && hovered.id === hub.areaId;
@@ -745,34 +779,20 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
       ctx.lineWidth = (isSel || isHov ? 2.4 : 1.8) / Math.max(0.6, vp.k);
       ctx.stroke();
 
-      ctx.font = '600 11px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.font = `600 ${11 / vp.k}px ui-monospace, SFMono-Regular, Menlo, monospace`;
       ctx.fillStyle = isLight ? '#0f172a' : '#f1f5f9';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(String(hub.totalCount), hub.cx, hub.cy);
-
-      if (hub.collapsedCount > 0) {
-        const badgeText = `+${hub.collapsedCount}`;
-        ctx.font = '600 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
-        const bw = Math.max(20, ctx.measureText(badgeText).width + 8);
-        const bx = hub.cx + hub.radius * 0.65;
-        const by = hub.cy - hub.radius * 0.78;
-        ctx.fillStyle = isLight ? '#eef2ff' : '#1e293b';
-        ctx.strokeStyle = isLight ? '#a5b4fc' : '#475569';
-        ctx.lineWidth = 1;
-        roundRect2D(ctx, bx - bw / 2, by - 8, bw, 16, 8);
-        ctx.fill();
-        ctx.stroke();
-        ctx.fillStyle = isLight ? '#4338ca' : '#c7d2fe';
-        ctx.fillText(badgeText, bx, by);
-      }
+      paintedLabels.push({id:`count:${hub.id}`,x:vp.x+hub.cx*vp.k-ctx.measureText(String(hub.totalCount)).width*vp.k/2,y:vp.y+hub.cy*vp.k-5.5,width:ctx.measureText(String(hub.totalCount)).width*vp.k,height:11,fontSize:11});
 
       ctx.save();
       ctx.translate(hub.cx, hub.cy + hub.radius + 6);
-      ctx.scale(Math.min(3.2, hubLabelScale), Math.min(3.2, hubLabelScale));
+      ctx.scale(hubLabelScale, hubLabelScale);
       ctx.font = '600 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
       const title = fitTextMiddle(hub.title, 120, (s) => ctx.measureText(s).width, ctx.font);
       const tw = ctx.measureText(title).width;
+      paintedLabels.push({id:hub.id,x:vp.x+hub.cx*vp.k-tw/2*hubLabelScale*vp.k,y:vp.y+(hub.cy+hub.radius+6)*vp.k,width:tw*hubLabelScale*vp.k,height:16*hubLabelScale*vp.k,fontSize:11.5*hubLabelScale*vp.k});
       ctx.fillStyle = isLight ? 'rgba(248, 250, 252, 0.88)' : 'rgba(11, 17, 32, 0.84)';
       roundRect2D(ctx, -tw / 2 - 4, 0, tw + 8, 16, 4);
       ctx.fill();
@@ -787,7 +807,7 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
 
     // 4. File Satellites
     const showFileLabels = vp.k >= 0.54 || Boolean(validFocusedAreaId);
-    for (const item of overview.nodes) {
+    for (const item of visibleNodes) {
       const isSel = selectedNodeId === item.id;
       const isHov = hovered?.kind === 'node' && hovered.id === item.id;
       const col = getFileTypeInfo(item.node.language).color;
@@ -825,7 +845,7 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
         ctx.stroke();
 
         if (showFileLabels || isSel || isHov) {
-          ctx.font = '500 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+          ctx.font = '500 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
           ctx.fillStyle = isLight ? '#0f172a' : '#e2e8f0';
           ctx.textAlign = 'center';
           ctx.textBaseline = 'top';
@@ -878,8 +898,22 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
     }
 
     ctx.restore();
+    paintedRef.current = {nodes: visibleNodes, edges: visibleEdges, hubs: overview.hubs, model: overview, vp: {...vp}};
+    const represented = new Set<string>();
+    const edgeMarks = visibleEdges.filter(e=>e.kind !== 'membership').map(e=>{
+      const ids = e.rawEdge ? [e.rawEdge.id] : (effectiveStructure.areaEdges.find(a=>a.id===e.id)?.contributingEdges.map(c=>c.id) ?? []);
+      ids.forEach(id=>represented.add(id));
+      return {id:e.id,contributorIds:ids,points:edgePoints(e).map(p=>({x:vp.x+p.x*vp.k,y:vp.y+p.y*vp.k}))};
+    });
+    (window as unknown as Record<string,unknown>).__prebaseGraphPresentation = {
+      view:'areas',lod:detailRef.current?'detail':'overview',frameGeneration:frameGenRef.current,viewport:{...vp},safeBounds:{x:12,y:104,width:live.cssWidth-24,height:live.cssHeight-116},
+      cards:(nodeAppearance === 'detailed' ? visibleNodes : []).map(n=>({id:n.id,x:vp.x+(n.cx-n.width/2)*vp.k,y:vp.y+(n.cy-n.height/2)*vp.k,width:n.width*vp.k,height:n.height*vp.k,fontSize:11*vp.k})),
+      labels:paintedLabels,edges:edgeMarks,
+      ledger:{eligible:snapshot.edges.length,individual:visibleEdges.filter(e=>e.kind==='file').length,aggregate:visibleEdges.filter(e=>e.kind==='area_aggregate').length,represented:represented.size,deferred:snapshot.edges.length-represented.size,omitted:0}
+    };
   }, [
     computeTargetViewport,
+    links, effectiveStructure, snapshot.edges,
     hovered,
     nodeAppearance,
     overview,
@@ -943,6 +977,7 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
     selectedAreaId,
     selectedEdgeId,
     selectedAggEdgeId,
+    links,
     theme,
     isVisible,
     animateToViewport,
@@ -1021,6 +1056,11 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
 
   useEffect(() => {
     if (typeof window !== 'undefined') {
+      const ready = () => {
+        const painted = paintedRef.current, vp = viewportRef.current;
+        return painted && painted.model === overview && animRafRef.current === null &&
+          painted.vp.x === vp.x && painted.vp.y === vp.y && painted.vp.k === vp.k ? painted : null;
+      };
       (window as unknown as Record<string, unknown>).__prebaseNormal2DOverviewDebug = {
         getFrameGeneration: () => frameGenRef.current,
         getViewport: () => ({ ...viewportRef.current }),
@@ -1028,7 +1068,7 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
         getFitZoom: () => fitZoomRef.current,
         getFocusedAreaId: () => validFocusedAreaId,
         getAreas: () =>
-          overview.hubs.map((h) => ({
+          (ready()?.hubs ?? []).map((h) => ({
             areaId: h.areaId,
             title: h.title,
             cx: h.cx,
@@ -1037,11 +1077,11 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
             totalCount: h.totalCount,
             collapsedCount: h.collapsedCount,
             isFocused: h.isFocused,
-            screenX: viewportRef.current.x + h.cx * viewportRef.current.k,
-            screenY: viewportRef.current.y + h.cy * viewportRef.current.k,
+            screenX: paintedRef.current!.vp.x + h.cx * paintedRef.current!.vp.k,
+            screenY: paintedRef.current!.vp.y + h.cy * paintedRef.current!.vp.k,
           })),
         getEdges: () =>
-          overview.edges
+          (ready()?.edges ?? [])
             .filter((e) => e.kind !== 'membership')
             .map((e) => ({
               id: e.id,
@@ -1050,15 +1090,16 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
               targetAreaId: e.targetAreaId,
               count: e.count,
               screenMidX:
-                viewportRef.current.x + ((e.sourceX + e.targetX) / 2) * viewportRef.current.k,
+                paintedRef.current!.vp.x + (e.isBidirectional ? edgePoints(e)[8].x : (e.sourceX+e.targetX)/2) * paintedRef.current!.vp.k,
               screenMidY:
-                viewportRef.current.y + ((e.sourceY + e.targetY) / 2) * viewportRef.current.k,
+                paintedRef.current!.vp.y + (e.isBidirectional ? edgePoints(e)[8].y : (e.sourceY+e.targetY)/2) * paintedRef.current!.vp.k,
             })),
       };
     }
     return () => {
       if (typeof window !== 'undefined') {
         delete (window as unknown as Record<string, unknown>).__prebaseNormal2DOverviewDebug;
+        if (window.__prebaseGraphPresentation?.view === 'areas') delete window.__prebaseGraphPresentation;
       }
     };
   }, [overview, validFocusedAreaId]);
@@ -1067,13 +1108,17 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
     const canvas = canvasRef.current;
     if (!canvas) return null;
     const rect = canvas.getBoundingClientRect();
-    const vp = viewportRef.current;
+    const painted = paintedRef.current;
+    if (!painted || painted.model !== overview) return null;
+    const currentViewport = viewportRef.current;
+    if (currentViewport.x !== painted.vp.x || currentViewport.y !== painted.vp.y || currentViewport.k !== painted.vp.k) return null;
+    const vp = painted.vp;
     const wx = (clientX - rect.left - vp.x) / vp.k;
     const wy = (clientY - rect.top - vp.y) / vp.k;
     const minHitR = Math.max(13, 13 / Math.max(0.35, vp.k));
 
-    for (let i = overview.nodes.length - 1; i >= 0; i--) {
-      const n = overview.nodes[i];
+    for (let i = painted.nodes.length - 1; i >= 0; i--) {
+      const n = painted.nodes[i];
       if (nodeAppearance === 'compact') {
         if (Math.hypot(wx - n.cx, wy - n.cy) <= Math.max(n.radius, minHitR)) {
           return { kind: 'node' as const, node: n.node, id: n.id };
@@ -1086,8 +1131,8 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
         }
       }
     }
-    for (let i = overview.hubs.length - 1; i >= 0; i--) {
-      const h = overview.hubs[i];
+    for (let i = painted.hubs.length - 1; i >= 0; i--) {
+      const h = painted.hubs[i];
       if (Math.hypot(wx - h.cx, wy - h.cy) <= Math.max(h.radius, minHitR + 4)) {
         return { kind: 'area' as const, areaId: h.areaId, isFocused: h.isFocused, id: h.areaId };
       }
@@ -1095,9 +1140,10 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
 
     let bestEdge: OverviewEdge | null = null;
     let bestDist = 8 / Math.max(0.35, vp.k);
-    for (const e of overview.edges) {
+    for (const e of painted.edges) {
       if (e.kind === 'membership') continue;
-      const d = pointToSegmentDist(wx, wy, e.sourceX, e.sourceY, e.targetX, e.targetY);
+      const points = edgePoints(e);
+      const d = Math.min(...points.slice(1).map((p,i)=>pointToSegmentDist(wx,wy,points[i].x,points[i].y,p.x,p.y)));
       if (d <= bestDist) {
         bestDist = d;
         bestEdge = e;
@@ -1183,6 +1229,8 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
             </button>
           </div>
         )}
+        <label>Links <select aria-label="Area map links" value={links} onChange={e=>setLinks(e.target.value as typeof links)}><option value="auto">Auto</option><option value="focused">Focused</option><option value="all">All links</option></select></label>
+        <span style={{fontSize:12}}>Select an area to explore files · Zoom for detail</span>
         {onExit2D && (
           <button
             type="button"
@@ -1196,6 +1244,11 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
         )}
       </div>
 
+      {validFocusedAreaId && <details style={{position:'absolute',right:12,bottom:12,zIndex:12,maxHeight:'45%',overflow:'auto',width:260,background:'var(--bg-secondary, #141923)',padding:8}}>
+        <summary>All files ({effectiveStructure.areaMap.get(validFocusedAreaId)?.nodes.length ?? 0})</summary>
+        <input aria-label="Find area file" placeholder="Find file" value={fileQuery} onChange={e=>setFileQuery(e.target.value)}/>
+        {effectiveStructure.areaMap.get(validFocusedAreaId)?.nodes.filter(n=>n.relative_path.toLowerCase().includes(fileQuery.toLowerCase())).map(n=><button type="button" key={n.id} title={n.relative_path} style={{display:'block',width:'100%',textAlign:'left'}} onClick={()=>onSelectNode(n)}>{n.relative_path}</button>)}
+      </details>}
       <canvas
         ref={canvasRef}
         className="relationship-canvas"
@@ -1258,7 +1311,8 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
                 onSelectEdge?.(h.edge.rawEdge);
               } else {
                 setSelectedAggEdgeId(h.edge.id);
-                onSelectArea?.(h.edge.sourceAreaId);
+                const aggregate = effectiveStructure.areaEdges.find(a=>a.id===h.edge.id);
+                if (aggregate) onSelectAreaEdge?.(aggregate);
               }
             } else {
               setSelectedAggEdgeId(null);

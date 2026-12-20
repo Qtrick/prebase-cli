@@ -34,7 +34,7 @@ import {
   RelationshipGraphData,
   RelationshipNodeAppearance,
 } from './relationshipTypes';
-import type { DerivedRepositoryStructure } from '../../utils/repositoryAreas';
+import type { AreaEdge, DerivedRepositoryStructure } from '../../utils/repositoryAreas';
 import {
   fitViewportToBounds,
   frameFocusReadable,
@@ -73,6 +73,8 @@ import type { SpatialSourceFrame, SpatialSourceMark } from './spatialTransition'
 import { fitTextEnd, fitTextPrefix, fitTextMiddle } from '../../utils/textFitting';
 import { computeNormalizedWheelZoom } from '../../utils/viewport2DMath';
 import { Normal2DOverview } from './Normal2DOverview';
+import { chooseDetailLevel, projectLinks, limitLiteralLinks, type DetailLevel, type LinkVisibility, type LinkLedger, type PresentationFrame } from '../../utils/graphPresentation';
+import { groupRelationshipLayout, type RelationshipGroup } from './relationshipPresentation';
 import './RelationshipCanvas.css';
 
 export type { Viewport2D } from './relationshipViewport';
@@ -86,6 +88,8 @@ declare global {
       focusAreaId: string | null;
       preset: FocusedNetworkLayoutPreset;
       frameGeneration: number;
+      gesture?: { hitId: string | null; phase: string; pointerId: number | null; captured: boolean };
+      cssRect?: { left: number; top: number; width: number; height: number };
       simSettled: boolean;
       simAlpha: number;
       simNodeCount: number;
@@ -135,6 +139,7 @@ interface RelationshipCanvasProps {
   languageFilter?: LanguageFilterType;
   onSelectNode: (node: FileNode | null) => void;
   onSelectArea?: (areaId: string) => void;
+  onSelectAreaEdge?: (edge: AreaEdge) => void;
   onSelectEdge: (edge: DependencyEdge | null) => void;
   onRefocusNode: (nodeId: string) => void;
   onBackFocus?: () => void;
@@ -195,6 +200,7 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
   languageFilter = 'all',
   onSelectNode,
   onSelectArea,
+  onSelectAreaEdge,
   onSelectEdge,
   onRefocusNode,
   onBackFocus,
@@ -256,6 +262,19 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
   const [depth, setDepth] = useState<RelationshipDepth>(1);
   const [direction, setDirection] = useState<RelationshipDirection>('both');
   const [searchFilter, setSearchFilter] = useState('');
+  const [linkVisibility, setLinkVisibility] = useState<LinkVisibility>('auto');
+  const [openGroupId, setOpenGroupId] = useState<string | null>(null);
+  const [openLinkId, setOpenLinkId] = useState<string | null>(null);
+  const [memberQuery, setMemberQuery] = useState('');
+  const detailLevelRef = useRef<DetailLevel>('overview');
+  const denseFrameRef = useRef<PresentationFrame | null>(null);
+  const denseGroupsRef = useRef<RelationshipGroup[]>([]);
+  const denseDrawnEdgeIdsRef = useRef<Set<string>>(new Set());
+  const denseInteractionFrameRef = useRef<PresentationFrame | null>(null);
+  const paintedDenseLayoutRef = useRef<RelationshipLayoutResult | null>(null);
+  const [paintLedger, setPaintLedger] = useState<LinkLedger | null>(null);
+  const publishLedger = (ledger: LinkLedger) => setPaintLedger(previous =>
+    previous && Object.keys(ledger).every(key => previous[key as keyof LinkLedger] === ledger[key as keyof LinkLedger]) ? previous : ledger);
 
   // 2D Viewport Camera State
   const [viewport, setViewport] = useState<Viewport2D>(() => {
@@ -266,6 +285,7 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
   viewportRef.current = viewport;
 
   // Track dragging state & active pointer
+  const gestureDebugRef = useRef({ hitId: null as string | null, phase: 'idle', pointerId: null as number | null, captured: false });
   const isDraggingRef = useRef(false);
   const activePointerIdRef = useRef<number | null>(null);
   const dragStartRef = useRef({ x: 0, y: 0, panX: 0, panY: 0 });
@@ -387,6 +407,40 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
   // Keep layout in ref for event handlers & RAF loop
   const layoutRef = useRef(layout);
   layoutRef.current = layout;
+  const groupedLayout = useMemo(() => groupRelationshipLayout(layout), [layout]);
+  const groupedLayoutRef = useRef(groupedLayout);
+  groupedLayoutRef.current = groupedLayout;
+  const denseFitBounds = useMemo<LayoutBounds>(() => {
+    let minX = layout.bounds.minX;
+    let maxX = layout.bounds.maxX;
+    let minY = layout.bounds.minY;
+    let maxY = layout.bounds.maxY;
+    for (const g of groupedLayout.groups) {
+      minX = Math.min(minX, g.x - 110);
+      maxX = Math.max(maxX, g.x + 110);
+      minY = Math.min(minY, g.y - 110);
+      maxY = Math.max(maxY, g.y + 56);
+    }
+    return {
+      minX,
+      maxX,
+      minY,
+      maxY,
+      width: maxX - minX,
+      height: maxY - minY,
+      centerX: (minX + maxX) / 2,
+      centerY: (minY + maxY) / 2,
+    };
+  }, [layout.bounds, groupedLayout]);
+  const denseProjection = useMemo(() => projectLinks(
+    graphData.edges.map(e => e.edge), groupedLayout.groupByFile, linkVisibility,
+    new Set([selectedNodeId, focusNodeId, openGroupId].filter((id): id is string => Boolean(id))),
+    true, graphData.omission.omittedEdges,
+  ), [graphData, groupedLayout, linkVisibility, selectedNodeId, focusNodeId, openGroupId]);
+  const denseProjectionRef = useRef(denseProjection);
+  denseProjectionRef.current = denseProjection;
+  useEffect(() => { setOpenGroupId(null); setOpenLinkId(null); setMemberQuery(''); setLinkVisibility('auto'); }, [focusKey]);
+  useEffect(() => { setOpenGroupId(null); setOpenLinkId(null); }, [snapshot]);
 
   const computeSimBounds = useCallback((sim: SimState | null): LayoutBounds => {
     if (!sim || (sim.nodes.length === 0 && !sim.hasAreaAnchor)) {
@@ -563,14 +617,14 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
     if (focusChanged || arrangementChanged) {
       hasUserAdjustedViewRef.current = false;
       const fNode = layout.nodes.find((n) => n.isFocus);
-      fitToReadableFocus(layout.bounds, fNode, dimensions.width, dimensions.height);
+      fitToReadableFocus(denseFitBounds, fNode, dimensions.width, dimensions.height);
     } else if (sizeChanged && previous) {
       applyViewport(recenterViewportForResize(viewportRef.current, previous, dimensions));
     } else if (layoutChanged) {
       const fNode = layout.nodes.find((n) => n.isFocus);
-      fitToReadableFocus(layout.bounds, fNode, dimensions.width, dimensions.height);
+      fitToReadableFocus(denseFitBounds, fNode, dimensions.width, dimensions.height);
     }
-  }, [focusKey, effectiveArrangement, graphData, layout, dimensions, fitToReadableFocus, applyViewport, computeSimBounds]);
+  }, [focusKey, effectiveArrangement, graphData, layout, denseFitBounds, dimensions, fitToReadableFocus, applyViewport, computeSimBounds]);
 
   // Handle external fit view trigger
   const lastFitTriggerRef = useRef(fitViewTrigger);
@@ -581,10 +635,10 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
       const targetBounds =
         effectiveArrangementRef.current === 'network'
           ? computeSimBounds(simRef.current)
-          : layout.bounds;
+          : denseFitBounds;
       fitToGraph(targetBounds, dimensions.width, dimensions.height);
     }
-  }, [fitViewTrigger, layout.bounds, dimensions, fitToGraph, computeSimBounds]);
+  }, [fitViewTrigger, denseFitBounds, dimensions, fitToGraph, computeSimBounds]);
 
   // Handle external reset view trigger
   const lastResetTriggerRef = useRef(resetViewTrigger);
@@ -685,9 +739,12 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
     const curHoveredNode = hoveredNodeIdRef.current;
     const curHoveredEdge = hoveredEdgeIdRef.current;
     const curKeyNode = keyboardNodeId;
-    const isDetailed = nodeAppearanceRef.current === 'detailed';
+    const isDetailed = nodeAppearanceRef.current === 'detailed' &&
+      !(effectiveArrangementRef.current === 'dense' && zoom < 1 && linkVisibility === 'all');
 
     if (effectiveArrangementRef.current === 'network') {
+      denseInteractionFrameRef.current = null;
+      if (window.__prebaseGraphPresentation?.view === 'relationships') delete window.__prebaseGraphPresentation;
       const sim = simRef.current;
       let simNeedsMoreFrames = false;
       if (sim) {
@@ -1056,6 +1113,8 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
       frameGenerationRef.current += 1;
       if (typeof window !== 'undefined') {
         window.__prebaseRelationshipDebug = {
+          gesture: { ...gestureDebugRef.current },
+          cssRect: (() => { const r = canvas.getBoundingClientRect(); return { left: r.left, top: r.top, width: r.width, height: r.height }; })(),
           mode: 'network',
           appearance: nodeAppearanceRef.current,
           focusKind: graphData.focusKind,
@@ -1118,6 +1177,49 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
             return list;
           })(),
         };
+        const simNodeById = new Map((sim ? sim.nodes : []).map((n) => [n.id, n]));
+        const seenSimEdgeIds = new Set<string>();
+        const paintedNetworkEdges: PresentationFrame['edges'] = [];
+        for (const sEdge of sim ? sim.edges : []) {
+          if (seenSimEdgeIds.has(sEdge.edge.id)) continue;
+          const src = simNodeById.get(sEdge.sourceId);
+          const tgt = simNodeById.get(sEdge.targetId);
+          if (!src || !tgt) continue;
+          seenSimEdgeIds.add(sEdge.edge.id);
+          paintedNetworkEdges.push({
+            id: sEdge.id,
+            contributorIds: [sEdge.edge.id],
+            points: [
+              { x: panX + src.x * zoom, y: panY + src.y * zoom },
+              { x: panX + tgt.x * zoom, y: panY + tgt.y * zoom },
+            ],
+          });
+        }
+        const netOmitted = graphData.omission.omittedEdges;
+        window.__prebaseGraphPresentation = {
+          view: 'relationships',
+          lod: 'detail',
+          frameGeneration: frameGenerationRef.current,
+          viewport: { x: panX, y: panY, k: zoom },
+          safeBounds: { x: 16, y: HUD_SAFE_TOP_INSET, width: width - 32, height: height - HUD_SAFE_TOP_INSET - 16 },
+          cards: isDetailed && sim
+            ? sim.nodes.map((n) => {
+              const w = (n.isFocus ? NET_CARD_FOCUS_W : NET_CARD_NEIGHBOR_W) * zoom;
+              const h = (n.isFocus ? NET_CARD_FOCUS_H : NET_CARD_NEIGHBOR_H) * zoom;
+              return { id: n.id, x: panX + n.x * zoom - w / 2, y: panY + n.y * zoom - h / 2, width: w, height: h };
+            })
+            : [],
+          labels: [],
+          edges: paintedNetworkEdges,
+          ledger: {
+            eligible: seenSimEdgeIds.size + netOmitted,
+            individual: paintedNetworkEdges.length,
+            aggregate: 0,
+            represented: seenSimEdgeIds.size,
+            deferred: 0,
+            omitted: netOmitted,
+          },
+        };
       }
       ctx.restore();
       if (simNeedsMoreFrames && isVisibleRef.current) {
@@ -1125,6 +1227,120 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
       }
       return;
     }
+
+    detailLevelRef.current = chooseDetailLevel(zoom, detailLevelRef.current);
+    if (detailLevelRef.current === 'overview' && linkVisibility !== 'all') {
+      const { groups } = groupedLayoutRef.current;
+      const projection = denseProjectionRef.current;
+      denseGroupsRef.current = groups;
+      const byId = new Map(groups.map(g => [g.id, g]));
+      const frame: PresentationFrame = {
+        view: 'relationships', lod: 'overview', frameGeneration: ++frameGenerationRef.current,
+        viewport: { x: panX, y: panY, k: zoom },
+        safeBounds: { x: 16, y: HUD_SAFE_TOP_INSET, width: width - 32, height: height - HUD_SAFE_TOP_INSET - 16 },
+        cards: [], labels: [], edges: [], ledger: projection.ledger,
+      };
+      for (const link of projection.links) {
+        const source = byId.get(link.sourceId), target = byId.get(link.targetId);
+        if (!source || !target) continue;
+        const dx = target.x - source.x, dy = target.y - source.y;
+        const distance = Math.hypot(dx, dy) || 1;
+        const radius = 16 / zoom;
+        const same = source.id === target.id;
+        const sx = same ? source.x - radius : source.x + dx / distance * radius, sy = source.y + dy / distance * radius;
+        const tx = same ? source.x + radius : target.x - dx / distance * (radius + 4 / zoom), ty = target.y - dy / distance * (radius + 4 / zoom);
+        const offset = source.id < target.id ? 12 / zoom : -12 / zoom;
+        const cx = same ? source.x + 46 / zoom : (sx + tx) / 2 - dy / distance * offset;
+        const cy = same ? source.y - 58 / zoom : (sy + ty) / 2 + dx / distance * offset;
+        const points = Array.from({ length: 25 }, (_, i) => {
+          const t = i / 24, u = 1 - t;
+          return { x: panX + (u * u * sx + 2 * u * t * cx + t * t * tx) * zoom,
+            y: panY + (u * u * sy + 2 * u * t * cy + t * t * ty) * zoom };
+        });
+        const active = link.contributors.some(e => e.id === selectedEdgeId || e.source_file_id === selectedNodeId || e.target_file_id === selectedNodeId) || link.id === openLinkId;
+        ctx.beginPath(); ctx.moveTo(sx, sy); ctx.quadraticCurveTo(cx, cy, tx, ty);
+        ctx.strokeStyle = active ? (isLight ? '#4f46e5' : '#a5b4fc') : (isLight ? '#64748b' : '#64748b');
+        ctx.lineWidth = (active ? 2 : 1.2) / zoom; ctx.stroke();
+        const angle = Math.atan2(ty - cy, tx - cx), head = 6 / zoom;
+        ctx.beginPath(); ctx.moveTo(tx, ty);
+        ctx.lineTo(tx - head * Math.cos(angle - .5), ty - head * Math.sin(angle - .5));
+        ctx.lineTo(tx - head * Math.cos(angle + .5), ty - head * Math.sin(angle + .5));
+        ctx.closePath(); ctx.fillStyle = ctx.strokeStyle; ctx.fill();
+        frame.edges.push({ id: link.id, contributorIds: link.contributors.map(e => e.id), points });
+      }
+      for (const group of groups) {
+        const x = group.x, y = group.y, r = 16 / zoom;
+        const selected = group.nodes.some(n => n.id === selectedNodeId) || group.id === openGroupId;
+        ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2);
+        ctx.fillStyle = isLight ? '#f8fafc' : '#141c2b'; ctx.fill();
+        ctx.strokeStyle = selected ? (isLight ? '#4f46e5' : '#a5b4fc') : (isLight ? '#64748b' : '#94a3b8');
+        ctx.lineWidth = (selected ? 2 : 1) / zoom; ctx.stroke();
+        ctx.font = `${12 / zoom}px system-ui`; ctx.fillStyle = isLight ? '#0f172a' : '#f1f5f9';
+        ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        ctx.fillText(String(group.nodes.length), x, y);
+        const roleTitle = group.role.startsWith('dependent') ? 'Dependents' : group.role.startsWith('dependency') ? 'Dependencies' : group.title;
+        const title = group.id.startsWith('role:') ? roleTitle : group.nodes.length === 1 ? group.nodes[0].node.filename : group.title.split('/').slice(-2).join('/');
+        const maxWidth = Math.max(65, 218 * zoom);
+        const label = fitTextMiddle(title, maxWidth / zoom, s => ctx.measureText(s).width, ctx.font);
+        const tw = ctx.measureText(label).width * zoom;
+        ctx.fillText(label, x, y + 29 / zoom);
+        frame.labels.push({ id: group.id, x: panX + x * zoom - tw / 2, y: panY + y * zoom + 22, width: tw, height: 14, fontSize: 12 });
+        if (group.id.startsWith('role:') && /-(1|2)$/.test(group.role)) {
+          const hops = group.role.endsWith('2') ? '2 hops' : 'Direct · 1 hop';
+          ctx.fillStyle = isLight ? '#475569' : '#a8b2c5';
+          ctx.fillText(hops, x, y + 47 / zoom);
+          const hopW = ctx.measureText(hops).width * zoom;
+          frame.labels.push({ id: group.id, x: panX + x * zoom - hopW / 2, y: panY + y * zoom + 40, width: hopW, height: 14, fontSize: 12 });
+        }
+        frame.cards.push({ id: group.id, x: panX + x * zoom - 16, y: panY + y * zoom - 16, width: 32, height: 32 });
+      }
+      for (const header of curLayout.headers) {
+        const band = groups.filter(g => g.role === header.role);
+        const headerY = Math.min(header.y, ...band.map(g => g.y - 64 / zoom));
+        ctx.font = `600 ${12 / zoom}px system-ui`; ctx.textAlign = 'center'; ctx.textBaseline = 'bottom';
+        ctx.fillStyle = isLight ? '#475569' : '#a8b2c5';
+        const label = fitTextMiddle(header.title, Math.max(80, header.width * zoom - 12) / zoom, s => ctx.measureText(s).width, ctx.font);
+        if (band.length === 1 && band[0].id.startsWith('role:')) continue;
+        ctx.fillText(label, header.x, headerY);
+        const tw = ctx.measureText(label).width * zoom;
+        frame.labels.push({ id: `role:${header.role}`, x: panX + header.x * zoom - tw / 2, y: panY + headerY * zoom - 14, width: tw, height: 14, fontSize: 12 });
+      }
+      denseFrameRef.current = frame;
+      denseInteractionFrameRef.current = frame;
+      paintedDenseLayoutRef.current = curLayout;
+      publishLedger(frame.ledger);
+      window.__prebaseGraphPresentation = frame;
+      // Compatibility data distinguishes topology from the completed paint projection above.
+      window.__prebaseRelationshipDebug = {
+        mode: 'dense', appearance: nodeAppearanceRef.current, focusKind: graphData.focusKind,
+        focusAreaId: graphData.focusArea?.id ?? null, preset: networkPresetRef.current,
+        frameGeneration: frameGenerationRef.current, simSettled: true, simAlpha: 0, simNodeCount: 0, simNodes: [],
+        layout: { focusNodeId, nodesCount: curLayout.nodes.length, edgesCount: curLayout.edges.length, bounds: curLayout.bounds },
+        dimensions: { width, height }, viewport: { ...viewportRef.current }, canvas: { width: canvas.width, height: canvas.height },
+        renderedNodeCount: curLayout.nodes.length, renderedEdgeCount: frame.edges.length,
+        nodes: curLayout.nodes.map(n => ({ id: n.id, role: n.role, x: n.x, y: n.y, width: n.width, height: n.height,
+          screenX: panX + n.x * zoom, screenY: panY + n.y * zoom })),
+      };
+      ctx.restore();
+      return;
+    }
+    denseGroupsRef.current = [];
+    denseFrameRef.current = null;
+    const selectedRelation = curLayout.edges.find(e => e.id === selectedEdgeId);
+    const rawProjection = projectLinks(curLayout.edges.map(e => e.edge),
+      new Map(curLayout.nodes.map(n => [n.id, n.id])),
+      linkVisibility === 'auto' ? 'focused' : linkVisibility,
+      new Set([selectedNodeId, focusNodeId, selectedRelation?.sourceId, selectedRelation?.targetId].filter((id): id is string => Boolean(id))), false,
+      graphData.omission.omittedEdges);
+    const literalProjection = linkVisibility === 'all' ? rawProjection : limitLiteralLinks(rawProjection, 24, selectedEdgeId);
+    const literalIds = new Set(literalProjection.links.map(l => l.id));
+    denseDrawnEdgeIdsRef.current = literalIds;
+    const literalFrame: PresentationFrame = {
+      view: 'relationships', lod: isDetailed ? 'detail' : 'overview', frameGeneration: frameGenerationRef.current + 1,
+      viewport: { x: panX, y: panY, k: zoom },
+      safeBounds: { x: 16, y: HUD_SAFE_TOP_INSET, width: width - 32, height: height - HUD_SAFE_TOP_INSET - 16 },
+      cards: [], labels: [], edges: [], ledger: literalProjection.ledger,
+    };
 
     // 1. Draw Column Headers with distinct grounding badge and strict containment
     for (const header of curLayout.headers) {
@@ -1155,7 +1371,7 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
       const maxInnerW = Math.max(30, headerW - 20);
 
       // 1. Column Title
-      const titleFont = '600 11.5px system-ui, -apple-system, sans-serif';
+      const titleFont = `600 ${11.5 / Math.min(1, zoom)}px system-ui, -apple-system, sans-serif`;
       ctx.font = titleFont;
       ctx.fillStyle = palette.headerTitle;
       const titleY = header.omittedCount > 0 ? headerTop + 14 : headerTop + 13;
@@ -1166,6 +1382,8 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
         titleFont
       );
       ctx.fillText(displayTitle, header.x, titleY);
+      literalFrame.labels.push({ id: `header:${header.role}`, x: panX + (header.x - ctx.measureText(displayTitle).width / 2) * zoom,
+        y: panY + (titleY - 6 / Math.min(1, zoom)) * zoom, width: ctx.measureText(displayTitle).width * zoom, height: 12, fontSize: 11.5 * Math.max(1, zoom) });
 
       // 2. Subtitle (for focus node, it's a file path: use prefix ellipsis to preserve filename & directory)
       const subtitleFont =
@@ -1180,10 +1398,10 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
         header.role === 'focus'
           ? fitTextPrefix(header.subtitle, maxInnerW, (s) => ctx.measureText(s).width, subtitleFont)
           : fitTextEnd(header.subtitle, maxInnerW, (s) => ctx.measureText(s).width, subtitleFont);
-      ctx.fillText(displaySubtitle, header.x, subtitleY);
+      if (zoom >= 1.05) ctx.fillText(displaySubtitle, header.x, subtitleY);
 
       // 3. Omitted files count badge
-      if (header.omittedCount > 0) {
+      if (header.omittedCount > 0 && zoom >= 1.16) {
         const omittedFont = '500 9.5px monospace';
         ctx.font = omittedFont;
         ctx.fillStyle = palette.headerOmitted;
@@ -1203,6 +1421,7 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
 
     // 2. Draw Edges
     for (const edge of curLayout.edges) {
+      if (!literalIds.has(edge.id)) continue;
       const isSelected = edge.id === curSelectedEdge;
       const isHovered = edge.id === curHoveredEdge;
       const isConnectedToHoveredNode =
@@ -1240,6 +1459,12 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
         ctx.moveTo(edge.startX, edge.startY);
         ctx.bezierCurveTo(edge.cp1X, edge.cp1Y, edge.cp2X, edge.cp2Y, edge.endX, edge.endY);
       }
+      literalFrame.edges.push({ id: edge.id, contributorIds: [edge.id], points: Array.from({ length: 25 }, (_, i) => {
+        const t = i / 24, u = 1 - t;
+        const straight = !isDetailed && !edge.isSelfLoop;
+        return { x: panX + (straight ? drawStartX + t * (drawEndX - drawStartX) : u*u*u*edge.startX + 3*u*u*t*edge.cp1X + 3*u*t*t*edge.cp2X + t*t*t*edge.endX) * zoom,
+          y: panY + (straight ? drawStartY + t * (drawEndY - drawStartY) : u*u*u*edge.startY + 3*u*u*t*edge.cp1Y + 3*u*t*t*edge.cp2Y + t*t*t*edge.endY) * zoom };
+      }) });
 
       // Line stroke style based on relationship kind
       if (edge.relationshipKind === 'TypeOnly') {
@@ -1314,6 +1539,10 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
       const left = node.x - node.width / 2;
       const top = node.y - node.height / 2;
       const radius = 6;
+      const paintedW = isDetailed ? node.width : (node.isFocus ? 36 : 22);
+      const paintedH = isDetailed ? node.height : paintedW;
+      literalFrame.cards.push({ id: node.id, x: panX + (node.x - paintedW / 2) * zoom,
+        y: panY + (node.y - paintedH / 2) * zoom, width: paintedW * zoom, height: paintedH * zoom });
 
       ctx.save();
       const langOpacity = getLanguageFilterOpacity(node.node, languageFilter);
@@ -1346,16 +1575,16 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
         ctx.lineWidth = isFocus ? 2 : 1.5;
         ctx.stroke();
 
-        if (isFocus || isSelected || isHovered || viewport.zoom >= 0.65) {
-          ctx.font = isFocus ? '600 12px system-ui, -apple-system, sans-serif' : '500 10.5px system-ui, -apple-system, sans-serif';
+        if ((zoom >= 1.05 || isSelected) && (isFocus || isSelected || isHovered || zoom >= 1.05)) {
+          ctx.font = `${isFocus ? 600 : 500} ${Math.max(11 / zoom, 11)}px system-ui, -apple-system, sans-serif`;
           ctx.textAlign = 'center';
           ctx.textBaseline = 'top';
           ctx.fillStyle = isFocus ? palette.textFocus : isSelected ? palette.textSelected : palette.textNormal;
-          ctx.fillText(
-            fitTextMiddle(node.node.filename, 130, (s) => ctx.measureText(s).width, ctx.font),
-            node.x,
-            node.y + glyphR + 4
-          );
+          const label = fitTextMiddle(node.node.filename, 130, (s) => ctx.measureText(s).width, ctx.font);
+          ctx.fillText(label, node.x, node.y + glyphR + 4);
+          const textW = ctx.measureText(label).width * zoom;
+          literalFrame.labels.push({ id: node.id, x: panX + node.x * zoom - textW / 2,
+            y: panY + (node.y + glyphR + 4) * zoom, width: textW, height: 13 * Math.max(1, zoom), fontSize: 11 * Math.max(1, zoom) });
         }
         ctx.restore();
         continue;
@@ -1431,7 +1660,7 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
       // Reserve space for focus stats on the right so filename/path never collide
       let reservedRightW = 12;
       if (isFocus) {
-        const statsFont = '600 10.5px system-ui, -apple-system, sans-serif';
+        const statsFont = '600 11px system-ui, -apple-system, sans-serif';
         ctx.font = statsFont;
         const usedByW = ctx.measureText(`Used by: ${node.node.direct_dependent_count}`).width;
         const usesW = ctx.measureText(`Uses: ${node.node.direct_dependency_count}`).width;
@@ -1464,6 +1693,8 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
         filenameFont
       );
       ctx.fillText(displayFilename, textX, nameY);
+      literalFrame.labels.push({ id: node.id, x: panX + textX * zoom, y: panY + (nameY - (isFocus ? 13.5 : 12.5)) * zoom,
+        width: ctx.measureText(displayFilename).width * zoom, height: (isFocus ? 13.5 : 12.5) * zoom, fontSize: (isFocus ? 13.5 : 12.5) * zoom });
 
       // Relative Path (omitted in semantic glyph overview for non-focused cards)
       if (!isGlyphOverview) {
@@ -1479,11 +1710,13 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
           pathFont
         );
         ctx.fillText(displayPath, textX, pathY);
+        literalFrame.labels.push({ id: node.id, x: panX + textX * zoom, y: panY + (pathY - (isFocus ? 11.5 : 11)) * zoom,
+          width: ctx.measureText(displayPath).width * zoom, height: (isFocus ? 11.5 : 11) * zoom, fontSize: (isFocus ? 11.5 : 11) * zoom });
       }
 
       // Badges for Focus Node (dependencies and dependents counts in clear, plain language)
       if (isFocus) {
-        ctx.font = '600 10.5px system-ui, -apple-system, sans-serif';
+        ctx.font = '600 11px system-ui, -apple-system, sans-serif';
         ctx.textAlign = 'right';
         ctx.fillStyle = isLight ? '#0284c7' : '#38bdf8';
         ctx.fillText(`Used by: ${node.node.direct_dependent_count}`, left + node.width - 12, top + 22);
@@ -1497,6 +1730,10 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
     }
 
     frameGenerationRef.current += 1;
+    denseInteractionFrameRef.current = literalFrame;
+    paintedDenseLayoutRef.current = curLayout;
+    publishLedger(literalFrame.ledger);
+    window.__prebaseGraphPresentation = literalFrame;
     if (typeof window !== 'undefined') {
       window.__prebaseRelationshipDebug = {
         mode: 'dense',
@@ -1519,7 +1756,7 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
         viewport: { ...viewportRef.current },
         canvas: { width: canvas.width, height: canvas.height },
         renderedNodeCount: curLayout.nodes.length,
-        renderedEdgeCount: curLayout.edges.length,
+        renderedEdgeCount: literalIds.size,
         nodes: curLayout.nodes.map((n) => {
           const screenX = viewportRef.current.panX + n.x * viewportRef.current.zoom;
           const screenY = viewportRef.current.panY + n.y * viewportRef.current.zoom;
@@ -1538,7 +1775,7 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
     }
 
     ctx.restore();
-  }, [dimensions, selectedNodeId, selectedAreaId, selectedEdgeId, keyboardNodeId, palette, isLight, isVisible, nodeAppearance, effectiveArrangement, networkPreset, layoutResetCounter, prefersReducedMotion, computeSimBounds, focusNodeId, languageFilter, graphData.focusKind, graphData.focusArea, requestRender]);
+  }, [dimensions, selectedNodeId, selectedAreaId, selectedEdgeId, keyboardNodeId, palette, isLight, isVisible, nodeAppearance, effectiveArrangement, networkPreset, layoutResetCounter, prefersReducedMotion, computeSimBounds, focusNodeId, languageFilter, graphData.focusKind, graphData.focusArea, graphData.omission.omittedEdges, requestRender, linkVisibility, openGroupId, openLinkId, denseProjection]);
 
   renderFrameRef.current = renderFrame;
 
@@ -1768,24 +2005,12 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
           outPort: { x: sNode.x, y: sNode.y },
         };
       }
-      const isDet = nodeAppearanceRef.current === 'detailed';
-      for (const node of layoutRef.current.nodes) {
-        if (!isDet) {
-          const r = (node.isFocus ? 18 : 11) + 4;
-          if (Math.hypot(worldX - node.x, worldY - node.y) <= r) {
-            return node;
-          }
-          continue;
-        }
-        const left = node.x - node.width / 2;
-        const right = node.x + node.width / 2;
-        const top = node.y - node.height / 2;
-        const bottom = node.y + node.height / 2;
-
-        if (worldX >= left && worldX <= right && worldY >= top && worldY <= bottom) {
-          return node;
-        }
-      }
+      const frame = denseInteractionFrameRef.current;
+      const camera = viewportRef.current;
+      if (denseFrameRef.current || !frame || paintedDenseLayoutRef.current !== layoutRef.current || frame.viewport.x !== camera.panX || frame.viewport.y !== camera.panY || frame.viewport.k !== camera.zoom) return null;
+      const sx = worldX * camera.zoom + camera.panX, sy = worldY * camera.zoom + camera.panY;
+      const card = frame.cards.find(mark => sx >= mark.x && sx <= mark.x + mark.width && sy >= mark.y && sy <= mark.y + mark.height);
+      if (card) return layoutRef.current.nodes.find(node => node.id === card.id) ?? null;
       return null;
     },
     [findSimNodeAt]
@@ -1842,24 +2067,17 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
         }
         return null;
       }
-      for (const edge of layoutRef.current.edges) {
-        // Approximate distance to cubic bezier curve by sampling 10 points
-        for (let t = 0; t <= 1; t += 0.1) {
-          const invT = 1 - t;
-          const px =
-            invT * invT * invT * edge.startX +
-            3 * invT * invT * t * edge.cp1X +
-            3 * invT * t * t * edge.cp2X +
-            t * t * t * edge.endX;
-          const py =
-            invT * invT * invT * edge.startY +
-            3 * invT * invT * t * edge.cp1Y +
-            3 * invT * t * t * edge.cp2Y +
-            t * t * t * edge.endY;
-
-          const distSq = (worldX - px) * (worldX - px) + (worldY - py) * (worldY - py);
-          if (distSq <= HIT_THRESHOLD * HIT_THRESHOLD) {
-            return edge;
+      const frame = denseInteractionFrameRef.current;
+      const camera = viewportRef.current;
+      if (!frame || paintedDenseLayoutRef.current !== layoutRef.current || frame.viewport.x !== camera.panX || frame.viewport.y !== camera.panY || frame.viewport.k !== camera.zoom) return null;
+      const sx = worldX * camera.zoom + camera.panX, sy = worldY * camera.zoom + camera.panY;
+      for (const mark of frame.edges) {
+        for (let i = 1; i < mark.points.length; i++) {
+          const a = mark.points[i - 1], b = mark.points[i];
+          const dx = b.x - a.x, dy = b.y - a.y;
+          const t = Math.max(0, Math.min(1, ((sx - a.x) * dx + (sy - a.y) * dy) / (dx * dx + dy * dy || 1)));
+          if (Math.hypot(sx - a.x - t * dx, sy - a.y - t * dy) <= 6) {
+            return layoutRef.current.edges.find(edge => edge.id === mark.id) ?? null;
           }
         }
       }
@@ -1876,6 +2094,7 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
         // ignored
       }
     }
+    gestureDebugRef.current = { ...gestureDebugRef.current, phase: 'released', pointerId: null, captured: false };
     isDraggingRef.current = false;
     draggedSimNodeIdRef.current = null;
     activePointerIdRef.current = null;
@@ -1883,6 +2102,7 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
   }, []);
 
   const handlePointerDown = useCallback((e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!e.isPrimary || activePointerIdRef.current !== null) return;
     if (e.button !== 0 && e.button !== 1) return; // Only primary or middle drag
     containerRef.current?.focus();
 
@@ -1908,12 +2128,15 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
       }
     }
 
+    gestureDebugRef.current = { hitId: draggedSimNodeIdRef.current, phase: 'started', pointerId: e.pointerId, captured: false };
     try {
       (e.target as HTMLElement).setPointerCapture(e.pointerId);
+      gestureDebugRef.current.captured = e.currentTarget.hasPointerCapture(e.pointerId);
     } catch {
       // ignored
     }
-  }, [screenToWorld, findSimNodeAt]);
+    requestRender();
+  }, [screenToWorld, findSimNodeAt, requestRender]);
 
   const handlePointerMove = useCallback(
     (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -1934,6 +2157,7 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
             const sim = simRef.current;
             const node = sim.nodesById.get(draggedSimNodeIdRef.current);
             if (node) {
+              gestureDebugRef.current.phase = 'moving';
               node.x = world.x + dragNodeOffsetRef.current.dx;
               node.y = world.y + dragNodeOffsetRef.current.dy;
               node.vx = 0;
@@ -1993,9 +2217,10 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
 
   const handlePointerUp = useCallback(
     (e: React.PointerEvent<HTMLCanvasElement>) => {
-      if (!isDraggingRef.current) return;
+      if (!isDraggingRef.current || activePointerIdRef.current !== e.pointerId) return;
       const wasDragging = hasDraggedRef.current;
       cleanUpPointerGesture(e);
+      requestRender();
 
       if (!wasDragging) {
         // Single Click -> Selection
@@ -2003,6 +2228,28 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
         const screenX = e.clientX - rect.left;
         const screenY = e.clientY - rect.top;
         const world = screenToWorld(screenX, screenY);
+
+        const frame = effectiveArrangementRef.current === 'dense' ? denseFrameRef.current : null;
+        if (frame) {
+          const camera = viewportRef.current;
+          if (frame.viewport.x !== camera.panX || frame.viewport.y !== camera.panY || frame.viewport.k !== camera.zoom) return;
+          const card = frame.cards.find(c => screenX >= c.x && screenX <= c.x + c.width && screenY >= c.y && screenY <= c.y + c.height);
+          const label = frame.labels.find(c => screenX >= c.x && screenX <= c.x + c.width && screenY >= c.y && screenY <= c.y + c.height);
+          const group = denseGroupsRef.current.find(g => g.id === (card?.id ?? label?.id));
+          if (group) {
+            setOpenGroupId(group.id); setOpenLinkId(null); setMemberQuery('');
+            if (group.nodes.length === 1) onSelectNode(group.nodes[0].node);
+            return;
+          }
+          const link = frame.edges.find(edge => edge.points.some((point, i) => {
+            if (!i) return false;
+            const prev = edge.points[i - 1], dx = point.x - prev.x, dy = point.y - prev.y;
+            const t = Math.max(0, Math.min(1, ((screenX - prev.x) * dx + (screenY - prev.y) * dy) / (dx * dx + dy * dy || 1)));
+            return Math.hypot(screenX - prev.x - t * dx, screenY - prev.y - t * dy) <= 6;
+          }));
+          if (link) { setOpenLinkId(link.id); setOpenGroupId(null); return; }
+          setOpenGroupId(null); setOpenLinkId(null);
+        }
 
         const hitNode = findNodeAt(world.x, world.y);
         if (hitNode) {
@@ -2035,14 +2282,16 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
         onSelectEdge(null);
       }
     },
-    [cleanUpPointerGesture, screenToWorld, findNodeAt, findEdgeAt, isAreaAnchorHit, graphData.focusArea, onSelectArea, onSelectNode, onSelectEdge, onAnnounce]
+    [requestRender, cleanUpPointerGesture, screenToWorld, findNodeAt, findEdgeAt, isAreaAnchorHit, graphData.focusArea, onSelectArea, onSelectNode, onSelectEdge, onAnnounce]
   );
 
   const handlePointerCancel = useCallback(
     (e: React.PointerEvent<HTMLCanvasElement>) => {
+      if (activePointerIdRef.current !== e.pointerId) return;
       cleanUpPointerGesture(e);
+      requestRender();
     },
-    [cleanUpPointerGesture]
+    [cleanUpPointerGesture, requestRender]
   );
 
   // Window blur / visibility cleanup
@@ -2315,6 +2564,7 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
         onNodeAppearanceChange={onNodeAppearanceChange}
         onSelectNode={onSelectNode}
         onSelectArea={onSelectArea}
+        onSelectAreaEdge={onSelectAreaEdge}
         onSelectEdge={onSelectEdge}
         onRefocusNodeInRelationships={(node) => {
           onSelectNetwork2DView?.('relationships');
@@ -2509,6 +2759,12 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
               </button>
             </div>
           )}
+          <label className="hud-segmented-group" style={{ padding: '4px 8px', gap: 6 }}>
+            Links
+            <select aria-label="Link visibility" value={linkVisibility} onChange={e => setLinkVisibility(e.target.value as LinkVisibility)}>
+              <option value="auto">Auto</option><option value="focused">Focused</option><option value="all">All links</option>
+            </select>
+          </label>
         </div>
 
         {/* Right Toolbar: Dense hint, Omission badge & Local View fit */}
@@ -2563,7 +2819,7 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
             className="hud-icon-btn"
             onClick={() => {
               hasUserAdjustedViewRef.current = false;
-              const targetBounds = effectiveArrangement === 'network' ? computeSimBounds(simRef.current) : layout.bounds;
+              const targetBounds = effectiveArrangement === 'network' ? computeSimBounds(simRef.current) : denseFitBounds;
               fitToGraph(targetBounds, dimensions.width, dimensions.height);
               onAnnounce?.('Fitted 2D relationship view to all visible nodes');
             }}
@@ -2597,6 +2853,25 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
         </div>
       </div>
 
+      {effectiveArrangement === 'dense' && (
+        <div className="graph-disclosure">
+          <span role="status">{graphData.nodes.length} files · {(paintLedger ?? denseProjection.ledger).eligible} relations · {(paintLedger ?? denseProjection.ledger).individual} individual · {(paintLedger ?? denseProjection.ledger).aggregate} grouped{(paintLedger ?? denseProjection.ledger).deferred > 0 ? ` · ${(paintLedger ?? denseProjection.ledger).deferred} deferred` : ''}{(paintLedger ?? denseProjection.ledger).omitted > 0 ? ` · ${(paintLedger ?? denseProjection.ledger).omitted} omitted by scope limit` : ''}</span>
+          {linkVisibility === 'focused' && !selectedNodeId && !focusNodeId && !openGroupId && <span> · Select a file or group to trace links</span>}
+          <details open={Boolean(openGroupId || openLinkId)} onToggle={e => { if (!e.currentTarget.open) { setOpenGroupId(null); setOpenLinkId(null); } }}>
+            <summary>Inspect files and exact relations</summary>
+            <label>Find file <input aria-label="Find relationship file" value={memberQuery} onChange={e => setMemberQuery(e.target.value)} /></label>
+            <div className="graph-disclosure-list">
+              {(openLinkId ? [] : (openGroupId ? groupedLayout.groups.find(g => g.id === openGroupId)?.nodes ?? [] : layout.nodes))
+                .filter(n => n.node.relative_path.toLowerCase().includes(memberQuery.toLowerCase()))
+                .map(n => <button key={n.id} type="button" aria-pressed={n.id === selectedNodeId} onClick={() => { onSelectNode(n.node); onSelectEdge(null); }} title={n.node.relative_path}>{n.node.relative_path}</button>)}
+              {(openLinkId ? denseProjection.links.find(l => l.id === openLinkId)?.contributors ?? [] : graphData.edges.map(e => e.edge).filter(e => selectedNodeId && (e.source_file_id === selectedNodeId || e.target_file_id === selectedNodeId)))
+                .map(e => <button key={e.id} type="button" onClick={() => onSelectEdge(e)}>{graphData.nodesById.get(e.source_file_id)?.node.relative_path ?? e.source_file_id} → {graphData.nodesById.get(e.target_file_id)?.node.relative_path ?? e.target_file_id} · {e.relationship_kind}</button>)}
+            </div>
+            <p>Groups follow folders and traversal roles. Select a file to inspect its directed relations. Zoom in for file cards.</p>
+          </details>
+        </div>
+      )}
+
       {/* Main Canvas Element */}
       <canvas
         ref={canvasRef}
@@ -2606,7 +2881,7 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerCancel}
         onPointerLeave={() => hoverControllerRef.current?.handlePointerLeaveCanvas()}
-        onLostPointerCapture={cleanUpPointerGesture}
+        onLostPointerCapture={handlePointerCancel}
         onDoubleClick={handleDoubleClick}
       />
     </div>

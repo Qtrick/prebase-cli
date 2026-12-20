@@ -104,14 +104,20 @@ def start_server(repo: Path, home: Path, port: int, log_path: Path):
     return proc, log_file, url
 
 
-def poll_until(page, fn_js: str, timeout_s: float = 5.0):
+def poll_until(page, fn_js: str, timeout_s: float = 5.0, phase: str = 'graph readiness'):
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         res = page.evaluate(fn_js)
         if res:
             return res
         time.sleep(0.04)
-    raise AssertionError(f'Timed out polling condition after {timeout_s}s')
+    # Sanitized bounded product geometry only; do not persist authenticated URL or trace.
+    debug = page.evaluate('() => window.__prebaseRelationshipDebug || null')
+    failure_dir = ROOT / 'test-results' / 'failure-artifacts' / 'campaign16-browser'
+    failure_dir.mkdir(parents=True, exist_ok=True)
+    (failure_dir / 'failure-debug.json').write_text(json.dumps({'phase': phase, 'debug': debug}, indent=2), encoding='utf-8')
+    page.screenshot(path=str(failure_dir / 'failure.png'))
+    raise AssertionError(f'Timed out during {phase} after {timeout_s}s; see {failure_dir}')
 
 
 def main() -> int:
@@ -131,7 +137,7 @@ def main() -> int:
         try:
             with sync_playwright() as p:
                 browser = p.chromium.launch(headless=True)
-                context = browser.new_context(viewport={'width': 1280, 'height': 800})
+                context = browser.new_context(viewport={'width': 1280, 'height': 800}, device_scale_factor=float(os.environ.get('PREBASE_TEST_DPR', '1')))
                 page = context.new_page()
                 errors = []
                 page.on('pageerror', lambda err: errors.append(str(err)))
@@ -192,6 +198,16 @@ def main() -> int:
                 page.screenshot(path=str(OUT / '03-network-balanced-dark.png'))
 
                 # Drag root node ~120 CSS px and verify smooth neighbor response + settle
+                # Re-read a current painted frame after toolbar/layout readiness.
+                net_dbg = poll_until(page, """() => {
+                    const d = window.__prebaseRelationshipDebug;
+                    const c = document.querySelector('.relationship-canvas');
+                    if (!d || !c || !d.simSettled || !d.cssRect) return null;
+                    const r = c.getBoundingClientRect();
+                    return Math.abs(r.width - d.dimensions.width) < 1 && Math.abs(r.height - d.dimensions.height) < 1
+                      && Math.abs(r.width - d.cssRect.width) < 1 && Math.abs(r.height - d.cssRect.height) < 1
+                      && Math.abs(r.left - d.cssRect.left) < 1 && Math.abs(r.top - d.cssRect.top) < 1 ? d : null;
+                }""", phase='current painted canvas geometry')
                 box = canvas.bounding_box()
                 assert box is not None
                 root_screen = next(n for n in net_dbg['nodes'] if n['id'] == root_init['id'])
@@ -202,12 +218,29 @@ def main() -> int:
 
                 before_gen = net_dbg['frameGeneration']
                 page.mouse.move(sx, sy)
-                page.wait_for_timeout(40)
                 page.mouse.down()
+                started = poll_until(page, f"""() => {{
+                    const d = window.__prebaseRelationshipDebug;
+                    return d && d.gesture && d.gesture.hitId === {json.dumps(root_init['id'])}
+                        && d.gesture.phase === 'started' && d.gesture.captured ? d : null;
+                }}""", phase='pointer captured on root')
+                # Unrelated touch/up must not steal or terminate the active mouse drag.
+                page.locator('.relationship-canvas').dispatch_event('pointerdown', {'pointerId': 9001, 'isPrimary': False, 'button': 0})
+                page.locator('.relationship-canvas').dispatch_event('pointerup', {'pointerId': 9001, 'isPrimary': False, 'button': 0})
+                expected_dx = 120 / started['viewport']['zoom']
                 for step in range(1, 6):
                     page.mouse.move(sx + 24 * step, sy + 8 * step)
-                    page.wait_for_timeout(30)
+                    poll_until(page, f"""() => {{
+                        const d = window.__prebaseRelationshipDebug;
+                        const r = d && d.simNodes.find(n => n.isFocus);
+                        return d && d.gesture?.phase === 'moving' && r
+                            && Math.abs(r.x - ({root_init['x']} + {24 * step} / {started['viewport']['zoom']})) < 2 ? d : null;
+                    }}""", phase=f'root world movement step {step}')
                 page.mouse.up()
+                poll_until(page, """() => {
+                    const d = window.__prebaseRelationshipDebug;
+                    return d && d.gesture?.phase === 'released' && d.gesture.pointerId === null ? d : null;
+                }""", phase='pointer release')
 
                 settled_after_drag = poll_until(
                     page,
@@ -217,10 +250,12 @@ def main() -> int:
                         const r = d.simNodes && d.simNodes.find(n => n.isFocus);
                         return r && r.x > 60 ? d : null;
                     }}''',
+                    phase='post-gesture settling and root displacement',
                 )
                 root_after = next(n for n in settled_after_drag['simNodes'] if n['isFocus'])
                 n_after = next(n for n in settled_after_drag['simNodes'] if n['id'] == neighbor_id)
                 assert root_after['x'] > 60, root_after
+                assert abs(root_after['x'] - root_init['x'] - expected_dx) < 2, (root_after, expected_dx)
                 assert n_after['x'] > n_before['x'] + 40, (n_before, n_after)
 
                 # Switch to Directional preset

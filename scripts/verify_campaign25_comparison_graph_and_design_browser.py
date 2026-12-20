@@ -246,7 +246,7 @@ def main() -> int:
                     line_cb.check()
                     expect(line_cb).to_be_checked()
 
-                    first_area = page.evaluate("() => window.__prebaseHistoryCompare2DDebug.getAreas()[0]")
+                    first_area = poll_until(page, "() => window.__prebaseHistoryCompare2DDebug.getAreas()[0] || null", timeout_s=5.0, description="current painted comparison hub after line changes")
                     canvas_box = graph_wrap.locator("canvas.history-2d-canvas").bounding_box()
                     assert canvas_box is not None
                     page.mouse.click(canvas_box["x"] + first_area["screenX"], canvas_box["y"] + first_area["screenY"])
@@ -260,10 +260,23 @@ def main() -> int:
                     page.wait_for_timeout(300)
                     page.screenshot(path=str(OUT_DIR / "c25_focused_compact_lines_dark_1500.png"))
 
+                    # Enter readable semantic detail before comparing actual painted centers.
+                    for _ in range(12):
+                        if page.evaluate("() => window.__prebaseHistoryCompare2DDebug.getProjectedNodes().length > 0"):
+                            break
+                        generation = page.evaluate("() => window.__prebaseHistoryCompare2DDebug.getFrameGeneration()")
+                        graph_wrap.get_by_role("button", name="Zoom in graph", exact=True).click()
+                        poll_until(page, f"() => window.__prebaseHistoryCompare2DDebug.getFrameGeneration() > {generation}", timeout_s=5.0, description="comparison zoom completed frame")
+                    assert page.evaluate("() => window.__prebaseHistoryCompare2DDebug.getProjectedNodes().length > 0"), "Expected readable comparison file nodes after zoom"
                     # Detailed toggle preserves camera & centers
                     centers_compact = page.evaluate("() => window.__prebaseHistoryCompare2DDebug.getProjectedNodes().map(n => [n.id, n.cx, n.cy])")
                     graph_wrap.get_by_role("button", name="Detailed", exact=True).click()
-                    page.wait_for_timeout(150)
+                    poll_until(
+                        page,
+                        "() => window.__prebaseHistoryCompare2DDebug.getMetrics().appearance === 'detailed' && window.__prebaseHistoryCompare2DDebug.getProjectedNodes().length > 0",
+                        timeout_s=5.0,
+                        description="detailed comparison painted",
+                    )
                     centers_detailed = page.evaluate("() => window.__prebaseHistoryCompare2DDebug.getProjectedNodes().map(n => [n.id, n.cx, n.cy])")
                     assert centers_compact == centers_detailed, "Compact <-> Detailed shifted node centers!"
                     page.screenshot(path=str(OUT_DIR / "c25_focused_detailed_lines_dark_1500.png"))

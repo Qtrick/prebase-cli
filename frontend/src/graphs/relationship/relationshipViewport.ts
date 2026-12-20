@@ -14,7 +14,7 @@ export interface CanvasSize {
 export const MIN_FIT_ZOOM = 0.15;
 export const MAX_FIT_ZOOM = 1.6;
 export const READABLE_ENTRY_MIN_ZOOM = 0.72;
-export const HUD_SAFE_TOP_INSET = 48;
+export const HUD_SAFE_TOP_INSET = 96;
 
 const MIN_PADDING = 32;
 const MAX_PADDING = 64;

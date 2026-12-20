@@ -24,6 +24,31 @@
   cursor: grabbing;
 }
 
+.graph-disclosure {
+  position: absolute;
+  bottom: 12px;
+  left: 16px;
+  max-width: min(620px, calc(100% - 32px));
+  z-index: 11;
+  color: var(--text-secondary);
+  background: var(--bg-primary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.graph-disclosure summary { cursor: pointer; color: var(--text-primary); }
+.graph-disclosure details[open] { padding: 10px; border: 1px solid var(--border-subtle); border-radius: var(--radius-md); }
+.graph-disclosure input, .hud-segmented-group select {
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  font: inherit;
+}
+.graph-disclosure-list { max-height: min(260px, 35vh); overflow: auto; display: flex; flex-direction: column; margin-top: 8px; }
+.graph-disclosure-list button { text-align: left; overflow-wrap: anywhere; padding: 5px; font: inherit; color: var(--text-primary); background: transparent; border: 0; cursor: pointer; }
+.graph-disclosure-list button:hover, .graph-disclosure-list button[aria-pressed='true'] { background: var(--bg-hover); }
+.graph-disclosure p { margin: 8px 0 0; }
+
 /* Floating HUD Controls Overlay */
 .relationship-hud {
   position: absolute;
@@ -34,7 +59,7 @@
   justify-content: space-between;
   align-items: center;
   flex-wrap: wrap;
-  gap: var(--space-8, 8px);
+  gap: 44px var(--space-8, 8px);
   pointer-events: none;
   z-index: 10;
 }

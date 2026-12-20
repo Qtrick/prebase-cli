@@ -230,6 +230,9 @@ jobs:
       - name: Run Campaign 27 Historical Relationships Restoration Verification
         run: python3 scripts/verify_campaign27_historical_relationships_browser.py
 
+      - name: Run Campaign 28 Adaptive Graph Readability Verification
+        run: python3 scripts/verify_campaign28_adaptive_graph_readability_browser.py
+
       - name: Run Performance Benchmarks
         run: ./scripts/benchmark.sh
 
@@ -363,6 +366,8 @@ jobs:
           python scripts/verify_campaign26b_dual_2d_views_browser.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/verify_campaign27_historical_relationships_browser.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/verify_campaign28_adaptive_graph_readability_browser.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload browser failure artifacts on failure

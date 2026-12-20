@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildComparison2DLayout,
+  projectComparisonPaint,
   formatLineStatsLabel,
   hitTestComparison2D,
   intersectShapeBoundary,
@@ -246,5 +247,30 @@ describe('comparison2DLayout', () => {
     });
     expect(rPt.x).toBeCloseTo(100, 4);
     expect(rPt.y).toBeCloseTo(122, 4);
+  });
+});
+
+
+describe('comparison paint disclosure', () => {
+  it('hides unreadable cards and their hit targets without changing canonical status counts', () => {
+    const layout = buildComparison2DLayout({model:makeModel(),appearance:'detailed'});
+    const projected = projectComparisonPaint(layout,{x:400,y:300,k:0.4},800,600,false);
+    expect(projected.nodes).toHaveLength(0);
+    expect(projected.edges.every(e=>e.kind==='area_aggregate')).toBe(true);
+    expect(projected.counts).toBe(layout.counts);
+    expect(layout.nodes).toHaveLength(2);
+    for(const n of layout.nodes) expect(hitTestComparison2D(projected,n.cx,n.cy)?.kind).not.toBe('node');
+  });
+
+  it('accepts only nonoverlapping cards including line-stat reservations, preserving entry identities', () => {
+    const layout = buildComparison2DLayout({model:makeModel(),appearance:'detailed'});
+    const prototype = layout.nodes[0];
+    const nodes = [0,1,2].map(i=>({...prototype,id:String(i),cx:200+i*40,cy:200,x:126+i*40,y:181}));
+    const fixture = {...layout,areas:[],nodes,edges:[]};
+    const projected = projectComparisonPaint(fixture,{x:0,y:0,k:1.2},900,600,true);
+    expect(projected.nodes).toHaveLength(1);
+    expect(projected.nodes[0]).toBe(nodes[0]);
+    expect(projected.nodes[0].entry).toBe(prototype.entry);
+    expect(projectComparisonPaint(fixture,{x:0,y:0,k:1.2},900,600,true)).toEqual(projected);
   });
 });

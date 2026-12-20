@@ -559,7 +559,7 @@ export const HistoryEmbeddedNetworkGraph: React.FC<HistoryEmbeddedNetworkGraphPr
         <span className="history-graph-effective-note mono">
           {effectiveBase ? effectiveBase.slice(0, 7) : 'empty'} → {effectiveTarget.slice(0, 7)}
           {layout2D
-            ? ` · ${layout2D.counts.visibleNodes} shown${layout2D.counts.collapsedInAreas > 0 ? ` (${layout2D.counts.collapsedInAreas} collapsed in areas)` : ''}${layout2D.counts.hiddenUnchanged > 0 ? ` (${layout2D.counts.hiddenUnchanged} unchanged hidden)` : ''}${layout2D.counts.omittedNodes > 0 ? ` (${layout2D.counts.omittedNodes} omitted)` : ''}`
+            ? ` · ${layout2D.counts.visibleNodes} scoped files · detail on zoom${layout2D.counts.collapsedInAreas > 0 ? ` (${layout2D.counts.collapsedInAreas} collapsed in areas)` : ''}${layout2D.counts.hiddenUnchanged > 0 ? ` (${layout2D.counts.hiddenUnchanged} unchanged hidden)` : ''}${layout2D.counts.omittedNodes > 0 ? ` (${layout2D.counts.omittedNodes} omitted)` : ''}`
             : ''}
           {archLoading ? ' · loading edge deltas…' : ''}
           {archError ? ' · file changes only' : !archLoading && layout2D && !layout2D.counts.edgeDeltaAvailable ? ' · target dependency context' : ''}

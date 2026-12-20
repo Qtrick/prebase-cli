@@ -830,18 +830,48 @@ export function hitTestComparison2D(
   let bestDist = 8 / Math.max(0.35, scale);
   for (const edge of layout.edges) {
     if (edge.kind === 'membership') continue;
-    const d = pointToSegmentDist(
-      worldX,
-      worldY,
-      edge.sourceX,
-      edge.sourceY,
-      edge.targetX,
-      edge.targetY
-    );
+    const dx=edge.targetX-edge.sourceX, dy=edge.targetY-edge.sourceY;
+    const length=Math.hypot(dx,dy)||1;
+    const offset=edge.isBidirectional?Math.min(26,length*0.14):0;
+    const cx=(edge.sourceX+edge.targetX)/2-dy/length*offset;
+    const cy=(edge.sourceY+edge.targetY)/2+dx/length*offset;
+    let d=Infinity;
+    let previous={x:edge.sourceX,y:edge.sourceY};
+    const steps=offset?16:1;
+    for(let i=1;i<=steps;i++) {
+      const t=i/steps,u=1-t;
+      const point={x:u*u*edge.sourceX+2*u*t*cx+t*t*edge.targetX,y:u*u*edge.sourceY+2*u*t*cy+t*t*edge.targetY};
+      d=Math.min(d,pointToSegmentDist(worldX,worldY,previous.x,previous.y,point.x,point.y));
+      previous=point;
+    }
     if (d <= bestDist) {
       bestDist = d;
       bestEdge = edge;
     }
   }
   return bestEdge ? { kind: 'edge', edge: bestEdge } : null;
+}
+
+/** Draw-only acceptance; comparison topology, status counts and revision entries stay authoritative. */
+export function projectComparisonPaint(
+  layout: Comparison2DLayout,
+  viewport: {x:number;y:number;k:number},
+  width: number,
+  height: number,
+  detail: boolean,
+): Comparison2DLayout {
+  const {x,y,k} = viewport;
+  const widthViewport = width-8, heightViewport = height-8;
+  const occupied = layout.areas.map(h=>({x:x+h.cx*k-90,y:y+(h.cy-h.radius)*k-8,width:180,height:(h.radius*2+40)*k+12}));
+  const nodes: Comparison2DNode[] = [];
+  if (detail) for (const node of layout.nodes) {
+    // Reserve the same detailed footprint in Compact, including line-change text above.
+    const width = Math.max(148,node.width), height = Math.max(38,node.height);
+    const r = {x:x+(node.cx-width/2)*k-6,y:y+(node.cy-height/2-24)*k-6,width:width*k+12,height:(height+44)*k+12};
+    if (r.x<8 || r.y<8 || r.x+r.width>widthViewport || r.y+r.height>heightViewport) continue;
+    if (occupied.some(o=>r.x<o.x+o.width && r.x+r.width>o.x && r.y<o.y+o.height && r.y+r.height>o.y)) continue;
+    occupied.push(r); nodes.push(node);
+  }
+  const ids = new Set(nodes.map(n=>n.id));
+  return {...layout,nodes,edges:layout.edges.filter(e=>e.kind==='area_aggregate' || (e.kind==='membership' ? ids.has(e.targetId) : ids.has(e.sourceId)&&ids.has(e.targetId)))};
 }
