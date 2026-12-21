@@ -159,7 +159,11 @@ describe('HistoryGroupingPanel', () => {
     expect(html).toContain('Commit themes (AI)');
     expect(html).toContain('Analyze commit themes');
     expect(html).toContain('Loaded history (3)');
-    expect(html).toContain('Compared unique (2)');
+    // Closed product pickers render only the selected option; popup choices are
+    // exercised by the browser grouping scope interaction.
+    expect(html).toContain('aria-label="Commit grouping scope"');
+    expect(html).toContain('aria-haspopup="listbox"');
+    expect(html).toContain('aria-expanded="false"');
     expect(prepareSpy).not.toHaveBeenCalled();
   });
 

@@ -332,7 +332,7 @@ def main():
             assert page.evaluate("() => window.__prebaseNetworkDebug.getHideGroupLabelsOnMovement()") is True
 
             page.keyboard.press("Escape")
-            page.locator("button.mode-btn:has-text('2D Relationships')").click()
+            page.locator("button.mode-btn:has-text('2D Graph')").click()
             time.sleep(0.15)
             more_btn.click()
             assert page.locator('[role="menuitemcheckbox"]:has-text("Hide group labels upon graph movement")').count() == 0

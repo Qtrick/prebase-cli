@@ -1,3 +1,4 @@
+import { ProductSelect } from './ProductSelect';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, ChevronDown, ChevronRight, Code2, FileWarning, Search } from 'lucide-react';
 import { AnalysisIssue, FileNode, GraphSnapshot } from '../types/graph';
@@ -376,22 +377,7 @@ export function AnalysisPage({
                     }}
                   />
                 </label>
-                <select
-                  aria-label="Issue category"
-                  value={categories.includes(category) ? category : 'all'}
-                  onChange={(e) => {
-                    setCategory(e.target.value);
-                    setLimit(100);
-                  }}
-                >
-                  <option value="all">All issues ({issues.length})</option>
-                  {categories.map((kind) => (
-                    <option key={kind} value={kind}>
-                      {issueKindLabel(kind)} (
-                      {issues.filter((issue) => issue.issue_kind === kind).length})
-                    </option>
-                  ))}
-                </select>
+                <ProductSelect ariaLabel="Issue category" value={categories.includes(category) ? category : 'all'} onChange={value => {setCategory(value);setLimit(100);}} options={[{value:'all',label:`All issues (${issues.length})`},...categories.map(kind => ({value:kind,label:`${issueKindLabel(kind)} (${issues.filter(issue => issue.issue_kind === kind).length})`}))]} />
               </div>
             )}
 

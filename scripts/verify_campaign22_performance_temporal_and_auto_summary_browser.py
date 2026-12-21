@@ -16,6 +16,7 @@ import tempfile
 import time
 from pathlib import Path
 from playwright.sync_api import expect, sync_playwright
+from product_picker_test_helpers import choose_product_option
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from browser_test_helpers import poll_until
@@ -351,16 +352,12 @@ def main() -> None:
                         f"Expected lazy History/Tree metrics without Architecture initially, got: {first_sim_req}"
                     )
                     # Select feat/temporal-graph in add dropdown and add it, then set it as Target B!
-                    feat_opt_val = page.evaluate("""() => {
-                        const sel = document.querySelector('.snapshot-sim-select');
-                        if (!sel) return null;
-                        for (const o of sel.options) {
-                            if (o.textContent && o.textContent.includes('feat/temporal-graph')) return o.value;
-                        }
-                        return sel.options[0]?.value || null;
-                    }""")
-                    if feat_opt_val:
-                        page.locator(".snapshot-sim-select").select_option(feat_opt_val)
+                    cohort_picker = page.get_by_label("Add commit or branch to similarity cohort", exact=True)
+                    if cohort_picker.is_enabled():
+                        cohort_picker.click()
+                        options = page.get_by_role("listbox").get_by_role("option")
+                        feature = options.filter(has_text='feat/temporal-graph')
+                        (feature.first if feature.count() else options.first).click()
                     add_btn = page.locator(".snapshot-sim-add-row button", has_text="Add snapshot")
                     if add_btn.is_enabled():
                         add_btn.click()
@@ -456,7 +453,7 @@ def main() -> None:
                     # Configure session-only key & enable Automatically generate summaries in Settings
                     page.locator("button.bottom-nav-item", has_text="Settings").click()
                     page.wait_for_selector(".ai-settings-content", timeout=10000)
-                    page.locator("select[aria-label='Key storage mode']").select_option("session")
+                    choose_product_option(page, page.get_by_label("Key storage mode", exact=True), "session")
                     page.locator("input[aria-label='Gemini API key']").fill("AIzaSyFakeAutoTestKey123456")
                     page.locator("button[type='submit']", has_text="Save Key").click()
                     expect(page.locator(".ai-settings-content")).to_contain_text("Session-only", timeout=5000)

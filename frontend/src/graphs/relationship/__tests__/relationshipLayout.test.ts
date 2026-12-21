@@ -240,8 +240,8 @@ describe('computeRelationshipLayout', () => {
     });
   });
 
-  describe('Responsive Fallback (Vertical Mode < 640px)', () => {
-    it('switches to vertical layout when viewport width is below 640px threshold', () => {
+  describe('Narrow horizontal direction (C29)', () => {
+    it('preserves directed horizontal banks below 640px', () => {
       const narrowViewport = { width: 500, height: 750 };
       const nodes = [
         makeNode('d1', 'src/d1.ts'),
@@ -254,24 +254,17 @@ describe('computeRelationshipLayout', () => {
 
       const layout = computeRelationshipLayout(graphData, narrowViewport);
 
-      expect(layout.isVertical).toBe(true);
+      expect(layout.isVertical).toBe(false);
 
       const nodeD1 = layout.nodes.find((n) => n.id === 'd1')!;
       const nodeF = layout.nodes.find((n) => n.id === 'f')!;
       const nodeM1 = layout.nodes.find((n) => n.id === 'm1')!;
 
-      // Vertical row positioning: ROW_SPACING = 180
-      // Dependents at top (negative Y), Focus at 0, Dependencies at bottom (positive Y)
-      expect(nodeD1.y).toBe(-180);
-      expect(nodeF.y).toBe(0);
-      expect(nodeM1.y).toBe(180);
-
-      expect(nodeD1.y).toBeLessThan(nodeF.y);
-      expect(nodeF.y).toBeLessThan(nodeM1.y);
-
-      // Ports in vertical mode: inPort at top, outPort at bottom
-      expect(nodeF.inPort.y).toBe(nodeF.y - nodeF.height / 2);
-      expect(nodeF.outPort.y).toBe(nodeF.y + nodeF.height / 2);
+      // Narrow stages keep the same directional grammar; pan handles overflow.
+      expect(nodeD1.x).toBeLessThan(nodeF.x);
+      expect(nodeF.x).toBeLessThan(nodeM1.x);
+      expect(nodeF.inPort.x).toBe(nodeF.x - nodeF.width / 2);
+      expect(nodeF.outPort.x).toBe(nodeF.x + nodeF.width / 2);
     });
   });
 
@@ -357,7 +350,7 @@ describe('computeRelationshipLayout', () => {
       }
     });
 
-    it('packs 72 direct dependents into compact vertical grid on narrow (<640px) viewports', () => {
+    it('packs 72 direct dependents into horizontal banks on narrow viewports', () => {
       const nodes = [makeNode('focus', 'src/types/graph.ts')];
       const edges: DependencyEdge[] = [];
       for (let i = 1; i <= 72; i++) {
@@ -369,10 +362,10 @@ describe('computeRelationshipLayout', () => {
       const graphData = deriveRelationshipGraph(snapshot, 'focus', { depth: 1, direction: 'both' });
 
       const layout = computeRelationshipLayout(graphData, { width: 540, height: 760 });
-      expect(layout.isVertical).toBe(true);
+      expect(layout.isVertical).toBe(false);
       expect(layout.nodes).toHaveLength(73);
-      // Bounded grid width (at most 2-3 columns), not a 72-card-wide horizontal row
-      expect(layout.bounds.width).toBeLessThan(800);
+      const focus = layout.nodes.find(n => n.id === 'focus')!;
+      expect(layout.nodes.filter(n => n.id !== 'focus').every(n => n.x < focus.x)).toBe(true);
     });
   });
 });

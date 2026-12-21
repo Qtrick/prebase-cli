@@ -180,7 +180,6 @@ export function buildComparison2DLayout(params: {
     appearance = 'compact',
     focusedAreaId = null,
     showUnchanged = false,
-    showLineChanges = false,
     selectedNodeId = null,
     searchQuery = '',
     viewportAspect = 1.25,
@@ -726,10 +725,12 @@ export function buildComparison2DLayout(params: {
     maxY = Math.max(maxY, hub.cy + labelMarginBottom);
   }
 
+  // Paint acceptance reserves a shared readable footprint for both appearances.
+  // Fit must reserve that same footprint or Compact can fit a file that is always culled.
   for (const node of laidOutNodes) {
-    const halfW = appearance === 'compact' ? Math.max(node.radius + 36, 48) : node.width / 2 + 12;
-    const topPad = (appearance === 'compact' ? node.radius : node.height / 2) + (showLineChanges ? 22 : 8);
-    const bottomPad = appearance === 'compact' ? node.radius + 24 : node.height / 2 + 10;
+    const halfW = Math.max(148, node.width) / 2 + 12;
+    const topPad = Math.max(38, node.height) / 2 + 30;
+    const bottomPad = Math.max(38, node.height) / 2 + 26;
     minX = Math.min(minX, node.cx - halfW);
     maxX = Math.max(maxX, node.cx + halfW);
     minY = Math.min(minY, node.cy - topPad);

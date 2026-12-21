@@ -269,7 +269,7 @@ def main():
 
                         assert "network-mode-switcher" in dom_output, "DOM missing .network-mode-switcher"
                         assert "3D Overview" in dom_output, "DOM missing '3D Overview' button"
-                        assert "2D Relationships" in dom_output, "DOM missing '2D Relationships' button"
+                        assert "2D Graph" in dom_output, "DOM missing '2D Relationships' button"
                         assert "relationship-container" in dom_output, "DOM missing .relationship-container"
                         assert "relationship-canvas" in dom_output, "DOM missing .relationship-canvas"
 

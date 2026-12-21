@@ -2,8 +2,8 @@
 """
 PreBase Campaign 16 Browser Verification:
 1. Adaptive 2D layered layout on 72-dependent hub: balanced multi-lane packing,
-   readable initial framing, Fit view full bounds, narrow grid fallback, and zero .meta-tags overflow.
-2. Selectable 2D Network submode: Layered <-> Network toggle in HUD, left-only presets
+   readable initial framing, Fit view full bounds, narrow horizontal banks, and zero .meta-tags overflow.
+2. Explicit Spatial network layout opt-in through product picker, left-only presets
    (Balanced, Directional, Spread out, Reset layout) absent in layered/3D.
 3. Real damped physics during root drag (continuous intermediate neighbor frames + settled stop),
    preset transitions, deterministic Reset layout to (0, 0), and dark/light theme parity.
@@ -20,7 +20,7 @@ from pathlib import Path
 from playwright.sync_api import sync_playwright, expect
 
 ROOT = Path(__file__).resolve().parent.parent
-BIN = ROOT / ('target/release/prebase.exe' if os.name == 'nt' else 'target/release/prebase')
+BIN = Path(os.environ.get('PREBASE_BIN') or ROOT / ('target/release/prebase.exe' if os.name == 'nt' else 'target/release/prebase'))
 OUT = ROOT / 'test-results' / 'campaign16-browser'
 
 
@@ -176,10 +176,13 @@ def main() -> int:
                 page.wait_for_timeout(150)
                 page.screenshot(path=str(OUT / '02-layered-72dep-fit.png'))
 
-                # Navigate to sparse 4-dependent file (core.ts) -> automatic network arrangement
+                # Navigate to sparse 4-dependent file (core.ts) -> explicit Spatial network opt-in (C29 horizontal is default)
                 base_origin = page.url.split('?')[0]
                 page.goto(f'{base_origin}?view=2d&focus=frontend/src/small/core.ts', wait_until='domcontentloaded')
                 expect(page.locator('.relationship-canvas')).to_be_visible(timeout=15000)
+
+                page.get_by_role('button', name='Relationship layout', exact=True).click()
+                page.get_by_role('option', name='Spatial network', exact=True).click()
 
                 net_dbg = poll_until(
                     page,

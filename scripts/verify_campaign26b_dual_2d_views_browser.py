@@ -135,10 +135,10 @@ def main() -> int:
                     page.on("pageerror", lambda err: page_errors.append(str(err)))
 
                     page.goto(url, wait_until="domcontentloaded")
-                    page.wait_for_selector("button:has-text('2D Relationships')", timeout=15000)
+                    page.wait_for_selector("button:has-text('2D Graph')", timeout=15000)
 
                     # 1. Switch to 2D -> defaults to Area map
-                    page.locator("button:has-text('2D Relationships')").click()
+                    page.locator("button:has-text('2D Graph')").click()
                     mode_group = page.locator("[role='radiogroup'][aria-label='2D graph view']")
                     expect(mode_group).to_be_visible(timeout=10000)
                     area_btn = mode_group.get_by_role("radio", name="Area map")

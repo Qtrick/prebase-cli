@@ -3,6 +3,16 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { AnalysisPage } from '../AnalysisPage';
 import { readWorkspacePreferences, writeWorkspacePreferences } from '../SettingsPage';
 import type { AnalysisIssue, FileNode, GraphSnapshot } from '../../types/graph';
+import type { ProductSelectProps } from '../ProductSelect';
+
+const pickerProps = vi.hoisted(() => ({ current: null as ProductSelectProps | null }));
+vi.mock('../ProductSelect', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../ProductSelect')>();
+  return { ...original, ProductSelect: (props: ProductSelectProps) => {
+    pickerProps.current = props;
+    return <original.ProductSelect {...props} />;
+  } };
+});
 
 const node: FileNode = {
   id: 'src/problem.tsx', relative_path: 'src/problem.tsx', filename: 'problem.tsx',
@@ -29,8 +39,13 @@ describe('Analysis destination coverage and revision authority', () => {
       { file_path: 'missing/generated.ts', issue_kind: 'FutureDiagnosticKind', message: 'Unavailable generated source' },
       { file_path: node.relative_path, issue_kind: 'ParseError', message: 'Second recovery', line: 12 },
     ]));
-    expect(html).toContain('<option value="ParseError">Parse Error (2)</option>');
-    expect(html).toContain('<option value="FutureDiagnosticKind">Future Diagnostic Kind (1)</option>');
+    expect(pickerProps.current?.options).toEqual([
+      { value: 'all', label: 'All issues (3)' },
+      { value: 'FutureDiagnosticKind', label: 'Future Diagnostic Kind (1)' },
+      { value: 'ParseError', label: 'Parse Error (2)' },
+    ]);
+    expect(html).toContain('aria-label="Issue category"');
+    expect(html).toContain('aria-haspopup="listbox"');
     expect(html).toContain('3 of 3 issues');
     expect(html).toContain('problem.tsx:5:8');
     expect(html).toContain('aria-expanded="false"');

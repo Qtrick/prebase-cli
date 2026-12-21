@@ -182,6 +182,7 @@ export const Inspector: React.FC<InspectorProps> = ({
   onSelectRelationshipNetworkPreset,
   onResetRelationshipNetworkLayout,
 }) => {
+  const [areaFileQuery, setAreaFileQuery] = useState('');
   const [inspection, setInspection] = useState<FileInspection | null>(null);
   const contextAskAbout = useAiAskAbout();
   const [loading, setLoading] = useState(false);
@@ -871,17 +872,20 @@ export const Inspector: React.FC<InspectorProps> = ({
           </div>
 
           {/* Files in this Area */}
-          <div className="relations-section" style={{ marginTop: '14px' }}>
+          <div className="relations-section" data-area-files style={{ marginTop: '14px' }}>
             <div className="section-title">
               <Layers size={14} />
               <h4>Files in this Area ({currentArea?.nodes.length || 0})</h4>
             </div>
+            <input className="product-search-input" aria-label="Find area file" placeholder="Find file in area" value={areaFileQuery} onChange={e => setAreaFileQuery(e.target.value)} />
+            <p className="empty-hint">{currentArea?.nodes.filter(n => n.relative_path.toLowerCase().includes(areaFileQuery.toLowerCase())).length ?? 0} matching files</p>
             <ul className="relation-list">
-              {currentArea?.nodes.map((node) => (
+              {currentArea?.nodes.filter(n => n.relative_path.toLowerCase().includes(areaFileQuery.toLowerCase())).map((node) => (
                 <li key={node.id} className="area-file-row">
                   <button
                     type="button"
                     className="area-file-inspect-btn"
+                    aria-label={node.relative_path}
                     onClick={() => onSelectNode(node)}
                     title={`Inspect ${node.relative_path}`}
                   >

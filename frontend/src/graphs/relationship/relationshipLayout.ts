@@ -112,7 +112,8 @@ export function computeRelationshipLayout(
   graphData: RelationshipGraphData,
   viewport: { width: number; height: number }
 ): RelationshipLayoutResult {
-  const isVertical = viewport.width > 0 && viewport.width < 640;
+  // Direction is semantic, including narrow stages; pan/zoom handles overflow.
+  const isVertical = false;
 
   if ((!graphData.focusNode && !graphData.focusArea) || graphData.nodes.length === 0) {
     return {
@@ -630,53 +631,14 @@ export function computeRelationshipLayout(
   };
 }
 
-/**
- * Selects the effective 2D arrangement ('network' vs 'dense') using
- * appearance-independent neighborhood counts, truncation status, and
- * settled viewport capacity, with hysteresis to prevent oscillation.
+/** The directed layout is the default at every density. LOD is a paint decision.
+ * Spatial physics is available only through the explicit layout action.
+ * Keep the historical arguments for existing callers and diagnostic tooling.
  */
 export function selectEffectiveArrangement(
-  graphData: RelationshipGraphData,
-  viewport: { width: number; height: number },
-  previousArrangement?: RelationshipArrangement
+  _graphData: RelationshipGraphData,
+  _viewport: { width: number; height: number },
+  _previousArrangement?: RelationshipArrangement
 ): RelationshipArrangement {
-  const { omission } = graphData;
-  const directCount =
-    (omission.totalMembers ?? 0) +
-    omission.totalDirectDependents +
-    omission.totalDirectDependencies;
-  const totalVisible = graphData.nodes.length;
-  const tightViewport =
-    viewport.width > 0 &&
-    viewport.height > 0 &&
-    Math.min(viewport.width, viewport.height) < 520;
-
-  const isCongestedArea =
-    graphData.focusKind === 'area' &&
-    (omission.totalMembers ?? 0) >= 4 &&
-    omission.totalDirectDependents >= 3 &&
-    omission.totalDirectDependencies >= 3 &&
-    (totalVisible >= 22 || graphData.edges.length >= 28);
-
-  if (previousArrangement === 'dense') {
-    const canExitDense =
-      !omission.isCapped &&
-      !isCongestedArea &&
-      directCount <= 28 &&
-      totalVisible <= 36 &&
-      (!tightViewport || totalVisible <= 22);
-    return canExitDense ? 'network' : 'dense';
-  }
-
-  if (
-    omission.isCapped ||
-    isCongestedArea ||
-    directCount > 40 ||
-    totalVisible > 50 ||
-    (tightViewport && totalVisible > 28 && directCount >= 25)
-  ) {
-    return 'dense';
-  }
-
-  return 'network';
+  return 'dense';
 }

@@ -41,12 +41,14 @@ interface RevisionSelectProps {
   className?: string;
 }
 
+const NO_SECONDARY_OPTIONS: RevisionSelectOption[] = [];
+
 export const RevisionSelect: React.FC<RevisionSelectProps> = ({
   id,
   ariaLabel,
   value,
   options,
-  secondaryOptions = [],
+  secondaryOptions = NO_SECONDARY_OPTIONS,
   secondaryToggleLabel = 'Show remote refs',
   onChange,
   disabled = false,
@@ -83,18 +85,12 @@ export const RevisionSelect: React.FC<RevisionSelectProps> = ({
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const focusTimerRef = useRef<number | null>(null);
+  const typeaheadRef = useRef({ text: '', at: 0 });
 
   const motionEnabled = useDocumentMotionEnabled();
   const presence = usePresence(open, motionEnabled, MOTION_TIMINGS.menuMs, 140);
 
-  useEffect(() => {
-    return () => {
-      if (focusTimerRef.current !== null) {
-        window.clearTimeout(focusTimerRef.current);
-      }
-    };
-  }, []);
+
 
   useEffect(() => {
     if (disabled && open) {
@@ -146,6 +142,10 @@ export const RevisionSelect: React.FC<RevisionSelectProps> = ({
     [filteredPrimary, filteredSecondary]
   );
 
+  // Canvas paint diagnostics can rerender a parent with freshly allocated but
+  // equivalent option arrays. Only a semantic choice-set change resets focus.
+  const optionIdentity = JSON.stringify(visibleOptions.map(option => [option.value, Boolean(option.disabled)]));
+
   useEffect(() => {
     if (!open) return;
     const selectedIdx = visibleOptions.findIndex((o) => o.value === value && !o.disabled);
@@ -155,7 +155,9 @@ export const RevisionSelect: React.FC<RevisionSelectProps> = ({
       const firstEnabled = visibleOptions.findIndex((o) => !o.disabled);
       setActiveIndex(firstEnabled >= 0 ? firstEnabled : 0);
     }
-  }, [open, visibleOptions, value]);
+    // visibleOptions is represented by its semantic identity above.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, optionIdentity, value]);
 
   const updatePosition = useCallback(() => {
     const trigger = triggerRef.current;
@@ -201,27 +203,26 @@ export const RevisionSelect: React.FC<RevisionSelectProps> = ({
     };
   }, [open, updatePosition]);
 
-  useEffect(() => {
-    if (!open) return;
-    const timer = window.setTimeout(() => {
-      if (searchable) {
-        searchRef.current?.focus();
-      } else {
-        const selectedIdx = visibleOptions.findIndex((o) => o.value === value && !o.disabled);
-        const firstEnabled = visibleOptions.findIndex((o) => !o.disabled);
-        const targetIdx = selectedIdx >= 0 ? selectedIdx : firstEnabled >= 0 ? firstEnabled : 0;
-        setActiveIndex(targetIdx);
-        optionRefs.current[targetIdx]?.focus();
-      }
-    }, 0);
-    return () => window.clearTimeout(timer);
-    // Focus initial target only when opening or toggling search mode
+  useIsomorphicLayoutEffect(() => {
+    // Presence can retain an inert closing portal during rapid reopen. Focus
+    // only after that portal has committed its current interactive phase.
+    if (!open || presence.phase !== 'open') return;
+    if (searchable) {
+      searchRef.current?.focus();
+    } else {
+      const selectedIdx = visibleOptions.findIndex(o => o.value === value && !o.disabled);
+      const firstEnabled = visibleOptions.findIndex(o => !o.disabled);
+      const targetIdx = selectedIdx >= 0 ? selectedIdx : Math.max(0, firstEnabled);
+      setActiveIndex(targetIdx);
+      optionRefs.current[targetIdx]?.focus();
+    }
+    // Filtering/options updates preserve the user's current keyboard position.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, searchable]);
+  }, [open, searchable, presence.phase]);
 
   useEffect(() => {
     if (!open) return;
-    const handleOutside = (e: MouseEvent) => {
+    const handleOutside = (e: PointerEvent) => {
       const target = e.target as Node;
       if (popoverRef.current?.contains(target) || triggerRef.current?.contains(target)) {
         return;
@@ -236,10 +237,10 @@ export const RevisionSelect: React.FC<RevisionSelectProps> = ({
         triggerRef.current?.focus();
       }
     };
-    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('pointerdown', handleOutside);
     window.addEventListener('keydown', handleEsc, true);
     return () => {
-      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('pointerdown', handleOutside);
       window.removeEventListener('keydown', handleEsc, true);
     };
   }, [open]);
@@ -257,13 +258,7 @@ export const RevisionSelect: React.FC<RevisionSelectProps> = ({
     setOpen(false);
     setQuery('');
     onChange(opt.value);
-    if (focusTimerRef.current !== null) {
-      window.clearTimeout(focusTimerRef.current);
-    }
-    focusTimerRef.current = window.setTimeout(() => {
-      focusTimerRef.current = null;
-      triggerRef.current?.focus();
-    }, 0);
+    triggerRef.current?.focus();
   };
 
   const moveActive = (delta: number) => {
@@ -282,6 +277,9 @@ export const RevisionSelect: React.FC<RevisionSelectProps> = ({
   };
 
   const handleListKeyDown = (e: React.KeyboardEvent) => {
+    // Portals preserve React ancestry: canvas/sidebar shortcuts must never
+    // interpret navigation or typeahead intended for the open option picker.
+    e.stopPropagation();
     const targetEl = e.target as HTMLElement | null;
     const onInput = searchable && targetEl === searchRef.current;
     const onOption = Boolean(targetEl?.closest('[role="option"]'));
@@ -307,11 +305,27 @@ export const RevisionSelect: React.FC<RevisionSelectProps> = ({
           break;
         }
       }
-    } else if (e.key === 'Enter' && (onInput || onOption)) {
+    } else if ((e.key === 'Enter' || (e.key === ' ' && !searchable)) && (onInput || onOption)) {
       const target = visibleOptions[activeIndex];
       if (target && !target.disabled) {
         e.preventDefault();
         selectValue(target);
+      }
+    } else if (!searchable && onOption && e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      const now = performance.now();
+      const previous = typeaheadRef.current;
+      const text = now - previous.at < 700 ? previous.text + e.key.toLowerCase() : e.key.toLowerCase();
+      typeaheadRef.current = { text, at: now };
+      const prefix = [...text].every(char => char === text[0]) ? text[0] : text;
+      for (let offset = 1; offset <= visibleOptions.length; offset++) {
+        const index = (activeIndex + offset) % visibleOptions.length;
+        const option = visibleOptions[index];
+        if (!option.disabled && option.label.toLowerCase().startsWith(prefix)) {
+          setActiveIndex(index);
+          optionRefs.current[index]?.focus();
+          break;
+        }
       }
     }
   };
@@ -329,7 +343,9 @@ export const RevisionSelect: React.FC<RevisionSelectProps> = ({
         }}
         type="button"
         role="option"
+        data-value={opt.value}
         aria-selected={isSelected}
+        tabIndex={isActive ? 0 : -1}
         aria-disabled={opt.disabled || undefined}
         disabled={opt.disabled}
         title={opt.disabled ? opt.disabledReason || opt.title : opt.title || opt.value}
@@ -396,6 +412,7 @@ export const RevisionSelect: React.FC<RevisionSelectProps> = ({
           setOpen((prev) => !prev);
         }}
         onKeyDown={(e) => {
+          e.stopPropagation();
           if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
             e.preventDefault();
             setQuery('');

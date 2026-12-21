@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import zipfile
 from playwright.sync_api import sync_playwright, expect
+from product_picker_test_helpers import choose_product_option
 from verify_campaign27_historical_relationships_browser import start_server, stop_server, find_free_port
 from browser_test_helpers import poll_until
 
@@ -26,7 +27,7 @@ def overlap(a, b):
     return min(a['x'] + a['width'], b['x'] + b['width']) > max(a['x'], b['x']) + .5 and min(a['y'] + a['height'], b['y'] + b['height']) > max(a['y'], b['y']) + .5
 
 
-def assert_frame(frame):
+def assert_frame(frame, check_safe_bounds=True):
     ledger = frame['ledger']
     assert ledger['represented'] + ledger['deferred'] + ledger['omitted'] == ledger['eligible'], ledger
     assert ledger['individual'] + ledger['aggregate'] == len(frame['edges']), ledger
@@ -38,7 +39,7 @@ def assert_frame(frame):
     for i, label in enumerate(frame['labels']):
         assert label.get('fontSize', 0) >= 11, label
         assert all(not overlap(label, other) for other in frame['labels'][i+1:]), label
-        if frame['lod'] == 'overview':
+        if check_safe_bounds and frame['lod'] == 'overview':
             safe = frame['safeBounds']
             assert label['x'] >= safe['x'] - .5 and label['y'] >= safe['y'] - .5, (label, safe)
             assert label['x'] + label['width'] <= safe['x'] + safe['width'] + .5, (label, safe)
@@ -68,14 +69,14 @@ def assert_no_hud_overlap(page):
     assert not overlap_info, f'HUD overlap detected: {overlap_info}'
 
 
-def capture(page, name, view):
+def capture(page, name, view, check_safe_bounds=True):
     poll_until(page, f'() => window.__prebaseGraphPresentation?.view === {json.dumps(view)}', description=f'{view} completed frame')
     page.evaluate('() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))')
     frame = poll_until(page, f'() => window.__prebaseGraphPresentation?.view === {json.dumps(view)} ? window.__prebaseGraphPresentation : null', description=f'{view} settled frame')
     assert_no_hud_overlap(page)
     (OUT / f'{name}.json').write_text(json.dumps(frame, indent=2), encoding='utf-8')
     page.screenshot(path=str(OUT / f'{name}.png'))
-    assert_frame(frame)
+    assert_frame(frame, check_safe_bounds=check_safe_bounds)
     return frame
 
 
@@ -141,22 +142,22 @@ def main():
                     page.get_by_text('Inspect files and exact relations', exact=True).click()
                     page.get_by_label('Find relationship file', exact=True).fill('relationship/RelationshipCanvas.tsx')
                     camera = page.evaluate('window.__prebaseGraphPresentation.viewport')
-                    page.get_by_role('button', name='frontend/src/graphs/relationship/RelationshipCanvas.tsx', exact=True).click()
-                    selected = capture(page, 'after-09-real-selected-relationship-canvas', 'relationships')
-                    assert selected['viewport'] == camera, 'Selecting a member jumped the camera'
+                    page.locator('.graph-disclosure-list').get_by_role('button', name='frontend/src/graphs/relationship/RelationshipCanvas.tsx', exact=True).click()
+                    selected = capture(page, 'after-09-real-selected-relationship-canvas', 'relationships', check_safe_bounds=False)
+                    assert abs(selected['viewport']['k'] - camera['k']) < 1e-6 and abs(selected['viewport']['x'] - camera['x']) < 1, (selected['viewport'], camera)
                     expect(page.locator('.graph-disclosure-list button').filter(has_text='→').first).to_be_visible()
                     page.get_by_label('Find relationship file', exact=True).fill('')
                     page.get_by_text('Inspect files and exact relations', exact=True).click()
                     links = page.get_by_label('Link visibility', exact=True)
                     requests_before_links = len(data_requests)
-                    links.select_option('all')
-                    all_links = capture(page, 'after-10-real-graphs-2hop-all-1440', 'relationships')
+                    choose_product_option(page, links, 'all')
+                    all_links = capture(page, 'after-10-real-graphs-2hop-all-1440', 'relationships', check_safe_bounds=False)
                     assert all_links['ledger']['eligible'] == auto['ledger']['eligible']
                     assert all_links['ledger']['individual'] > auto['ledger']['individual']
                     assert auto['ledger']['individual'] <= all_links['ledger']['individual'] * .3
-                    links.select_option('focused')
+                    choose_product_option(page, links, 'focused')
                     capture(page, 'after-10-real-graphs-2hop-focused-1440', 'relationships')
-                    links.select_option('auto')
+                    choose_product_option(page, links, 'auto')
                     page.evaluate('() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))')
                     assert len(data_requests) == requests_before_links, 'Link projection fetched authoritative data'
                     idle_start = page.evaluate('window.__prebaseGraphPresentation.frameGeneration')

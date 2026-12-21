@@ -3,8 +3,8 @@
 PreBase CLI — Campaign 27: Historical Relationships Restoration & Dual-2D Parity Browser Suite
 
 Verifies on both a deterministic multi-area fixture and the real PreBase repository:
-1. Network -> 2D defaults to Area map; Relationships mode restores historical sparse & dense layouts.
-2. Sparse file (Compact) & sparse docs area (Detailed) stay in 'network' mode without synthetic hop rings/badges.
+1. Network -> 2D defaults to Area map; Relationships mode uses horizontal sparse & dense layouts.
+2. Sparse file (Compact) & sparse docs area (Detailed) stay in horizontal mode without synthetic hop rings/badges.
 3. Congested mixed in/out area (crates/prebase-parser 1-Hop Detailed) automatically selects historical
    directional 'dense' multi-lane layout instead of a radial hairball.
 4. High-degree / 2-hop filtering, Compact <-> Detailed center invariance, normalized wheel zoom,
@@ -223,11 +223,19 @@ def main() -> int:
                     page,
                     """() => {
                         const d = window.__prebaseRelationshipDebug;
-                        return d && d.mode === 'network' && d.simSettled && d.simNodeCount >= 2 ? d : null;
+                        return d && d.mode === 'dense' && d.nodes && d.nodes.length >= 2 ? d : null;
                     }""",
-                    description="sparse file network graph",
+                    description="sparse file horizontal graph",
                 )
                 assert sparse_dbg["appearance"] == "compact"
+                # C29: sparse directed ranks use the same grammar as dense scopes.
+                focus = next(n for n in sparse_dbg["nodes"] if n["role"] == "focus")
+                for node in sparse_dbg["nodes"]:
+                    if node["role"].startswith("dependent"):
+                        assert node["x"] < focus["x"], node
+                    elif node["role"].startswith("dependency"):
+                        assert node["x"] > focus["x"], node
+
                 assert_no_hud_overlap(page)
                 page.screenshot(path=str(OUT_DIR / "01_sparse_file_compact_dark_1440.png"))
 
@@ -242,9 +250,9 @@ def main() -> int:
                     page,
                     """() => {
                         const d = window.__prebaseRelationshipDebug;
-                        return d && d.mode === 'network' && d.focusKind === 'area' && d.simSettled ? d : null;
+                        return d && d.mode === 'dense' && d.focusKind === 'area' && d.nodes && d.nodes.length > 0 ? d : null;
                     }""",
-                    description="sparse docs area network graph",
+                    description="sparse docs area horizontal graph",
                 )
                 page.screenshot(path=str(OUT_DIR / "02_sparse_docs_area_detailed_dark_1440.png"))
 

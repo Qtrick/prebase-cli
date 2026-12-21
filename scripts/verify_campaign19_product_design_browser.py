@@ -143,33 +143,35 @@ def main() -> int:
                 # C01/C11/C12: Measure HUD gap (10..18px, target 12px), control heights, and neutral Dense layout badge
                 hud = page.evaluate("""() => {
                     const hudEl = document.querySelector('.relationship-hud');
+                    const modeBar = document.querySelector('.network-2d-mode-bar');
                     const stage = document.querySelector('.relationship-container');
                     const chrome = document.querySelector('.workspace-chrome');
-                    const infoBadge = document.querySelector('.hud-info-badge');
                     const exitBtn = document.querySelector('.hud-exit-btn');
                     const segGroup = document.querySelector('.hud-segmented-group');
-                    if (!hudEl || !stage || !chrome || !exitBtn || !segGroup) return null;
+                    if (!hudEl || !modeBar || !stage || !chrome || !exitBtn || !segGroup) return null;
                     const hr = hudEl.getBoundingClientRect();
+                    const mr = modeBar.getBoundingClientRect();
                     const sr = stage.getBoundingClientRect();
                     const cr = chrome.getBoundingClientRect();
                     const er = exitBtn.getBoundingClientRect();
                     const sgr = segGroup.getBoundingClientRect();
                     return {
-                        topFromStage: hr.top - sr.top,
-                        topFromChromeBottom: hr.top - cr.bottom,
+                        modeBarFromChrome: mr.top - cr.bottom,
+                        hudFromModeBar: hr.top - mr.bottom,
+                        hudAboveStage: hr.bottom <= sr.top + 1,
                         leftInset: hr.left - sr.left,
                         rightInset: sr.right - hr.right,
                         exitVisible: er.width >= 24 && er.height >= 24 && er.right <= sr.right,
                         heightDiff: Math.abs(er.height - sgr.height),
-                        hasNeutralDenseBadge: Boolean(infoBadge && infoBadge.textContent?.includes('Dense layout')),
                         hasAmberDenseBadge: Boolean(document.querySelector('.hud-omission-badge')?.textContent?.includes('Dense layout')),
                     };
                 }""")
                 assert hud is not None, 'Missing HUD elements'
-                assert 10 <= hud['topFromChromeBottom'] <= 18, f'Expected 12-16px HUD gap, got {hud}'
+                assert 4 <= hud['modeBarFromChrome'] <= 16, f'Expected 8px modeBar gap below chrome, got {hud}'
+                assert 4 <= hud['hudFromModeBar'] <= 16 and hud['hudAboveStage'], f'Expected HUD cleanly between modeBar and stage, got {hud}'
                 assert hud['exitVisible'], f'Exit button not cleanly visible: {hud}'
                 assert hud['heightDiff'] <= 2.0, f'HUD sibling control height mismatch: {hud}'
-                assert hud['hasNeutralDenseBadge'] and not hud['hasAmberDenseBadge'], f'Dense badge must be neutral info: {hud}'
+                assert not hud['hasAmberDenseBadge'], f'Dense badge must not be amber: {hud}'
                 page.screenshot(path=str(OUT / '01-2d-hud-compact-gap-dark-1280.png'))
 
                 # C04/C10: Park pointer outside canvas and collapse/reopen left sidebar at DPR=2

@@ -2647,6 +2647,8 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
 
           if (step.isDone) {
             inertiaRafRef.current = null;
+            // Present the terminal camera too; persistence must match the final frame.
+            requestRender();
             return;
           }
 

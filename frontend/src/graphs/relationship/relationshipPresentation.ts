@@ -9,50 +9,42 @@ export interface RelationshipGroup {
   y: number;
 }
 
-/** Real folder membership, partitioned by traversal role. Never invents dependencies. */
-export function groupRelationshipLayout(layout: RelationshipLayoutResult): {
-  groups: RelationshipGroup[]; groupByFile: Map<string, string>;
+/** Folder disclosure stays within directed ranks. Ordinary scopes retain literal files. */
+export function groupRelationshipLayout(layout: RelationshipLayoutResult, viewport?: {width:number;height:number}): {
+  groups: RelationshipGroup[]; groupByFile: Map<string, string>; isLiteral: boolean;
 } {
-  const byKey = new Map<string, RelationshipGroup>();
   const groupByFile = new Map<string, string>();
-  for (const node of layout.nodes) {
-    const path = node.node.relative_path.replace(/\\/g, '/');
-    const folder = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '(root)';
-    const key = JSON.stringify([node.role, folder]);
-    let group = byKey.get(key);
-    if (!group) {
-      group = { id: key, title: folder, role: node.role, nodes: [], x: 0, y: 0 };
-      byKey.set(key, group);
-    }
-    group.nodes.push(node);
-    groupByFile.set(node.id, key);
+  const fit = viewport ? Math.min((viewport.width - 64) / Math.max(1,layout.bounds.width), (viewport.height - 64) / Math.max(1,layout.bounds.height)) : 1;
+  if (layout.nodes.length <= 40 && fit >= 0.65) {
+    return { groups: [...layout.nodes].sort((a,b)=>a.id.localeCompare(b.id)).map(node => {
+      groupByFile.set(node.id, node.id);
+      return { id: node.id, title: node.node.filename, role: node.role, nodes: [node], x: node.x, y: node.y };
+    }), groupByFile, isLiteral:true };
   }
-  let groups = [...byKey.values()].sort((a, b) => a.id.localeCompare(b.id));
-  // A role is an authoritative traversal partition. At repository-scale density,
-  // disclose its exact folder/file membership instead of painting dozens of proxies.
-  if (groups.length > 12) {
-    const roles = new Map<string, RelationshipGroup>();
-    for (const group of groups) {
-      let role = roles.get(group.role);
-      if (!role) {
-        const header = layout.headers.find(h => h.role === group.role);
-        role = { id: `role:${group.role}`, role: group.role, title: header?.title ?? group.role, nodes: [], x: 0, y: 0 };
-        roles.set(group.role, role);
-      }
-      role.nodes.push(...group.nodes);
-      for (const node of group.nodes) groupByFile.set(node.id, role.id);
-    }
-    groups = [...roles.values()];
-  }
+  const groups: RelationshipGroup[] = [];
   for (const header of layout.headers) {
-    const band = groups.filter(g => g.role === header.role);
-    const cols = Math.max(1, Math.floor(header.width / 250));
-    const rows = Math.ceil(band.length / cols);
-    band.forEach((group, index) => {
-      group.nodes.sort((a, b) => a.node.relative_path.localeCompare(b.node.relative_path));
-      group.x = header.x + ((index % cols) - (Math.min(cols, band.length) - 1) / 2) * 250;
-      group.y = layout.bounds.centerY + (Math.floor(index / cols) - (rows - 1) / 2) * 200;
+    const nodes = layout.nodes.filter(n => n.role === header.role);
+    // Coarsen real folder ancestry only as far as needed for a bounded readable band.
+    let depth = 6;
+    let byFolder = new Map<string, LayoutNode[]>();
+    do {
+      byFolder = new Map();
+      for (const node of nodes) {
+        const parts = node.node.relative_path.replace(/\\/g, '/').split('/').slice(0, -1);
+        const folder = parts.slice(0, depth).join('/') || '(root)';
+        const list = byFolder.get(folder) ?? [];
+        list.push(node); byFolder.set(folder, list);
+      }
+      depth--;
+    } while (byFolder.size > 6 && depth >= 1);
+    const entries = [...byFolder].sort(([a], [b]) => a.localeCompare(b));
+    entries.forEach(([folder, members], index) => {
+      const id = JSON.stringify([header.role, folder]);
+      members.sort((a, b) => a.node.relative_path.localeCompare(b.node.relative_path));
+      members.forEach(n => groupByFile.set(n.id, id));
+      groups.push({id, title: folder, role: header.role, nodes: members,
+        x: header.columnIndex * 300, y: (index - (entries.length - 1) / 2) * 100});
     });
   }
-  return { groups, groupByFile };
+  return {groups, groupByFile, isLiteral:false};
 }

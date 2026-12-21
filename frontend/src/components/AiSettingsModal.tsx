@@ -1,3 +1,4 @@
+import { ProductSelect } from './ProductSelect';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../transport/api';
 import { createAiSessionLifetime } from './AiTaskSession';
@@ -692,17 +693,7 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
                       spellCheck={false}
                       aria-label="Gemini API key"
                     />
-                    <select
-                      className="ai-select"
-                      value={persistence}
-                      onChange={(e) =>
-                        setPersistence(e.target.value as CredentialPersistenceMode)
-                      }
-                      aria-label="Key storage mode"
-                    >
-                      <option value="native">{settings.native_vault_backend}</option>
-                      <option value="session">Session-only (memory)</option>
-                    </select>
+                    <ProductSelect className="ai-select" value={persistence} onChange={value => setPersistence(value as CredentialPersistenceMode)} ariaLabel="Key storage mode" options={[{value:'native',label:settings.native_vault_backend},{value:'session',label:'Session-only (memory)'}]} />
                     <button
                       type="submit"
                       className="ai-primary-btn"
@@ -929,31 +920,10 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
                 )}
 
                 <div className="ai-diag-controls">
-                  <select
-                    className="ai-select"
-                    value={diagMode}
-                    onChange={(e) => setDiagMode(e.target.value as DiagnosticMode)}
-                    aria-label="Diagnostic mode"
-                  >
-                    <option value="synthetic">Synthetic (no repo data)</option>
-                    <option value="evidence">Bounded Evidence + Source</option>
-                    <option value="metadata_only">Metadata Only (no source)</option>
-                  </select>
+                  <ProductSelect className="ai-select" value={diagMode} onChange={value => setDiagMode(value as DiagnosticMode)} ariaLabel="Diagnostic mode" options={[{value:'synthetic',label:'Synthetic (no repo data)'},{value:'evidence',label:'Bounded Evidence + Source'},{value:'metadata_only',label:'Metadata Only (no source)'}]} />
 
                   {diagMode !== 'synthetic' && !isCompareMode && (
-                    <select
-                      className="ai-select ai-target-select mono"
-                      value={targetFile}
-                      onChange={(e) => setTargetFile(e.target.value)}
-                      aria-label="Diagnostic target file"
-                    >
-                      <option value="">Auto-select first eligible file</option>
-                      {eligibleFiles.map((path) => (
-                        <option key={path} value={path}>
-                          {path}
-                        </option>
-                      ))}
-                    </select>
+                    <ProductSelect className="ai-select ai-target-select mono" value={targetFile} onChange={setTargetFile} ariaLabel="Diagnostic target file" searchable options={[{value:'',label:'Auto-select first eligible file'},...eligibleFiles.map(path => ({value:path,label:path}))]} />
                   )}
 
                   <button

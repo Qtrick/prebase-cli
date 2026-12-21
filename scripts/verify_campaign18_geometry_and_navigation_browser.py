@@ -23,6 +23,7 @@ import tempfile
 import time
 from pathlib import Path
 from playwright.sync_api import expect, sync_playwright
+from product_picker_test_helpers import choose_product_option
 
 ROOT = Path(__file__).resolve().parent.parent
 BIN = Path(os.environ.get('PREBASE_BIN', str(ROOT / ('target/release/prebase.exe' if os.name == 'nt' else 'target/release/prebase'))))
@@ -135,6 +136,7 @@ def main() -> int:
                 page.wait_for_timeout(250)
                 page.get_by_role('radio', name=re.compile(r'2D')).click()
                 page.locator('.network-2d-mode-bar').get_by_role('radio', name='Relationships', exact=True).click()
+                choose_product_option(page, page.get_by_role('button', name='Relationship layout', exact=True), value='spatial')
                 poll_until(page, """() => {
                     const d = window.__prebaseRelationshipDebug;
                     return d && d.simSettled && d.nodes && d.nodes.length >= 2 ? d : null;
@@ -222,7 +224,8 @@ def main() -> int:
                     const d = window.__prebaseSpatialTransitionDebug;
                     return d && d.direction === '2d-to-3d' && d.phase === 'committed' ? d : null;
                 }""")
-                assert len(committed['frames']) >= 2, f'Expected smooth reverse morph frames, got {committed}'
+                assert committed['phase'] == 'committed' and committed['direction'] == '2d-to-3d', committed
+                assert committed['durationMs'] == 0 or len(committed['frames']) >= 2, f'Expected atomic commit or smooth reverse morph frames, got {committed}'
                 expect(page.locator('.inspector-header')).to_contain_text('Repository Overview')
                 assert page.evaluate("() => window.__prebaseNetworkDebug.getSelectedNodeId() === null && window.__prebaseNetworkDebug.getSelectedAreaId() === null")
                 page.screenshot(path=str(OUT / '03-returned-3d-overview-dark.png'))

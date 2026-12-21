@@ -1,3 +1,4 @@
+import { ProductSelect } from './ProductSelect';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   ChevronDown,
@@ -329,25 +330,7 @@ export const HistoryGroupingPanel: React.FC<HistoryGroupingPanelProps> = ({
           {canUseComparisonScope && (
             <label className="history-grouping-scope">
               <span className="sr-only">Grouping scope</span>
-              <select
-                className="history-grouping-scope-select"
-                aria-label="Commit grouping scope"
-                value={effectiveScopeKind}
-                onChange={(e) => setScopeKind(e.target.value as CommitGroupingScopeKind)}
-                disabled={preparing || executing}
-              >
-                <option value="loaded_history">
-                  Loaded history ({Math.min(commits.length, 60)})
-                </option>
-                <option value="comparison_unique">
-                  Compared unique ({
-                    commits.filter((c) => {
-                      const s = membershipByHash?.get(c.hash);
-                      return s === 'base_only' || s === 'target_only';
-                    }).length
-                  })
-                </option>
-              </select>
+              <ProductSelect className="history-grouping-scope-select" ariaLabel="Commit grouping scope" value={effectiveScopeKind} onChange={value => setScopeKind(value as CommitGroupingScopeKind)} disabled={preparing || executing} options={[{value:'loaded_history',label:`Loaded history (${Math.min(commits.length,60)})`},{value:'comparison_unique',label:`Compared unique (${commits.filter(c => {const s=membershipByHash?.get(c.hash);return s === 'base_only' || s === 'target_only';}).length})`}]} />
             </label>
           )}
 

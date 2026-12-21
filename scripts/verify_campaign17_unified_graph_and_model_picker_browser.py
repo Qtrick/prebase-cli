@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
 PreBase Campaign 17 Browser Verification:
-1. Smooth 3D-to-2D spatial drill-down for file & area clicks, plus Alt+Click inspect-in-3D
+1. Direct ready horizontal drill-down for file & area clicks, plus Alt+Click inspect-in-3D
    and preserved 3D camera on return.
-2. Unified 2D graph: Compact | Detailed appearance toggle with zero node-center drift
-   (<= 1e-6), automatic dense layout for 72-dependent hub (no manual Layered/Network
+2. Explicit Spatial network opt-in: Compact | Detailed toggle with zero node-center drift
+   (<= 1e-6), default horizontal layout for 72-dependent hub (no obsolete Layered/Network
    toggle, no presets in dense), and area focus with real member files & Guides.
 3. ModelPicker direct model selection (Medium default when supported, no visible
    Automatic effort choice in desktop submenu or narrow drill-in, separate chevron
@@ -22,7 +22,7 @@ from pathlib import Path
 from playwright.sync_api import expect, sync_playwright
 
 ROOT = Path(__file__).resolve().parent.parent
-BIN = ROOT / ('target/release/prebase.exe' if os.name == 'nt' else 'target/release/prebase')
+BIN = Path(os.environ.get('PREBASE_BIN') or ROOT / ('target/release/prebase.exe' if os.name == 'nt' else 'target/release/prebase'))
 OUT = ROOT / 'test-results' / 'campaign17-browser'
 
 
@@ -116,7 +116,8 @@ def poll_until(page, fn_js: str, timeout_s: float = 6.0):
         if last:
             return last
         time.sleep(0.04)
-    raise AssertionError(f'Timed out polling condition after {timeout_s}s; last={last}')
+    diagnostic = page.evaluate("() => ({transition:window.__prebaseSpatialTransitionDebug, graph:window.__prebaseRelationshipDebug})")
+    raise AssertionError(f'Timed out polling condition after {timeout_s}s; last={last}; diagnostic={diagnostic}')
 
 
 def main() -> int:
@@ -171,20 +172,27 @@ def main() -> int:
                 expect(page.locator('canvas.network-canvas')).to_be_visible()
                 assert page.evaluate('() => window.__prebaseNetworkDebug?.getSelectedNodeId?.()') == proj['target']['id']
 
-                # 2. Primary click in 3D triggers spatial drill-down into 2D network
+                # 2. Primary click in 3D commits horizontal Relationships directly
                 page.mouse.click(box3d['x'] + proj['target']['screenX'], box3d['y'] + proj['target']['screenY'])
                 morph_done = poll_until(
                     page,
                     '''() => {
                         const m = window.__prebaseSpatialTransitionDebug;
                         const r = window.__prebaseRelationshipDebug;
-                        return m && m.phase === 'committed' && r && r.mode === 'network' && r.simSettled ? { m, r } : null;
+                        return m && m.phase === 'committed' && r && r.mode === 'dense' && r.nodes && r.nodes.length === 5 ? { m, r } : null;
                     }''',
                 )
-                assert len(morph_done['m']['frames']) >= 2, f'Expected intermediate morph frames: {morph_done["m"]}'
+                # Horizontal cards have no identity-safe morph from 3D; C29 commits directly.
+                assert morph_done['m']['durationMs'] == 0
+                assert morph_done['m']['frames'] == []
+                assert morph_done['r']['renderedNodeCount'] == 5
                 expect(page.locator('canvas.relationship-canvas')).to_be_visible()
                 assert morph_done['r']['appearance'] == 'compact'
-                assert morph_done['r']['simNodeCount'] == 5
+                assert len(morph_done['r']['nodes']) == 5
+                # C29 defaults to directed bands; historical physics remains explicit opt-in.
+                page.get_by_role('button', name='Relationship layout', exact=True).click()
+                page.get_by_role('option', name='Spatial network', exact=True).click()
+                spatial = poll_until(page, "() => { const r = window.__prebaseRelationshipDebug; return r && r.mode === 'network' && r.simSettled && r.simNodeCount === 5 ? r : null; }")
 
                 # No manual Layered | Network toggle should exist
                 expect(page.get_by_role('radiogroup', name='2D Layout Mode')).to_have_count(0)
@@ -192,7 +200,7 @@ def main() -> int:
                 page.screenshot(path=str(OUT / '01-2d-network-compact-dark.png'))
 
                 # 3. Toggle Compact -> Detailed -> Compact: zero node-center drift
-                compact_centers = {n['id']: (n['x'], n['y']) for n in morph_done['r']['simNodes']}
+                compact_centers = {n['id']: (n['x'], n['y']) for n in spatial['simNodes']}
                 page.get_by_role('radio', name='Detailed').click()
                 detailed_dbg = poll_until(
                     page,
@@ -261,7 +269,7 @@ def main() -> int:
                 )
                 assert dense_dbg['viewport']['zoom'] >= 0.72
                 expect(page.get_by_role('region', name='Network layout presets')).to_have_count(0)
-                expect(page.get_by_text('Dense layout')).to_be_visible()
+                expect(page.get_by_role('button', name='Relationship layout', exact=True)).to_have_text('Horizontal')
                 page.screenshot(path=str(OUT / '03-2d-dense-72dep-dark.png'))
 
                 # 7. ModelPicker direct selection, Medium default, no Automatic effort, animated open/close

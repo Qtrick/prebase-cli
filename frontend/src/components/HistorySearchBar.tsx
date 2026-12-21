@@ -1,3 +1,4 @@
+import { ProductSelect } from './ProductSelect';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Calendar, ChevronDown, ChevronUp, Loader2, Search, X } from 'lucide-react';
 import { api } from '../transport/api';
@@ -285,41 +286,12 @@ export const HistorySearchBar: React.FC<HistorySearchBarProps> = ({
           <label className="history-search-select-wrap">
             <Calendar size={12} aria-hidden="true" />
             <span className="sr-only">Date range</span>
-            <select
-              className="history-search-select"
-              aria-label="Date range"
-              value={datePreset}
-              disabled={!hasCommits || disabled}
-              onChange={(e) => setDatePreset(e.target.value as DatePreset)}
-            >
-              <option value="any">Any date</option>
-              <option value="7d">Last 7 days</option>
-              <option value="30d">Last 30 days</option>
-              <option value="custom">Custom dates</option>
-            </select>
+            <ProductSelect className="history-search-select" ariaLabel="Date range" value={datePreset} disabled={!hasCommits || disabled} onChange={value => setDatePreset(value as DatePreset)} options={[{value:'any',label:'Any date'},{value:'7d',label:'Last 7 days'},{value:'30d',label:'Last 30 days'},{value:'custom',label:'Custom dates'}]} />
           </label>
 
-          <select
-            className="history-search-select"
-            aria-label="Date field"
-            value={dateField}
-            disabled={!hasCommits || disabled}
-            onChange={(e) => setDateField(e.target.value as HistorySearchDateField)}
-          >
-            <option value="committer">Committer date</option>
-            <option value="author">Author date</option>
-          </select>
+          <ProductSelect className="history-search-select" ariaLabel="Date field" value={dateField} disabled={!hasCommits || disabled} onChange={value => setDateField(value as HistorySearchDateField)} options={[{value:'committer',label:'Committer date'},{value:'author',label:'Author date'}]} />
 
-          <select
-            className="history-search-select"
-            aria-label="Sort commits by date"
-            value={sort}
-            disabled={!hasCommits || disabled}
-            onChange={(e) => setSort(e.target.value as HistorySearchSort)}
-          >
-            <option value="newest">Newest first</option>
-            <option value="oldest">Oldest first</option>
-          </select>
+          <ProductSelect className="history-search-select" ariaLabel="Sort commits by date" value={sort} disabled={!hasCommits || disabled} onChange={value => setSort(value as HistorySearchSort)} options={[{value:'newest',label:'Newest first'},{value:'oldest',label:'Oldest first'}]} />
 
           {result && (
             <button

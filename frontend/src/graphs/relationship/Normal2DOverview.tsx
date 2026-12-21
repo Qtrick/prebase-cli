@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { DependencyEdge, FileNode, GraphSnapshot } from '../../types/graph';
 import { deriveRepositoryStructure, DerivedRepositoryStructure, AreaEdge } from '../../utils/repositoryAreas';
 import { placeAreaHubs } from '../../utils/areaHubTopology';
@@ -21,6 +21,7 @@ import {
   syncCanvasBackingStore,
 } from '../../utils/canvasFrameMetrics';
 import { ArrowLeft, X } from 'lucide-react';
+import { ProductSelect } from '../../components/ProductSelect';
 import { chooseDetailLevel } from '../../utils/graphPresentation';
 import type { RelationshipNodeAppearance } from './relationshipTypes';
 
@@ -187,7 +188,7 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
   );
 
   const [links, setLinks] = useState<'auto' | 'focused' | 'all'>('auto');
-  const [fileQuery, setFileQuery] = useState('');
+
   const detailRef = useRef(false);
   const paintedRef = useRef<{nodes: OverviewFileNode[]; edges: OverviewEdge[]; hubs: OverviewHub[]; model: unknown; vp: {x:number;y:number;k:number}} | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -519,7 +520,7 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
       overview.bounds,
       m.cssWidth,
       m.cssHeight,
-      { top: 104, right: 16, bottom: 16, left: 16 },
+      { top: 16, right: 16, bottom: 16, left: 16 },
       validFocusedAreaId ? 1.25 : 1.15,
       ABS_MIN_FIT_ZOOM_2D
     );
@@ -906,7 +907,7 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
       return {id:e.id,contributorIds:ids,points:edgePoints(e).map(p=>({x:vp.x+p.x*vp.k,y:vp.y+p.y*vp.k}))};
     });
     (window as unknown as Record<string,unknown>).__prebaseGraphPresentation = {
-      view:'areas',lod:detailRef.current?'detail':'overview',frameGeneration:frameGenRef.current,viewport:{...vp},safeBounds:{x:12,y:104,width:live.cssWidth-24,height:live.cssHeight-116},
+      view:'areas',scopeKey:validFocusedAreaId,revisionKey:`${snapshot.repository_id}:${snapshot.revision}`,appearance:nodeAppearance,lod:detailRef.current?'detail':'overview',frameGeneration:frameGenRef.current,viewport:{...vp},safeBounds:{x:12,y:12,width:live.cssWidth-24,height:live.cssHeight-24},
       cards:(nodeAppearance === 'detailed' ? visibleNodes : []).map(n=>({id:n.id,x:vp.x+(n.cx-n.width/2)*vp.k,y:vp.y+(n.cy-n.height/2)*vp.k,width:n.width*vp.k,height:n.height*vp.k,fontSize:11*vp.k})),
       labels:paintedLabels,edges:edgeMarks,
       ledger:{eligible:snapshot.edges.length,individual:visibleEdges.filter(e=>e.kind==='file').length,aggregate:visibleEdges.filter(e=>e.kind==='area_aggregate').length,represented:represented.size,deferred:snapshot.edges.length-represented.size,omitted:0}
@@ -927,7 +928,7 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
 
   drawRef.current = drawFrame;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const container = containerRef.current;
     if (!container) return;
     const measureAndDraw = () => {
@@ -937,9 +938,11 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
         metricsRef.current = next;
         if (!prevValid || !hasFittedRef.current) {
           fitToView(true);
-        } else {
-          requestDraw();
         }
+        // This canvas may become visible in this commit. Paint the fitted model
+        // before composition rather than exposing its default backing store.
+        if (rafIdRef.current !== null) { cancelAnimationFrame(rafIdRef.current); rafIdRef.current = null; }
+        drawRef.current();
       }
     };
     measureAndDraw();
@@ -956,7 +959,7 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
   }, [cancelAnimation, fitToView, requestDraw]);
 
   // Animate on area focus transitions and restore prior scope camera if saved
-  useEffect(() => {
+  useLayoutEffect(() => {
     const nextScope = validFocusedAreaId ?? '__all__';
     if (prevScopeKeyRef.current !== nextScope) {
       viewportByScopeRef.current.set(prevScopeKeyRef.current, { ...viewportRef.current });
@@ -1161,8 +1164,7 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
 
   return (
     <div
-      ref={containerRef}
-      className="relationship-canvas-container"
+      className="relationship-shell"
       data-testid="normal-2d-area-map"
       style={{
         position: 'relative',
@@ -1181,9 +1183,8 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
       <div
         className="relationship-hud-top-left"
         style={{
-          position: 'absolute',
-          top: 12,
-          left: 12,
+          position: 'relative',
+          padding: '8px 12px',
           zIndex: 10,
           display: 'flex',
           flexWrap: 'wrap',
@@ -1229,8 +1230,14 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
             </button>
           </div>
         )}
-        <label>Links <select aria-label="Area map links" value={links} onChange={e=>setLinks(e.target.value as typeof links)}><option value="auto">Auto</option><option value="focused">Focused</option><option value="all">All links</option></select></label>
-        <span style={{fontSize:12}}>Select an area to explore files · Zoom for detail</span>
+        <ProductSelect ariaLabel="Area map links" prefixLabel="Links" value={links}
+          options={[{value:'auto',label:'Auto'},{value:'focused',label:'Focused'},{value:'all',label:'All links'}]}
+          onChange={value => setLinks(value as typeof links)} />
+        <span className="graph-context-hint">{validFocusedAreaId ? 'Zoom to explore files' : 'Select an area to explore files'}</span>
+        {validFocusedAreaId && <button type="button" className="hud-btn" onClick={() => {
+          onSelectArea?.(validFocusedAreaId);
+          requestAnimationFrame(() => document.querySelector('[data-area-files]')?.scrollIntoView({block:'nearest'}));
+        }}>All files ({effectiveStructure.areaMap.get(validFocusedAreaId)?.nodes.length ?? 0})</button>}
         {onExit2D && (
           <button
             type="button"
@@ -1244,11 +1251,7 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
         )}
       </div>
 
-      {validFocusedAreaId && <details style={{position:'absolute',right:12,bottom:12,zIndex:12,maxHeight:'45%',overflow:'auto',width:260,background:'var(--bg-secondary, #141923)',padding:8}}>
-        <summary>All files ({effectiveStructure.areaMap.get(validFocusedAreaId)?.nodes.length ?? 0})</summary>
-        <input aria-label="Find area file" placeholder="Find file" value={fileQuery} onChange={e=>setFileQuery(e.target.value)}/>
-        {effectiveStructure.areaMap.get(validFocusedAreaId)?.nodes.filter(n=>n.relative_path.toLowerCase().includes(fileQuery.toLowerCase())).map(n=><button type="button" key={n.id} title={n.relative_path} style={{display:'block',width:'100%',textAlign:'left'}} onClick={()=>onSelectNode(n)}>{n.relative_path}</button>)}
-      </details>}
+      <div ref={containerRef} className="relationship-canvas-container" style={{position:'relative',flex:1,minHeight:0}}>
       <canvas
         ref={canvasRef}
         className="relationship-canvas"
@@ -1332,6 +1335,7 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
         }}
         onPointerLeave={() => setHovered(null)}
       />
+      </div>
     </div>
   );
 };

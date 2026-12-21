@@ -17,6 +17,7 @@ import tempfile
 import time
 from pathlib import Path
 from playwright.sync_api import expect, sync_playwright
+from browser_test_helpers import poll_until
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'test-results' / 'campaign12-motion'
@@ -210,7 +211,10 @@ def main():
                 page.mouse.down()
                 page.mouse.move(box['x'] + box['width'] / 2 + 90, box['y'] + box['height'] / 2 - 40, steps=6)
                 page.mouse.up()
-                page.wait_for_timeout(850)
+                poll_until(page, """() => {
+                    const frame = window.__prebaseNetworkDebug?.getFrameSnapshot?.();
+                    return frame && !frame.isInertiaActive && !frame.hasPendingRender;
+                }""")
                 cam_before = page.evaluate('() => window.__prebaseNetworkDebug?.getCamera?.() || null')
                 assert cam_before is not None and 'orientation' in cam_before, (
                     f'Expected __prebaseNetworkDebug.getCamera() with orientation, got: {cam_before}'
@@ -230,6 +234,35 @@ def main():
                     )
                 assert abs(cam_before.get('zoom', 1.0) - cam_after.get('zoom', 1.0)) < 1e-4, (
                     f'Camera zoom drifted across destinations: {cam_before} vs {cam_after}'
+                )
+
+                # Interrupt an active coast: leaving freezes the committed camera,
+                # and hidden destinations must never advance it.
+                page.mouse.move(box['x'] + box['width'] / 2, box['y'] + box['height'] / 2)
+                page.mouse.down()
+                page.mouse.move(box['x'] + box['width'] / 2 + 130,
+                                box['y'] + box['height'] / 2 + 45, steps=4)
+                page.mouse.up()
+                poll_until(page, """() =>
+                    window.__prebaseNetworkDebug?.getFrameSnapshot?.()?.isInertiaActive
+                """)
+                frozen_camera = page.evaluate("""() => {
+                    const camera = structuredClone(window.__prebaseNetworkDebug.getCamera());
+                    const settings = [...document.querySelectorAll('.bottom-nav button')]
+                        .find(button => button.textContent.trim() === 'Settings');
+                    settings.click();
+                    return camera;
+                }""")
+                expect(page.get_by_role('region', name='Settings', exact=True)).to_be_visible()
+                for dest in ['History', 'Analysis', 'Network']:
+                    bottom_nav.get_by_role('button', name=dest).click()
+                poll_until(page, """() => {
+                    const frame = window.__prebaseNetworkDebug?.getFrameSnapshot?.();
+                    return frame && !frame.isInertiaActive && !frame.hasPendingRender;
+                }""")
+                resumed_camera = page.evaluate('() => window.__prebaseNetworkDebug?.getCamera?.()')
+                assert frozen_camera == resumed_camera, (
+                    f'Interrupted camera changed while hidden: {frozen_camera} vs {resumed_camera}'
                 )
 
                 # W2/W3/W4: Ask PreBase docked -> draft -> expanded -> close -> reopen + rapid toggles
@@ -341,6 +374,20 @@ def main():
 
                 assert not errors, f'Browser errors: {errors}'
                 browser.close()
+        except Exception:
+            # Capture geometry/camera metadata only; never repository or AI content.
+            try:
+                page.screenshot(path=str(OUT / 'failure.png'))
+                diagnostics = page.evaluate("""() => ({
+                    camera: window.__prebaseNetworkDebug?.getCamera?.() ?? null,
+                    inertia: window.__prebaseNetworkDebug?.getFrameSnapshot?.()?.isInertiaActive ?? null,
+                    pending: window.__prebaseNetworkDebug?.getFrameSnapshot?.()?.hasPendingRender ?? null,
+                    viewport: {width: innerWidth, height: innerHeight}
+                })""")
+                (OUT / 'failure-camera.json').write_text(json.dumps(diagnostics, indent=2))
+            except Exception:
+                pass  # Preserve the original failure when the browser has already closed.
+            raise
         finally:
             proc.terminate()
             proc.wait(timeout=5)

@@ -11547,3 +11547,20 @@ button:focus-visible,
   background: var(--accent-brand, #4f46e5);
   color: #ffffff;
 }
+/* One presentation owner: canvas morph, never an independent CSS crossfade. */
+.canvas-view-layer { transform: none; transition: none; will-change: auto; }
+.canvas-view-layer.inactive { transform: none; }
+.canvas-view-layer:has(> .network-2d-mode-bar) { display: flex; flex-direction: column; }
+.network-2d-mode-bar { position: static; align-self: flex-start; flex: none; margin: 8px 12px 0; box-shadow: none; }
+.product-select { min-width: 0; }
+.product-select .rev-select-option-icon { display:none; }
+.product-select.ai-select { border:0; padding:0; background:transparent; }
+.product-select .rev-select-trigger { min-height: 30px; font-size: 12px; padding: 0 9px; }
+.product-search-input { width: 100%; box-sizing: border-box; min-height: 32px; padding: 6px 9px; color: var(--text-primary); background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); font: inherit; }
+/* Fully styled semantic disclosures retain native keyboard/toggle behavior. */
+details > summary { display: flex; align-items: center; gap: 7px; padding: 7px 0; cursor: pointer; list-style: none; color: var(--text-primary); font-size: 12px; font-weight: 500; }
+details > summary::marker { content: ''; }
+details > summary::-webkit-details-marker { display: none; }
+details > summary::before { content: ''; flex: none; width: 6px; height: 6px; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; transform: rotate(-45deg); margin: 0 3px; }
+details[open] > summary::before { transform: rotate(45deg); }
+details > summary:focus-visible, .product-search-input:focus-visible { outline: 2px solid var(--accent-brand); outline-offset: 2px; }

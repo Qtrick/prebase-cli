@@ -1,3 +1,4 @@
+import { ProductSelect } from './ProductSelect';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Loader2, Plus, X, ArrowLeftRight } from 'lucide-react';
 import { api, BranchSimilarityResponse } from '../transport/api';
@@ -250,23 +251,7 @@ export const SnapshotSimilarityLens: React.FC<SnapshotSimilarityLensProps> = ({
       </div>
 
       <div className="snapshot-sim-add-row">
-        <select
-          className="snapshot-sim-select"
-          value={addCandidateSha}
-          disabled={cohort.length >= MAX_SNAPSHOT_COHORT || candidateOptions.length === 0}
-          onChange={(e) => setAddCandidateSha(e.target.value)}
-          aria-label="Add commit or branch to similarity cohort"
-        >
-          {candidateOptions.length === 0 ? (
-            <option value="">No additional loaded commits available</option>
-          ) : (
-            candidateOptions.map((opt) => (
-              <option key={opt.commit} value={opt.commit}>
-                {opt.label}
-              </option>
-            ))
-          )}
-        </select>
+        <ProductSelect className="snapshot-sim-select" value={addCandidateSha} disabled={cohort.length >= MAX_SNAPSHOT_COHORT || candidateOptions.length === 0} onChange={setAddCandidateSha} ariaLabel="Add commit or branch to similarity cohort" options={candidateOptions.length === 0 ? [{value:'',label:'No additional loaded commits available'}] : candidateOptions.map(opt => ({value:opt.commit,label:opt.label}))} />
         <button
           type="button"
           className="secondary-action"

@@ -94,7 +94,7 @@ function MockWorkspaceChrome({
                 aria-checked={networkViewMode === '2d'}
               >
                 <Compass size={13} />
-                <span className="mode-full-label">2D Relationships</span>
+                <span className="mode-full-label">2D Graph</span>
                 <span className="mode-short-label">2D</span>
               </button>
             </div>
@@ -283,12 +283,12 @@ describe('Workspace Chrome & Contextual Navigation Suite', () => {
       expect(html3d).toContain('role="radiogroup"');
       expect(html3d).toContain('aria-label="Network View Mode"');
       expect(html3d).toMatch(/role="radio"[^>]*aria-checked="true"[^>]*>.*3D Overview/);
-      expect(html3d).toMatch(/role="radio"[^>]*aria-checked="false"[^>]*>.*2D Relationships/);
+      expect(html3d).toMatch(/role="radio"[^>]*aria-checked="false"[^>]*>.*2D Graph/);
 
       // 2D Active
       const html2d = renderToStaticMarkup(<MockWorkspaceChrome activeTab="network" networkViewMode="2d" />);
       expect(html2d).toMatch(/role="radio"[^>]*aria-checked="false"[^>]*>.*3D Overview/);
-      expect(html2d).toMatch(/role="radio"[^>]*aria-checked="true"[^>]*>.*2D Relationships/);
+      expect(html2d).toMatch(/role="radio"[^>]*aria-checked="true"[^>]*>.*2D Graph/);
     });
 
     it('renders center lock toggle button as a semantic checkbox with aria-checked', () => {
@@ -508,7 +508,7 @@ describe('Workspace Chrome & Contextual Navigation Suite', () => {
       expect(html).toContain('class="mode-short-label"');
       expect(html).toContain('3D Overview');
       expect(html).toContain('3D');
-      expect(html).toContain('2D Relationships');
+      expect(html).toContain('2D Graph');
       expect(html).toContain('2D');
     });
 

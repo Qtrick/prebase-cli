@@ -410,7 +410,7 @@ def main():
                 if explore_2d_btn.is_visible():
                     explore_2d_btn.click()
                 else:
-                    page.locator("button.mode-btn:has-text('2D Relationships')").click()
+                    page.locator("button.mode-btn:has-text('2D Graph')").click()
 
                 expect(page.locator(".relationship-container")).to_be_visible(timeout=10000)
                 # Wait for spatial transition to settle completely (350ms CSS transition)

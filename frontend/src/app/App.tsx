@@ -1347,25 +1347,7 @@ export const App: React.FC = () => {
         setActiveTab('temporal');
       } else if (e.key === 'v' || e.key === 'V') {
         if (activeTabRef.current === 'network') {
-          setNetworkViewMode((prev) => {
-            if (prev === '2d') {
-              if (exit2DTo3DRef.current) {
-                window.setTimeout(() => exit2DTo3DRef.current?.(), 0);
-                return prev;
-              }
-              return '3d';
-            }
-            const curSelected = selectedNodeRef.current;
-            const curAreaId = selectedAreaIdRef.current;
-            if (curSelected) {
-              setRelationshipFocus({ kind: 'file', nodeId: curSelected.id });
-              setMissingFocusPath(null);
-            } else if (curAreaId) {
-              setRelationshipFocus({ kind: 'area', areaId: curAreaId });
-              setMissingFocusPath(null);
-            }
-            return '2d';
-          });
+          switchNetworkModeRef.current?.();
         }
       }
     };
@@ -1375,10 +1357,14 @@ export const App: React.FC = () => {
   }, []);
 
   const exit2DTo3DRef = useRef<(() => void) | null>(null);
+  const switchNetworkModeRef = useRef<(() => void) | null>(null);
+  const cancelGraphPresentationRef = useRef<(() => void) | null>(null);
 
   // Mode switching handlers
   const handleSwitchNetworkMode = useCallback(
     (mode: '3d' | '2d') => {
+      if (mode === networkViewMode) return;
+      cancelGraphPresentationRef.current?.();
       if (mode === '3d') {
         if (networkViewMode === '2d' && exit2DTo3DRef.current) {
           exit2DTo3DRef.current();
@@ -1402,6 +1388,7 @@ export const App: React.FC = () => {
   const handleSelectNetwork2DView = useCallback(
     (next: Network2DView) => {
       if (next === network2DView) return;
+      cancelGraphPresentationRef.current?.();
       if (next === 'relationships') {
         if (selectedNode) {
           setRelationshipFocus({ kind: 'file', nodeId: selectedNode.id });
@@ -1429,6 +1416,9 @@ export const App: React.FC = () => {
       updateWorkspacePreferences,
     ]
   );
+
+  switchNetworkModeRef.current = () =>
+    handleSwitchNetworkMode(networkViewMode === '2d' ? '3d' : '2d');
 
   const comparisonModel = useMemo(
     () => (isCompareOpen && comparison ? buildComparisonGraphModel(comparison, compareFilter) : null),
@@ -2431,6 +2421,19 @@ export const App: React.FC = () => {
     }
   }, [motionPolicy.motionEnabled, networkViewMode, activeTab, isAiSettingsOpen, isAnalysisOpen, cancelSpatialMorph]);
 
+  cancelGraphPresentationRef.current = cancelSpatialMorph;
+
+  // A captured morph is valid only for the snapshot and stage it measured.
+  // Resize/revision invalidation retires its generation before another RAF.
+  useEffect(() => {
+    const invalidate = () => cancelSpatialMorph();
+    window.addEventListener('resize', invalidate);
+    return () => {
+      window.removeEventListener('resize', invalidate);
+      cancelSpatialMorph();
+    };
+  }, [activeSnapshot, cancelSpatialMorph]);
+
   useEffect(() => () => cancelSpatialMorph(), [cancelSpatialMorph]);
 
   const handleDrillDownIntent = useCallback(
@@ -2463,7 +2466,9 @@ export const App: React.FC = () => {
       setNetworkViewMode('2d');
 
       const targetId = intent.target.kind === 'file' ? intent.target.node.id : intent.target.areaId;
-      if (!motionPolicy.motionEnabled || !activeSnapshot) {
+      // Area map hubs and relationship cards have different topology. Never
+      // synthesize a relationship frame on the way to an area-map destination.
+      if (!motionPolicy.motionEnabled || !activeSnapshot || intent.target.kind === 'area') {
         if (typeof window !== 'undefined') {
           (window as unknown as { __prebaseSpatialTransitionDebug?: unknown }).__prebaseSpatialTransitionDebug = {
             phase: 'committed',
@@ -2484,7 +2489,17 @@ export const App: React.FC = () => {
         relationshipNetworkPreset,
         nodeAppearance
       );
-      if (!plan) return;
+      if (!plan || plan.arrangement !== 'network') {
+        // Horizontal layout owns its measured ready frame; a predicted spatial
+        // interpolation cannot truthfully represent that different geometry.
+        if (typeof window !== 'undefined') {
+          (window as unknown as { __prebaseSpatialTransitionDebug?: unknown }).__prebaseSpatialTransitionDebug = {
+            phase: 'committed', generation: gen, targetKind: intent.target.kind,
+            targetId, durationMs: 0, frames: [],
+          };
+        }
+        return;
+      }
 
       const durationMs = 420;
       const startTime = performance.now();
@@ -2647,7 +2662,13 @@ export const App: React.FC = () => {
     cancelSpatialMorph();
     spatialMorphDirRef.current = '2d-to-3d';
     const gen = ++morphGenRef.current;
-    const source2D = relationshipCaptureRef.current?.() ?? null;
+    const captured2D = relationshipCaptureRef.current?.() ?? null;
+    const revisionKey = `${activeSnapshot?.repository_id ?? ''}:${activeSnapshot?.revision ?? 0}`;
+    const captured3D = networkOverviewCaptureRef.current?.() ?? null;
+    const matchingStage = captured2D && captured3D && captured3D.revisionKey === revisionKey &&
+      captured3D.stageWidth === captured2D.stageWidth && captured3D.stageHeight === captured2D.stageHeight;
+    const source2D = network2DView === 'relationships' && effective2DArrangement === 'network' &&
+      captured2D?.revisionKey === revisionKey && matchingStage ? captured2D : null;
 
     // Atomic selection & focus cleanup so 3D overview lands unselected
     setSelectedNode(null);
@@ -2660,9 +2681,7 @@ export const App: React.FC = () => {
     setSelectedFolderPath(null);
     setSelectedCycleGroup(null);
     setActiveDependencyPath(null);
-    setRelationshipFocus(null);
     setMissingFocusPath(null);
-    setFocusHistory([]);
     setNetworkViewMode('3d');
     setAnnouncement('Returned to 3D Repository Overview');
 
@@ -2703,7 +2722,10 @@ export const App: React.FC = () => {
     const step = (now: number) => {
       if (morphGenRef.current !== gen) return;
       if (!target3D) {
-        target3D = networkOverviewCaptureRef.current?.() ?? null;
+        const candidate = networkOverviewCaptureRef.current?.() ?? null;
+        target3D = candidate?.revisionKey === revisionKey &&
+          candidate.stageWidth === source2D.stageWidth &&
+          candidate.stageHeight === source2D.stageHeight ? candidate : null;
       }
       const rawT = Math.min(1, Math.max(0, (now - startTime) / durationMs));
       const ease = 1 - Math.pow(1 - rawT, 3);
@@ -2811,7 +2833,7 @@ export const App: React.FC = () => {
     };
 
     morphRafRef.current = requestAnimationFrame(step);
-  }, [cancelSpatialMorph, motionPolicy.motionEnabled, theme]);
+  }, [cancelSpatialMorph, motionPolicy.motionEnabled, theme, activeSnapshot, network2DView, effective2DArrangement]);
 
   exit2DTo3DRef.current = handleExit2DTo3DOverview;
 
@@ -4079,7 +4101,7 @@ export const App: React.FC = () => {
                             aria-checked={networkViewMode === '2d'}
                           >
                             <Compass size={13} />
-                            <span className="mode-full-label">2D Relationships</span>
+                            <span className="mode-full-label">2D Graph</span>
                             <span className="mode-short-label">2D</span>
                           </button>
                         </div>

@@ -134,3 +134,26 @@ To prevent visual hairballs and information overload, PreBase employs a strict 3
 - `V` toggles between 3D Overview and 2D Relationships.
 - `Escape` dismisses modals and clears selection.
 - All global shortcuts ignore active editable elements (`input`, `textarea`, `[contenteditable]`) and IME composition (`keyCode 229`).
+
+### Shared option controls and disclosures
+
+Use `ProductSelect` for product option choices: provide `ariaLabel`, canonical
+`value`, text `options`, and `onChange`. It reuses the revision picker's styled
+portal/listbox, keyboard navigation, typeahead, focus restoration, and disabled
+states. Use `searchable` for long path/model lists. Action menus remain separate
+from option selection. Never add a native `<select>` or a hidden compatibility
+select; browser verification opens the real listbox and clicks its option.
+
+Use product-styled disclosure summaries with explicit chevrons, visible keyboard
+focus, spacing, and expanded state. Native `details` may retain toggle ownership
+when its browser marker is removed and its presentation follows shared tokens.
+Avoid controlled `open` plus native toggle races. Member and contributor lists
+belong in the contextual inspector or bounded existing pane, with basename,
+secondary path, selected state and a useful empty-search message.
+
+Labels and paths render as React text, never injected HTML. Portal listeners must
+be removed on close/unmount; Escape dismisses the picker before graph shortcuts.
+Keep nonmodal pickers free of focus traps. Test both themes, edge-of-viewport
+placement, keyboard selection, disabled options, touch dismissal and restoration.
+The `productControls` source guard prevents native select regressions; browser
+checks remain necessary to prove actual geometry, focus, and downstream selection.

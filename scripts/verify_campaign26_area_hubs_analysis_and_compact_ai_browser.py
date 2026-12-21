@@ -159,10 +159,10 @@ def main() -> int:
                     )
 
                     page.goto(url, wait_until="domcontentloaded")
-                    page.wait_for_selector("button:has-text('2D Relationships')", timeout=15000)
+                    page.wait_for_selector("button:has-text('2D Graph')", timeout=15000)
 
                     # 1. Normal 2D Overview with NO selection -> opens shared area-hub overview
-                    page.locator("button:has-text('2D Relationships')").click()
+                    page.locator("button:has-text('2D Graph')").click()
                     poll_until(
                         page,
                         "() => Boolean(window.__prebaseNormal2DOverviewDebug && window.__prebaseNormal2DOverviewDebug.getAreas().length >= 20)",

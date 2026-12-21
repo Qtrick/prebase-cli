@@ -267,23 +267,23 @@ describe('selectEffectiveArrangement', () => {
 
   const desktopViewport = { width: 1200, height: 800 };
 
-  it('selects network for 0, 4, and 24 neighbors', () => {
-    expect(selectEffectiveArrangement(buildFileGraphWithCounts(0), desktopViewport)).toBe('network');
-    expect(selectEffectiveArrangement(buildFileGraphWithCounts(4), desktopViewport)).toBe('network');
-    expect(selectEffectiveArrangement(buildFileGraphWithCounts(24), desktopViewport)).toBe('network');
+  it('keeps horizontal for 0, 4, and 24 neighbors', () => {
+    expect(selectEffectiveArrangement(buildFileGraphWithCounts(0), desktopViewport)).toBe('dense');
+    expect(selectEffectiveArrangement(buildFileGraphWithCounts(4), desktopViewport)).toBe('dense');
+    expect(selectEffectiveArrangement(buildFileGraphWithCounts(24), desktopViewport)).toBe('dense');
   });
 
   it('selects dense for 72 direct dependents', () => {
     expect(selectEffectiveArrangement(buildFileGraphWithCounts(72), desktopViewport)).toBe('dense');
   });
 
-  it('applies hysteresis: stays dense at 32 direct dependents and exits to network at <= 28 direct & <= 36 total', () => {
+  it('keeps horizontal through density changes; C29 retires automatic radial hysteresis', () => {
     const graph32 = buildFileGraphWithCounts(32);
     expect(selectEffectiveArrangement(graph32, desktopViewport, 'dense')).toBe('dense');
 
     const graph28 = buildFileGraphWithCounts(28);
     expect(graph28.nodes.length).toBe(29); // 1 focus + 28 direct <= 36
-    expect(selectEffectiveArrangement(graph28, desktopViewport, 'dense')).toBe('network');
+    expect(selectEffectiveArrangement(graph28, desktopViewport, 'dense')).toBe('dense');
   });
 
   it('selects dense on tight viewport (<520px) when visible > 28 and direct >= 25', () => {
@@ -291,10 +291,10 @@ describe('selectEffectiveArrangement', () => {
     const graph = buildFileGraphWithCounts(25, 0, 4); // 1 + 25 + 4 = 30 visible (>28), 25 direct (>=25)
     expect(graph.nodes.length).toBe(30);
     expect(selectEffectiveArrangement(graph, tightViewport)).toBe('dense');
-    expect(selectEffectiveArrangement(graph, desktopViewport)).toBe('network');
+    expect(selectEffectiveArrangement(graph, desktopViewport)).toBe('dense');
   });
 
-  it('selects dense for congested mixed in/out area neighborhoods while keeping sparse areas in network', () => {
+  it('selects dense for congested mixed in/out area neighborhoods and sparse areas in horizontal bands', () => {
     const sparseNodes = [makeNode('m1', 'docs/README.md'), makeNode('x1', 'src/app.ts')];
     const sparseStruct = deriveRepositoryStructure(sparseNodes, []);
     const sparseAreaId = sparseStruct.fileToAreaId.get('m1')!;
@@ -304,7 +304,7 @@ describe('selectEffectiveArrangement', () => {
       sparseStruct,
       { depth: 1, direction: 'both' }
     );
-    expect(selectEffectiveArrangement(sparseGraph, desktopViewport)).toBe('network');
+    expect(selectEffectiveArrangement(sparseGraph, desktopViewport)).toBe('dense');
 
     const parserMembers = Array.from({ length: 10 }, (_, i) => makeNode(`p${i}`, `crates/parser/f${i}.ts`));
     const extDepsIn = Array.from({ length: 8 }, (_, i) => makeNode(`in${i}`, `crates/cli/c${i}.ts`));
@@ -405,7 +405,7 @@ describe('buildSpatialMorphPlan', () => {
     expect(plan).not.toBeNull();
     expect(plan!.focusKey).toBe('file:c1');
     expect(plan!.focusId).toBe('c1');
-    expect(plan!.arrangement).toBe('network');
+    expect(plan!.arrangement).toBe('dense');
     expect(plan!.viewport.zoom).toBeGreaterThan(0);
     expect(plan!.marks.length).toBeGreaterThanOrEqual(3);
 

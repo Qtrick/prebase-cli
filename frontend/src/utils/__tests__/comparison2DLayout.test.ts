@@ -262,6 +262,19 @@ describe('comparison paint disclosure', () => {
     for(const n of layout.nodes) expect(hitTestComparison2D(projected,n.cx,n.cy)?.kind).not.toBe('node');
   });
 
+  it('fits the shared readable footprint in Compact and Detailed for a small focused area', () => {
+    for (const appearance of ['compact', 'detailed'] as const) {
+      const layout = buildComparison2DLayout({model: makeModel(), appearance, focusedAreaId: 'src/a'});
+      const width = 527, height = 368;
+      const k = Math.min(1.35, (width - 64) / layout.bounds.width, (height - 64) / layout.bounds.height);
+      const viewport = {k, x: width / 2 - (layout.bounds.minX + layout.bounds.maxX) * k / 2,
+        y: height / 2 - (layout.bounds.minY + layout.bounds.maxY) * k / 2};
+      const painted = projectComparisonPaint(layout, viewport, width, height, true);
+      expect(painted.nodes.length).toBeGreaterThan(0);
+      expect(painted.nodes[0].entry).toBe(layout.nodes[0].entry);
+    }
+  });
+
   it('accepts only nonoverlapping cards including line-stat reservations, preserving entry identities', () => {
     const layout = buildComparison2DLayout({model:makeModel(),appearance:'detailed'});
     const prototype = layout.nodes[0];

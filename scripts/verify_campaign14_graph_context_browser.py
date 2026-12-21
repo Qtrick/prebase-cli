@@ -18,9 +18,10 @@ import tempfile
 import time
 from pathlib import Path
 from playwright.sync_api import sync_playwright, expect
+from product_picker_test_helpers import choose_product_option, verify_product_picker_keyboard
 
 ROOT = Path(__file__).resolve().parent.parent
-BIN = ROOT / ('target/release/prebase.exe' if os.name == 'nt' else 'target/release/prebase')
+BIN = Path(os.environ.get('PREBASE_BIN') or ROOT / ('target/release/prebase.exe' if os.name == 'nt' else 'target/release/prebase'))
 
 
 def find_free_port() -> int:
@@ -155,7 +156,8 @@ def main() -> int:
 
                 storage_select = settings_region.get_by_label('Key storage mode')
                 if storage_select.is_visible():
-                    storage_select.select_option(label='Session-only (memory)')
+                    choose_product_option(page, storage_select, label='Session-only (memory)')
+                    verify_product_picker_keyboard(page, storage_select)
                 key_input = settings_region.get_by_label('Gemini API key')
                 key_input.fill('AIzaSyDummyKeyForLocalPrepareTest1234567890')
                 save_btn = settings_region.get_by_role('button', name='Save Key')

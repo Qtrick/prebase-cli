@@ -18,6 +18,7 @@ import tempfile
 import time
 
 from playwright.sync_api import expect, sync_playwright
+from product_picker_test_helpers import choose_product_option
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from browser_test_helpers import poll_until
@@ -193,7 +194,7 @@ def main() -> None:
             expect(page.locator(".comp-unified-overview .ai-task-trigger-btn")).to_be_visible()
             trigger.click()
             expect(dialog).to_be_visible()
-            dialog.get_by_label("Diagnostic mode").select_option("evidence")
+            choose_product_option(page, dialog.get_by_label("Diagnostic mode"), "evidence")
             expect(dialog).to_contain_text("Branch comparison shows a synthetic union")
             ok("5. Comparison guard verified inside AI Settings diagnostic and inline AI trigger")
 
@@ -309,10 +310,10 @@ def main() -> None:
             category = analysis.get_by_label("Issue category")
             for kind in kinds:
                 expected_count = sum(issue["issue_kind"] == kind for issue in snapshot["issues"])
-                category.select_option(kind)
+                choose_product_option(page, category, kind)
                 expect(analysis.locator(".analysis-count")).to_have_text(f"{expected_count} of {len(snapshot['issues'])} issues")
                 expect(analysis.locator(".analysis-issues > li")).to_have_count(expected_count)
-            category.select_option("all")
+            choose_product_option(page, category, "all")
             search_issues = analysis.get_by_role("searchbox", name="Search analysis issues")
             search_issues.fill("definitely-no-matching-issue")
             expect(analysis).to_contain_text("No matching issues.")
@@ -339,7 +340,7 @@ def main() -> None:
             expect(page.locator(".inspector-header")).to_contain_text("problem.tsx")
             page.get_by_role("button", name="Analysis", exact=True).click()
             selected_kind = next(issue["issue_kind"] for issue in snapshot["issues"] if issue["file_path"] == "src/problem.tsx")
-            category.select_option(selected_kind)
+            choose_product_option(page, category, selected_kind)
             os.unlink(problem_path)
             poll_until(
                 page,

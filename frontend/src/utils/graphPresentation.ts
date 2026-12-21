@@ -79,6 +79,10 @@ export interface PaintedRect { id: string; x: number; y: number; width: number; 
 export interface PaintedLink { id: string; contributorIds: string[]; points: Array<{ x: number; y: number }> }
 export interface PresentationFrame {
   view: 'areas' | 'relationships';
+  scopeKey?: string | null;
+  revisionKey?: string;
+  appearance?: 'compact' | 'detailed';
+  depth?: number;
   lod: DetailLevel;
   frameGeneration: number;
   viewport: { x: number; y: number; k: number };
