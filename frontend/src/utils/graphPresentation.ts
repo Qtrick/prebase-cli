@@ -24,15 +24,21 @@ export interface ProjectedLink {
   contributors: DependencyEdge[];
 }
 
-/** Bound literal emphasis while retaining exact deferred access and a chosen relation. */
+/** Bound literal emphasis while retaining exact deferred access and prioritizing active/focus links. */
 export function limitLiteralLinks(
   projection: { links: ProjectedLink[]; ledger: LinkLedger },
   budget: number,
   selectedEdgeId: string | null,
+  priorityNodeIds?: ReadonlySet<string>,
 ): { links: ProjectedLink[]; ledger: LinkLedger } {
   if (projection.links.length <= budget) return projection;
+  const priorityScore = (link: ProjectedLink) => {
+    if (link.contributors.some(e => e.id === selectedEdgeId)) return 3;
+    if (priorityNodeIds && (priorityNodeIds.has(link.sourceId) || priorityNodeIds.has(link.targetId))) return 2;
+    return 0;
+  };
   const links = [...projection.links].sort((a, b) =>
-    Number(b.contributors.some(e => e.id === selectedEdgeId)) - Number(a.contributors.some(e => e.id === selectedEdgeId)) || a.id.localeCompare(b.id)
+    priorityScore(b) - priorityScore(a) || a.id.localeCompare(b.id)
   ).slice(0, Math.max(0, budget));
   const represented = new Set(links.flatMap(l => l.contributors.map(e => e.id))).size;
   const individual = links.filter(l => l.contributors.length === 1).length;
@@ -84,6 +90,7 @@ export interface PresentationFrame {
   appearance?: 'compact' | 'detailed';
   depth?: number;
   lod: DetailLevel;
+  transitionPhase?: 'settled' | 'animating';
   frameGeneration: number;
   viewport: { x: number; y: number; k: number };
   safeBounds: { x: number; y: number; width: number; height: number };

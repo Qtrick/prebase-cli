@@ -36,13 +36,19 @@ function splitFolderTitle(folderPath: string): { title: string; parent: string }
   return { title, parent };
 }
 
-/** Folder disclosure stays within directed ranks. Ordinary scopes retain literal files. */
-export function groupRelationshipLayout(layout: RelationshipLayoutResult, viewport?: {width:number;height:number}): {
+/**
+ * Explicit presentation partitioning:
+ * - `'detailed'`: 1:1 literal file identities (never grouped by zoom or stage size).
+ * - `'compact'`: groups by real folder + traversal role (singletons stay singletons).
+ */
+export function groupRelationshipLayout(
+  layout: RelationshipLayoutResult,
+  appearance: 'compact' | 'detailed' = 'compact'
+): {
   groups: RelationshipGroup[]; groupByFile: Map<string, string>; isLiteral: boolean;
 } {
   const groupByFile = new Map<string, string>();
-  const fit = viewport ? Math.min((viewport.width - 64) / Math.max(1,layout.bounds.width), (viewport.height - 64) / Math.max(1,layout.bounds.height)) : 1;
-  if (layout.nodes.length <= 40 && fit >= 0.65) {
+  if (appearance === 'detailed') {
     return { groups: [...layout.nodes].sort((a,b)=>a.id.localeCompare(b.id)).map(node => {
       groupByFile.set(node.id, node.id);
       return {

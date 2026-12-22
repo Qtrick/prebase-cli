@@ -12,6 +12,82 @@ export const MOTION_TIMINGS = {
   menuMs: 160,
 } as const;
 
+export const GRAPH_MOTION_TIMINGS = {
+  fitMs: 400,
+  modeTransitionMs: 480,
+} as const;
+
+export interface CameraPose2D {
+  x: number;
+  y: number;
+  k: number;
+}
+
+/**
+ * Computes a safe starting pose for a structural mode/scope transition by scaling
+ * out slightly around the target's world center so frame 1 is always contained.
+ */
+export function buildSafeTransitionStartViewport(
+  target: CameraPose2D,
+  cssWidth: number,
+  cssHeight: number,
+  scaleFactor = 0.88
+): CameraPose2D {
+  if (cssWidth <= 0 || cssHeight <= 0 || !Number.isFinite(target.k) || target.k <= 0) {
+    return target;
+  }
+  const worldCenterX = (cssWidth / 2 - target.x) / target.k;
+  const worldCenterY = (cssHeight / 2 - target.y) / target.k;
+  const startK = target.k * scaleFactor;
+  return {
+    x: cssWidth / 2 - worldCenterX * startK,
+    y: cssHeight / 2 - worldCenterY * startK,
+    k: startK,
+  };
+}
+
+/**
+ * Smooth van-Wijk-inspired log-scale + world-center interpolation for 2D cameras.
+ */
+export function interpolateViewport2D(
+  from: CameraPose2D,
+  to: CameraPose2D,
+  rawProgress: number,
+  cssWidth: number,
+  cssHeight: number
+): CameraPose2D {
+  const t = Math.max(0, Math.min(1, rawProgress));
+  if (t >= 1) return to;
+  if (t <= 0) return from;
+  const ease = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+  if (
+    cssWidth <= 0 ||
+    cssHeight <= 0 ||
+    !Number.isFinite(from.k) ||
+    !Number.isFinite(to.k) ||
+    from.k <= 0 ||
+    to.k <= 0
+  ) {
+    return {
+      x: from.x + (to.x - from.x) * ease,
+      y: from.y + (to.y - from.y) * ease,
+      k: from.k + (to.k - from.k) * ease,
+    };
+  }
+  const fromCx = (cssWidth / 2 - from.x) / from.k;
+  const fromCy = (cssHeight / 2 - from.y) / from.k;
+  const toCx = (cssWidth / 2 - to.x) / to.k;
+  const toCy = (cssHeight / 2 - to.y) / to.k;
+  const k = from.k * Math.pow(to.k / from.k, ease);
+  const cx = fromCx + (toCx - fromCx) * ease;
+  const cy = fromCy + (toCy - fromCy) * ease;
+  return {
+    x: cssWidth / 2 - cx * k,
+    y: cssHeight / 2 - cy * k,
+    k,
+  };
+}
+
 export function readSystemReducedMotion(): boolean {
   if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
     return false;

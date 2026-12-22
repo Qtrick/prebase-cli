@@ -19,6 +19,12 @@ import { ArrowLeft, X } from 'lucide-react';
 import { ProductSelect } from '../../components/ProductSelect';
 import type { RelationshipNodeAppearance } from './relationshipTypes';
 import {
+  buildSafeTransitionStartViewport,
+  GRAPH_MOTION_TIMINGS,
+  interpolateViewport2D,
+  isDocumentMotionEnabled,
+} from '../../utils/motionPolicy';
+import {
   buildNormal2DOverviewModel,
   type OverviewEdge,
   type OverviewFileNode,
@@ -99,12 +105,6 @@ function pointToSegmentDist(
   return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
 }
 
-function isReducedMotion(): boolean {
-  if (typeof window === 'undefined') return true;
-  if (document.documentElement.dataset.motion === 'reduced') return true;
-  return window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
-}
-
 export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
   snapshot,
   repoStructure,
@@ -161,7 +161,7 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
   const viewportByScopeRef = useRef<Map<string, { x: number; y: number; k: number }>>(new Map());
   const fitZoomRef = useRef<number>(1);
   const hasFittedRef = useRef(false);
-  const prevScopeKeyRef = useRef<string>('__all__');
+  const prevScopeKeyRef = useRef<string | null>(null);
   const rafIdRef = useRef<number | null>(null);
   const animRafRef = useRef<number | null>(null);
   const prevFitTriggerRef = useRef(fitViewTrigger);
@@ -240,16 +240,21 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
   }, [overview.bounds, validFocusedAreaId]);
 
   const animateToViewport = useCallback(
-    (target: { x: number; y: number; k: number }, immediate = false) => {
+    (
+      target: { x: number; y: number; k: number },
+      immediate = false,
+      options?: { startPose?: { x: number; y: number; k: number }; durationMs?: number }
+    ) => {
       cancelAnimation();
-      if (immediate || isReducedMotion() || !isVisibleRef.current || document.hidden) {
+      if (immediate || !isDocumentMotionEnabled() || !isVisibleRef.current || document.hidden) {
         viewportRef.current = target;
         hasFittedRef.current = true;
         requestDraw();
         return;
       }
-      const start = { ...viewportRef.current };
-      const durationMs = 220;
+      const start = options?.startPose ? { ...options.startPose } : { ...viewportRef.current };
+      viewportRef.current = start;
+      const durationMs = options?.durationMs ?? GRAPH_MOTION_TIMINGS.fitMs;
       const t0 = performance.now();
       const step = (now: number) => {
         if (!isVisibleRef.current || document.hidden) {
@@ -258,18 +263,15 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
           return;
         }
         const p = Math.min(1, (now - t0) / durationMs);
-        const ease = 1 - Math.pow(1 - p, 3);
-        viewportRef.current = {
-          x: start.x + (target.x - start.x) * ease,
-          y: start.y + (target.y - start.y) * ease,
-          k: start.k + (target.k - start.k) * ease,
-        };
-        drawRef.current();
+        const m = metricsRef.current;
+        viewportRef.current = interpolateViewport2D(start, target, p, m.cssWidth, m.cssHeight);
         if (p < 1) {
+          drawRef.current();
           animRafRef.current = requestAnimationFrame(step);
         } else {
           animRafRef.current = null;
           hasFittedRef.current = true;
+          drawRef.current();
         }
       };
       animRafRef.current = requestAnimationFrame(step);
@@ -278,12 +280,23 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
   );
 
   const fitToView = useCallback(
-    (immediate = true) => {
+    (immediate = true, safeStructuralTransition = false) => {
       const target = computeTargetViewport();
+      if (safeStructuralTransition && !immediate && isDocumentMotionEnabled()) {
+        const m = metricsRef.current;
+        const startPose = buildSafeTransitionStartViewport(target, m.cssWidth, m.cssHeight, 0.88);
+        animateToViewport(target, false, {
+          startPose,
+          durationMs: GRAPH_MOTION_TIMINGS.modeTransitionMs,
+        });
+        return;
+      }
       animateToViewport(target, immediate);
     },
     [animateToViewport, computeTargetViewport]
   );
+  const fitToViewRef = useRef(fitToView);
+  fitToViewRef.current = fitToView;
 
   const drawFrame = useCallback(() => {
     if (!isVisibleRef.current) return;
@@ -458,6 +471,13 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
 
     // 3. Area Hub Nodes (crisp parity with Comparison2DCanvas)
     const hubLabelScale = Math.max(1, 12 / (11.5 * vp.k));
+    const nodeScreenRects = (nodeAppearance === 'detailed' ? visibleNodes : []).map((n) => {
+      if (vp.k < 0.62) {
+        const r = Math.max(3.5, n.radius * vp.k);
+        return { x: vp.x + n.cx * vp.k - r, y: vp.y + n.cy * vp.k - r, width: r * 2, height: r * 2 };
+      }
+      return { x: vp.x + (n.cx - n.width / 2) * vp.k, y: vp.y + (n.cy - n.height / 2) * vp.k, width: n.width * vp.k, height: n.height * vp.k };
+    });
     for (const hub of overview.hubs) {
       const isSel = selectedAreaId === hub.areaId || hub.isFocused;
       const isHov = hovered?.kind === 'area' && hovered.id === hub.areaId;
@@ -509,28 +529,57 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
       ctx.fillText(String(hub.totalCount), hub.cx, hub.cy);
       paintedLabels.push({id:`count:${hub.id}`,x:vp.x+hub.cx*vp.k-ctx.measureText(String(hub.totalCount)).width*vp.k/2,y:vp.y+hub.cy*vp.k-5.5,width:ctx.measureText(String(hub.totalCount)).width*vp.k,height:11,fontSize:11});
 
-      ctx.save();
-      ctx.translate(hub.cx, hub.cy + hub.radius + 6);
-      ctx.scale(hubLabelScale, hubLabelScale);
       ctx.font = '600 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
-      const title = fitTextMiddle(hub.title, 120, (s) => ctx.measureText(s).width, ctx.font);
+      const title = fitTextMiddle(hub.title, vp.k < 0.62 ? 76 : 120, (s) => ctx.measureText(s).width, ctx.font);
       const tw = ctx.measureText(title).width;
-      paintedLabels.push({id:hub.id,x:vp.x+hub.cx*vp.k-tw/2*hubLabelScale*vp.k,y:vp.y+(hub.cy+hub.radius+6)*vp.k,width:tw*hubLabelScale*vp.k,height:16*hubLabelScale*vp.k,fontSize:11.5*hubLabelScale*vp.k});
-      ctx.fillStyle = isLight ? 'rgba(248, 250, 252, 0.88)' : 'rgba(11, 17, 32, 0.84)';
-      roundRect2D(ctx, -tw / 2 - 4, 0, tw + 8, 16, 4);
-      ctx.fill();
-      ctx.fillStyle = isLight ? '#0f172a' : '#f1f5f9';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'top';
-      ctx.fillText(title, 0, 2);
-      ctx.restore();
+      const lblW = tw * hubLabelScale * vp.k;
+      const lblH = 16 * hubLabelScale * vp.k;
+      const collidesAny = (rx: number, ry: number, rw: number, rh: number) =>
+        nodeScreenRects.some((c) => rx < c.x + c.width + 1 && rx + rw + 1 > c.x && ry < c.y + c.height + 1 && ry + rh + 1 > c.y) ||
+        paintedLabels.some((l) => rx < l.x + l.width + 1 && rx + rw + 1 > l.x && ry < l.y + l.height + 1 && ry + rh + 1 > l.y);
+
+      const baseWorldX = hub.cx;
+      const candidatesY = [
+        hub.cy + hub.radius + 6,
+        hub.cy - hub.radius - 6 - lblH / vp.k,
+        hub.cy + hub.radius + 6 + 18 / vp.k,
+        hub.cy - hub.radius - 6 - (lblH + 18) / vp.k,
+        hub.cy + hub.radius + 6 + 36 / vp.k,
+      ];
+      let chosenWorldY = candidatesY[0];
+      let placed = false;
+      for (const cyWorld of candidatesY) {
+        const sx = vp.x + baseWorldX * vp.k - lblW / 2;
+        const sy = vp.y + cyWorld * vp.k;
+        if (!collidesAny(sx, sy, lblW, lblH)) {
+          chosenWorldY = cyWorld;
+          placed = true;
+          break;
+        }
+      }
+      if (placed || nodeAppearance === 'compact') {
+        const sx = vp.x + baseWorldX * vp.k - lblW / 2;
+        const sy = vp.y + chosenWorldY * vp.k;
+        ctx.save();
+        ctx.translate(baseWorldX, chosenWorldY);
+        ctx.scale(hubLabelScale, hubLabelScale);
+        paintedLabels.push({id:hub.id,x:sx,y:sy,width:lblW,height:lblH,fontSize:11.5*hubLabelScale*vp.k});
+        ctx.fillStyle = isLight ? 'rgba(248, 250, 252, 0.88)' : 'rgba(11, 17, 32, 0.84)';
+        roundRect2D(ctx, -tw / 2 - 4, 0, tw + 8, 16, 4);
+        ctx.fill();
+        ctx.fillStyle = isLight ? '#0f172a' : '#f1f5f9';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        ctx.fillText(title, 0, 2);
+        ctx.restore();
+      }
 
       ctx.restore();
     }
 
     // 4. File Satellites (drawn in Detailed mode; semantic zoom adapts mark/label density only)
-    const showFileLabels = vp.k >= 0.45 || Boolean(validFocusedAreaId);
-    const drawAsDotMark = vp.k < 0.36;
+    const showFileLabels = vp.k >= 0.62 || Boolean(validFocusedAreaId);
+    const drawAsDotMark = vp.k < 0.62;
     const occupiedFileLabels: Array<{ x: number; y: number; w: number; h: number }> = overview.hubs.map((h) => ({
       x: vp.x + h.cx * vp.k - 70,
       y: vp.y + (h.cy - h.radius) * vp.k - 4,
@@ -630,13 +679,13 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
       return {id:e.id,contributorIds:ids,points:edgePoints(e).map(p=>({x:vp.x+p.x*vp.k,y:vp.y+p.y*vp.k}))};
     });
     (window as unknown as Record<string,unknown>).__prebaseGraphPresentation = {
-      view:'areas',scopeKey:validFocusedAreaId,revisionKey:`${snapshot.repository_id}:${snapshot.revision}`,appearance:nodeAppearance,lod:detailRef.current?'detail':'overview',frameGeneration:frameGenRef.current,viewport:{...vp},safeBounds:{x:12,y:12,width:live.cssWidth-24,height:live.cssHeight-24},
+      view:'areas',scopeKey:validFocusedAreaId,revisionKey:`${snapshot.repository_id}:${snapshot.revision}`,appearance:nodeAppearance,lod:detailRef.current?'detail':'overview',transitionPhase:animRafRef.current!==null?'animating':'settled',frameGeneration:frameGenRef.current,viewport:{...vp},safeBounds:{x:12,y:12,width:live.cssWidth-24,height:live.cssHeight-24},
       cards:(nodeAppearance === 'detailed' ? visibleNodes : []).map(n => {
-        if (vp.k < 0.36) {
+        if (vp.k < 0.62) {
           const r = Math.max(3.5, n.radius * vp.k);
-          return { id: n.id, x: vp.x + n.cx * vp.k - r, y: vp.y + n.cy * vp.k - r, width: r * 2, height: r * 2, fontSize: 11 };
+          return { id: n.id, x: vp.x + n.cx * vp.k - r, y: vp.y + n.cy * vp.k - r, width: r * 2, height: r * 2 };
         }
-        return { id: n.id, x: vp.x + (n.cx - n.width / 2) * vp.k, y: vp.y + (n.cy - n.height / 2) * vp.k, width: n.width * vp.k, height: n.height * vp.k, fontSize: 11 * vp.k };
+        return { id: n.id, x: vp.x + (n.cx - n.width / 2) * vp.k, y: vp.y + (n.cy - n.height / 2) * vp.k, width: n.width * vp.k, height: n.height * vp.k, fontSize: 11 };
       }),
       labels:paintedLabels,edges:edgeMarks,
       ledger:{eligible:snapshot.edges.length,individual:visibleEdges.filter(e=>e.kind==='file').length,aggregate:visibleEdges.filter(e=>e.kind==='area_aggregate').length,represented:represented.size,deferred:snapshot.edges.length-represented.size,omitted:0}
@@ -666,10 +715,8 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
         const prevValid = metricsRef.current.valid;
         metricsRef.current = next;
         if (!prevValid || !hasFittedRef.current) {
-          fitToView(true);
+          fitToViewRef.current(true);
         }
-        // This canvas may become visible in this commit. Paint the fitted model
-        // before composition rather than exposing its default backing store.
         if (rafIdRef.current !== null) { cancelAnimationFrame(rafIdRef.current); rafIdRef.current = null; }
         drawRef.current();
       }
@@ -685,12 +732,17 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
         rafIdRef.current = null;
       }
     };
-  }, [cancelAnimation, fitToView, requestDraw]);
+  }, [cancelAnimation]);
 
   const prevAppearanceRef = useRef(nodeAppearance);
   // Animate on area focus or appearance transitions and restore prior scope camera if saved
   useLayoutEffect(() => {
     const nextScope = `${validFocusedAreaId ?? '__all__'}:${nodeAppearance}`;
+    if (prevScopeKeyRef.current === null) {
+      prevScopeKeyRef.current = nextScope;
+      prevAppearanceRef.current = nodeAppearance;
+      return;
+    }
     const appearanceChanged = prevAppearanceRef.current !== nodeAppearance;
     prevAppearanceRef.current = nodeAppearance;
     if (prevScopeKeyRef.current !== nextScope || appearanceChanged) {
@@ -698,9 +750,17 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
       prevScopeKeyRef.current = nextScope;
       const saved = !appearanceChanged ? viewportByScopeRef.current.get(nextScope) : undefined;
       if (saved && nextScope.startsWith('__all__:')) {
-        animateToViewport(saved, false);
+        animateToViewport(saved, false, {
+          startPose: buildSafeTransitionStartViewport(
+            saved,
+            metricsRef.current.cssWidth,
+            metricsRef.current.cssHeight,
+            0.88
+          ),
+          durationMs: GRAPH_MOTION_TIMINGS.modeTransitionMs,
+        });
       } else {
-        fitToView(false);
+        fitToView(false, true);
       }
     } else {
       requestDraw();
@@ -855,7 +915,7 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
 
     for (let i = painted.nodes.length - 1; i >= 0; i--) {
       const n = painted.nodes[i];
-      if (nodeAppearance === 'compact' || vp.k < 0.36) {
+      if (nodeAppearance === 'compact' || vp.k < 0.62) {
         if (Math.hypot(wx - n.cx, wy - n.cy) <= Math.max(n.radius, minHitR)) {
           return { kind: 'node' as const, node: n.node, id: n.id };
         }
@@ -969,7 +1029,7 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
         <span className="graph-context-hint">
           {nodeAppearance === 'compact'
             ? `${overview.totalAreaCount} areas · ${overview.eligibleFileCount} files`
-            : `${overview.nodes.length} files shown`}
+            : `${overview.nodes.length} files in scope`}
         </span>
         {validFocusedAreaId && <button type="button" className="hud-btn" onClick={() => {
           onSelectArea?.(validFocusedAreaId);

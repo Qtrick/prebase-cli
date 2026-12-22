@@ -67,7 +67,6 @@ export function placeAreaHubs(params: {
   const hubMetrics = sortedAreas.map((a) => {
     const radius = a.isFocused ? AREA_HUB_RADIUS_FOCUSED : AREA_HUB_RADIUS_OVERVIEW;
     const satCount = a.visibleFileCount;
-    const satClearance = 82;
     const orbitRadius =
       satCount === 0
         ? 0
@@ -75,19 +74,13 @@ export function placeAreaHubs(params: {
           ? Math.max(124, 84 + Math.min(satCount, 10) * 8)
           : Math.max(128, 84 + Math.min(satCount, 8) * 6);
     let outerOrbitRadius = orbitRadius;
-    if (satCount > 8) {
-      let placed = 0;
-      let ringIdx = 0;
-      const ringSpacing = 84;
-      while (placed < satCount) {
-        const ringR = orbitRadius + ringIdx * ringSpacing;
-        const cap = Math.max(8, Math.floor((2 * Math.PI * ringR) / 96));
-        placed += Math.min(cap, satCount - placed);
-        outerOrbitRadius = ringR;
-        ringIdx += 1;
+    if (satCount > 0) {
+      const sampleSlots = placeSatellitesAroundHub(0, 0, orbitRadius, satCount, 84);
+      for (const s of sampleSlots) {
+        outerOrbitRadius = Math.max(outerOrbitRadius, Math.hypot(s.cx, s.cy));
       }
     }
-    const footprintRadius = satCount === 0 ? radius + 44 : outerOrbitRadius + satClearance;
+    const footprintRadius = satCount === 0 ? radius + 44 : outerOrbitRadius + 86;
     return {
       input: a,
       radius,
@@ -293,41 +286,44 @@ export function placeSatellitesAroundHub(
 ): PlacedSatelliteSlot[] {
   if (count <= 0) return [];
   const slots: PlacedSatelliteSlot[] = [];
-  const maxPerInnerRing = 8;
+  const boxW = 140;
+  const boxH = 44;
 
-  if (count <= maxPerInnerRing) {
-    // Fan slots across the upper arc (strictly above hubCy) so the hub title below remains unobstructed.
-    const startAngle = count === 1 ? -Math.PI / 2 : -Math.PI * 0.92;
-    const arcSpan = count === 1 ? 0 : Math.PI * 0.84;
-    for (let i = 0; i < count; i++) {
-      const angle = count === 1 ? startAngle : startAngle + (i * arcSpan) / (count - 1);
-      slots.push({
-        cx: Math.round(hubCx + Math.cos(angle) * baseOrbitRadius),
-        cy: Math.round(hubCy + Math.sin(angle) * baseOrbitRadius),
-        angle,
-      });
-    }
-    return slots;
-  }
+  const collidesExisting = (sx: number, sy: number) =>
+    slots.some((s) => Math.abs(sx - s.cx) < boxW && Math.abs(sy - s.cy) < boxH);
 
-  // Concentric rings for focused areas with many files, keeping the inner-bottom label zone clear.
+  // Reserve the bottom hub-title zone so hub labels below the hub never collide with satellites.
+  const inHubLabelCone = (sx: number, sy: number, ringIdx: number) =>
+    (ringIdx <= 1 && sy > hubCy) || (Math.abs(sx - hubCx) < 300 && sy > hubCy && sy < hubCy + 260);
+
   let placed = 0;
   let ringIndex = 0;
-  while (placed < count) {
-    const ringRadius = baseOrbitRadius + ringIndex * detailedRingSpacing;
-    const capacity = Math.max(8, Math.floor((2 * Math.PI * ringRadius) / 96));
+  const effectiveRingSpacing = Math.max(24, detailedRingSpacing);
+  while (placed < count && ringIndex < 256) {
+    const ringRadius = baseOrbitRadius + ringIndex * effectiveRingSpacing;
+    const capacity = Math.max(10, Math.floor((2 * Math.PI * ringRadius) / 88));
     const angleOffset = -Math.PI / 2 + (ringIndex % 2) * (Math.PI / capacity);
     for (let i = 0; i < capacity && placed < count; i++) {
       const angle = angleOffset + (i * Math.PI * 2) / capacity;
       const sx = Math.round(hubCx + Math.cos(angle) * ringRadius);
       const sy = Math.round(hubCy + Math.sin(angle) * ringRadius);
-      if (ringIndex === 0 && Math.abs(sx - hubCx) < 96 && sy > hubCy + 16) {
+      if (inHubLabelCone(sx, sy, ringIndex) || collidesExisting(sx, sy)) {
         continue;
       }
       slots.push({ cx: sx, cy: sy, angle });
       placed += 1;
     }
     ringIndex += 1;
+  }
+  while (placed < count) {
+    const angle = -Math.PI / 2 + ((placed - count) * Math.PI * 2) / Math.max(1, count);
+    const ringRadius = baseOrbitRadius + ringIndex * effectiveRingSpacing;
+    slots.push({
+      cx: Math.round(hubCx + Math.cos(angle) * ringRadius),
+      cy: Math.round(hubCy + Math.sin(angle) * ringRadius),
+      angle,
+    });
+    placed += 1;
   }
   return slots;
 }

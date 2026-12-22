@@ -7,6 +7,12 @@ import {
   hitTestComparison2D,
   projectComparisonPaint,
 } from '../utils/comparison2DLayout';
+import {
+  buildSafeTransitionStartViewport,
+  GRAPH_MOTION_TIMINGS,
+  interpolateViewport2D,
+  isDocumentMotionEnabled,
+} from '../utils/motionPolicy';
 import { chooseDetailLevel } from '../utils/graphPresentation';
 import { fitTextMiddle } from '../utils/textFitting';
 import {
@@ -103,12 +109,6 @@ function edgeColor(status: Comparison2DEdge['status'], isLight: boolean): string
   }
 }
 
-function isReducedMotion(): boolean {
-  if (typeof window === 'undefined') return true;
-  if (document.documentElement.dataset.motion === 'reduced') return true;
-  return window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
-}
-
 export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
   layout,
   showLineChanges,
@@ -192,16 +192,21 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
   }, [layout.bounds, layout.focusedAreaId]);
 
   const animateToViewport = useCallback(
-    (target: { x: number; y: number; k: number }, immediate = false) => {
+    (
+      target: { x: number; y: number; k: number },
+      immediate = false,
+      options?: { startPose?: { x: number; y: number; k: number }; durationMs?: number }
+    ) => {
       cancelAnimation();
-      if (immediate || isReducedMotion() || !isVisibleRef.current || document.hidden) {
+      if (immediate || !isDocumentMotionEnabled() || !isVisibleRef.current || document.hidden) {
         viewportRef.current = target;
         hasFittedRef.current = true;
         requestDraw();
         return;
       }
-      const start = { ...viewportRef.current };
-      const durationMs = 220;
+      const start = options?.startPose ? { ...options.startPose } : { ...viewportRef.current };
+      viewportRef.current = start;
+      const durationMs = options?.durationMs ?? GRAPH_MOTION_TIMINGS.fitMs;
       const t0 = performance.now();
       const step = (now: number) => {
         if (!isVisibleRef.current || document.hidden) {
@@ -210,18 +215,15 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
           return;
         }
         const p = Math.min(1, (now - t0) / durationMs);
-        const ease = 1 - Math.pow(1 - p, 3);
-        viewportRef.current = {
-          x: start.x + (target.x - start.x) * ease,
-          y: start.y + (target.y - start.y) * ease,
-          k: start.k + (target.k - start.k) * ease,
-        };
-        drawRef.current();
+        const m = metricsRef.current;
+        viewportRef.current = interpolateViewport2D(start, target, p, m.cssWidth, m.cssHeight);
         if (p < 1) {
+          drawRef.current();
           animRafRef.current = requestAnimationFrame(step);
         } else {
           animRafRef.current = null;
           hasFittedRef.current = true;
+          drawRef.current();
         }
       };
       animRafRef.current = requestAnimationFrame(step);
@@ -230,12 +232,23 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
   );
 
   const fitToBounds = useCallback(
-    (immediate = false) => {
+    (immediate = false, safeStructuralTransition = false) => {
       const target = computeTargetViewport();
+      if (safeStructuralTransition && !immediate && isDocumentMotionEnabled()) {
+        const m = metricsRef.current;
+        const startPose = buildSafeTransitionStartViewport(target, m.cssWidth, m.cssHeight, 0.88);
+        animateToViewport(target, false, {
+          startPose,
+          durationMs: GRAPH_MOTION_TIMINGS.modeTransitionMs,
+        });
+        return;
+      }
       animateToViewport(target, immediate);
     },
     [animateToViewport, computeTargetViewport]
   );
+  const computeTargetViewportRef = useRef(computeTargetViewport);
+  computeTargetViewportRef.current = computeTargetViewport;
 
   const drawFrame = useCallback(() => {
     if (!isVisibleRef.current) return;
@@ -473,7 +486,7 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
       const stats = showLineChanges ? formatLineStatsLabel(item.entry) : null;
 
       ctx.save();
-      if (layout.appearance === 'compact' || vp.k < 0.36) {
+      if (layout.appearance === 'compact' || vp.k < 0.62) {
         if (isSel || isHov) {
           ctx.beginPath();
           ctx.arc(item.cx, item.cy, item.radius + 4, 0, Math.PI * 2);
@@ -619,7 +632,7 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
         const prevValid = metricsRef.current.valid;
         metricsRef.current = next;
         if (!prevValid || !hasFittedRef.current) {
-          viewportRef.current = computeTargetViewport();
+          viewportRef.current = computeTargetViewportRef.current();
           hasFittedRef.current = true;
         }
         requestDraw();
@@ -645,7 +658,7 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
         rafIdRef.current = null;
       }
     };
-  }, [cancelAnimation, computeTargetViewport, requestDraw]);
+  }, [cancelAnimation, requestDraw]);
 
   const prevAppearanceRef = useRef(layout.appearance);
   // Animate on area focus or appearance transitions; keep camera stable on annotation toggles
@@ -654,7 +667,7 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
     prevAppearanceRef.current = layout.appearance;
     if (prevFocusedAreaRef.current !== layout.focusedAreaId || appearanceChanged) {
       prevFocusedAreaRef.current = layout.focusedAreaId;
-      fitToBounds(false);
+      fitToBounds(false, true);
     } else {
       requestDraw();
     }

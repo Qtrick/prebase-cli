@@ -71,8 +71,12 @@ def assert_no_hud_overlap(page):
 
 def capture(page, name, view, check_safe_bounds=True):
     poll_until(page, f'() => window.__prebaseGraphPresentation?.view === {json.dumps(view)}', description=f'{view} completed frame')
+    frame = poll_until(
+        page,
+        f'() => {{ const p = window.__prebaseGraphPresentation; return p?.view === {json.dumps(view)} && p?.transitionPhase !== "animating" ? p : null; }}',
+        description=f'{view} settled frame',
+    )
     page.evaluate('() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))')
-    frame = poll_until(page, f'() => window.__prebaseGraphPresentation?.view === {json.dumps(view)} ? window.__prebaseGraphPresentation : null', description=f'{view} settled frame')
     assert_no_hud_overlap(page)
     (OUT / f'{name}.json').write_text(json.dumps(frame, indent=2), encoding='utf-8')
     page.screenshot(path=str(OUT / f'{name}.png'))
@@ -134,20 +138,22 @@ def main():
                     page.get_by_role('radiogroup', name='2D graph view').get_by_role('radio', name='Relationships', exact=True).click()
                     page.get_by_role('radio', name='2 Hops', exact=True).click()
                     expect(page.get_by_role('radio', name='2 Hops', exact=True)).to_have_attribute('aria-checked', 'true')
+                    page.get_by_role('radio', name='Compact', exact=True).click()
                     page.get_by_role('button', name='Fit 2D Relationship View', exact=True).click()
                     page.evaluate('''() => new Promise(resolve => { let prior = '', stable = 0; const check = () => { const key = JSON.stringify(window.__prebaseGraphPresentation?.viewport); stable = key === prior ? stable + 1 : 0; prior = key; if (stable >= 8) resolve(); else requestAnimationFrame(check); }; requestAnimationFrame(check); })''')
                     auto = capture(page, 'after-08-real-graphs-2hop-auto-1440', 'relationships')
                     assert auto['ledger']['eligible'] > 50, auto['ledger']
-                    assert auto['ledger']['aggregate'] > 0, 'Dense Auto must group real links'
-                    page.get_by_text('Inspect files and exact relations', exact=True).click()
+                    assert auto['ledger']['aggregate'] > 0, 'Dense Compact Auto must group real links'
+                    page.get_by_role('button', name='Files & connections', exact=True).click()
                     page.get_by_label('Find relationship file', exact=True).fill('relationship/RelationshipCanvas.tsx')
                     camera = page.evaluate('window.__prebaseGraphPresentation.viewport')
                     page.locator('.graph-disclosure-list').get_by_role('button', name='frontend/src/graphs/relationship/RelationshipCanvas.tsx', exact=True).click()
                     selected = capture(page, 'after-09-real-selected-relationship-canvas', 'relationships', check_safe_bounds=False)
                     assert abs(selected['viewport']['k'] - camera['k']) < 1e-6 and abs(selected['viewport']['x'] - camera['x']) < 1, (selected['viewport'], camera)
+                    page.get_by_role('tab', name=re.compile(r'^Connections')).click()
                     expect(page.locator('.graph-disclosure-list button').filter(has_text='→').first).to_be_visible()
                     page.get_by_label('Find relationship file', exact=True).fill('')
-                    page.get_by_text('Inspect files and exact relations', exact=True).click()
+                    page.get_by_role('button', name='Files & connections', exact=True).click()
                     links = page.get_by_label('Link visibility', exact=True)
                     requests_before_links = len(data_requests)
                     choose_product_option(page, links, 'all')

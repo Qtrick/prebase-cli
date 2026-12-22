@@ -117,8 +117,18 @@ To prevent visual hairballs and information overload, PreBase employs a strict 3
 - **Inspector Path (`.area-path-mono`)**: 11.5px / 400 / monospace / `--accent-teal` (`#0f766e` light) with `overflow-wrap: anywhere`
 
 ### 4.1 Explicit 2D Appearance Mode Semantics (`Compact` vs `Detailed`)
-- **`Compact`**: Models area hubs and aggregate area-to-area edges only (0 individual file marks). Zooming, panning, or clicking an area never silently switches `Compact` to `Detailed`.
-- **`Detailed`**: Models and renders every eligible file mark in the active scope (all areas or focused area + directly connected neighbor hubs) in both Network 2D Area map and History Comparison 2D Graph. Semantic zoom adapts annotation density (label visibility, dot vs card mark at extreme zoom-out) without ever removing eligible file marks.
+- **`Compact`**:
+  - **Area map & Comparison 2D**: Models area hubs and aggregate area-to-area edges only (0 individual file marks).
+  - **Relationships**: Models real folder+role groups (singletons stay singletons) and aggregated links with exact contributor lists.
+  - Zooming, panning, resizing, or clicking an area never silently switches `Compact` to `Detailed` or `Detailed` to `Compact`.
+- **`Detailed`**:
+  - **Area map & Comparison 2D**: Models and renders every eligible file mark in the active scope (all areas or focused area + directly connected neighbor hubs).
+  - **Relationships**: Models individual eligible traversed files in real direction/hop/role lanes—never substituting folder groups regardless of zoom or stage size.
+  - Semantic zoom adapts annotation density (label visibility, dot vs card mark at low scale) without ever changing node membership.
+
+### 4.2 Graph Camera Motion & Bottom Dock
+- **Motion Policy (`GRAPH_MOTION_TIMINGS`)**: `fitMs = 400ms`, `modeTransitionMs = 480ms` using van-Wijk-inspired log-scale + world-center interpolation (`interpolateViewport2D`). Structural appearance/scope transitions start from a safe contained target-world pose (`buildSafeTransitionStartViewport`) so frame 1 is never clipped or drawn with an unrelated prior camera. Reduced motion (`prefers-reduced-motion` / `data-motion="disabled"`) commits in 1 frame.
+- **Bottom Relationships Dock**: Compact status bar (`N files · M available relations`) with a controlled `Files & connections` toggle opening a tabbed `[ Files | Connections ]` panel with scoped search (`Search files…` / `Search connections…`).
 
 ---
 
