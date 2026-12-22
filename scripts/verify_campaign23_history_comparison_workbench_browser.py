@@ -335,13 +335,10 @@ def main() -> None:
                         page.mouse.click(box["x"] + hub["screenX"], box["y"] + hub["screenY"])
                         poll_until(page, "() => Boolean(window.__prebaseHistoryCompare2DDebug.getMetrics().focusedAreaId)", description="painted area hub drill-in")
                         poll_until(page, "() => window.__prebaseHistoryCompare2DDebug.getAreas().length > 0", description="focused comparison completed frame")
-                        for _ in range(12):
-                            if page.evaluate("() => window.__prebaseHistoryCompare2DDebug.getProjectedNodes().length > 0"):
-                                break
-                            generation = page.evaluate("() => window.__prebaseHistoryCompare2DDebug.getFrameGeneration()")
-                            graph.get_by_role("button", name="Zoom in graph", exact=True).click()
-                            poll_until(page, f"() => window.__prebaseHistoryCompare2DDebug.getFrameGeneration() > {generation} && window.__prebaseHistoryCompare2DDebug.getAreas().length > 0", description="zoom produced completed comparison frame")
-                        assert page.evaluate("() => window.__prebaseHistoryCompare2DDebug.getProjectedNodes().length > 0"), "Focused area must expose an actual readable painted file"
+                        assert page.evaluate("() => window.__prebaseHistoryCompare2DDebug.getProjectedNodes().length === 0"), "Compact focus must remain hub-only"
+                        graph.get_by_role("button", name="Detailed", exact=True).click()
+                        poll_until(page, "() => window.__prebaseHistoryCompare2DDebug.getMetrics().appearance === 'detailed' && window.__prebaseHistoryCompare2DDebug.getProjectedNodes().length > 0", description="detailed comparison painted file")
+                        assert page.evaluate("() => window.__prebaseHistoryCompare2DDebug.getProjectedNodes().length > 0"), "Focused Detailed area must expose an actual readable painted file"
 
                         # Click a node in embedded 2D graph -> selection card -> View diff navigates to Changed files
                         node_pt = page.evaluate("""() => {

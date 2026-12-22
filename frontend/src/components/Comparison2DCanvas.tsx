@@ -473,7 +473,7 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
       const stats = showLineChanges ? formatLineStatsLabel(item.entry) : null;
 
       ctx.save();
-      if (layout.appearance === 'compact') {
+      if (layout.appearance === 'compact' || vp.k < 0.36) {
         if (isSel || isHov) {
           ctx.beginPath();
           ctx.arc(item.cx, item.cy, item.radius + 4, 0, Math.PI * 2);
@@ -647,9 +647,12 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
     };
   }, [cancelAnimation, computeTargetViewport, requestDraw]);
 
-  // Animate on area focus transitions; otherwise keep camera stable on appearance/annotation toggle
+  const prevAppearanceRef = useRef(layout.appearance);
+  // Animate on area focus or appearance transitions; keep camera stable on annotation toggles
   useEffect(() => {
-    if (prevFocusedAreaRef.current !== layout.focusedAreaId) {
+    const appearanceChanged = prevAppearanceRef.current !== layout.appearance;
+    prevAppearanceRef.current = layout.appearance;
+    if (prevFocusedAreaRef.current !== layout.focusedAreaId || appearanceChanged) {
       prevFocusedAreaRef.current = layout.focusedAreaId;
       fitToBounds(false);
     } else {
@@ -819,7 +822,11 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
             : 'grab',
       }}
     >
-      <span style={{position:'absolute',bottom:8,left:12,fontSize:12,pointerEvents:'none'}}>Zoom for file detail · {layout.counts.totalNodes} files available in the comparison list</span>
+      <span style={{position:'absolute',bottom:8,left:12,fontSize:12,pointerEvents:'none',color:'var(--text-secondary)'}}>
+        {layout.appearance === 'compact'
+          ? `${layout.areas.length} areas · ${layout.counts.matchingNodes} matching files (Compact)`
+          : `${layout.counts.visibleNodes} files shown · ${layout.counts.totalNodes} total in comparison`}
+      </span>
       <canvas
         ref={canvasRef}
         className="history-2d-canvas"

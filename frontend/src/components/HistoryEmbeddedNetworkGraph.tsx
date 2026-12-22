@@ -380,7 +380,7 @@ export const HistoryEmbeddedNetworkGraph: React.FC<HistoryEmbeddedNetworkGraphPr
               </div>
             ) : (
               <div className="history-graph-area-chips">
-                {layout2D.allAreas.slice(0, 12).map((area) => (
+                {layout2D.allAreas.map((area) => (
                   <button
                     key={area.areaId}
                     type="button"
@@ -416,7 +416,7 @@ export const HistoryEmbeddedNetworkGraph: React.FC<HistoryEmbeddedNetworkGraphPr
               <p className="history-omission-note">{excludedCount} excluded file(s) omitted.</p>
             )}
           </div>
-        ) : layout2D && layout2D.nodes.length === 0 ? (
+        ) : layout2D && layout2D.areas.length === 0 && layout2D.nodes.length === 0 ? (
           <div className="history-embedded-graph-empty" role="status">
             <GitBranch size={20} aria-hidden="true" />
             <p>No changed files match the active filter.</p>
@@ -559,7 +559,9 @@ export const HistoryEmbeddedNetworkGraph: React.FC<HistoryEmbeddedNetworkGraphPr
         <span className="history-graph-effective-note mono">
           {effectiveBase ? effectiveBase.slice(0, 7) : 'empty'} → {effectiveTarget.slice(0, 7)}
           {layout2D
-            ? ` · ${layout2D.counts.visibleNodes} scoped files · detail on zoom${layout2D.counts.collapsedInAreas > 0 ? ` (${layout2D.counts.collapsedInAreas} collapsed in areas)` : ''}${layout2D.counts.hiddenUnchanged > 0 ? ` (${layout2D.counts.hiddenUnchanged} unchanged hidden)` : ''}${layout2D.counts.omittedNodes > 0 ? ` (${layout2D.counts.omittedNodes} omitted)` : ''}`
+            ? appearance === 'compact'
+              ? ` · ${layout2D.areas.length} areas · ${layout2D.counts.matchingNodes} files (Compact)${layout2D.counts.hiddenUnchanged > 0 ? ` (${layout2D.counts.hiddenUnchanged} unchanged hidden)` : ''}`
+              : ` · ${layout2D.counts.visibleNodes} files shown${layout2D.counts.hiddenUnchanged > 0 ? ` (${layout2D.counts.hiddenUnchanged} unchanged hidden)` : ''}${layout2D.counts.omittedNodes > 0 ? ` (${layout2D.counts.omittedNodes} omitted)` : ''}`
             : ''}
           {archLoading ? ' · loading edge deltas…' : ''}
           {archError ? ' · file changes only' : !archLoading && layout2D && !layout2D.counts.edgeDeltaAvailable ? ' · target dependency context' : ''}

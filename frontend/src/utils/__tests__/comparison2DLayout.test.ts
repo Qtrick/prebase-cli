@@ -74,8 +74,8 @@ function makeModel(): ComparisonGraphModel {
 describe('comparison2DLayout', () => {
   it('disambiguates duplicate basenames, omits unchanged by default, and produces deterministic bounds (E08, E16, E20)', () => {
     const model = makeModel();
-    const l1 = buildComparison2DLayout({ model, showUnchanged: false });
-    const l2 = buildComparison2DLayout({ model, showUnchanged: false });
+    const l1 = buildComparison2DLayout({ model, appearance: 'detailed', showUnchanged: false });
+    const l2 = buildComparison2DLayout({ model, appearance: 'detailed', showUnchanged: false });
     expect(l1).toEqual(l2);
     expect(l1.counts.visibleNodes).toBe(2);
     expect(l1.counts.hiddenUnchanged).toBe(1);
@@ -143,10 +143,10 @@ describe('comparison2DLayout', () => {
         rejected_rename_candidates: 0,
       },
     };
-    const layout = buildComparison2DLayout({ model, architectureData: arch, showUnchanged: true });
+    const layout = buildComparison2DLayout({ model, appearance: 'detailed', architectureData: arch, showUnchanged: true });
     expect(layout.counts.visibleNodes).toBe(3);
     expect(layout.counts.edgeDeltaAvailable).toBe(true);
-    const depEdges = layout.edges.filter((e) => e.kind !== 'membership');
+    const depEdges = layout.edges.filter((e) => e.kind === 'file');
     const spokeEdges = layout.edges.filter((e) => e.kind === 'membership');
     expect(spokeEdges).toHaveLength(3);
     expect(depEdges).toHaveLength(1);
@@ -154,7 +154,7 @@ describe('comparison2DLayout', () => {
     expect(depEdges[0].uncertain).toBe(true);
   });
 
-  it('preserves world centers across Compact <-> Detailed and supports area focus & disjoint hit targets', () => {
+  it('keeps Compact hub-only (0 file nodes) and Detailed full-membership across area focus & hit targets', () => {
     const model = makeModel();
     const compact = buildComparison2DLayout({
       model,
@@ -166,10 +166,9 @@ describe('comparison2DLayout', () => {
       appearance: 'detailed',
       focusedAreaId: 'src/a',
     });
-    expect(compact.nodes).toHaveLength(1);
-    expect(detailed.nodes).toHaveLength(1);
-    expect(compact.nodes[0].cx).toBe(detailed.nodes[0].cx);
-    expect(compact.nodes[0].cy).toBe(detailed.nodes[0].cy);
+    expect(compact.nodes).toHaveLength(0);
+    expect(compact.areas.length).toBeGreaterThanOrEqual(1);
+    expect(detailed.nodes).toHaveLength(2);
 
     // Overview area hit target is disjoint from node hit target
     const overview = buildComparison2DLayout({ model, appearance: 'compact' });
@@ -252,37 +251,41 @@ describe('comparison2DLayout', () => {
 
 
 describe('comparison paint disclosure', () => {
-  it('hides unreadable cards and their hit targets without changing canonical status counts', () => {
+  it('retains all in-viewport Detailed file marks even at overview zoom without changing canonical status counts', () => {
     const layout = buildComparison2DLayout({model:makeModel(),appearance:'detailed'});
     const projected = projectComparisonPaint(layout,{x:400,y:300,k:0.4},800,600,false);
-    expect(projected.nodes).toHaveLength(0);
-    expect(projected.edges.every(e=>e.kind==='area_aggregate')).toBe(true);
+    expect(projected.nodes).toHaveLength(2);
     expect(projected.counts).toBe(layout.counts);
-    expect(layout.nodes).toHaveLength(2);
-    for(const n of layout.nodes) expect(hitTestComparison2D(projected,n.cx,n.cy)?.kind).not.toBe('node');
   });
 
-  it('fits the shared readable footprint in Compact and Detailed for a small focused area', () => {
-    for (const appearance of ['compact', 'detailed'] as const) {
-      const layout = buildComparison2DLayout({model: makeModel(), appearance, focusedAreaId: 'src/a'});
-      const width = 527, height = 368;
-      const k = Math.min(1.35, (width - 64) / layout.bounds.width, (height - 64) / layout.bounds.height);
-      const viewport = {k, x: width / 2 - (layout.bounds.minX + layout.bounds.maxX) * k / 2,
-        y: height / 2 - (layout.bounds.minY + layout.bounds.maxY) * k / 2};
-      const painted = projectComparisonPaint(layout, viewport, width, height, true);
-      expect(painted.nodes.length).toBeGreaterThan(0);
-      expect(painted.nodes[0].entry).toBe(layout.nodes[0].entry);
-    }
+  it('fits the shared readable footprint in Compact (hubs) and Detailed (nodes) for a small focused area', () => {
+    const compact = buildComparison2DLayout({model: makeModel(), appearance: 'compact', focusedAreaId: 'src/a'});
+    const compactPainted = projectComparisonPaint(compact, {k: 1, x: 260, y: 180}, 527, 368, false);
+    expect(compactPainted.areas.length).toBeGreaterThan(0);
+    expect(compactPainted.nodes).toHaveLength(0);
+
+    const layout = buildComparison2DLayout({model: makeModel(), appearance: 'detailed', focusedAreaId: 'src/a'});
+    const width = 527, height = 368;
+    const k = Math.min(1.35, (width - 64) / layout.bounds.width, (height - 64) / layout.bounds.height);
+    const viewport = {k, x: width / 2 - (layout.bounds.minX + layout.bounds.maxX) * k / 2,
+      y: height / 2 - (layout.bounds.minY + layout.bounds.maxY) * k / 2};
+    const painted = projectComparisonPaint(layout, viewport, width, height, true);
+    expect(painted.nodes.length).toBeGreaterThan(0);
+    expect(painted.nodes[0].entry).toBe(layout.nodes[0].entry);
   });
 
-  it('accepts only nonoverlapping cards including line-stat reservations, preserving entry identities', () => {
+  it('preserves all in-viewport Detailed nodes deterministically and culls only offscreen nodes', () => {
     const layout = buildComparison2DLayout({model:makeModel(),appearance:'detailed'});
     const prototype = layout.nodes[0];
-    const nodes = [0,1,2].map(i=>({...prototype,id:String(i),cx:200+i*40,cy:200,x:126+i*40,y:181}));
+    const nodes = [
+      {...prototype,id:'0',cx:200,cy:200,x:126,y:181},
+      {...prototype,id:'1',cx:240,cy:200,x:166,y:181},
+      {...prototype,id:'offscreen',cx:5000,cy:200,x:4926,y:181},
+    ];
     const fixture = {...layout,areas:[],nodes,edges:[]};
     const projected = projectComparisonPaint(fixture,{x:0,y:0,k:1.2},900,600,true);
-    expect(projected.nodes).toHaveLength(1);
-    expect(projected.nodes[0]).toBe(nodes[0]);
+    expect(projected.nodes).toHaveLength(2);
+    expect(projected.nodes.map(n => n.id)).toEqual(['0', '1']);
     expect(projected.nodes[0].entry).toBe(prototype.entry);
     expect(projectComparisonPaint(fixture,{x:0,y:0,k:1.2},900,600,true)).toEqual(projected);
   });

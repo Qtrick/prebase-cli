@@ -1,4 +1,158 @@
-import type { LayoutBounds } from './relationshipLayout';
+import type { LayoutBounds, LayoutColumnHeader } from './relationshipLayout';
+import { conciseRoleHeaderTitle, type RelationshipGroup } from './relationshipPresentation';
+import { fitTextMiddle } from '../../utils/textFitting';
+
+export const GROUPED_HEADER_FONT = '600 12px system-ui, -apple-system, sans-serif';
+export const GROUPED_HEADER_HEIGHT = 14;
+
+export interface GroupedHeaderMetric {
+  role: string;
+  title: string;
+  fullTitle: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  topOffset: number;
+  bottomOffset: number;
+}
+
+let sharedMeasureCtx: CanvasRenderingContext2D | null | undefined;
+
+/** Measures text width in CSS pixels using an offscreen 2D canvas with deterministic fallback. */
+export function measureCanvasTextWidth(font: string, text: string): number {
+  if (typeof document !== 'undefined') {
+    if (sharedMeasureCtx === undefined) {
+      const c = document.createElement('canvas');
+      sharedMeasureCtx = c.getContext('2d');
+    }
+    if (sharedMeasureCtx) {
+      sharedMeasureCtx.font = font;
+      return sharedMeasureCtx.measureText(text).width;
+    }
+  }
+  return text.length * 7.2;
+}
+
+export function groupedCardScreenSize(zoom: number): { width: number; height: number } {
+  return {
+    width: Math.max(80, Math.min(218, 218 * zoom)),
+    height: Math.max(30, Math.min(48, 48 * zoom)),
+  };
+}
+
+/** Computes screen-clamped grouped role header metrics shared by fit, paint, and debug output. */
+export function computeGroupedHeaderMetrics(
+  groups: readonly RelationshipGroup[],
+  headers: readonly LayoutColumnHeader[],
+  canvasWidth: number,
+  zoom: number,
+  measureWidth: (font: string, text: string) => number = measureCanvasTextWidth
+): GroupedHeaderMetric[] {
+  const activeBands = headers
+    .map((header) => ({ header, band: groups.filter((g) => g.role === header.role) }))
+    .filter(({ band }) => band.length > 0);
+  if (!activeBands.length) return [];
+
+  const maxHeaderW = Math.min(
+    240,
+    Math.max(72, (Math.max(240, canvasWidth) - 32) / activeBands.length - 12)
+  );
+  const { height: cardH } = groupedCardScreenSize(zoom);
+  const bottomOffset = Math.max(48, cardH / 2 + 18);
+  const topOffset = bottomOffset + GROUPED_HEADER_HEIGHT;
+
+  return activeBands.map(({ header, band }) => {
+    const x = (Math.min(...band.map((g) => g.x)) + Math.max(...band.map((g) => g.x))) / 2;
+    const y = Math.min(...band.map((g) => g.y));
+    const conciseTitle = conciseRoleHeaderTitle(header.role, header.title);
+    const title = fitTextMiddle(
+      conciseTitle,
+      maxHeaderW,
+      (t) => measureWidth(GROUPED_HEADER_FONT, t),
+      GROUPED_HEADER_FONT
+    );
+    const width = measureWidth(GROUPED_HEADER_FONT, title);
+    return {
+      role: header.role,
+      title,
+      fullTitle: header.title,
+      x,
+      y,
+      width,
+      height: GROUPED_HEADER_HEIGHT,
+      topOffset,
+      bottomOffset,
+    };
+  });
+}
+
+/**
+ * Bounded screen-space fit solve for grouped horizontal layouts where card and header
+ * extents are CSS-clamped rather than purely world-scaled.
+ */
+export function fitGroupedLayoutToViewport(
+  groups: readonly RelationshipGroup[],
+  headers: readonly LayoutColumnHeader[],
+  width: number,
+  height: number,
+  topInset = 0,
+  measureWidth: (font: string, text: string) => number = measureCanvasTextWidth
+): Viewport2D {
+  if (width <= 0 || height <= 0 || !groups.length) {
+    return { panX: Math.max(0, width / 2), panY: Math.max(0, height / 2), zoom: 1.0 };
+  }
+
+  const safeTop = Math.max(16, Math.min(topInset + 16, Math.max(16, height - 140)));
+  const padX = Math.max(20, Math.min(computeFitPadding(width, height), 40));
+  const padBottom = Math.max(20, Math.min(computeFitPadding(width, height), 36));
+  const safeLeft = Math.max(16, padX);
+  const safeRight = Math.max(safeLeft + 40, width - padX);
+  const safeBottom = Math.max(safeTop + 40, height - padBottom);
+  const availableW = safeRight - safeLeft;
+  const availableH = safeBottom - safeTop;
+
+  const evalExtents = (zoom: number) => {
+    const { width: cardW, height: cardH } = groupedCardScreenSize(zoom);
+    const headerMetrics = computeGroupedHeaderMetrics(groups, headers, width, zoom, measureWidth);
+    let minSX = Infinity;
+    let maxSX = -Infinity;
+    let minSY = Infinity;
+    let maxSY = -Infinity;
+    for (const g of groups) {
+      minSX = Math.min(minSX, g.x * zoom - cardW / 2);
+      maxSX = Math.max(maxSX, g.x * zoom + cardW / 2);
+      minSY = Math.min(minSY, g.y * zoom - cardH / 2);
+      maxSY = Math.max(maxSY, g.y * zoom + cardH / 2);
+    }
+    for (const h of headerMetrics) {
+      minSX = Math.min(minSX, h.x * zoom - h.width / 2 - 2);
+      maxSX = Math.max(maxSX, h.x * zoom + h.width / 2 + 2);
+      minSY = Math.min(minSY, h.y * zoom - h.topOffset);
+      maxSY = Math.max(maxSY, h.y * zoom - h.bottomOffset);
+    }
+    return { minSX, maxSX, minSY, maxSY, reqW: maxSX - minSX, reqH: maxSY - minSY };
+  };
+
+  let lo = MIN_FIT_ZOOM;
+  let hi = MAX_FIT_ZOOM;
+  for (let i = 0; i < 24; i++) {
+    const mid = (lo + hi) / 2;
+    const ext = evalExtents(mid);
+    if (ext.reqW <= availableW && ext.reqH <= availableH) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+
+  const finalExt = evalExtents(lo);
+  return {
+    panX: safeLeft + (availableW - finalExt.reqW) / 2 - finalExt.minSX,
+    panY: safeTop + (availableH - finalExt.reqH) / 2 - finalExt.minSY,
+    zoom: lo,
+  };
+}
 
 export interface Viewport2D {
   panX: number;

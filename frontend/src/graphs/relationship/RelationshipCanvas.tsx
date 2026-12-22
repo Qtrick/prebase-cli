@@ -38,7 +38,10 @@ import type { AreaEdge, DerivedRepositoryStructure } from '../../utils/repositor
 import {
   fitViewportToBounds,
   frameFocusReadable,
-
+  fitGroupedLayoutToViewport,
+  computeGroupedHeaderMetrics,
+  groupedCardScreenSize,
+  GROUPED_HEADER_HEIGHT,
   recenterViewportForResize,
   type Viewport2D,
 } from './relationshipViewport';
@@ -75,6 +78,7 @@ import { computeNormalizedWheelZoom } from '../../utils/viewport2DMath';
 import { Normal2DOverview } from './Normal2DOverview';
 import { chooseDetailLevel, projectLinks, limitLiteralLinks, type DetailLevel, type LinkVisibility, type LinkLedger, type PresentationFrame } from '../../utils/graphPresentation';
 import { groupRelationshipLayout, type RelationshipGroup } from './relationshipPresentation';
+import { routeLayeredEdges } from './relationshipRouting';
 import { ProductSelect } from '../../components/ProductSelect';
 import './RelationshipCanvas.css';
 
@@ -406,6 +410,8 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
   const groupedLayout = useMemo(() => groupRelationshipLayout(layout, dimensions), [layout, dimensions]);
   const groupedLayoutRef = useRef(groupedLayout);
   groupedLayoutRef.current = groupedLayout;
+  const linkVisibilityRef = useRef(linkVisibility);
+  linkVisibilityRef.current = linkVisibility;
   const denseFitBounds = useMemo<LayoutBounds>(() => {
     if (groupedLayout.isLiteral) return layout.bounds;
     const groups = groupedLayout.groups;
@@ -523,6 +529,23 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
 
   const fitToGraph = useCallback(
     (bounds: LayoutBounds, width: number, height: number) => {
+      if (
+        effectiveArrangementRef.current !== 'network' &&
+        !groupedLayoutRef.current.isLiteral &&
+        groupedLayoutRef.current.groups.length > 0 &&
+        linkVisibilityRef.current !== 'all'
+      ) {
+        applyViewport(
+          fitGroupedLayoutToViewport(
+            groupedLayoutRef.current.groups,
+            layoutRef.current.headers,
+            width,
+            height,
+            0
+          )
+        );
+        return;
+      }
       applyViewport(fitViewportToBounds(bounds, width, height, 0));
     },
     [applyViewport]
@@ -531,6 +554,23 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
   const fitToReadableFocus = useCallback(
     (bounds: LayoutBounds, focusNode: LayoutNode | undefined, width: number, height: number) => {
       void focusNode;
+      if (
+        effectiveArrangementRef.current !== 'network' &&
+        !groupedLayoutRef.current.isLiteral &&
+        groupedLayoutRef.current.groups.length > 0 &&
+        linkVisibilityRef.current !== 'all'
+      ) {
+        applyViewport(
+          fitGroupedLayoutToViewport(
+            groupedLayoutRef.current.groups,
+            layoutRef.current.headers,
+            width,
+            height,
+            0
+          )
+        );
+        return;
+      }
       applyViewport(fitViewportToBounds(bounds, width, height, 0));
     },
     [applyViewport]
@@ -1218,51 +1258,83 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
       const { groups } = groupedLayoutRef.current;
       const projection = denseProjectionRef.current;
       denseGroupsRef.current = groups;
-      const byId = new Map(groups.map(g => [g.id, g]));
       const frame: PresentationFrame = {
         view: 'relationships', scopeKey: focusKey, revisionKey: `${snapshot?.repository_id}:${snapshot?.revision}`, appearance: nodeAppearanceRef.current, depth, lod: 'overview', frameGeneration: ++frameGenerationRef.current,
         viewport: { x: panX, y: panY, k: zoom },
         safeBounds: { x: 16, y: 0, width: width - 32, height: height - 0 - 16 },
         cards: [], labels: [], edges: [], ledger: projection.ledger,
       };
-      for (const link of projection.links) {
-        const source = byId.get(link.sourceId), target = byId.get(link.targetId);
-        if (!source || !target) continue;
-        const dx = target.x - source.x, dy = target.y - source.y;
-        const distance = Math.hypot(dx, dy) || 1;
-        const radius = 16 / zoom;
-        const same = source.id === target.id;
-        const w = Math.max(80, Math.min(218, 218 * zoom)) / zoom;
-        const h = Math.max(30, Math.min(48, 48 * zoom)) / zoom;
-        const compactFiles = groupedLayoutRef.current.isLiteral && nodeAppearanceRef.current === 'compact';
-        const sr = (source.nodes[0].isFocus ? 16 : 10) / zoom;
-        const tr = ((target.nodes[0].isFocus ? 16 : 10) + 3) / zoom;
-        const start = compactFiles ? {x:source.x+dx/distance*sr,y:source.y+dy/distance*sr} : intersectCardBoundary(source.x,source.y,w,h,target.x,target.y);
-        const end = compactFiles ? {x:target.x-dx/distance*tr,y:target.y-dy/distance*tr} : intersectCardBoundary(target.x,target.y,w,h,source.x,source.y,3/zoom);
-        const sx = same ? source.x - radius : start.x, sy = same ? source.y - h/2 : start.y;
-        const tx = same ? source.x + radius : end.x, ty = same ? source.y - h/2 : end.y;
-        const offset = source.id < target.id ? 12 / zoom : -12 / zoom;
-        const cx = same ? source.x + 46 / zoom : (sx + tx) / 2 - dy / distance * offset;
-        const cy = same ? source.y - 58 / zoom : (sy + ty) / 2 + dx / distance * offset;
-        const points = Array.from({ length: 25 }, (_, i) => {
-          const t = i / 24, u = 1 - t;
-          return { x: panX + (u * u * sx + 2 * u * t * cx + t * t * tx) * zoom,
-            y: panY + (u * u * sy + 2 * u * t * cy + t * t * ty) * zoom };
-        });
+      const { width: cardScreenW, height: cardScreenH } = groupedCardScreenSize(zoom);
+      const compactFiles = groupedLayoutRef.current.isLiteral && nodeAppearanceRef.current === 'compact';
+      const boxW = compactFiles ? 24 / zoom : cardScreenW / zoom;
+      const boxH = compactFiles ? 24 / zoom : cardScreenH / zoom;
+      const pairKeys = new Set(projection.links.map((l) => `${l.sourceId}->${l.targetId}`));
+      const routedEdges = routeLayeredEdges(
+        groups.map((g) => ({
+          id: g.id,
+          columnIndex: g.columnIndex,
+          x: g.x,
+          y: g.y,
+          width: boxW,
+          height: boxH,
+          isFocus: g.nodes.some((n) => n.isFocus),
+        })),
+        projection.links.map((l) => ({
+          id: l.id,
+          sourceId: l.sourceId,
+          targetId: l.targetId,
+          isReciprocal: pairKeys.has(`${l.targetId}->${l.sourceId}`),
+        }))
+      );
+      const routedById = new Map(routedEdges.map((r) => [r.id, r]));
+      const hasActiveSelection = Boolean(selectedNodeId || selectedEdgeId || openGroupId || openLinkId);
+
+      // Draw muted edges first, then active edges on top for crisp traceability.
+      const orderedLinks = [...projection.links].sort((a, b) => {
+        const aAct = a.contributors.some(e => e.id === selectedEdgeId || e.source_file_id === selectedNodeId || e.target_file_id === selectedNodeId) || a.id === openLinkId ? 1 : 0;
+        const bAct = b.contributors.some(e => e.id === selectedEdgeId || e.source_file_id === selectedNodeId || e.target_file_id === selectedNodeId) || b.id === openLinkId ? 1 : 0;
+        return aAct - bAct;
+      });
+
+      for (const link of orderedLinks) {
+        const routed = routedById.get(link.id);
+        if (!routed || routed.points.length < 2) continue;
+        const pts = routed.points;
         const active = link.contributors.some(e => e.id === selectedEdgeId || e.source_file_id === selectedNodeId || e.target_file_id === selectedNodeId) || link.id === openLinkId;
-        ctx.beginPath(); ctx.moveTo(sx, sy); ctx.quadraticCurveTo(cx, cy, tx, ty);
-        ctx.strokeStyle = active ? (isLight ? '#4f46e5' : '#a5b4fc') : (isLight ? '#64748b' : '#64748b');
-        ctx.lineWidth = (active ? 2 : 1.2) / zoom; ctx.stroke();
-        const angle = Math.atan2(ty - cy, tx - cx), head = 6 / zoom;
-        ctx.beginPath(); ctx.moveTo(tx, ty);
-        ctx.lineTo(tx - head * Math.cos(angle - .5), ty - head * Math.sin(angle - .5));
-        ctx.lineTo(tx - head * Math.cos(angle + .5), ty - head * Math.sin(angle + .5));
-        ctx.closePath(); ctx.fillStyle = ctx.strokeStyle; ctx.fill();
-        frame.edges.push({ id: link.id, contributorIds: link.contributors.map(e => e.id), points });
+        ctx.save();
+        ctx.globalAlpha = active ? 0.96 : hasActiveSelection ? 0.35 : 0.78;
+        ctx.beginPath();
+        ctx.moveTo(pts[0].x, pts[0].y);
+        for (let i = 1; i < pts.length; i++) {
+          ctx.lineTo(pts[i].x, pts[i].y);
+        }
+        ctx.strokeStyle = active ? (isLight ? '#4f46e5' : '#a5b4fc') : (isLight ? '#475569' : '#64748b');
+        ctx.lineWidth = (active ? 2.1 : 1.25) / zoom;
+        ctx.stroke();
+
+        const endPt = pts[pts.length - 1];
+        const angle = routed.endAngle;
+        const head = 6 / zoom;
+        ctx.beginPath();
+        ctx.moveTo(endPt.x, endPt.y);
+        ctx.lineTo(endPt.x - head * Math.cos(angle - 0.5), endPt.y - head * Math.sin(angle - 0.5));
+        ctx.lineTo(endPt.x - head * Math.cos(angle + 0.5), endPt.y - head * Math.sin(angle + 0.5));
+        ctx.closePath();
+        ctx.fillStyle = ctx.strokeStyle;
+        ctx.fill();
+        ctx.restore();
+
+        frame.edges.push({
+          id: link.id,
+          contributorIds: link.contributors.map(e => e.id),
+          points: pts.map(p => ({ x: panX + p.x * zoom, y: panY + p.y * zoom })),
+        });
       }
       for (const group of groups) {
         const x = group.x, y = group.y;
         const selected = group.nodes.some(n => n.id === selectedNodeId) || group.id === openGroupId;
+        const isGroupCard = group.nodes.length > 1;
+        const isFocusCard = group.nodes.some(n => n.isFocus);
         const compactFile = groupedLayoutRef.current.isLiteral && nodeAppearanceRef.current === 'compact';
         if (compactFile) {
           const radius = group.nodes[0].isFocus ? 16 : 10;
@@ -1277,40 +1349,105 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
           frame.labels.push({id:group.id,x:panX+x*zoom-ctx.measureText(text).width*zoom/2,y:panY+y*zoom+radius+5,width:ctx.measureText(text).width*zoom,height:14,fontSize:12});
           continue;
         }
-        const screenW = Math.max(80, Math.min(218, 218 * zoom));
-        const screenH = Math.max(30, Math.min(48, 48 * zoom));
+        const { width: screenW, height: screenH } = groupedCardScreenSize(zoom);
         const w = screenW / zoom, h = screenH / zoom;
+        if (isGroupCard) {
+          // Stacked backing card visually distinguishes a folder group from a single file.
+          ctx.beginPath();
+          ctx.roundRect(x - w / 2 + 3 / zoom, y - h / 2 + 3 / zoom, w, h, 5 / zoom);
+          ctx.fillStyle = isLight ? '#e2e8f0' : '#0f172a';
+          ctx.fill();
+          ctx.strokeStyle = isLight ? '#cbd5e1' : '#334155';
+          ctx.lineWidth = 1 / zoom;
+          ctx.stroke();
+        }
         ctx.beginPath(); ctx.roundRect(x - w / 2, y - h / 2, w, h, 5 / zoom);
-        ctx.fillStyle = isLight ? '#f8fafc' : '#141c2b'; ctx.fill();
-        ctx.strokeStyle = selected ? (isLight ? '#4f46e5' : '#a5b4fc') : (isLight ? '#0f766e' : '#2dd4bf');
-        ctx.lineWidth = (selected ? 2 : 1) / zoom; ctx.stroke();
+        ctx.fillStyle = isFocusCard
+          ? (isLight ? '#eef2ff' : '#1b2645')
+          : (isLight ? '#f8fafc' : '#141c2b');
+        ctx.fill();
+        ctx.strokeStyle = selected || isFocusCard
+          ? (isLight ? '#4f46e5' : '#a5b4fc')
+          : isGroupCard
+            ? (isLight ? '#0f766e' : '#2dd4bf')
+            : (isLight ? '#94a3b8' : '#475569');
+        ctx.lineWidth = (selected || isFocusCard ? 2 : 1) / zoom; ctx.stroke();
+
+        // Left semantic accent bar (teal for folder group, indigo/sky for file)
+        ctx.fillStyle = isGroupCard
+          ? (isLight ? '#0f766e' : '#2dd4bf')
+          : isFocusCard
+            ? (isLight ? '#4f46e5' : '#818cf8')
+            : (isLight ? '#0284c7' : '#38bdf8');
+        ctx.beginPath();
+        ctx.roundRect(x - w / 2 + 2 / zoom, y - h / 2 + 4 / zoom, 3 / zoom, h - 8 / zoom, 1.5 / zoom);
+        ctx.fill();
+
+        const padLeft = 10 / zoom;
+        let reservedRight = 10 / zoom;
+        if (isGroupCard) {
+          const countText = `${group.nodes.length}`;
+          ctx.font = `600 ${11 / zoom}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+          const countW = ctx.measureText(countText).width;
+          const pillW = countW + 10 / zoom;
+          const pillH = 16 / zoom;
+          const pillX = x + w / 2 - pillW - 7 / zoom;
+          const pillY = y - (screenH >= 40 ? 7 / zoom : 0) - pillH / 2;
+          ctx.fillStyle = isLight ? 'rgba(15, 118, 110, 0.12)' : 'rgba(45, 212, 191, 0.16)';
+          ctx.beginPath();
+          ctx.roundRect(pillX, pillY, pillW, pillH, 4 / zoom);
+          ctx.fill();
+          ctx.fillStyle = isLight ? '#0f766e' : '#5eead4';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(countText, pillX + pillW / 2, pillY + pillH / 2);
+          reservedRight = pillW + 14 / zoom;
+        }
+
         ctx.font = `500 ${12 / zoom}px system-ui`; ctx.fillStyle = isLight ? '#0f172a' : '#f1f5f9';
         ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
-        const title = group.nodes.length === 1 ? group.nodes[0].node.filename : group.title;
-        const label = fitTextMiddle(title, (screenW - 20) / zoom, text => ctx.measureText(text).width, ctx.font);
-        ctx.fillText(label, x - w / 2 + 10 / zoom, y - (screenH >= 40 ? 7 : 0) / zoom);
+        const title = isGroupCard ? group.title : group.nodes[0].node.filename;
+        const maxTitleScreenW = Math.max(28, screenW - (padLeft + reservedRight) * zoom);
+        const label = fitTextMiddle(title, maxTitleScreenW / zoom, text => ctx.measureText(text).width, ctx.font);
+        ctx.fillText(label, x - w / 2 + padLeft, y - (screenH >= 40 ? 7 : 0) / zoom);
         const tw = ctx.measureText(label).width * zoom;
         frame.labels.push({id:group.id,x:panX+x*zoom-screenW/2+10,y:panY+y*zoom-(screenH>=40?14:7),width:tw,height:14,fontSize:12});
         if (screenH >= 40) {
           ctx.font = `${11 / zoom}px system-ui`; ctx.fillStyle = isLight ? '#475569' : '#a8b2c5';
-          const secondary = group.nodes.length === 1 ? group.nodes[0].node.relative_path : `${group.nodes.length} files`;
+          const secondary = isGroupCard
+            ? (group.subtitle ? `${group.subtitle} · ${group.nodes.length} files` : `${group.nodes.length} files`)
+            : group.nodes[0].node.relative_path;
           const text = fitTextMiddle(secondary, (screenW - 20) / zoom, t => ctx.measureText(t).width, ctx.font);
           ctx.fillText(text,x-w/2+10/zoom,y+10/zoom);
           frame.labels.push({id:group.id,x:panX+x*zoom-screenW/2+10,y:panY+y*zoom+3,width:ctx.measureText(text).width*zoom,height:14,fontSize:11});
         }
         frame.cards.push({id:group.id,x:panX+x*zoom-screenW/2,y:panY+y*zoom-screenH/2,width:screenW,height:screenH});
       }
-      for (const header of curLayout.headers) {
-        const band = groups.filter(g => g.role === header.role);
-        if (!band.length) continue;
-        const x = band.length ? (Math.min(...band.map(g=>g.x)) + Math.max(...band.map(g=>g.x))) / 2 : header.columnIndex * 300;
-        const y = band.length ? Math.min(...band.map(g=>g.y)) - 48 / zoom : -48 / zoom;
-        ctx.font = `600 ${12 / zoom}px system-ui`; ctx.textAlign='center';ctx.textBaseline='bottom';
-        ctx.fillStyle=isLight?'#475569':'#a8b2c5';
-        const title = header.title + (band.length ? '' : ' · 0');
-        const text = fitTextMiddle(title, 240 / zoom, t=>ctx.measureText(t).width,ctx.font);
-        ctx.fillText(text,x,y); const tw=ctx.measureText(text).width*zoom;
-        frame.labels.push({id:`role:${header.role}`,x:panX+x*zoom-tw/2,y:panY+y*zoom-14,width:tw,height:14,fontSize:12});
+      const headerMetrics = computeGroupedHeaderMetrics(
+        groups,
+        curLayout.headers,
+        width,
+        zoom,
+        (_font, text) => {
+          ctx.font = `600 ${12 / zoom}px system-ui, -apple-system, sans-serif`;
+          return ctx.measureText(text).width * zoom;
+        }
+      );
+      for (const hm of headerMetrics) {
+        const drawY = hm.y - hm.bottomOffset / zoom;
+        ctx.font = `600 ${12 / zoom}px system-ui, -apple-system, sans-serif`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'bottom';
+        ctx.fillStyle = isLight ? '#475569' : '#a8b2c5';
+        ctx.fillText(hm.title, hm.x, drawY);
+        frame.labels.push({
+          id: `role:${hm.role}`,
+          x: panX + hm.x * zoom - hm.width / 2,
+          y: panY + hm.y * zoom - hm.topOffset,
+          width: hm.width,
+          height: GROUPED_HEADER_HEIGHT,
+          fontSize: 12,
+        });
       }
       denseFrameRef.current = frame;
       denseInteractionFrameRef.current = frame;
@@ -2788,13 +2925,20 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
             >
               <AlertCircle size={13} color="#f59e0b" />
               <span>
-                {layout.nodes.length} files visible (+
-                {(graphData.omission.omittedMembers ?? 0) +
+                {layout.nodes.length} files
+                {((graphData.omission.omittedMembers ?? 0) +
                   graphData.omission.omittedDirectDependents +
                   graphData.omission.omittedDirectDependencies +
                   graphData.omission.omittedSecondHopDependents +
-                  graphData.omission.omittedSecondHopDependencies}{' '}
-                omitted)
+                  graphData.omission.omittedSecondHopDependencies) > 0
+                  ? ` (+${
+                      (graphData.omission.omittedMembers ?? 0) +
+                      graphData.omission.omittedDirectDependents +
+                      graphData.omission.omittedDirectDependencies +
+                      graphData.omission.omittedSecondHopDependents +
+                      graphData.omission.omittedSecondHopDependencies
+                    } files omitted)`
+                  : ''}
               </span>
             </div>
           )}
@@ -2869,7 +3013,7 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
     </div>
       {effectiveArrangement === 'dense' && (
         <div className="graph-disclosure">
-          <span role="status">{graphData.nodes.length} files · {(paintLedger ?? denseProjection.ledger).eligible} relations · {(paintLedger ?? denseProjection.ledger).individual} individual · {(paintLedger ?? denseProjection.ledger).aggregate} grouped{(paintLedger ?? denseProjection.ledger).deferred > 0 ? ` · ${(paintLedger ?? denseProjection.ledger).deferred} deferred` : ''}{(paintLedger ?? denseProjection.ledger).omitted > 0 ? ` · ${(paintLedger ?? denseProjection.ledger).omitted} omitted by scope limit` : ''}</span>
+          <span role="status">{graphData.nodes.length} files · {(paintLedger ?? denseProjection.ledger).eligible} relations · {(paintLedger ?? denseProjection.ledger).individual} individual · {(paintLedger ?? denseProjection.ledger).aggregate} grouped{(paintLedger ?? denseProjection.ledger).deferred > 0 ? ` · ${(paintLedger ?? denseProjection.ledger).deferred} deferred` : ''}{(paintLedger ?? denseProjection.ledger).omitted > 0 ? ` · ${(paintLedger ?? denseProjection.ledger).omitted} relations omitted by traversal limit` : ''}</span>
           {linkVisibility === 'focused' && !selectedNodeId && !focusNodeId && !openGroupId && <span> · Select a file or group to trace links</span>}
           <details key={`${focusKey}:${openGroupId ?? ''}:${openLinkId ?? ''}`} open={openGroupId || openLinkId ? true : undefined}>
             <summary>Inspect files and exact relations</summary>

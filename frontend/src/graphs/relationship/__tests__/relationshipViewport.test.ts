@@ -2,6 +2,8 @@ import { describe, it, expect } from 'vitest';
 import type { LayoutBounds } from '../relationshipLayout';
 import {
   computeFitPadding,
+  computeGroupedHeaderMetrics,
+  fitGroupedLayoutToViewport,
   fitViewportToBounds,
   frameFocusReadable,
   HUD_SAFE_TOP_INSET,
@@ -133,5 +135,41 @@ describe('relationship viewport fitting', () => {
 
     const safeReadable = frameFocusReadable(threeColumnBounds, { x: 0, y: 0 }, 1000, 700, HUD_SAFE_TOP_INSET);
     expect(safeReadable.panY).toBeGreaterThanOrEqual(defaultFit.panY);
+  });
+
+  it('keeps screen-clamped grouped role headings inside safeBounds under wide Linux font metrics (CI #79 regression)', () => {
+    const groups = [
+      { id: 'g1', title: 'app', subtitle: '', role: 'dependent-2', columnIndex: -2, nodes: [], x: 0, y: -50 },
+      { id: 'g2', title: 'components', subtitle: '', role: 'dependent-1', columnIndex: -1, nodes: [], x: 300, y: 0 },
+      { id: 'g3', title: 'graphs', subtitle: '', role: 'area-member', columnIndex: 0, nodes: [], x: 600, y: 0 },
+      { id: 'g4', title: 'utils', subtitle: '', role: 'dependency-1', columnIndex: 1, nodes: [], x: 900, y: 0 },
+      { id: 'g5', title: 'types', subtitle: '', role: 'dependency-2', columnIndex: 2, nodes: [], x: 1200, y: -100 },
+    ];
+    const headers = [
+      { role: 'dependent-2' as const, title: 'Files using external dependents', subtitle: '', x: 0, y: 0, width: 200, height: 40, columnIndex: 0, totalCount: 1, visibleCount: 1, omittedCount: 0 },
+      { role: 'dependent-1' as const, title: 'External dependents', subtitle: '', x: 300, y: 0, width: 200, height: 40, columnIndex: 1, totalCount: 1, visibleCount: 1, omittedCount: 0 },
+      { role: 'area-member' as const, title: 'graphs', subtitle: '', x: 600, y: 0, width: 200, height: 40, columnIndex: 2, totalCount: 1, visibleCount: 1, omittedCount: 0 },
+      { role: 'dependency-1' as const, title: 'External dependencies', subtitle: '', x: 900, y: 0, width: 200, height: 40, columnIndex: 3, totalCount: 1, visibleCount: 1, omittedCount: 0 },
+      { role: 'dependency-2' as const, title: 'Files used by external dependencies', subtitle: '', x: 1200, y: 0, width: 200, height: 40, columnIndex: 4, totalCount: 1, visibleCount: 1, omittedCount: 0 },
+    ];
+    // Simulate wide Ubuntu font metrics where 'Files used by external dependencies' measures ~240px.
+    const wideLinuxMeasure = (_font: string, text: string) => text.length * 7.5;
+
+    for (const [width, height] of [[1134, 631], [974, 530], [774, 490]]) {
+      const safe = { x: 16, y: 0, width: width - 32, height: height - 16 };
+      const vp = fitGroupedLayoutToViewport(groups, headers, width, height, 0, wideLinuxMeasure);
+      const metrics = computeGroupedHeaderMetrics(groups, headers, width, vp.zoom, wideLinuxMeasure);
+      expect(metrics.length).toBe(5);
+      for (const m of metrics) {
+        const left = vp.panX + m.x * vp.zoom - m.width / 2;
+        const right = vp.panX + m.x * vp.zoom + m.width / 2;
+        const top = vp.panY + m.y * vp.zoom - m.topOffset;
+        const bottom = vp.panY + m.y * vp.zoom - m.bottomOffset;
+        expect(left).toBeGreaterThanOrEqual(safe.x - 0.5);
+        expect(right).toBeLessThanOrEqual(safe.x + safe.width + 0.5);
+        expect(top).toBeGreaterThanOrEqual(safe.y - 0.5);
+        expect(bottom).toBeLessThanOrEqual(safe.y + safe.height + 0.5);
+      }
+    }
   });
 });

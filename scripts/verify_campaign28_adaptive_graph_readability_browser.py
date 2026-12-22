@@ -108,11 +108,11 @@ def main():
                     page.get_by_role('button', name='Detailed', exact=True).click()
                     overview = capture(page, 'after-02-real-area-map-detailed-1440', 'areas')
                     assert len(data_requests) == requests_before_appearance, f'Appearance fetched authoritative data: {data_requests[requests_before_appearance:]}'
-                    assert overview['lod'] == 'overview'
-                    assert not overview['cards'], 'Fitted Detailed overview must disclose cards at usable scale'
+                    assert overview['lod'] == 'detail'
+                    assert len(overview['cards']) > 160, f"Detailed all-areas overview must render all eligible file marks, got {len(overview['cards'])}"
                     page.locator('input.search-input').fill('frontend/src/graphs')
                     page.locator('[role="option"], .search-result-item').first.click()
-                    area = page.evaluate('''() => window.__prebaseNormal2DOverviewDebug.getAreas().find(a => a.areaId === 'frontend/src/graphs')''')
+                    area = poll_until(page, '''() => window.__prebaseNormal2DOverviewDebug?.getAreas()?.find(a => a.areaId === 'frontend/src/graphs') || null''', description='real graph area in debug')
                     assert area, 'Real graph area missing'
                     box = page.locator('canvas[aria-label="Repository 2D area map"]').bounding_box()
                     page.mouse.click(box['x'] + area['screenX'], box['y'] + area['screenY'])
@@ -127,7 +127,7 @@ def main():
                         page.mouse.wheel(0, -240)
                         page.evaluate('() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))')
                     detail = capture(page, 'after-03-real-graphs-area-zoom-detail', 'areas')
-                    assert detail['lod'] == 'detail' and detail['cards'], 'Zoom must reveal real Detailed cards'
+                    assert detail['lod'] == 'detail' and len(detail['cards']) >= 60, 'Zoom must keep all Detailed cards'
                     page.get_by_text(re.compile(r'^All files \(\d+\)$')).click()
                     page.get_by_label('Find area file', exact=True).fill('RelationshipCanvas.tsx')
                     expect(page.get_by_role('button', name='frontend/src/graphs/relationship/RelationshipCanvas.tsx', exact=True)).to_be_visible()

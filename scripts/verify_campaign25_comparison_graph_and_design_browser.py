@@ -260,16 +260,8 @@ def main() -> int:
                     page.wait_for_timeout(300)
                     page.screenshot(path=str(OUT_DIR / "c25_focused_compact_lines_dark_1500.png"))
 
-                    # Enter readable semantic detail before comparing actual painted centers.
-                    for _ in range(12):
-                        if page.evaluate("() => window.__prebaseHistoryCompare2DDebug.getProjectedNodes().length > 0"):
-                            break
-                        generation = page.evaluate("() => window.__prebaseHistoryCompare2DDebug.getFrameGeneration()")
-                        graph_wrap.get_by_role("button", name="Zoom in graph", exact=True).click()
-                        poll_until(page, f"() => window.__prebaseHistoryCompare2DDebug.getFrameGeneration() > {generation}", timeout_s=5.0, description="comparison zoom completed frame")
-                    assert page.evaluate("() => window.__prebaseHistoryCompare2DDebug.getProjectedNodes().length > 0"), "Expected readable comparison file nodes after zoom"
-                    # Detailed toggle preserves camera & centers
-                    centers_compact = page.evaluate("() => window.__prebaseHistoryCompare2DDebug.getProjectedNodes().map(n => [n.id, n.cx, n.cy])")
+                    # Compact stays hub-only on zoom; switching to Detailed reveals all eligible file nodes.
+                    assert page.evaluate("() => window.__prebaseHistoryCompare2DDebug.getProjectedNodes().length === 0"), "Compact focus must remain hub-only"
                     graph_wrap.get_by_role("button", name="Detailed", exact=True).click()
                     poll_until(
                         page,
@@ -277,6 +269,7 @@ def main() -> int:
                         timeout_s=5.0,
                         description="detailed comparison painted",
                     )
+                    centers_compact = page.evaluate("() => window.__prebaseHistoryCompare2DDebug.getProjectedNodes().map(n => [n.id, n.cx, n.cy])")
                     centers_detailed = page.evaluate("() => window.__prebaseHistoryCompare2DDebug.getProjectedNodes().map(n => [n.id, n.cx, n.cy])")
                     assert centers_compact == centers_detailed, "Compact <-> Detailed shifted node centers!"
                     page.screenshot(path=str(OUT_DIR / "c25_focused_detailed_lines_dark_1500.png"))

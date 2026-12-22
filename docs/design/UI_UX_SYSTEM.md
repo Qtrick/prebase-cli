@@ -113,6 +113,12 @@ To prevent visual hairballs and information overload, PreBase employs a strict 3
 - **Code / Path / Hash**: 11px / 500 / monospace
 - **Badge / Micro Tag**: 10px / 600 / uppercase
 - **Metric Numbers**: 16px / 700 / tabular-nums
+- **Inspector Summary Body (`.area-summary-desc`)**: 12.5px / 400 / line-height 1.5 / `--text-secondary` inside `.area-summary-card` (`10px 12px` padding, `--bg-elevated`, `--border-subtle`)
+- **Inspector Path (`.area-path-mono`)**: 11.5px / 400 / monospace / `--accent-teal` (`#0f766e` light) with `overflow-wrap: anywhere`
+
+### 4.1 Explicit 2D Appearance Mode Semantics (`Compact` vs `Detailed`)
+- **`Compact`**: Models area hubs and aggregate area-to-area edges only (0 individual file marks). Zooming, panning, or clicking an area never silently switches `Compact` to `Detailed`.
+- **`Detailed`**: Models and renders every eligible file mark in the active scope (all areas or focused area + directly connected neighbor hubs) in both Network 2D Area map and History Comparison 2D Graph. Semantic zoom adapts annotation density (label visibility, dot vs card mark at extreme zoom-out) without ever removing eligible file marks.
 
 ---
 

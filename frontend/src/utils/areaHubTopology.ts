@@ -63,18 +63,17 @@ export function placeAreaHubs(params: {
   const titles = disambiguateAreaTitles(areas.map((a) => a.areaId));
   const sortedAreas = [...areas].sort((a, b) => a.areaId.localeCompare(b.areaId));
 
-  // Compute orbit radius and collision radius per hub using max extent so compact <-> detailed
-  // toggles preserve world centers (cx, cy) without layout jumps.
+  // Compute orbit radius and collision radius per hub from actual visible file count.
   const hubMetrics = sortedAreas.map((a) => {
     const radius = a.isFocused ? AREA_HUB_RADIUS_FOCUSED : AREA_HUB_RADIUS_OVERVIEW;
     const satCount = a.visibleFileCount;
-    const satClearance = 62;
+    const satClearance = 82;
     const orbitRadius =
       satCount === 0
         ? 0
         : a.isFocused
-          ? Math.max(110, 74 + satCount * 10)
-          : Math.max(66, 48 + satCount * 8);
+          ? Math.max(124, 84 + Math.min(satCount, 10) * 8)
+          : Math.max(128, 84 + Math.min(satCount, 8) * 6);
     let outerOrbitRadius = orbitRadius;
     if (satCount > 8) {
       let placed = 0;
@@ -82,13 +81,13 @@ export function placeAreaHubs(params: {
       const ringSpacing = 84;
       while (placed < satCount) {
         const ringR = orbitRadius + ringIdx * ringSpacing;
-        const cap = Math.max(8, Math.floor((2 * Math.PI * ringR) / 86));
+        const cap = Math.max(8, Math.floor((2 * Math.PI * ringR) / 96));
         placed += Math.min(cap, satCount - placed);
         outerOrbitRadius = ringR;
         ringIdx += 1;
       }
     }
-    const footprintRadius = satCount === 0 ? radius + 28 : outerOrbitRadius + satClearance;
+    const footprintRadius = satCount === 0 ? radius + 44 : outerOrbitRadius + satClearance;
     return {
       input: a,
       radius,
@@ -297,9 +296,11 @@ export function placeSatellitesAroundHub(
   const maxPerInnerRing = 8;
 
   if (count <= maxPerInnerRing) {
-    const startAngle = -Math.PI / 2;
+    // Fan slots across the upper arc (strictly above hubCy) so the hub title below remains unobstructed.
+    const startAngle = count === 1 ? -Math.PI / 2 : -Math.PI * 0.92;
+    const arcSpan = count === 1 ? 0 : Math.PI * 0.84;
     for (let i = 0; i < count; i++) {
-      const angle = startAngle + (i * Math.PI * 2) / count;
+      const angle = count === 1 ? startAngle : startAngle + (i * arcSpan) / (count - 1);
       slots.push({
         cx: Math.round(hubCx + Math.cos(angle) * baseOrbitRadius),
         cy: Math.round(hubCy + Math.sin(angle) * baseOrbitRadius),
@@ -309,23 +310,23 @@ export function placeSatellitesAroundHub(
     return slots;
   }
 
-  // Concentric rings for focused areas with many files
+  // Concentric rings for focused areas with many files, keeping the inner-bottom label zone clear.
   let placed = 0;
   let ringIndex = 0;
   while (placed < count) {
     const ringRadius = baseOrbitRadius + ringIndex * detailedRingSpacing;
-    const capacity = Math.max(8, Math.floor((2 * Math.PI * ringRadius) / 86));
-    const take = Math.min(capacity, count - placed);
-    const angleOffset = -Math.PI / 2 + (ringIndex % 2) * (Math.PI / take);
-    for (let i = 0; i < take; i++) {
-      const angle = angleOffset + (i * Math.PI * 2) / take;
-      slots.push({
-        cx: Math.round(hubCx + Math.cos(angle) * ringRadius),
-        cy: Math.round(hubCy + Math.sin(angle) * ringRadius),
-        angle,
-      });
+    const capacity = Math.max(8, Math.floor((2 * Math.PI * ringRadius) / 96));
+    const angleOffset = -Math.PI / 2 + (ringIndex % 2) * (Math.PI / capacity);
+    for (let i = 0; i < capacity && placed < count; i++) {
+      const angle = angleOffset + (i * Math.PI * 2) / capacity;
+      const sx = Math.round(hubCx + Math.cos(angle) * ringRadius);
+      const sy = Math.round(hubCy + Math.sin(angle) * ringRadius);
+      if (ringIndex === 0 && Math.abs(sx - hubCx) < 96 && sy > hubCy + 16) {
+        continue;
+      }
+      slots.push({ cx: sx, cy: sy, angle });
+      placed += 1;
     }
-    placed += take;
     ringIndex += 1;
   }
   return slots;

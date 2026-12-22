@@ -1,19 +1,14 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { DependencyEdge, FileNode, GraphSnapshot } from '../../types/graph';
 import { deriveRepositoryStructure, DerivedRepositoryStructure, AreaEdge } from '../../utils/repositoryAreas';
-import { placeAreaHubs } from '../../utils/areaHubTopology';
 import {
   ABS_MIN_FIT_ZOOM_2D,
-  Bounds2D,
   computeNormalizedWheelZoom,
   DEFAULT_MAX_ZOOM_2D,
-  disambiguateAreaTitles,
   fitBoundsToViewport,
 } from '../../utils/viewport2DMath';
-import { intersectShapeBoundary } from '../../utils/comparison2DLayout';
-import { computeDisambiguatedLabels } from '../../utils/pathDisambiguation';
 import { getFileTypeInfo } from '../network/fileTypeColors';
-import { LanguageFilterType, matchesLanguageFilter } from '../../utils/languageFilter';
+import { LanguageFilterType } from '../../utils/languageFilter';
 import { fitTextMiddle } from '../../utils/textFitting';
 import {
   CanvasFrameMetrics,
@@ -22,8 +17,13 @@ import {
 } from '../../utils/canvasFrameMetrics';
 import { ArrowLeft, X } from 'lucide-react';
 import { ProductSelect } from '../../components/ProductSelect';
-import { chooseDetailLevel } from '../../utils/graphPresentation';
 import type { RelationshipNodeAppearance } from './relationshipTypes';
+import {
+  buildNormal2DOverviewModel,
+  type OverviewEdge,
+  type OverviewFileNode,
+  type OverviewHub,
+} from './normal2DOverviewModel';
 
 interface Normal2DOverviewProps {
   snapshot: GraphSnapshot;
@@ -50,47 +50,7 @@ interface Normal2DOverviewProps {
   onExit2D?: () => void;
 }
 
-interface OverviewHub {
-  id: string;
-  areaId: string;
-  title: string;
-  cx: number;
-  cy: number;
-  radius: number;
-  totalCount: number;
-  visibleCount: number;
-  collapsedCount: number;
-  isFocused: boolean;
-  isExternalContext: boolean;
-}
-
-interface OverviewFileNode {
-  id: string;
-  node: FileNode;
-  areaId: string;
-  label: string;
-  cx: number;
-  cy: number;
-  radius: number;
-  width: number;
-  height: number;
-}
-
-interface OverviewEdge {
-  id: string;
-  kind: 'membership' | 'area_aggregate' | 'file';
-  sourceId: string;
-  targetId: string;
-  sourceAreaId: string;
-  targetAreaId: string;
-  sourceX: number;
-  sourceY: number;
-  targetX: number;
-  targetY: number;
-  count: number;
-  isBidirectional?: boolean;
-  rawEdge?: DependencyEdge;
-}
+// Hub, node, and edge interfaces are imported from ./normal2DOverviewModel.
 
 function edgePoints(edge: OverviewEdge): Array<{x:number;y:number}> {
   const dx=edge.targetX-edge.sourceX, dy=edge.targetY-edge.sourceY;
@@ -104,10 +64,6 @@ function edgePoints(edge: OverviewEdge): Array<{x:number;y:number}> {
   });
 }
 
-const MAX_OVERVIEW_SATELLITES_PER_AREA = 5;
-const MAX_OVERVIEW_TOTAL_SATELLITES = 160;
-const MAX_FOCUSED_FILES = 160;
-const MAX_FOCUSED_EDGES = 320;
 
 function roundRect2D(
   ctx: CanvasRenderingContext2D,
@@ -239,262 +195,17 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
     return effectiveStructure.areaMap.has(activeFocusedAreaId) ? activeFocusedAreaId : null;
   }, [activeFocusedAreaId, effectiveStructure]);
 
-  const overview = useMemo(() => {
-    const allAreas = effectiveStructure.areas.filter((a) => a.nodes.length > 0);
-    const titles = disambiguateAreaTitles(allAreas.map((a) => a.id));
-
-    const neighborAreaIds = new Set<string>();
-    if (validFocusedAreaId) {
-      for (const ae of effectiveStructure.areaEdges) {
-        if (ae.sourceAreaId === validFocusedAreaId) neighborAreaIds.add(ae.targetAreaId);
-        if (ae.targetAreaId === validFocusedAreaId) neighborAreaIds.add(ae.sourceAreaId);
-      }
-    }
-
-    const displayedAreas = validFocusedAreaId
-      ? allAreas.filter((a) => a.id === validFocusedAreaId || neighborAreaIds.has(a.id))
-      : allAreas;
-
-    const visibleFilesByArea = new Map<string, FileNode[]>();
-    let satBudget = validFocusedAreaId ? MAX_FOCUSED_FILES : MAX_OVERVIEW_TOTAL_SATELLITES;
-
-    for (const area of displayedAreas) {
-      if (validFocusedAreaId && area.id !== validFocusedAreaId) {
-        visibleFilesByArea.set(area.id, []);
-        continue;
-      }
-      const sorted = [...area.nodes].sort((a, b) => {
-        const aMatch = matchesLanguageFilter(a, languageFilter) ? 1 : 0;
-        const bMatch = matchesLanguageFilter(b, languageFilter) ? 1 : 0;
-        if (aMatch !== bMatch) return bMatch - aMatch;
-        const aDeg = a.direct_dependency_count + a.direct_dependent_count;
-        const bDeg = b.direct_dependency_count + b.direct_dependent_count;
-        if (aDeg !== bDeg) return bDeg - aDeg;
-        return a.relative_path.localeCompare(b.relative_path);
-      });
-      const maxForArea = validFocusedAreaId ? MAX_FOCUSED_FILES : MAX_OVERVIEW_SATELLITES_PER_AREA;
-      const take = Math.min(sorted.length, maxForArea, satBudget);
-      visibleFilesByArea.set(area.id, sorted.slice(0, take));
-      satBudget -= take;
-    }
-
-    const { hubs: placedHubs } = placeAreaHubs({
-      areas: displayedAreas.map((a) => ({
-        areaId: a.id,
-        totalCount: a.fileCount,
-        visibleFileCount: (visibleFilesByArea.get(a.id) ?? []).length,
-        isFocused: a.id === validFocusedAreaId,
-      })),
-      edges: effectiveStructure.areaEdges.map((ae) => ({
-        sourceAreaId: ae.sourceAreaId,
-        targetAreaId: ae.targetAreaId,
-        weight: ae.edgeCount,
-      })),
-      viewportAspect: 1.35,
-    });
-
-    const hubs: OverviewHub[] = [];
-    const hubByAreaId = new Map<string, OverviewHub>();
-    const areaMap = effectiveStructure.areaMap;
-
-    for (const ph of placedHubs) {
-      const area = areaMap.get(ph.areaId)!;
-      const isExt = Boolean(validFocusedAreaId && ph.areaId !== validFocusedAreaId);
-      const hub: OverviewHub = {
-        id: ph.id,
-        areaId: ph.areaId,
-        title: titles.get(ph.areaId) ?? area.name,
-        cx: ph.cx,
-        cy: ph.cy,
-        radius: ph.radius,
-        totalCount: area.fileCount,
-        visibleCount: ph.visibleFileCount,
-        collapsedCount: isExt ? area.fileCount : Math.max(0, area.fileCount - ph.visibleFileCount),
-        isFocused: ph.isFocused,
-        isExternalContext: isExt,
-      };
-      hubs.push(hub);
-      hubByAreaId.set(hub.areaId, hub);
-    }
-
-    const allSatFiles = displayedAreas.flatMap((a) => visibleFilesByArea.get(a.id) ?? []);
-    const fileLabels = computeDisambiguatedLabels(allSatFiles);
-    const nodes: OverviewFileNode[] = [];
-    const nodeById = new Map<string, OverviewFileNode>();
-    const edges: OverviewEdge[] = [];
-    const compactR = 11;
-    const detW = 142;
-    const detH = 36;
-
-    for (const ph of placedHubs) {
-      const files = visibleFilesByArea.get(ph.areaId) ?? [];
-      const columns = Math.max(1, Math.ceil(Math.sqrt(files.length)));
-      const slots = files.map((_, i) => ({cx: ph.cx + (i % columns - (columns - 1) / 2) * 180, cy: ph.cy + 110 + Math.floor(i / columns) * 62}));
-      files.forEach((file, idx) => {
-        const slot = slots[idx];
-        const placed: OverviewFileNode = {
-          id: file.id,
-          node: file,
-          areaId: ph.areaId,
-          label: fileLabels.get(file.id) ?? file.filename,
-          cx: slot.cx,
-          cy: slot.cy,
-          radius: compactR,
-          width: detW,
-          height: detH,
-        };
-        nodes.push(placed);
-        nodeById.set(placed.id, placed);
-
-        const sPt = intersectShapeBoundary(ph.cx, ph.cy, placed.cx, placed.cy, {
-          kind: 'circle',
-          radius: ph.radius,
-        });
-        const ePt = intersectShapeBoundary(
-          placed.cx,
-          placed.cy,
-          ph.cx,
-          ph.cy,
-          nodeAppearance === 'compact'
-            ? { kind: 'circle', radius: placed.radius }
-            : { kind: 'rect', width: placed.width, height: placed.height }
-        );
-        edges.push({
-          id: `spoke:${ph.areaId}->${placed.id}`,
-          kind: 'membership',
-          sourceId: ph.id,
-          targetId: placed.id,
-          sourceAreaId: ph.areaId,
-          targetAreaId: ph.areaId,
-          sourceX: sPt.x,
-          sourceY: sPt.y,
-          targetX: ePt.x,
-          targetY: ePt.y,
-          count: 1,
-        });
-      });
-    }
-
-    // Area-to-area directed aggregate edges
-    const pairKeys = new Set(
-      effectiveStructure.areaEdges.map((ae) => `${ae.sourceAreaId}->${ae.targetAreaId}`)
-    );
-    for (const ae of effectiveStructure.areaEdges) {
-      const src = hubByAreaId.get(ae.sourceAreaId);
-      const tgt = hubByAreaId.get(ae.targetAreaId);
-      if (!src || !tgt || src.areaId === tgt.areaId) continue;
-      if (
-        validFocusedAreaId &&
-        src.areaId !== validFocusedAreaId &&
-        tgt.areaId !== validFocusedAreaId
-      ) {
-        continue;
-      }
-      const sPt = intersectShapeBoundary(src.cx, src.cy, tgt.cx, tgt.cy, {
-        kind: 'circle',
-        radius: src.radius,
-      });
-      const ePt = intersectShapeBoundary(tgt.cx, tgt.cy, src.cx, src.cy, {
-        kind: 'circle',
-        radius: tgt.radius,
-      });
-      edges.push({
-        id: ae.id,
-        kind: 'area_aggregate',
-        sourceId: src.id,
-        targetId: tgt.id,
-        sourceAreaId: ae.sourceAreaId,
-        targetAreaId: ae.targetAreaId,
-        sourceX: sPt.x,
-        sourceY: sPt.y,
-        targetX: ePt.x,
-        targetY: ePt.y,
-        count: ae.edgeCount,
-        isBidirectional: pairKeys.has(`${ae.targetAreaId}->${ae.sourceAreaId}`),
-      });
-    }
-
-    // In focused area mode, also draw real within-area file-to-file dependency edges
-    if (validFocusedAreaId) {
-      let fileEdgeCount = 0;
-      for (const e of snapshot.edges) {
-        if (fileEdgeCount >= MAX_FOCUSED_EDGES) break;
-        const srcNode = nodeById.get(e.source_file_id);
-        const tgtNode = nodeById.get(e.target_file_id);
-        if (!srcNode || !tgtNode || srcNode.id === tgtNode.id) continue;
-        const sPt = intersectShapeBoundary(
-          srcNode.cx,
-          srcNode.cy,
-          tgtNode.cx,
-          tgtNode.cy,
-          nodeAppearance === 'compact'
-            ? { kind: 'circle', radius: srcNode.radius }
-            : { kind: 'rect', width: srcNode.width, height: srcNode.height }
-        );
-        const ePt = intersectShapeBoundary(
-          tgtNode.cx,
-          tgtNode.cy,
-          srcNode.cx,
-          srcNode.cy,
-          nodeAppearance === 'compact'
-            ? { kind: 'circle', radius: tgtNode.radius }
-            : { kind: 'rect', width: tgtNode.width, height: tgtNode.height }
-        );
-        edges.push({
-          id: e.id,
-          kind: 'file',
-          sourceId: srcNode.id,
-          targetId: tgtNode.id,
-          sourceAreaId: srcNode.areaId,
-          targetAreaId: tgtNode.areaId,
-          sourceX: sPt.x,
-          sourceY: sPt.y,
-          targetX: ePt.x,
-          targetY: ePt.y,
-          count: 1,
-          rawEdge: e,
-        });
-        fileEdgeCount += 1;
-      }
-    }
-
-    let minX = Infinity;
-    let minY = Infinity;
-    let maxX = -Infinity;
-    let maxY = -Infinity;
-    for (const hub of hubs) {
-      const lx = Math.max(hub.radius + 36, Math.min(86, hub.title.length * 4 + 24));
-      minX = Math.min(minX, hub.cx - lx);
-      maxX = Math.max(maxX, hub.cx + lx);
-      minY = Math.min(minY, hub.cy - hub.radius - 16);
-      maxY = Math.max(maxY, hub.cy + hub.radius + 34);
-    }
-    for (const n of validFocusedAreaId ? nodes : []) {
-      const hw = n.width / 2 + 10;
-      const hh = n.height / 2 + 10;
-      minX = Math.min(minX, n.cx - hw);
-      maxX = Math.max(maxX, n.cx + hw);
-      minY = Math.min(minY, n.cy - hh);
-      maxY = Math.max(maxY, n.cy + hh);
-    }
-    if (!Number.isFinite(minX)) {
-      minX = -160;
-      minY = -120;
-      maxX = 160;
-      maxY = 120;
-    }
-
-    const bounds: Bounds2D = {
-      minX,
-      minY,
-      maxX,
-      maxY,
-      width: Math.max(1, maxX - minX),
-      height: Math.max(1, maxY - minY),
-    };
-
-    return { hubs, nodes, edges, bounds, totalAreaCount: allAreas.length };
-  }, [effectiveStructure, validFocusedAreaId, selectedNodeId, languageFilter, nodeAppearance, snapshot.edges]);
+  const overview = useMemo(
+    () =>
+      buildNormal2DOverviewModel({
+        snapshot,
+        structure: effectiveStructure,
+        focusedAreaId: validFocusedAreaId,
+        nodeAppearance,
+        languageFilter,
+      }),
+    [snapshot, effectiveStructure, validFocusedAreaId, nodeAppearance, languageFilter]
+  );
 
   const cancelAnimation = useCallback(() => {
     if (animRafRef.current !== null) {
@@ -602,21 +313,32 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
     ctx.translate(vp.x, vp.y);
     ctx.scale(vp.k, vp.k);
 
-    // Screen-space disclosure and collision acceptance are shared by paint and hits.
-    detailRef.current = chooseDetailLevel(vp.k, detailRef.current ? 'detail' : 'overview') === 'detail';
+    // Explicit node visibility: Compact models 0 files; Detailed models and draws every
+    // eligible file in the viewport (only culling offscreen marks).
+    detailRef.current = nodeAppearance === 'detailed';
     const paintedLabels: Array<{id:string;x:number;y:number;width:number;height:number;fontSize:number}> = [];
-    const occupied = overview.hubs.map(h => ({x:vp.x+h.cx*vp.k-90,y:vp.y+(h.cy-h.radius)*vp.k-8,w:180,h:(2*h.radius+40)*vp.k+12}));
     const visibleNodes: OverviewFileNode[] = [];
-    if (detailRef.current) for (const n of overview.nodes) {
-      const r = {x:vp.x+(n.cx-n.width/2)*vp.k-5,y:vp.y+(n.cy-n.height/2)*vp.k-5,w:n.width*vp.k+10,h:(n.height+16)*vp.k+10};
-      if (r.x < 12 || r.y < 104 || r.x+r.w > live.cssWidth-12 || r.y+r.h > live.cssHeight-12) continue;
-      if (occupied.some(o=>r.x<o.x+o.w && r.x+r.w>o.x && r.y<o.y+o.h && r.y+r.h>o.y)) continue;
-      occupied.push(r); visibleNodes.push(n);
+    if (nodeAppearance === 'detailed') {
+      for (const n of overview.nodes) {
+        const sx = vp.x + n.cx * vp.k;
+        const sy = vp.y + n.cy * vp.k;
+        const sw = Math.max(8, n.width * vp.k);
+        const sh = Math.max(8, n.height * vp.k);
+        if (sx + sw / 2 < 0 || sy + sh / 2 < 0 || sx - sw / 2 > live.cssWidth || sy - sh / 2 > live.cssHeight) {
+          continue;
+        }
+        visibleNodes.push(n);
+      }
     }
     const visibleIds = new Set(visibleNodes.map(n=>n.id));
     const visibleEdges = overview.edges.filter(e => {
       if (e.kind === 'membership') return visibleIds.has(e.targetId);
-      if (e.kind === 'file') return visibleIds.has(e.sourceId) && visibleIds.has(e.targetId) && (links === 'all' || e.sourceId === selectedNodeId || e.targetId === selectedNodeId);
+      if (e.kind === 'file') {
+        if (!visibleIds.has(e.sourceId) && !visibleIds.has(e.targetId)) return false;
+        if (links === 'all') return true;
+        if (links === 'focused') return e.sourceId === selectedNodeId || e.targetId === selectedNodeId || e.id === selectedEdgeId;
+        return e.sourceId === selectedNodeId || e.targetId === selectedNodeId || e.id === selectedEdgeId || overview.nodes.length <= 160;
+      }
       return links !== 'focused' || e.sourceAreaId === selectedAreaId || e.targetAreaId === selectedAreaId || Boolean(validFocusedAreaId);
     });
     const activeEdgeId = selectedEdgeId ?? selectedAggEdgeId;
@@ -806,53 +528,42 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
       ctx.restore();
     }
 
-    // 4. File Satellites
-    const showFileLabels = vp.k >= 0.54 || Boolean(validFocusedAreaId);
+    // 4. File Satellites (drawn in Detailed mode; semantic zoom adapts mark/label density only)
+    const showFileLabels = vp.k >= 0.45 || Boolean(validFocusedAreaId);
+    const drawAsDotMark = vp.k < 0.36;
+    const occupiedFileLabels: Array<{ x: number; y: number; w: number; h: number }> = overview.hubs.map((h) => ({
+      x: vp.x + h.cx * vp.k - 70,
+      y: vp.y + (h.cy - h.radius) * vp.k - 4,
+      w: 140,
+      h: (h.radius * 2 + 28) * vp.k,
+    }));
     for (const item of visibleNodes) {
       const isSel = selectedNodeId === item.id;
       const isHov = hovered?.kind === 'node' && hovered.id === item.id;
       const col = getFileTypeInfo(item.node.language).color;
       ctx.save();
-      if (nodeAppearance === 'compact') {
+      if (drawAsDotMark) {
+        const dotR = Math.max(3.5 / Math.max(0.15, vp.k), item.radius);
         if (isSel || isHov) {
           ctx.beginPath();
-          ctx.arc(item.cx, item.cy, item.radius + 4, 0, Math.PI * 2);
-          ctx.strokeStyle = isSel
-            ? isLight
-              ? '#4f46e5'
-              : '#818cf8'
-            : isLight
-              ? 'rgba(79,70,229,0.4)'
-              : 'rgba(129,140,248,0.4)';
-          ctx.lineWidth = 2;
+          ctx.arc(item.cx, item.cy, dotR + 3 / Math.max(0.15, vp.k), 0, Math.PI * 2);
+          ctx.strokeStyle = isLight ? '#4f46e5' : '#818cf8';
+          ctx.lineWidth = 2 / Math.max(0.15, vp.k);
           ctx.stroke();
         }
         ctx.beginPath();
-        ctx.arc(item.cx, item.cy, item.radius, 0, Math.PI * 2);
-        ctx.fillStyle = isSel
-          ? isLight
-            ? '#e0e7ff'
-            : '#1e2b4d'
-          : isHov
-            ? isLight
-              ? '#f8fafc'
-              : '#1b2640'
-            : isLight
-              ? '#ffffff'
-              : '#0f172a';
+        ctx.arc(item.cx, item.cy, dotR, 0, Math.PI * 2);
+        ctx.fillStyle = isSel ? (isLight ? '#e0e7ff' : '#1e2b4d') : (isLight ? '#ffffff' : '#0f172a');
         ctx.fill();
         ctx.strokeStyle = isSel || isHov ? (isLight ? '#4f46e5' : '#818cf8') : col;
-        ctx.lineWidth = isSel ? 2.2 : 1.5;
+        ctx.lineWidth = (isSel ? 2.2 : 1.5) / Math.max(0.2, vp.k);
         ctx.stroke();
-
-        if (showFileLabels || isSel || isHov) {
-          ctx.font = '500 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+        if (isSel || isHov) {
+          ctx.font = `500 ${11 / Math.max(0.2, vp.k)}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
           ctx.fillStyle = isLight ? '#0f172a' : '#e2e8f0';
           ctx.textAlign = 'center';
           ctx.textBaseline = 'top';
-          const maxLabelW = validFocusedAreaId ? 148 : 88;
-          const lbl = fitTextMiddle(item.label, maxLabelW, (s) => ctx.measureText(s).width, ctx.font);
-          ctx.fillText(lbl, item.cx, item.cy + item.radius + 4);
+          ctx.fillText(item.label, item.cx, item.cy + dotR + 4 / Math.max(0.2, vp.k));
         }
       } else {
         const x = item.cx - item.width / 2;
@@ -893,7 +604,19 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
           (s) => ctx.measureText(s).width,
           ctx.font
         );
-        ctx.fillText(lbl, x + 12, item.cy);
+        const labelBox = {
+          x: vp.x + (x + 12) * vp.k,
+          y: vp.y + (item.cy - 6) * vp.k,
+          w: Math.min(item.width - 14, ctx.measureText(lbl).width) * vp.k,
+          h: 12 * vp.k,
+        };
+        const overlapsLabel = !isSel && !isHov && occupiedFileLabels.some(
+          (o) => labelBox.x < o.x + o.w && labelBox.x + labelBox.w > o.x && labelBox.y < o.y + o.h && labelBox.y + labelBox.h > o.y
+        );
+        if ((showFileLabels && !overlapsLabel) || isSel || isHov) {
+          occupiedFileLabels.push(labelBox);
+          ctx.fillText(lbl, x + 12, item.cy);
+        }
       }
       ctx.restore();
     }
@@ -908,7 +631,13 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
     });
     (window as unknown as Record<string,unknown>).__prebaseGraphPresentation = {
       view:'areas',scopeKey:validFocusedAreaId,revisionKey:`${snapshot.repository_id}:${snapshot.revision}`,appearance:nodeAppearance,lod:detailRef.current?'detail':'overview',frameGeneration:frameGenRef.current,viewport:{...vp},safeBounds:{x:12,y:12,width:live.cssWidth-24,height:live.cssHeight-24},
-      cards:(nodeAppearance === 'detailed' ? visibleNodes : []).map(n=>({id:n.id,x:vp.x+(n.cx-n.width/2)*vp.k,y:vp.y+(n.cy-n.height/2)*vp.k,width:n.width*vp.k,height:n.height*vp.k,fontSize:11*vp.k})),
+      cards:(nodeAppearance === 'detailed' ? visibleNodes : []).map(n => {
+        if (vp.k < 0.36) {
+          const r = Math.max(3.5, n.radius * vp.k);
+          return { id: n.id, x: vp.x + n.cx * vp.k - r, y: vp.y + n.cy * vp.k - r, width: r * 2, height: r * 2, fontSize: 11 };
+        }
+        return { id: n.id, x: vp.x + (n.cx - n.width / 2) * vp.k, y: vp.y + (n.cy - n.height / 2) * vp.k, width: n.width * vp.k, height: n.height * vp.k, fontSize: 11 * vp.k };
+      }),
       labels:paintedLabels,edges:edgeMarks,
       ledger:{eligible:snapshot.edges.length,individual:visibleEdges.filter(e=>e.kind==='file').length,aggregate:visibleEdges.filter(e=>e.kind==='area_aggregate').length,represented:represented.size,deferred:snapshot.edges.length-represented.size,omitted:0}
     };
@@ -958,14 +687,17 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
     };
   }, [cancelAnimation, fitToView, requestDraw]);
 
-  // Animate on area focus transitions and restore prior scope camera if saved
+  const prevAppearanceRef = useRef(nodeAppearance);
+  // Animate on area focus or appearance transitions and restore prior scope camera if saved
   useLayoutEffect(() => {
-    const nextScope = validFocusedAreaId ?? '__all__';
-    if (prevScopeKeyRef.current !== nextScope) {
+    const nextScope = `${validFocusedAreaId ?? '__all__'}:${nodeAppearance}`;
+    const appearanceChanged = prevAppearanceRef.current !== nodeAppearance;
+    prevAppearanceRef.current = nodeAppearance;
+    if (prevScopeKeyRef.current !== nextScope || appearanceChanged) {
       viewportByScopeRef.current.set(prevScopeKeyRef.current, { ...viewportRef.current });
       prevScopeKeyRef.current = nextScope;
-      const saved = viewportByScopeRef.current.get(nextScope);
-      if (saved && nextScope === '__all__') {
+      const saved = !appearanceChanged ? viewportByScopeRef.current.get(nextScope) : undefined;
+      if (saved && nextScope.startsWith('__all__:')) {
         animateToViewport(saved, false);
       } else {
         fitToView(false);
@@ -975,6 +707,7 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
     }
   }, [
     validFocusedAreaId,
+    nodeAppearance,
     overview,
     selectedNodeId,
     selectedAreaId,
@@ -1122,13 +855,13 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
 
     for (let i = painted.nodes.length - 1; i >= 0; i--) {
       const n = painted.nodes[i];
-      if (nodeAppearance === 'compact') {
+      if (nodeAppearance === 'compact' || vp.k < 0.36) {
         if (Math.hypot(wx - n.cx, wy - n.cy) <= Math.max(n.radius, minHitR)) {
           return { kind: 'node' as const, node: n.node, id: n.id };
         }
       } else {
-        const hw = n.width / 2;
-        const hh = n.height / 2;
+        const hw = Math.max(n.width / 2, minHitR);
+        const hh = Math.max(n.height / 2, minHitR);
         if (wx >= n.cx - hw && wx <= n.cx + hw && wy >= n.cy - hh && wy <= n.cy + hh) {
           return { kind: 'node' as const, node: n.node, id: n.id };
         }
@@ -1233,7 +966,11 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
         <ProductSelect ariaLabel="Area map links" prefixLabel="Links" value={links}
           options={[{value:'auto',label:'Auto'},{value:'focused',label:'Focused'},{value:'all',label:'All links'}]}
           onChange={value => setLinks(value as typeof links)} />
-        <span className="graph-context-hint">{validFocusedAreaId ? 'Zoom to explore files' : 'Select an area to explore files'}</span>
+        <span className="graph-context-hint">
+          {nodeAppearance === 'compact'
+            ? `${overview.totalAreaCount} areas · ${overview.eligibleFileCount} files`
+            : `${overview.nodes.length} files shown`}
+        </span>
         {validFocusedAreaId && <button type="button" className="hud-btn" onClick={() => {
           onSelectArea?.(validFocusedAreaId);
           requestAnimationFrame(() => document.querySelector('[data-area-files]')?.scrollIntoView({block:'nearest'}));

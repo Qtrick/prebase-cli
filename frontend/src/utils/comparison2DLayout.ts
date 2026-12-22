@@ -383,31 +383,26 @@ export function buildComparison2DLayout(params: {
 
   if (validFocusedArea) {
     const focusedAcc = sortedAreaAccs.find((a) => a.areaId === validFocusedArea)!;
-    const kept = focusedAcc.eligibleNodes.slice(0, MAX_2D_COMPARISON_NODES);
-    omittedNodes = Math.max(0, focusedAcc.eligibleNodes.length - kept.length);
-    visibleNodesByArea.set(focusedAcc.areaId, kept);
-    totalVisibleFiles = kept.length;
+    const focusedKept = appearance === 'compact' ? [] : focusedAcc.eligibleNodes;
+    visibleNodesByArea.set(focusedAcc.areaId, focusedKept);
+    if (appearance === 'compact') collapsedInAreas += focusedAcc.eligibleNodes.length;
+    totalVisibleFiles += focusedKept.length;
     displayedAreas.push(focusedAcc);
 
     for (const acc of sortedAreaAccs) {
       if (acc.areaId !== validFocusedArea && externalNeighborAreas.has(acc.areaId)) {
-        visibleNodesByArea.set(acc.areaId, []);
-        collapsedInAreas += acc.eligibleNodes.length;
+        const neighborKept = appearance === 'compact' ? [] : acc.eligibleNodes;
+        visibleNodesByArea.set(acc.areaId, neighborKept);
+        if (appearance === 'compact') collapsedInAreas += acc.eligibleNodes.length;
+        totalVisibleFiles += neighborKept.length;
         displayedAreas.push(acc);
       }
     }
   } else {
-    const usePreviewCap = allMatchingCandidates.length > OVERVIEW_FULL_NODE_THRESHOLD;
     for (const acc of sortedAreaAccs) {
-      const maxPerArea = usePreviewCap ? OVERVIEW_MAX_PREVIEW_PER_AREA : acc.eligibleNodes.length;
-      const budget = Math.max(0, MAX_2D_COMPARISON_NODES - totalVisibleFiles);
-      const takeCount = Math.min(acc.eligibleNodes.length, maxPerArea, budget);
-      const kept = acc.eligibleNodes.slice(0, takeCount);
-      const collapsed = acc.eligibleNodes.length - kept.length;
-      if (usePreviewCap && collapsed > 0) {
-        collapsedInAreas += collapsed;
-      } else if (collapsed > 0) {
-        omittedNodes += collapsed;
+      const kept = appearance === 'compact' ? [] : acc.eligibleNodes;
+      if (appearance === 'compact') {
+        collapsedInAreas += acc.eligibleNodes.length;
       }
       visibleNodesByArea.set(acc.areaId, kept);
       totalVisibleFiles += kept.length;
@@ -559,29 +554,21 @@ export function buildComparison2DLayout(params: {
     status: Comparison2DEdgeStatus,
     uncertain: boolean
   ) => {
-    // In area focus: draw file-to-file edges within focused area or to selected node
-    if (validFocusedArea && srcNode && tgtNode) {
-      if (depEdgeCount >= MAX_2D_COMPARISON_EDGES) {
-        omittedEdges += 1;
-        return;
-      }
+    // In Detailed mode, draw real file-to-file edges between all modeled endpoints.
+    if (appearance === 'detailed' && srcNode && tgtNode && srcNode.id !== tgtNode.id) {
       const start = intersectShapeBoundary(
         srcNode.cx,
         srcNode.cy,
         tgtNode.cx,
         tgtNode.cy,
-        appearance === 'compact'
-          ? { kind: 'circle', radius: srcNode.radius }
-          : { kind: 'rect', width: srcNode.width, height: srcNode.height }
+        { kind: 'rect', width: srcNode.width, height: srcNode.height }
       );
       const end = intersectShapeBoundary(
         tgtNode.cx,
         tgtNode.cy,
         srcNode.cx,
         srcNode.cy,
-        appearance === 'compact'
-          ? { kind: 'circle', radius: tgtNode.radius }
-          : { kind: 'rect', width: tgtNode.width, height: tgtNode.height }
+        { kind: 'rect', width: tgtNode.width, height: tgtNode.height }
       );
       laidOutEdges.push({
         id,
@@ -600,7 +587,11 @@ export function buildComparison2DLayout(params: {
         label: `${srcNode.label} → ${tgtNode.label}`,
       });
       depEdgeCount += 1;
-      return;
+      if (!validFocusedArea && srcAreaId && tgtAreaId && srcAreaId !== tgtAreaId) {
+        // Also accumulate area-level summary in overview.
+      } else {
+        return;
+      }
     }
 
     // Cross-area aggregate edge between area hubs
@@ -700,10 +691,6 @@ export function buildComparison2DLayout(params: {
   for (const agg of aggMap.values()) {
     if (aggMap.has(`${agg.targetAreaId}->${agg.sourceAreaId}`)) {
       agg.isBidirectional = true;
-    }
-    if (depEdgeCount >= MAX_2D_COMPARISON_EDGES) {
-      omittedEdges += 1;
-      continue;
     }
     laidOutEdges.push(agg);
     depEdgeCount += 1;
@@ -853,26 +840,38 @@ export function hitTestComparison2D(
   return bestEdge ? { kind: 'edge', edge: bestEdge } : null;
 }
 
-/** Draw-only acceptance; comparison topology, status counts and revision entries stay authoritative. */
+/** Draw-only viewport culling; Detailed keeps all visible file marks regardless of zoom. */
 export function projectComparisonPaint(
   layout: Comparison2DLayout,
   viewport: {x:number;y:number;k:number},
   width: number,
   height: number,
-  detail: boolean,
+  _detail: boolean,
 ): Comparison2DLayout {
-  const {x,y,k} = viewport;
-  const widthViewport = width-8, heightViewport = height-8;
-  const occupied = layout.areas.map(h=>({x:x+h.cx*k-90,y:y+(h.cy-h.radius)*k-8,width:180,height:(h.radius*2+40)*k+12}));
-  const nodes: Comparison2DNode[] = [];
-  if (detail) for (const node of layout.nodes) {
-    // Reserve the same detailed footprint in Compact, including line-change text above.
-    const width = Math.max(148,node.width), height = Math.max(38,node.height);
-    const r = {x:x+(node.cx-width/2)*k-6,y:y+(node.cy-height/2-24)*k-6,width:width*k+12,height:(height+44)*k+12};
-    if (r.x<8 || r.y<8 || r.x+r.width>widthViewport || r.y+r.height>heightViewport) continue;
-    if (occupied.some(o=>r.x<o.x+o.width && r.x+r.width>o.x && r.y<o.y+o.height && r.y+r.height>o.y)) continue;
-    occupied.push(r); nodes.push(node);
+  if (layout.appearance === 'compact') {
+    return {
+      ...layout,
+      nodes: [],
+      edges: layout.edges.filter((e) => e.kind === 'area_aggregate'),
+    };
   }
-  const ids = new Set(nodes.map(n=>n.id));
-  return {...layout,nodes,edges:layout.edges.filter(e=>e.kind==='area_aggregate' || (e.kind==='membership' ? ids.has(e.targetId) : ids.has(e.sourceId)&&ids.has(e.targetId)))};
+  const { x, y, k } = viewport;
+  const nodes: Comparison2DNode[] = [];
+  for (const node of layout.nodes) {
+    const sx = x + node.cx * k;
+    const sy = y + node.cy * k;
+    const sw = Math.max(8, node.width * k);
+    const sh = Math.max(8, node.height * k);
+    if (sx + sw / 2 < 0 || sy + sh / 2 < 0 || sx - sw / 2 > width || sy - sh / 2 > height) continue;
+    nodes.push(node);
+  }
+  const ids = new Set(nodes.map((n) => n.id));
+  return {
+    ...layout,
+    nodes,
+    edges: layout.edges.filter((e) =>
+      e.kind === 'area_aggregate' ||
+      (e.kind === 'membership' ? ids.has(e.targetId) : ids.has(e.sourceId) && ids.has(e.targetId))
+    ),
+  };
 }

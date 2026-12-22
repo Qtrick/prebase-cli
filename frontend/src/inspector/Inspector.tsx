@@ -742,12 +742,13 @@ export const Inspector: React.FC<InspectorProps> = ({
           </div>
 
           <div className="area-summary-card">
-            <span className="area-path-mono mono">{currentArea?.displayPath || selectedAreaId}</span>
+            <span className="area-path-mono mono" title={currentArea?.displayPath || selectedAreaId}>
+              {currentArea?.displayPath || selectedAreaId}
+            </span>
             <p className="area-summary-desc">
-              This area contains {currentArea?.fileCount || 0} file{currentArea?.fileCount !== 1 ? 's' : ''} (
+              {currentArea?.fileCount || 0} file{currentArea?.fileCount !== 1 ? 's' : ''} ·{' '}
               {currentArea?.analyzedCount || 0} analyzed
-              {currentArea && currentArea.unsupportedCount > 0 ? `, ${currentArea.unsupportedCount} unsupported` : ''}
-              ) with {currentArea?.internalConnections || 0} internal connection{currentArea?.internalConnections !== 1 ? 's' : ''}.
+              {currentArea && currentArea.unsupportedCount > 0 ? ` · ${currentArea.unsupportedCount} unsupported` : ''}
             </p>
           </div>
 
