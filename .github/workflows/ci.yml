@@ -245,6 +245,9 @@ jobs:
       - name: Run Campaign 31 Explicit Relationships, Motion, and Dock Verification
         run: python3 scripts/verify_campaign31_explicit_relationships_and_graph_motion_browser.py
 
+      - name: Run Campaign 32 Graph Identity, Interaction, and Navigation Verification
+        run: python3 scripts/verify_campaign32_graph_identity_interaction_and_navigation_browser.py
+
       - name: Run Performance Benchmarks
         run: ./scripts/benchmark.sh
 
@@ -388,6 +391,8 @@ jobs:
           python scripts/verify_campaign30_explicit_detail_routing_and_ui_browser.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/verify_campaign31_explicit_relationships_and_graph_motion_browser.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/verify_campaign32_graph_identity_interaction_and_navigation_browser.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload browser failure artifacts on failure

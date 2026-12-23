@@ -216,10 +216,15 @@ def main() -> int:
                 page.set_viewport_size({'width': 1280, 'height': 840})
                 page.wait_for_timeout(250)
 
-                # T03/T05/T11: Click explicit 2D exit X (`Exit 2D relationships`) -> smooth reverse morph -> unselected 3D overview
-                exit_btn = page.get_by_role('button', name='Exit 2D relationships')
+                # T03/T05/T11: Local X (`Return to 2D overview`) returns to overall 2D Area map;
+                # explicit top-level `3D Overview` radio performs reverse morph -> unselected 3D overview
+                exit_btn = page.locator('button[aria-label="Return to 2D overview"]:visible').first
                 expect(exit_btn).to_be_visible()
                 exit_btn.click()
+                page.wait_for_selector('canvas[aria-label="Repository 2D area map"]', timeout=10000)
+                expect(page.get_by_role('radio', name=re.compile(r'2D'))).to_have_attribute('aria-checked', 'true')
+
+                page.get_by_role('radio', name=re.compile(r'3D')).click()
                 committed = poll_until(page, """() => {
                     const d = window.__prebaseSpatialTransitionDebug;
                     return d && d.direction === '2d-to-3d' && d.phase === 'committed' ? d : null;
@@ -243,7 +248,9 @@ def main() -> int:
                 assert box3d is not None
                 page.mouse.click(box3d['x'] + app_node['screenX'], box3d['y'] + app_node['screenY'])
                 poll_until(page, "() => window.__prebaseRelationshipDebug && window.__prebaseRelationshipDebug.nodes.length >= 2")
-                page.get_by_role('button', name='Exit 2D relationships').click()
+                page.locator('button[aria-label="Return to 2D overview"]:visible').first.click()
+                page.wait_for_selector('canvas[aria-label="Repository 2D area map"]', timeout=10000)
+                page.get_by_role('radio', name=re.compile(r'3D')).click()
                 rm_committed = poll_until(page, """() => {
                     const d = window.__prebaseSpatialTransitionDebug;
                     return d && d.direction === '2d-to-3d' && d.phase === 'committed' ? d : null;

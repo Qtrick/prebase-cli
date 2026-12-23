@@ -38,6 +38,8 @@ interface PathExplorerProps {
   onActivePathChange?: (result: DependencyPathResult | null) => void;
   onSwitchTo3D?: () => void;
   onExplore2D?: (node: FileNode) => void;
+  pathOutOfScopeIn2D?: boolean;
+  onRevealPathIn2D?: () => void;
   activeRev?: string | null;
   aiContext?: AiContextSelector;
   aiReady?: {
@@ -66,6 +68,8 @@ export const PathExplorer: React.FC<PathExplorerProps> = ({
   onActivePathChange,
   onSwitchTo3D,
   onExplore2D,
+  pathOutOfScopeIn2D = false,
+  onRevealPathIn2D,
   activeRev = null,
   aiContext,
   aiReady = null,
@@ -539,7 +543,38 @@ export const PathExplorer: React.FC<PathExplorerProps> = ({
                   })}
                 </ol>
 
-                <div className="path-actions-footer" style={{ display: 'flex', gap: '8px' }}>
+                {pathOutOfScopeIn2D && (
+                  <div
+                    className="path-out-of-scope-notice"
+                    role="status"
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                      padding: '8px 10px',
+                      marginBottom: 10,
+                      borderRadius: 6,
+                      border: '1px solid var(--border-subtle)',
+                      background: 'var(--bg-surface)',
+                      fontSize: 12,
+                      color: 'var(--text-secondary)',
+                    }}
+                  >
+                    <span>Outside current 2D scope.</span>
+                    {onRevealPathIn2D && (
+                      <button
+                        type="button"
+                        className="btn secondary"
+                        onClick={onRevealPathIn2D}
+                      >
+                        Reveal in 2D
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                <div className="path-actions-footer" style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
                   {onSwitchTo3D && (
                     <button
                       type="button"

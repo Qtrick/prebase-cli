@@ -75,6 +75,8 @@ interface InspectorProps {
   activeDependencyPath?: DependencyPathResult | null;
   onActivePathChange?: (result: DependencyPathResult | null) => void;
   onOpenPathExplorer?: (node: FileNode) => void;
+  pathOutOfScopeIn2D?: boolean;
+  onRevealPathIn2D?: () => void;
   snapshot: GraphSnapshot | null;
   onSelectNode: (node: FileNode) => void;
   onClose?: () => void;
@@ -162,6 +164,8 @@ export const Inspector: React.FC<InspectorProps> = ({
   activeDependencyPath: _activeDependencyPath = null,
   onActivePathChange,
   onOpenPathExplorer,
+  pathOutOfScopeIn2D = false,
+  onRevealPathIn2D,
   snapshot,
   onSelectNode,
   onViewFileHistory,
@@ -356,6 +360,8 @@ export const Inspector: React.FC<InspectorProps> = ({
           onActivePathChange={onActivePathChange}
           onSwitchTo3D={onSwitchTo3D}
           onExplore2D={onExplore2D}
+          pathOutOfScopeIn2D={pathOutOfScopeIn2D}
+          onRevealPathIn2D={onRevealPathIn2D}
           activeRev={activeRev}
           aiContext={
             activeRev

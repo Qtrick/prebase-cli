@@ -7,7 +7,7 @@ import {
   DEFAULT_MAX_ZOOM_2D,
   fitBoundsToViewport,
 } from '../../utils/viewport2DMath';
-import { getFileTypeInfo } from '../network/fileTypeColors';
+import { getAreaColor } from '../network/fileTypeColors';
 import { LanguageFilterType } from '../../utils/languageFilter';
 import { fitTextMiddle } from '../../utils/textFitting';
 import {
@@ -30,6 +30,13 @@ import {
   type OverviewFileNode,
   type OverviewHub,
 } from './normal2DOverviewModel';
+import { GraphHoverTooltip, type GraphHoverTooltipTarget } from './GraphHoverTooltip';
+import {
+  pickEdgeAtScreenPoint,
+  pickGlyphAtScreenPoint,
+  type PickableEdge,
+  type PickableGlyph,
+} from './graphPicking';
 
 interface Normal2DOverviewProps {
   snapshot: GraphSnapshot;
@@ -37,6 +44,8 @@ interface Normal2DOverviewProps {
   selectedNodeId: string | null;
   selectedAreaId: string | null;
   selectedEdgeId?: string | null;
+  highlightedPathNodeIds?: ReadonlySet<string>;
+  highlightedPathEdgeIds?: ReadonlySet<string>;
   focusedAreaId?: string | null;
   onFocusedAreaChange?: (areaId: string | null) => void;
   languageFilter: LanguageFilterType;
@@ -89,28 +98,14 @@ function roundRect2D(
   ctx.closePath();
 }
 
-function pointToSegmentDist(
-  px: number,
-  py: number,
-  x1: number,
-  y1: number,
-  x2: number,
-  y2: number
-): number {
-  const dx = x2 - x1;
-  const dy = y2 - y1;
-  const lenSq = dx * dx + dy * dy;
-  if (lenSq === 0) return Math.hypot(px - x1, py - y1);
-  const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / lenSq));
-  return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
-}
-
 export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
   snapshot,
   repoStructure,
   selectedNodeId,
   selectedAreaId,
   selectedEdgeId = null,
+  highlightedPathNodeIds,
+  highlightedPathEdgeIds,
   focusedAreaId: controlledFocusedAreaId,
   onFocusedAreaChange,
   languageFilter,
@@ -146,7 +141,19 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
   const [links, setLinks] = useState<'auto' | 'focused' | 'all'>('auto');
 
   const detailRef = useRef(false);
-  const paintedRef = useRef<{nodes: OverviewFileNode[]; edges: OverviewEdge[]; hubs: OverviewHub[]; model: unknown; vp: {x:number;y:number;k:number}} | null>(null);
+  const paintedRef = useRef<{
+    nodes: OverviewFileNode[];
+    edges: OverviewEdge[];
+    hubs: OverviewHub[];
+    pickableNodes: PickableGlyph[];
+    pickableHubs: PickableGlyph[];
+    pickableEdges: PickableEdge[];
+    nodeById: Map<string, OverviewFileNode>;
+    hubById: Map<string, OverviewHub>;
+    edgeById: Map<string, OverviewEdge>;
+    model: unknown;
+    vp: { x: number; y: number; k: number };
+  } | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const metricsRef = useRef<CanvasFrameMetrics>({
@@ -172,12 +179,16 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
   const dragRef = useRef({
     active: false,
     moved: false,
+    pointerId: -1,
     startX: 0,
     startY: 0,
     vpStartX: 0,
     vpStartY: 0,
   });
   const [hovered, setHovered] = useState<{ kind: 'node' | 'area' | 'edge'; id: string } | null>(null);
+  const [hoverTooltip, setHoverTooltip] = useState<GraphHoverTooltipTarget | null>(null);
+  const hoverProgressRef = useRef(0);
+  const hoverAnimRafRef = useRef<number | null>(null);
   const [selectedAggEdgeId, setSelectedAggEdgeId] = useState<string | null>(null);
   const isVisibleRef = useRef(isVisible);
   isVisibleRef.current = isVisible;
@@ -343,50 +354,120 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
         visibleNodes.push(n);
       }
     }
-    const visibleIds = new Set(visibleNodes.map(n=>n.id));
-    const visibleEdges = overview.edges.filter(e => {
+    const visibleIds = new Set(visibleNodes.map(n => n.id));
+    const hoveredNodeId = hovered?.kind === 'node' ? hovered.id : null;
+    const hoveredAreaId = hovered?.kind === 'area' ? hovered.id : null;
+    const hasPathHighlight = Boolean(highlightedPathEdgeIds && highlightedPathEdgeIds.size > 0);
+
+    // Calm Auto edge policy: no 160-node cliff or focused-area all-edges hairball.
+    // Always include active selection/hover/path edges; in focused Auto without a selected file,
+    // admit area architecture aggregates plus a bounded set of direct area-boundary literal edges.
+    let autoFocusedLiteralBudget = validFocusedAreaId && !selectedNodeId && !hoveredNodeId ? 32 : 0;
+    const visibleEdges = overview.edges.filter((e) => {
       if (e.kind === 'membership') return visibleIds.has(e.targetId);
       if (e.kind === 'file') {
         if (!visibleIds.has(e.sourceId) && !visibleIds.has(e.targetId)) return false;
+        const isPathEdge = Boolean(e.rawEdge && highlightedPathEdgeIds?.has(e.rawEdge.id));
+        const isIncident =
+          e.sourceId === selectedNodeId ||
+          e.targetId === selectedNodeId ||
+          e.sourceId === hoveredNodeId ||
+          e.targetId === hoveredNodeId ||
+          e.id === selectedEdgeId ||
+          isPathEdge;
         if (links === 'all') return true;
-        if (links === 'focused') return e.sourceId === selectedNodeId || e.targetId === selectedNodeId || e.id === selectedEdgeId;
-        return e.sourceId === selectedNodeId || e.targetId === selectedNodeId || e.id === selectedEdgeId || overview.nodes.length <= 160;
+        if (links === 'focused') return isIncident;
+        // Auto
+        if (isIncident) return true;
+        if (validFocusedAreaId && autoFocusedLiteralBudget > 0) {
+          const touchesFocused =
+            e.sourceAreaId === validFocusedAreaId || e.targetAreaId === validFocusedAreaId;
+          if (touchesFocused) {
+            autoFocusedLiteralBudget--;
+            return true;
+          }
+        }
+        return false;
       }
-      return links !== 'focused' || e.sourceAreaId === selectedAreaId || e.targetAreaId === selectedAreaId || Boolean(validFocusedAreaId);
+      // area_aggregate edges
+      if (links === 'focused') {
+        return (
+          e.sourceAreaId === selectedAreaId ||
+          e.targetAreaId === selectedAreaId ||
+          e.sourceAreaId === hoveredAreaId ||
+          e.targetAreaId === hoveredAreaId ||
+          (validFocusedAreaId !== null &&
+            (e.sourceAreaId === validFocusedAreaId || e.targetAreaId === validFocusedAreaId))
+        );
+      }
+      return true;
     });
     const activeEdgeId = selectedEdgeId ?? selectedAggEdgeId;
+    const hoverAlpha = hoverProgressRef.current;
+    const hasHoverContext = hovered !== null;
 
-    // 1. Dependency edges (area-to-area aggregates and focused file-to-file edges)
+    // 1. Dependency edges (area-to-area aggregates and focused/hovered/path file-to-file edges)
     for (const edge of visibleEdges) {
       if (edge.kind === 'membership') continue;
       const isEdgeSel = activeEdgeId === edge.id;
       const isEdgeHov = hovered?.kind === 'edge' && hovered.id === edge.id;
+      const isPathEdge = Boolean(edge.rawEdge && highlightedPathEdgeIds?.has(edge.rawEdge.id));
       const isIncidentToSel =
         selectedNodeId !== null &&
         (edge.sourceId === selectedNodeId || edge.targetId === selectedNodeId);
-      const col =
-        isEdgeSel || isEdgeHov
+      const isIncidentToHov =
+        hoveredNodeId !== null &&
+        (edge.sourceId === hoveredNodeId || edge.targetId === hoveredNodeId);
+      const isIncidentToHovArea =
+        hoveredAreaId !== null &&
+        (edge.sourceAreaId === hoveredAreaId || edge.targetAreaId === hoveredAreaId);
+      const col = isPathEdge
+        ? isLight
+          ? '#4f46e5'
+          : '#818cf8'
+        : isEdgeSel || isEdgeHov
           ? isLight
-            ? '#4f46e5'
-            : '#818cf8'
-          : isLight
-            ? '#475569'
-            : '#94a3b8';
+            ? '#0d9488'
+            : '#2dd4bf'
+          : isIncidentToHov || isIncidentToSel
+            ? isLight
+              ? '#0284c7'
+              : '#38bdf8'
+            : isLight
+              ? '#475569'
+              : '#94a3b8';
 
       ctx.save();
       ctx.strokeStyle = col;
       ctx.fillStyle = col;
       const baseWidth =
         edge.kind === 'area_aggregate'
-          ? Math.min(2.8, 1.35 + Math.log2(edge.count + 1) * 0.45)
-          : 1.35;
-      ctx.lineWidth = (isEdgeSel || isEdgeHov ? baseWidth + 1.1 : baseWidth) / Math.max(0.55, vp.k);
+          ? Math.min(2.6, 1.2 + Math.log2(edge.count + 1) * 0.4)
+          : 1.25;
+      ctx.lineWidth =
+        (isPathEdge || isEdgeSel || isEdgeHov
+          ? baseWidth + 1.2
+          : isIncidentToHov || isIncidentToSel
+            ? baseWidth + 0.6
+            : baseWidth) / Math.max(0.55, vp.k);
+      const dimOthers =
+        (selectedNodeId !== null || hasHoverContext || hasPathHighlight) &&
+        !isPathEdge &&
+        !isEdgeSel &&
+        !isEdgeHov &&
+        !isIncidentToSel &&
+        !isIncidentToHov &&
+        !isIncidentToHovArea;
       ctx.globalAlpha =
-        isEdgeSel || isEdgeHov || isIncidentToSel
+        isPathEdge || isEdgeSel || isEdgeHov || isIncidentToSel || isIncidentToHov
           ? 0.96
-          : edge.kind === 'area_aggregate'
-            ? 0.62
-            : 0.72;
+          : dimOthers
+            ? 0.16
+            : edge.kind === 'area_aggregate'
+              ? validFocusedAreaId
+                ? 0.34
+                : 0.48
+              : 0.42;
 
       const dx = edge.targetX - edge.sourceX;
       const dy = edge.targetY - edge.sourceY;
@@ -456,10 +537,10 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
       ctx.restore();
     }
 
-    // 2. Subordinate membership spokes
+    // 2. Subordinate membership spokes (faint containment cue, never dependency)
     ctx.save();
-    ctx.strokeStyle = isLight ? 'rgba(100, 116, 139, 0.30)' : 'rgba(148, 163, 184, 0.26)';
-    ctx.lineWidth = 1 / Math.max(0.6, vp.k);
+    ctx.strokeStyle = isLight ? 'rgba(100, 116, 139, 0.14)' : 'rgba(148, 163, 184, 0.14)';
+    ctx.lineWidth = 0.85 / Math.max(0.6, vp.k);
     ctx.beginPath();
     for (const edge of visibleEdges) {
       if (edge.kind !== 'membership') continue;
@@ -469,108 +550,102 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
     ctx.stroke();
     ctx.restore();
 
-    // 3. Area Hub Nodes (crisp parity with Comparison2DCanvas)
-    const hubLabelScale = Math.max(1, 12 / (11.5 * vp.k));
+    // 3. Area Hub Nodes (canonical 3D area color, no permanent monogram/count text)
+    const hubLabelScale = 1 / Math.max(0.15, vp.k);
     const nodeScreenRects = (nodeAppearance === 'detailed' ? visibleNodes : []).map((n) => {
       if (vp.k < 0.62) {
-        const r = Math.max(3.5, n.radius * vp.k);
+        const r = Math.max(4, n.radius * vp.k);
         return { x: vp.x + n.cx * vp.k - r, y: vp.y + n.cy * vp.k - r, width: r * 2, height: r * 2 };
       }
       return { x: vp.x + (n.cx - n.width / 2) * vp.k, y: vp.y + (n.cy - n.height / 2) * vp.k, width: n.width * vp.k, height: n.height * vp.k };
     });
-    for (const hub of overview.hubs) {
+    const pickableHubs: PickableGlyph[] = [];
+    const hubById = new Map<string, OverviewHub>();
+    for (let hIdx = 0; hIdx < overview.hubs.length; hIdx++) {
+      const hub = overview.hubs[hIdx];
+      hubById.set(hub.areaId, hub);
+      const areaColor = getAreaColor(hub.areaId, theme);
       const isSel = selectedAreaId === hub.areaId || hub.isFocused;
       const isHov = hovered?.kind === 'area' && hovered.id === hub.areaId;
+      const minWorldR = Math.max(hub.radius, 11 / Math.max(0.15, vp.k));
+      pickableHubs.push({
+        id: hub.areaId,
+        shape: 'circle',
+        sx: vp.x + hub.cx * vp.k,
+        sy: vp.y + hub.cy * vp.k,
+        rx: minWorldR * vp.k,
+        ry: minWorldR * vp.k,
+        order: hIdx,
+      });
+
       ctx.save();
       if (isSel || isHov) {
+        const haloAlpha = isHov && !isSel ? Math.max(0.25, hoverAlpha) : 0.85;
+        ctx.save();
+        ctx.globalAlpha = haloAlpha;
         ctx.beginPath();
-        ctx.arc(hub.cx, hub.cy, hub.radius + 5, 0, Math.PI * 2);
-        ctx.strokeStyle = isLight ? 'rgba(79, 70, 229, 0.45)' : 'rgba(129, 140, 248, 0.45)';
-        ctx.lineWidth = 2 / Math.max(0.6, vp.k);
+        ctx.arc(hub.cx, hub.cy, minWorldR + 5 / Math.max(0.2, vp.k), 0, Math.PI * 2);
+        ctx.strokeStyle = isSel ? (isLight ? '#4f46e5' : '#818cf8') : areaColor;
+        ctx.lineWidth = 2.2 / Math.max(0.4, vp.k);
         ctx.stroke();
+        ctx.restore();
       }
       ctx.beginPath();
-      ctx.arc(hub.cx, hub.cy, hub.radius, 0, Math.PI * 2);
-      ctx.fillStyle = hub.isFocused
-        ? isLight
-          ? '#eef2ff'
-          : '#1e2b4d'
-        : isHov
-          ? isLight
-            ? '#e0e7ff'
-            : '#233154'
-          : hub.isExternalContext
-            ? isLight
-              ? '#f1f5f9'
-              : '#141d31'
-            : isLight
-              ? '#ffffff'
-              : '#111a2e';
+      ctx.arc(hub.cx, hub.cy, minWorldR, 0, Math.PI * 2);
+      ctx.fillStyle = isLight ? '#ffffff' : '#0f172a';
       ctx.fill();
-      ctx.strokeStyle =
-        isSel || isHov
-          ? isLight
-            ? '#4f46e5'
-            : '#818cf8'
-          : hub.isExternalContext
-            ? isLight
-              ? '#94a3b8'
-              : '#475569'
-            : isLight
-              ? '#4f46e5'
-              : '#818cf8';
-      ctx.lineWidth = (isSel || isHov ? 2.4 : 1.8) / Math.max(0.6, vp.k);
+      ctx.save();
+      ctx.globalAlpha = hub.isExternalContext ? 0.16 : isSel || isHov ? 0.34 : 0.24;
+      ctx.fillStyle = areaColor;
+      ctx.fill();
+      ctx.restore();
+      ctx.strokeStyle = isSel ? (isLight ? '#4f46e5' : '#818cf8') : areaColor;
+      ctx.lineWidth = (isSel || isHov ? 2.4 : 1.8) / Math.max(0.4, vp.k);
       ctx.stroke();
 
-      ctx.font = `600 ${11 / vp.k}px ui-monospace, SFMono-Regular, Menlo, monospace`;
-      ctx.fillStyle = isLight ? '#0f172a' : '#f1f5f9';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(String(hub.totalCount), hub.cx, hub.cy);
-      paintedLabels.push({id:`count:${hub.id}`,x:vp.x+hub.cx*vp.k-ctx.measureText(String(hub.totalCount)).width*vp.k/2,y:vp.y+hub.cy*vp.k-5.5,width:ctx.measureText(String(hub.totalCount)).width*vp.k,height:11,fontSize:11});
-
-      ctx.font = '600 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
-      const title = fitTextMiddle(hub.title, vp.k < 0.62 ? 76 : 120, (s) => ctx.measureText(s).width, ctx.font);
+      ctx.font = '600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+      const title = fitTextMiddle(hub.title, 180, (s) => ctx.measureText(s).width, ctx.font);
       const tw = ctx.measureText(title).width;
-      const lblW = tw * hubLabelScale * vp.k;
-      const lblH = 16 * hubLabelScale * vp.k;
-      const collidesAny = (rx: number, ry: number, rw: number, rh: number) =>
-        nodeScreenRects.some((c) => rx < c.x + c.width + 1 && rx + rw + 1 > c.x && ry < c.y + c.height + 1 && ry + rh + 1 > c.y) ||
-        paintedLabels.some((l) => rx < l.x + l.width + 1 && rx + rw + 1 > l.x && ry < l.y + l.height + 1 && ry + rh + 1 > l.y);
+      const lblW = tw + 10;
+      const lblH = 18;
+      const collidesLabelOrHub = (rx: number, ry: number, rw: number, rh: number) =>
+        paintedLabels.some((l) => rx < l.x + l.width + 2 && rx + rw + 2 > l.x && ry < l.y + l.height + 2 && ry + rh + 2 > l.y) ||
+        (nodeAppearance === 'detailed' &&
+          nodeScreenRects.some((c) => rx < c.x + c.width + 1 && rx + rw + 1 > c.x && ry < c.y + c.height + 1 && ry + rh + 1 > c.y));
 
       const baseWorldX = hub.cx;
+      const offsetWorld = minWorldR + 6 / Math.max(0.15, vp.k);
       const candidatesY = [
-        hub.cy + hub.radius + 6,
-        hub.cy - hub.radius - 6 - lblH / vp.k,
-        hub.cy + hub.radius + 6 + 18 / vp.k,
-        hub.cy - hub.radius - 6 - (lblH + 18) / vp.k,
-        hub.cy + hub.radius + 6 + 36 / vp.k,
+        hub.cy + offsetWorld,
+        hub.cy - offsetWorld - lblH * hubLabelScale,
+        hub.cy + offsetWorld + 20 * hubLabelScale,
+        hub.cy - offsetWorld - 38 * hubLabelScale,
       ];
       let chosenWorldY = candidatesY[0];
       let placed = false;
       for (const cyWorld of candidatesY) {
         const sx = vp.x + baseWorldX * vp.k - lblW / 2;
         const sy = vp.y + cyWorld * vp.k;
-        if (!collidesAny(sx, sy, lblW, lblH)) {
+        if (!collidesLabelOrHub(sx, sy, lblW, lblH)) {
           chosenWorldY = cyWorld;
           placed = true;
           break;
         }
       }
-      if (placed || nodeAppearance === 'compact') {
+      if (placed || nodeAppearance === 'compact' || isSel || isHov) {
         const sx = vp.x + baseWorldX * vp.k - lblW / 2;
         const sy = vp.y + chosenWorldY * vp.k;
         ctx.save();
         ctx.translate(baseWorldX, chosenWorldY);
         ctx.scale(hubLabelScale, hubLabelScale);
-        paintedLabels.push({id:hub.id,x:sx,y:sy,width:lblW,height:lblH,fontSize:11.5*hubLabelScale*vp.k});
-        ctx.fillStyle = isLight ? 'rgba(248, 250, 252, 0.88)' : 'rgba(11, 17, 32, 0.84)';
-        roundRect2D(ctx, -tw / 2 - 4, 0, tw + 8, 16, 4);
+        paintedLabels.push({ id: hub.id, x: sx, y: sy, width: lblW, height: lblH, fontSize: 12 });
+        ctx.fillStyle = isLight ? 'rgba(248, 250, 252, 0.92)' : 'rgba(11, 17, 32, 0.88)';
+        roundRect2D(ctx, -tw / 2 - 5, 0, tw + 10, lblH, 4);
         ctx.fill();
         ctx.fillStyle = isLight ? '#0f172a' : '#f1f5f9';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'top';
-        ctx.fillText(title, 0, 2);
+        ctx.fillText(title, 0, 2.5);
         ctx.restore();
       }
 
@@ -586,37 +661,61 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
       w: 140,
       h: (h.radius * 2 + 28) * vp.k,
     }));
-    for (const item of visibleNodes) {
+    const pickableNodes: PickableGlyph[] = [];
+    const nodeById = new Map<string, OverviewFileNode>();
+    for (let nIdx = 0; nIdx < visibleNodes.length; nIdx++) {
+      const item = visibleNodes[nIdx];
+      nodeById.set(item.id, item);
       const isSel = selectedNodeId === item.id;
       const isHov = hovered?.kind === 'node' && hovered.id === item.id;
-      const col = getFileTypeInfo(item.node.language).color;
+      const isPathNode = Boolean(highlightedPathNodeIds?.has(item.id));
+      const col = getAreaColor(item.areaId, theme);
       ctx.save();
       if (drawAsDotMark) {
-        const dotR = Math.max(3.5 / Math.max(0.15, vp.k), item.radius);
-        if (isSel || isHov) {
+        const dotR = Math.max(4.5 / Math.max(0.15, vp.k), item.radius);
+        pickableNodes.push({
+          id: item.id,
+          shape: 'circle',
+          sx: vp.x + item.cx * vp.k,
+          sy: vp.y + item.cy * vp.k,
+          rx: dotR * vp.k,
+          ry: dotR * vp.k,
+          order: nIdx,
+        });
+        if (isSel || isHov || isPathNode) {
+          ctx.save();
+          ctx.globalAlpha = isHov && !isSel && !isPathNode ? Math.max(0.25, hoverAlpha) : 0.95;
           ctx.beginPath();
-          ctx.arc(item.cx, item.cy, dotR + 3 / Math.max(0.15, vp.k), 0, Math.PI * 2);
-          ctx.strokeStyle = isLight ? '#4f46e5' : '#818cf8';
-          ctx.lineWidth = 2 / Math.max(0.15, vp.k);
+          ctx.arc(item.cx, item.cy, dotR + 3.5 / Math.max(0.15, vp.k), 0, Math.PI * 2);
+          ctx.strokeStyle = isPathNode || isSel ? (isLight ? '#4f46e5' : '#818cf8') : (isLight ? '#0f172a' : '#f8fafc');
+          ctx.lineWidth = 2.2 / Math.max(0.15, vp.k);
           ctx.stroke();
+          ctx.restore();
         }
         ctx.beginPath();
         ctx.arc(item.cx, item.cy, dotR, 0, Math.PI * 2);
-        ctx.fillStyle = isSel ? (isLight ? '#e0e7ff' : '#1e2b4d') : (isLight ? '#ffffff' : '#0f172a');
+        ctx.fillStyle = col;
+        ctx.globalAlpha = (selectedNodeId !== null || hasPathHighlight) && !isSel && !isHov && !isPathNode ? 0.42 : 0.92;
         ctx.fill();
-        ctx.strokeStyle = isSel || isHov ? (isLight ? '#4f46e5' : '#818cf8') : col;
-        ctx.lineWidth = (isSel ? 2.2 : 1.5) / Math.max(0.2, vp.k);
+        ctx.strokeStyle = isSel || isPathNode
+          ? (isLight ? '#4f46e5' : '#f8fafc')
+          : isHov
+            ? (isLight ? '#0f172a' : '#f8fafc')
+            : (isLight ? 'rgba(15, 23, 42, 0.28)' : 'rgba(15, 23, 42, 0.65)');
+        ctx.lineWidth = (isSel || isHov || isPathNode ? 2 : 1) / Math.max(0.2, vp.k);
         ctx.stroke();
-        if (isSel || isHov) {
-          ctx.font = `500 ${11 / Math.max(0.2, vp.k)}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
-          ctx.fillStyle = isLight ? '#0f172a' : '#e2e8f0';
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'top';
-          ctx.fillText(item.label, item.cx, item.cy + dotR + 4 / Math.max(0.2, vp.k));
-        }
       } else {
         const x = item.cx - item.width / 2;
         const y = item.cy - item.height / 2;
+        pickableNodes.push({
+          id: item.id,
+          shape: 'rect',
+          sx: vp.x + item.cx * vp.k,
+          sy: vp.y + item.cy * vp.k,
+          rx: (item.width / 2) * vp.k,
+          ry: (item.height / 2) * vp.k,
+          order: nIdx,
+        });
         ctx.fillStyle = isSel
           ? isLight
             ? '#e0e7ff'
@@ -629,14 +728,14 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
               ? '#ffffff'
               : '#0f172a';
         ctx.strokeStyle =
-          isSel || isHov
+          isSel || isHov || isPathNode
             ? isLight
               ? '#4f46e5'
               : '#818cf8'
             : isLight
               ? '#cbd5e1'
               : '#2a3752';
-        ctx.lineWidth = isSel ? 2 : 1;
+        ctx.lineWidth = isSel || isPathNode ? 2 : isHov ? 1.6 : 1;
         roundRect2D(ctx, x, y, item.width, item.height, 6);
         ctx.fill();
         ctx.stroke();
@@ -671,13 +770,30 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
     }
 
     ctx.restore();
-    paintedRef.current = {nodes: visibleNodes, edges: visibleEdges, hubs: overview.hubs, model: overview, vp: {...vp}};
+    const pickableEdges: PickableEdge[] = [];
+    const edgeById = new Map<string, OverviewEdge>();
     const represented = new Set<string>();
-    const edgeMarks = visibleEdges.filter(e=>e.kind !== 'membership').map(e=>{
-      const ids = e.rawEdge ? [e.rawEdge.id] : (effectiveStructure.areaEdges.find(a=>a.id===e.id)?.contributingEdges.map(c=>c.id) ?? []);
-      ids.forEach(id=>represented.add(id));
-      return {id:e.id,contributorIds:ids,points:edgePoints(e).map(p=>({x:vp.x+p.x*vp.k,y:vp.y+p.y*vp.k}))};
+    const edgeMarks = visibleEdges.filter((e) => e.kind !== 'membership').map((e) => {
+      const ids = e.rawEdge ? [e.rawEdge.id] : (effectiveStructure.areaEdges.find((a) => a.id === e.id)?.contributingEdges.map((c) => c.id) ?? []);
+      ids.forEach((id) => represented.add(id));
+      const pts = edgePoints(e).map((p) => ({ x: vp.x + p.x * vp.k, y: vp.y + p.y * vp.k }));
+      pickableEdges.push({ id: e.id, points: pts });
+      edgeById.set(e.id, e);
+      return { id: e.id, contributorIds: ids, points: pts };
     });
+    paintedRef.current = {
+      nodes: visibleNodes,
+      edges: visibleEdges,
+      hubs: overview.hubs,
+      pickableNodes,
+      pickableHubs,
+      pickableEdges,
+      nodeById,
+      hubById,
+      edgeById,
+      model: overview,
+      vp: { ...vp },
+    };
     (window as unknown as Record<string,unknown>).__prebaseGraphPresentation = {
       view:'areas',scopeKey:validFocusedAreaId,revisionKey:`${snapshot.repository_id}:${snapshot.revision}`,appearance:nodeAppearance,lod:detailRef.current?'detail':'overview',transitionPhase:animRafRef.current!==null?'animating':'settled',frameGeneration:frameGenRef.current,viewport:{...vp},safeBounds:{x:12,y:12,width:live.cssWidth-24,height:live.cssHeight-24},
       cards:(nodeAppearance === 'detailed' ? visibleNodes : []).map(n => {
@@ -900,60 +1016,160 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
     };
   }, [overview, validFocusedAreaId]);
 
-  const hitTest = (clientX: number, clientY: number) => {
+  // Subtle pulse-free hover highlight animation (~130ms enter, ~90ms exit)
+  useEffect(() => {
+    if (hoverAnimRafRef.current !== null) {
+      cancelAnimationFrame(hoverAnimRafRef.current);
+      hoverAnimRafRef.current = null;
+    }
+    const targetVal = hovered ? 1 : 0;
+    if (!isDocumentMotionEnabled() || !isVisibleRef.current) {
+      hoverProgressRef.current = targetVal;
+      requestDraw();
+      return;
+    }
+    const startVal = hoverProgressRef.current;
+    if (Math.abs(targetVal - startVal) < 0.01) {
+      hoverProgressRef.current = targetVal;
+      return;
+    }
+    const duration = hovered ? 130 : 90;
+    const t0 = performance.now();
+    const step = (now: number) => {
+      const p = Math.min(1, (now - t0) / duration);
+      hoverProgressRef.current = startVal + (targetVal - startVal) * p;
+      drawRef.current();
+      if (p < 1) {
+        hoverAnimRafRef.current = requestAnimationFrame(step);
+      } else {
+        hoverAnimRafRef.current = null;
+      }
+    };
+    hoverAnimRafRef.current = requestAnimationFrame(step);
+    return () => {
+      if (hoverAnimRafRef.current !== null) {
+        cancelAnimationFrame(hoverAnimRafRef.current);
+        hoverAnimRafRef.current = null;
+      }
+    };
+  }, [hovered, requestDraw]);
+
+  // Clear hover & tooltip on structural/view changes
+  useEffect(() => {
+    setHovered(null);
+    setHoverTooltip(null);
+  }, [overview, nodeAppearance, validFocusedAreaId, isVisible]);
+
+  const hitTest = useCallback((clientX: number, clientY: number) => {
     const canvas = canvasRef.current;
     if (!canvas) return null;
     const rect = canvas.getBoundingClientRect();
     const painted = paintedRef.current;
     if (!painted || painted.model !== overview) return null;
-    const currentViewport = viewportRef.current;
-    if (currentViewport.x !== painted.vp.x || currentViewport.y !== painted.vp.y || currentViewport.k !== painted.vp.k) return null;
-    const vp = painted.vp;
-    const wx = (clientX - rect.left - vp.x) / vp.k;
-    const wy = (clientY - rect.top - vp.y) / vp.k;
-    const minHitR = Math.max(13, 13 / Math.max(0.35, vp.k));
+    const sx = clientX - rect.left;
+    const sy = clientY - rect.top;
 
-    for (let i = painted.nodes.length - 1; i >= 0; i--) {
-      const n = painted.nodes[i];
-      if (nodeAppearance === 'compact' || vp.k < 0.62) {
-        if (Math.hypot(wx - n.cx, wy - n.cy) <= Math.max(n.radius, minHitR)) {
-          return { kind: 'node' as const, node: n.node, id: n.id };
-        }
-      } else {
-        const hw = Math.max(n.width / 2, minHitR);
-        const hh = Math.max(n.height / 2, minHitR);
-        if (wx >= n.cx - hw && wx <= n.cx + hw && wy >= n.cy - hh && wy <= n.cy + hh) {
-          return { kind: 'node' as const, node: n.node, id: n.id };
-        }
-      }
-    }
-    for (let i = painted.hubs.length - 1; i >= 0; i--) {
-      const h = painted.hubs[i];
-      if (Math.hypot(wx - h.cx, wy - h.cy) <= Math.max(h.radius, minHitR + 4)) {
-        return { kind: 'area' as const, areaId: h.areaId, isFocused: h.isFocused, id: h.areaId };
+    const nodePick = pickGlyphAtScreenPoint(sx, sy, painted.pickableNodes, 6);
+    if (nodePick) {
+      const n = painted.nodeById.get(nodePick.id);
+      if (n) {
+        return { kind: 'node' as const, node: n.node, overviewNode: n, glyph: nodePick, id: n.id };
       }
     }
 
-    let bestEdge: OverviewEdge | null = null;
-    let bestDist = 8 / Math.max(0.35, vp.k);
-    for (const e of painted.edges) {
-      if (e.kind === 'membership') continue;
-      const points = edgePoints(e);
-      const d = Math.min(...points.slice(1).map((p,i)=>pointToSegmentDist(wx,wy,points[i].x,points[i].y,p.x,p.y)));
-      if (d <= bestDist) {
-        bestDist = d;
-        bestEdge = e;
+    const hubPick = pickGlyphAtScreenPoint(sx, sy, painted.pickableHubs, 6);
+    if (hubPick) {
+      const h = painted.hubById.get(hubPick.id);
+      if (h) {
+        return { kind: 'area' as const, areaId: h.areaId, hub: h, glyph: hubPick, isFocused: h.isFocused, id: h.areaId };
       }
     }
-    if (bestEdge) {
-      return { kind: 'edge' as const, edge: bestEdge, id: bestEdge.id };
+
+    const edgePick = pickEdgeAtScreenPoint(sx, sy, painted.pickableEdges, 7);
+    if (edgePick) {
+      const e = painted.edgeById.get(edgePick.id);
+      if (e) {
+        return { kind: 'edge' as const, edge: e, id: e.id };
+      }
     }
     return null;
-  };
+  }, [overview]);
+
+  const buildTooltipTarget = useCallback(
+    (hit: ReturnType<typeof hitTest>, clientX: number, clientY: number): GraphHoverTooltipTarget | null => {
+      if (!hit || !containerRef.current) return null;
+      const rect = containerRef.current.getBoundingClientRect();
+      if (hit.kind === 'node') {
+        const rel = hit.node.relative_path;
+        const slash = rel.lastIndexOf('/');
+        const parent = slash > 0 ? rel.slice(0, slash) : hit.overviewNode.areaId;
+        return {
+          id: hit.id,
+          kind: 'node',
+          screenX: hit.glyph.sx,
+          screenY: hit.glyph.sy,
+          radiusX: hit.glyph.rx,
+          radiusY: hit.glyph.ry,
+          title: hit.node.filename,
+          subtitle: parent,
+          accentColor: getAreaColor(hit.overviewNode.areaId, theme),
+        };
+      }
+      if (hit.kind === 'area') {
+        return {
+          id: hit.id,
+          kind: 'area',
+          screenX: hit.glyph.sx,
+          screenY: hit.glyph.sy,
+          radiusX: hit.glyph.rx,
+          radiusY: hit.glyph.ry,
+          title: hit.hub.title,
+          subtitle: hit.areaId !== hit.hub.title ? hit.areaId : undefined,
+          meta: `${hit.hub.totalCount} ${hit.hub.totalCount === 1 ? 'file' : 'files'}`,
+          accentColor: getAreaColor(hit.areaId, theme),
+        };
+      }
+      const edge = hit.edge;
+      const sx = clientX - rect.left;
+      const sy = clientY - rect.top;
+      if (edge.kind === 'area_aggregate') {
+        return {
+          id: edge.id,
+          kind: 'edge',
+          screenX: sx,
+          screenY: sy,
+          radiusX: 6,
+          radiusY: 6,
+          title: `${edge.sourceAreaId} → ${edge.targetAreaId}`,
+          meta: `${edge.count} ${edge.count === 1 ? 'relationship' : 'relationships'}`,
+        };
+      }
+      const srcName = edge.rawEdge
+        ? snapshot.nodes.find((n) => n.id === edge.rawEdge?.source_file_id)?.filename ?? edge.sourceId
+        : edge.sourceId;
+      const tgtName = edge.rawEdge
+        ? snapshot.nodes.find((n) => n.id === edge.rawEdge?.target_file_id)?.filename ?? edge.targetId
+        : edge.targetId;
+      return {
+        id: edge.id,
+        kind: 'edge',
+        screenX: sx,
+        screenY: sy,
+        radiusX: 6,
+        radiusY: 6,
+        title: `${srcName} → ${tgtName}`,
+        subtitle: edge.rawEdge?.relationship_kind,
+      };
+    },
+    [snapshot.nodes, theme]
+  );
 
   const focusedTitle = validFocusedAreaId
     ? overview.hubs.find((h) => h.areaId === validFocusedAreaId)?.title ?? validFocusedAreaId
     : null;
+  const hasLocalExploration = Boolean(
+    validFocusedAreaId || selectedNodeId || selectedAreaId || selectedEdgeId || selectedAggEdgeId
+  );
 
   return (
     <div
@@ -963,7 +1179,6 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
         position: 'relative',
         width: '100%',
         height: '100%',
-        cursor: dragRef.current.active ? 'grabbing' : hovered ? 'pointer' : 'grab',
       }}
       onKeyDown={(e) => {
         if (e.key === 'Escape' && validFocusedAreaId) {
@@ -1035,13 +1250,13 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
           onSelectArea?.(validFocusedAreaId);
           requestAnimationFrame(() => document.querySelector('[data-area-files]')?.scrollIntoView({block:'nearest'}));
         }}>All files ({effectiveStructure.areaMap.get(validFocusedAreaId)?.nodes.length ?? 0})</button>}
-        {onExit2D && (
+        {onExit2D && hasLocalExploration && (
           <button
             type="button"
             className="hud-icon-btn hud-exit-btn"
             onClick={onExit2D}
-            title="Return to 3D overview"
-            aria-label="Exit 2D relationships"
+            title="Return to 2D overview"
+            aria-label="Return to 2D overview"
           >
             <X size={14} />
           </button>
@@ -1054,7 +1269,12 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
         className="relationship-canvas"
         tabIndex={0}
         aria-label="Repository 2D area map"
-        style={{ width: '100%', height: '100%', display: 'block' }}
+        style={{
+          width: '100%',
+          height: '100%',
+          display: 'block',
+          cursor: dragRef.current.active ? 'grabbing' : hovered ? 'pointer' : 'grab',
+        }}
         onPointerDown={(e) => {
           if (e.button !== 0) return;
           e.currentTarget.focus({ preventScroll: true });
@@ -1062,6 +1282,7 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
           dragRef.current = {
             active: true,
             moved: false,
+            pointerId: e.pointerId,
             startX: e.clientX,
             startY: e.clientY,
             vpStartX: viewportRef.current.x,
@@ -1070,27 +1291,34 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
           e.currentTarget.setPointerCapture(e.pointerId);
         }}
         onPointerMove={(e) => {
-          if (dragRef.current.active) {
+          if (dragRef.current.active && dragRef.current.pointerId === e.pointerId) {
             const dx = e.clientX - dragRef.current.startX;
             const dy = e.clientY - dragRef.current.startY;
-            if (Math.hypot(dx, dy) > 4) dragRef.current.moved = true;
-            viewportRef.current = {
-              ...viewportRef.current,
-              x: dragRef.current.vpStartX + dx,
-              y: dragRef.current.vpStartY + dy,
-            };
-            requestDraw();
+            if (Math.hypot(dx, dy) > 5) {
+              dragRef.current.moved = true;
+              setHoverTooltip(null);
+            }
+            if (dragRef.current.moved) {
+              viewportRef.current = {
+                ...viewportRef.current,
+                x: dragRef.current.vpStartX + dx,
+                y: dragRef.current.vpStartY + dy,
+              };
+              requestDraw();
+            }
             return;
           }
           const h = hitTest(e.clientX, e.clientY);
           const next = h ? { kind: h.kind, id: h.id } : null;
           setHovered((prev) => (prev?.kind === next?.kind && prev?.id === next?.id ? prev : next));
+          setHoverTooltip(buildTooltipTarget(h, e.clientX, e.clientY));
         }}
         onPointerUp={(e) => {
-          if (e.button !== 0 || !dragRef.current.active) return;
+          if (e.button !== 0 || !dragRef.current.active || dragRef.current.pointerId !== e.pointerId) return;
           const wasMoved = dragRef.current.moved;
           dragRef.current.active = false;
           dragRef.current.moved = false;
+          dragRef.current.pointerId = -1;
           if (e.currentTarget.hasPointerCapture(e.pointerId)) {
             e.currentTarget.releasePointerCapture(e.pointerId);
           }
@@ -1126,11 +1354,24 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
             onRefocusNodeInRelationships(h.node);
           }
         }}
-        onPointerCancel={() => {
-          dragRef.current.active = false;
-          dragRef.current.moved = false;
+        onPointerCancel={(e) => {
+          if (dragRef.current.pointerId === e.pointerId) {
+            dragRef.current.active = false;
+            dragRef.current.moved = false;
+            dragRef.current.pointerId = -1;
+          }
+          setHovered(null);
+          setHoverTooltip(null);
         }}
-        onPointerLeave={() => setHovered(null)}
+        onPointerLeave={() => {
+          setHovered(null);
+          setHoverTooltip(null);
+        }}
+      />
+      <GraphHoverTooltip
+        target={hoverTooltip}
+        stageWidth={metricsRef.current.cssWidth}
+        stageHeight={metricsRef.current.cssHeight}
       />
       </div>
     </div>

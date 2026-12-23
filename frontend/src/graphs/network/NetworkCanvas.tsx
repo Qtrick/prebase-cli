@@ -1385,7 +1385,8 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
           const isAreaHovered = hoveredAreaId === pAnchor.area.id;
           const areaColor = getAreaColor(pAnchor.area.id, theme);
           const isLight = theme === 'light';
-          const alpha = computeAreaAnchorAlpha(pAnchor.depthShading.depth, isAreaSelected);
+          const baseAlpha = computeAreaAnchorAlpha(pAnchor.depthShading.depth, isAreaSelected);
+          const alpha = scope === 'file' && !isAreaHovered && !isAreaSelected ? baseAlpha * 0.16 : baseAlpha;
 
           ctx.save();
           ctx.globalAlpha = alpha;
@@ -1492,11 +1493,12 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
             ? Math.max(2.8, Math.min(5.0, pNode.radius * 0.75 * camera.zoom))
             : pNode.radius * camera.zoom;
 
+          const isDirectNeighbor = Boolean(connectedNodes?.has(pNode.id));
           const depthShading = computeCameraDepthShading(
             pNode.projected.z,
             sphereRadius,
             theme,
-            { isSelected, isHovered, minProminence: isHighlighted ? 0.8 : undefined }
+            { isSelected, isHovered, minProminence: isHighlighted ? 0.8 : (scope === 'file' && isDirectNeighbor ? 0.72 : undefined) }
           );
 
           const isMainEntry = entryCandidate !== null && pNode.id === entryCandidate.nodeId;
@@ -1848,7 +1850,7 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
           if (!shouldDraw) continue;
 
           const rawText = disambiguatedLabels.get(pNode.id) || pNode.node.filename;
-          const text = fitTextMiddle(rawText, 180, (s) => ctx.measureText(s).width, monoFont);
+          const text = fitTextMiddle(rawText, isSelected || isHovered ? 280 : 180, (s) => ctx.measureText(s).width, monoFont);
           const screenR = pNode.radius * camera.zoom;
           const textWidth = ctx.measureText(text).width;
           const labelY = pNode.screenY + screenR + 4;

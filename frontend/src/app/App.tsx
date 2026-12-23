@@ -2658,6 +2658,22 @@ export const App: React.FC = () => {
     [cancelSpatialMorph, motionPolicy.motionEnabled, activeSnapshot, repoStructure, relationshipNetworkPreset, nodeAppearance, theme]
   );
 
+  const handleReturnTo2DOverview = useCallback(() => {
+    cancelSpatialMorph();
+    setSelectedNode(null);
+    setSelectedEdge(null);
+    setSelectedAreaIds([]);
+    setSelectedAreaEdge(null);
+    setRelationshipFocus(null);
+    setAreaMapFocusedAreaId(null);
+    setFocusHistory([]);
+    setSelectedFolderPath(null);
+    setSelectedCycleGroup(null);
+    setMissingFocusPath(null);
+    setNetwork2DView('areas');
+    setAnnouncement('Returned to 2D Repository Overview');
+  }, [cancelSpatialMorph]);
+
   const handleExit2DTo3DOverview = useCallback(() => {
     cancelSpatialMorph();
     spatialMorphDirRef.current = '2d-to-3d';
@@ -3784,7 +3800,7 @@ export const App: React.FC = () => {
                           onToggleArea={handleToggleArea}
                           onClearAreas={() => {
                             if (networkViewMode === '2d') {
-                              handleExit2DTo3DOverview();
+                              handleReturnTo2DOverview();
                             } else {
                               handleClearAreas();
                             }
@@ -3830,6 +3846,27 @@ export const App: React.FC = () => {
                           pathExplorerSourceNode={pathExplorerSourceNode}
                           activeDependencyPath={activeDependencyPath}
                           onActivePathChange={setActiveDependencyPath}
+                          pathOutOfScopeIn2D={Boolean(
+                            networkViewMode === '2d' &&
+                            !comparison &&
+                            activeDependencyPath?.status === 'found' &&
+                            (
+                              (network2DView === 'areas' &&
+                                areaMapFocusedAreaId &&
+                                !activeDependencyPath.path.nodes.some(
+                                  (nid) => repoStructure?.fileToAreaId.get(nid) === areaMapFocusedAreaId
+                                )) ||
+                              (network2DView === 'relationships' &&
+                                focusNodeId &&
+                                !activeDependencyPath.path.nodes.includes(focusNodeId))
+                            )
+                          )}
+                          onRevealPathIn2D={() => {
+                            setNetworkViewMode('2d');
+                            setNetwork2DView('areas');
+                            setAreaMapFocusedAreaId(null);
+                            setAnnouncement('Revealed dependency path in 2D Area map');
+                          }}
                           onOpenPathExplorer={(node) => {
                             setPathExplorerSourceNode(node);
                             setIsPathExplorerOpen(true);
@@ -4373,7 +4410,7 @@ export const App: React.FC = () => {
                           className={`crumb-btn ${!selectedAreaId && !selectedFolderPath && !selectedNode && !selectedEdge && !selectedAreaEdge && !selectedCycleGroup ? 'active' : ''}`}
                           onClick={() => {
                             if (networkViewMode === '2d') {
-                              handleExit2DTo3DOverview();
+                              handleReturnTo2DOverview();
                               return;
                             }
                             handleSelectArea(null);
@@ -4768,6 +4805,8 @@ export const App: React.FC = () => {
                               selectedNodeId={selectedNode?.id || null}
                               selectedAreaId={selectedAreaId}
                               selectedEdgeId={selectedEdge?.id || null}
+                              highlightedPathNodeIds={!comparison ? highlightedNodeIds : undefined}
+                              highlightedPathEdgeIds={!comparison ? highlightedEdgeIds : undefined}
                               languageFilter={selectedLanguageFilter}
                               onSelectNode={handleSelectNode}
                               onSelectArea={(areaId) => handleSelectArea(areaId)}
@@ -4804,7 +4843,7 @@ export const App: React.FC = () => {
                               networkPreset={relationshipNetworkPreset}
                               layoutResetCounter={relationshipLayoutResetCounter}
                               onResetNetworkLayout={() => setRelationshipLayoutResetCounter((c) => c + 1)}
-                              onExit2D={handleExit2DTo3DOverview}
+                              onExit2D={handleReturnTo2DOverview}
                               captureFrameRef={relationshipCaptureRef}
                               network2DView={network2DView}
                               onSelectNetwork2DView={handleSelectNetwork2DView}

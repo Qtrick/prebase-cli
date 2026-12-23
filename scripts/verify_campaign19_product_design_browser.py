@@ -190,7 +190,7 @@ def main() -> int:
                 # C02: Narrow viewport 1020x840 keeps exit X visible & undistorted
                 page.set_viewport_size({'width': 1020, 'height': 840})
                 page.wait_for_timeout(250)
-                narrow_exit = page.get_by_role('button', name='Exit 2D relationships')
+                narrow_exit = page.locator('button[aria-label="Return to 2D overview"]:visible').first
                 expect(narrow_exit).to_be_visible()
                 page.screenshot(path=str(OUT / '02-2d-hud-narrow-dark-1020.png'))
 

@@ -38,6 +38,66 @@ def wait_settled(page) -> None:
     })''')
 
 
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.check_output(
+        ['git', '-c', 'commit.gpgsign=false', '-C', str(repo), *args],
+        text=True,
+    ).strip()
+
+
+def build_c30_history_fixture(repo: Path) -> tuple[str, str]:
+    """Create a deterministic >=2-commit, >=5-area fixture independent of CI checkout depth."""
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, 'init', '-b', 'main')
+    _git(repo, 'config', 'user.name', 'Campaign 30')
+    _git(repo, 'config', 'user.email', 'c30@prebase.local')
+
+    areas = [
+        'src/core',
+        'src/api',
+        'src/ui',
+        'src/graph',
+        'src/history',
+        'src/utils',
+    ]
+    for idx, area in enumerate(areas):
+        (repo / area).mkdir(parents=True, exist_ok=True)
+        imp = f"import {{ fn_{idx - 1} }} from '../{areas[idx - 1].split('/')[-1]}/mod_{idx - 1}';\n" if idx > 0 else ''
+        (repo / area / f'mod_{idx}.ts').write_text(
+            f'{imp}export const fn_{idx} = () => {idx};\n',
+            encoding='utf-8',
+        )
+        (repo / area / f'legacy_{idx}.ts').write_text(
+            f'export const legacy_{idx} = () => {idx * 10};\n',
+            encoding='utf-8',
+        )
+
+    _git(repo, 'add', '.')
+    _git(repo, 'commit', '-m', 'chore: initial 6-area baseline')
+    commit_a = _git(repo, 'rev-parse', 'HEAD')
+
+    # Commit 2: modify, add, remove, rename across all 6 areas
+    for idx, area in enumerate(areas):
+        mod_path = repo / area / f'mod_{idx}.ts'
+        mod_path.write_text(
+            mod_path.read_text(encoding='utf-8') + f'export const updated_{idx} = () => {idx + 100};\n',
+            encoding='utf-8',
+        )
+        (repo / area / f'added_{idx}.ts').write_text(
+            f"import {{ fn_{idx} }} from './mod_{idx}';\nexport const added_{idx} = () => fn_{idx}();\n",
+            encoding='utf-8',
+        )
+    (repo / 'src/utils/legacy_5.ts').unlink()
+    _git(repo, 'mv', 'src/core/legacy_0.ts', 'src/core/renamed_0.ts')
+    _git(repo, 'add', '.')
+    _git(repo, 'commit', '-m', 'feat(compare): modify, add, remove, and rename across 6 areas')
+    commit_b = _git(repo, 'rev-parse', 'HEAD')
+
+    commit_count = int(_git(repo, 'rev-list', '--count', 'HEAD'))
+    assert commit_count >= 2, f'Expected >=2 commits in history fixture, got {commit_count}'
+    return commit_a, commit_b
+
+
 def main() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
     os.environ['NO_PROXY'] = '127.0.0.1,localhost'
@@ -45,7 +105,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix='prebase-c30-') as temp:
         base = Path(temp)
         repo = base / 'repo'
-        subprocess.check_call(['git', 'clone', '--quiet', '--depth=10', str(ROOT), str(repo)])
+        subprocess.check_call(['git', 'clone', '--quiet', str(ROOT), str(repo)])
         proc, url = start_server(repo, base / 'home', find_free_port(), base / 'server.log')
         try:
             with sync_playwright() as p:
@@ -179,7 +239,32 @@ def main() -> int:
                     page.screenshot(path=str(OUT / 'after-06-components-rel-light-1440.png'))
                     page.locator('.theme-toggle-btn').click()
 
-                    # 4. History -> Comparison Graph Compact vs Detailed (Gate B)
+                    assert not errors, f'Console/page errors: {errors}'
+                except Exception:
+                    FAILURES.mkdir(parents=True, exist_ok=True)
+                    page.screenshot(path=str(FAILURES / 'failure-network.png'))
+                    raise
+                finally:
+                    browser.close()
+        finally:
+            stop_server(proc)
+
+        # 4. History -> Comparison Graph Compact vs Detailed (Gate B)
+        # Uses an isolated deterministic >=2-commit, >=5-area fixture so CI shallow checkouts
+        # (fetch-depth: 1) never starve temporal commit selection.
+        history_repo = base / 'history_repo'
+        commit_a, commit_b = build_c30_history_fixture(history_repo)
+        h_proc, h_url = start_server(history_repo, base / 'home_history', find_free_port(), base / 'server_history.log')
+        try:
+            with sync_playwright() as p:
+                browser = p.chromium.launch(headless=True)
+                page = browser.new_page(viewport={'width': 1440, 'height': 900})
+                h_errors: list[str] = []
+                page.on('pageerror', lambda err: h_errors.append(str(err)))
+                try:
+                    page.goto(h_url, wait_until='domcontentloaded')
+                    page.wait_for_selector('canvas.network-canvas', timeout=20000)
+
                     page.get_by_role('button', name='History', exact=True).click()
                     page.wait_for_selector('.history-timeline-pane', timeout=15000)
                     page.locator('button.history-compare-trigger-btn').click()
@@ -189,15 +274,26 @@ def main() -> int:
                         '() => !!window.__prebaseTemporalDebug && window.__prebaseTemporalDebug.getLayout().nodes.length >= 2',
                         description='temporal commit nodes ready',
                     )
-                    pts = page.evaluate('''() => {
-                        const c = document.querySelector("[data-testid='temporal-canvas']") || document.querySelector("canvas");
-                        const r = c.getBoundingClientRect();
-                        const nodes = window.__prebaseTemporalDebug.getLayout().nodes;
-                        return { x0: r.left + nodes[0].x, y0: r.top + nodes[0].y, x1: r.left + nodes[1].x, y1: r.top + nodes[1].y };
-                    }''')
-                    page.mouse.click(pts['x0'], pts['y0'])
-                    page.wait_for_timeout(120)
-                    page.mouse.click(pts['x1'], pts['y1'])
+                    canvas_box = page.locator('canvas.temporal-canvas').bounding_box()
+                    assert canvas_box is not None
+                    pos0 = page.evaluate('() => window.__prebaseTemporalDebug.getScreenPosition(0)')
+                    pos1 = page.evaluate('() => window.__prebaseTemporalDebug.getScreenPosition(1)')
+                    assert pos0 and pos1, f'Expected screen positions for first two commits, got {pos0}, {pos1}'
+                    page.mouse.click(canvas_box['x'] + pos0['x'], canvas_box['y'] + pos0['y'])
+                    poll_until(
+                        page,
+                        '() => Boolean(window.__prebaseTemporalDebug?.getComparisonState?.()?.pendingBaseHash)',
+                        description='first commit selected as pending base',
+                    )
+                    page.mouse.click(canvas_box['x'] + pos1['x'], canvas_box['y'] + pos1['y'])
+                    comp_state = poll_until(
+                        page,
+                        '() => { const s = window.__prebaseTemporalDebug?.getComparisonState?.(); return s?.baseHash && s?.targetHash ? s : null; }',
+                        description='both comparison commits selected',
+                    )
+                    selected_hashes = {comp_state['baseHash'], comp_state['targetHash']}
+                    assert {commit_a[:7], commit_b[:7]}.issubset({h[:7] for h in selected_hashes}), (selected_hashes, commit_a, commit_b)
+
                     right_graph_tab = page.locator('.history-detail-tabs [role="tab"]', has_text='Graph')
                     expect(right_graph_tab).to_be_visible(timeout=15000)
                     right_graph_tab.click()
@@ -216,18 +312,18 @@ def main() -> int:
                         '() => { const n = window.__prebaseHistoryCompare2DDebug?.getProjectedNodes()?.length || 0; return n > 0 ? n : null; }',
                         description='comparison detailed file marks painted',
                     )
-                    assert comp_detailed_nodes > 0, 'Comparison Detailed must show file marks immediately'
+                    assert comp_detailed_nodes == 14, f'Comparison Detailed must show all 14 changed file marks, got {comp_detailed_nodes}'
                     page.screenshot(path=str(OUT / 'after-08-comparison-detailed-1440.png'))
 
-                    assert not errors, f'Console/page errors: {errors}'
+                    assert not h_errors, f'Console/page errors in history comparison: {h_errors}'
                 except Exception:
                     FAILURES.mkdir(parents=True, exist_ok=True)
-                    page.screenshot(path=str(FAILURES / 'failure.png'))
+                    page.screenshot(path=str(FAILURES / 'failure-history.png'))
                     raise
                 finally:
                     browser.close()
         finally:
-            stop_server(proc)
+            stop_server(h_proc)
     print('CAMPAIGN 30 EXPLICIT DETAIL, ROUTING, AND UI CHECKS PASSED')
     return 0
 

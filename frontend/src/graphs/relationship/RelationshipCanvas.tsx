@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { DependencyEdge, FileNode, GraphSnapshot } from '../../types/graph';
-import { getFileTypeInfo } from '../network/fileTypeColors';
+import { getAreaColor, getFileTypeInfo } from '../network/fileTypeColors';
+import { getAreaIdForPath, type AreaEdge, type DerivedRepositoryStructure } from '../../utils/repositoryAreas';
 import { getLanguageFilterOpacity, matchesLanguageFilter, LanguageFilterType } from '../../utils/languageFilter';
 import {
   deriveFocusedRelationshipGraph,
@@ -34,7 +35,6 @@ import {
   RelationshipGraphData,
   RelationshipNodeAppearance,
 } from './relationshipTypes';
-import type { AreaEdge, DerivedRepositoryStructure } from '../../utils/repositoryAreas';
 import {
   fitViewportToBounds,
   frameFocusReadable,
@@ -82,6 +82,8 @@ import { chooseDetailLevel, projectLinks, limitLiteralLinks, type DetailLevel, t
 import { groupRelationshipLayout, type RelationshipGroup } from './relationshipPresentation';
 import { routeLayeredEdges } from './relationshipRouting';
 import { ProductSelect } from '../../components/ProductSelect';
+import { GraphHoverTooltip, type GraphHoverTooltipTarget } from './GraphHoverTooltip';
+import { pickEdgeAtScreenPoint, pickGlyphAtScreenPoint } from './graphPicking';
 import './RelationshipCanvas.css';
 
 export type { Viewport2D } from './relationshipViewport';
@@ -143,6 +145,8 @@ interface RelationshipCanvasProps {
   selectedNodeId: string | null;
   selectedAreaId?: string | null;
   selectedEdgeId: string | null;
+  highlightedPathNodeIds?: ReadonlySet<string>;
+  highlightedPathEdgeIds?: ReadonlySet<string>;
   languageFilter?: LanguageFilterType;
   onSelectNode: (node: FileNode | null) => void;
   onSelectArea?: (areaId: string) => void;
@@ -204,6 +208,8 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
   selectedNodeId,
   selectedAreaId = null,
   selectedEdgeId,
+  highlightedPathNodeIds,
+  highlightedPathEdgeIds,
   languageFilter = 'all',
   onSelectNode,
   onSelectArea,
@@ -312,10 +318,19 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
   // Hover state
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
   const [hoveredEdgeId, setHoveredEdgeId] = useState<string | null>(null);
+  const [hoveredCompactId, setHoveredCompactId] = useState<string | null>(null);
+  const [hoverTooltip, setHoverTooltip] = useState<GraphHoverTooltipTarget | null>(null);
   const hoveredNodeIdRef = useRef<string | null>(null);
   hoveredNodeIdRef.current = hoveredNodeId;
   const hoveredEdgeIdRef = useRef<string | null>(null);
   hoveredEdgeIdRef.current = hoveredEdgeId;
+
+  useEffect(() => {
+    setHoveredNodeId(null);
+    setHoveredEdgeId(null);
+    setHoveredCompactId(null);
+    setHoverTooltip(null);
+  }, [focusNodeId, network2DView, nodeAppearance, isVisible]);
 
   // Keyboard navigation focus state
   const [keyboardNodeId, setKeyboardNodeId] = useState<string | null>(null);
@@ -433,8 +448,10 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
     const maxX = Math.max(...groups.map(g => g.x + 130));
     const minY = Math.min(...groups.map(g => g.y - 90));
     const maxY = Math.max(...groups.map(g => g.y + 50));
-    return { minX, maxX, minY, maxY, width: maxX - minX, height: maxY - minY,
-      centerX: (minX + maxX) / 2, centerY: (minY + maxY) / 2 };
+    return {
+      minX, maxX, minY, maxY, width: maxX - minX, height: maxY - minY,
+      centerX: (minX + maxX) / 2, centerY: (minY + maxY) / 2
+    };
   }, [layout.bounds, layout.nodes.length, groupedLayout]);
   const denseProjection = useMemo(() => projectLinks(
     graphData.edges.map(e => e.edge), groupedLayout.groupByFile, linkVisibility,
@@ -1351,15 +1368,15 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
         const compactFile = groupedLayoutRef.current.isLiteral && nodeAppearanceRef.current === 'compact';
         if (compactFile) {
           const radius = group.nodes[0].isFocus ? 16 : 10;
-          ctx.beginPath();ctx.arc(x,y,radius/zoom,0,Math.PI*2);
-          ctx.fillStyle=isLight?'#f8fafc':'#141c2b';ctx.fill();
-          ctx.strokeStyle=selected?(isLight?'#4f46e5':'#a5b4fc'):(isLight?'#0f766e':'#2dd4bf');
-          ctx.lineWidth=(selected?2:1)/zoom;ctx.stroke();
-          ctx.font=`${12/zoom}px system-ui`;ctx.fillStyle=isLight?'#0f172a':'#f1f5f9';ctx.textAlign='center';ctx.textBaseline='top';
-          const text=fitTextMiddle(group.nodes[0].node.filename,Math.max(70,200*zoom)/zoom,t=>ctx.measureText(t).width,ctx.font);
-          ctx.fillText(text,x,y+(radius+5)/zoom);
-          frame.cards.push({id:group.id,x:panX+x*zoom-radius,y:panY+y*zoom-radius,width:radius*2,height:radius*2});
-          frame.labels.push({id:group.id,x:panX+x*zoom-ctx.measureText(text).width*zoom/2,y:panY+y*zoom+radius+5,width:ctx.measureText(text).width*zoom,height:14,fontSize:12});
+          ctx.beginPath(); ctx.arc(x, y, radius / zoom, 0, Math.PI * 2);
+          ctx.fillStyle = isLight ? '#f8fafc' : '#141c2b'; ctx.fill();
+          ctx.strokeStyle = selected ? (isLight ? '#4f46e5' : '#a5b4fc') : (isLight ? '#0f766e' : '#2dd4bf');
+          ctx.lineWidth = (selected ? 2 : 1) / zoom; ctx.stroke();
+          ctx.font = `${12 / zoom}px system-ui`; ctx.fillStyle = isLight ? '#0f172a' : '#f1f5f9'; ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+          const text = fitTextMiddle(group.nodes[0].node.filename, Math.max(70, 200 * zoom) / zoom, t => ctx.measureText(t).width, ctx.font);
+          ctx.fillText(text, x, y + (radius + 5) / zoom);
+          frame.cards.push({ id: group.id, x: panX + x * zoom - radius, y: panY + y * zoom - radius, width: radius * 2, height: radius * 2 });
+          frame.labels.push({ id: group.id, x: panX + x * zoom - ctx.measureText(text).width * zoom / 2, y: panY + y * zoom + radius + 5, width: ctx.measureText(text).width * zoom, height: 14, fontSize: 12 });
           continue;
         }
         const { width: screenW, height: screenH } = groupedCardScreenSize(zoom);
@@ -1424,17 +1441,17 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
         const label = fitTextMiddle(title, maxTitleScreenW / zoom, text => ctx.measureText(text).width, ctx.font);
         ctx.fillText(label, x - w / 2 + padLeft, y - (screenH >= 40 ? 7 : 0) / zoom);
         const tw = ctx.measureText(label).width * zoom;
-        frame.labels.push({id:group.id,x:panX+x*zoom-screenW/2+10,y:panY+y*zoom-(screenH>=40?14:7),width:tw,height:14,fontSize:12});
+        frame.labels.push({ id: group.id, x: panX + x * zoom - screenW / 2 + 10, y: panY + y * zoom - (screenH >= 40 ? 14 : 7), width: tw, height: 14, fontSize: 12 });
         if (screenH >= 40) {
           ctx.font = `${11 / zoom}px system-ui`; ctx.fillStyle = isLight ? '#475569' : '#a8b2c5';
           const secondary = isGroupCard
             ? (group.subtitle ? `${group.subtitle} · ${group.nodes.length} files` : `${group.nodes.length} files`)
             : group.nodes[0].node.relative_path;
           const text = fitTextMiddle(secondary, (screenW - 20) / zoom, t => ctx.measureText(t).width, ctx.font);
-          ctx.fillText(text,x-w/2+10/zoom,y+10/zoom);
-          frame.labels.push({id:group.id,x:panX+x*zoom-screenW/2+10,y:panY+y*zoom+3,width:ctx.measureText(text).width*zoom,height:14,fontSize:11});
+          ctx.fillText(text, x - w / 2 + 10 / zoom, y + 10 / zoom);
+          frame.labels.push({ id: group.id, x: panX + x * zoom - screenW / 2 + 10, y: panY + y * zoom + 3, width: ctx.measureText(text).width * zoom, height: 14, fontSize: 11 });
         }
-        frame.cards.push({id:group.id,x:panX+x*zoom-screenW/2,y:panY+y*zoom-screenH/2,width:screenW,height:screenH});
+        frame.cards.push({ id: group.id, x: panX + x * zoom - screenW / 2, y: panY + y * zoom - screenH / 2, width: screenW, height: screenH });
       }
       const headerMetrics = computeGroupedHeaderMetrics(
         groups,
@@ -1475,8 +1492,10 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
         layout: { focusNodeId, nodesCount: curLayout.nodes.length, edgesCount: curLayout.edges.length, bounds: curLayout.bounds },
         dimensions: { width, height }, viewport: { ...viewportRef.current }, canvas: { width: canvas.width, height: canvas.height },
         renderedNodeCount: curLayout.nodes.length, renderedEdgeCount: frame.edges.length,
-        nodes: curLayout.nodes.map(n => ({ id: n.id, role: n.role, x: n.x, y: n.y, width: n.width, height: n.height,
-          screenX: panX + n.x * zoom, screenY: panY + n.y * zoom })),
+        nodes: curLayout.nodes.map(n => ({
+          id: n.id, role: n.role, x: n.x, y: n.y, width: n.width, height: n.height,
+          screenX: panX + n.x * zoom, screenY: panY + n.y * zoom
+        })),
       };
       ctx.restore();
       return;
@@ -1504,9 +1523,20 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
 
     // 1. Draw Column Headers with distinct grounding badge and strict containment
     for (const header of curLayout.headers) {
-      const headerW = header.width;
+      const titleFont = `600 ${11.5 / Math.min(1, zoom)}px system-ui, -apple-system, sans-serif`;
+      ctx.font = titleFont;
+      const fullTitleText = header.title.toUpperCase();
+      const measuredTitleW = ctx.measureText(fullTitleText).width;
+      const maxSafeWorldW = Math.max(header.width, (width - 48) / Math.max(0.15, zoom) * 0.42);
+      const headerW = zoom < 0.7
+        ? Math.min(maxSafeWorldW, Math.max(header.width, measuredTitleW + 24 / Math.min(1, zoom)))
+        : header.width;
       const headerH = header.height || (header.omittedCount > 0 ? 54 : 40);
-      const headerLeft = header.x - headerW / 2;
+      const rawLeft = header.x - headerW / 2;
+      const minWorldX = (18 - panX) / Math.max(0.1, zoom);
+      const maxWorldRight = (width - 18 - panX) / Math.max(0.1, zoom);
+      const headerLeft = Math.max(minWorldX, Math.min(rawLeft, maxWorldRight - headerW));
+      const headerCenterX = headerLeft + headerW / 2;
       const headerTop = header.y - headerH / 2;
       const radius = 6;
 
@@ -1528,21 +1558,20 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
 
-      const maxInnerW = Math.max(30, headerW - 20);
+      const maxInnerW = Math.max(30, headerW - 16);
 
       // 1. Column Title
-      const titleFont = `600 ${11.5 / Math.min(1, zoom)}px system-ui, -apple-system, sans-serif`;
       ctx.font = titleFont;
       ctx.fillStyle = palette.headerTitle;
       const titleY = header.omittedCount > 0 ? headerTop + 14 : headerTop + 13;
       const displayTitle = fitTextEnd(
-        header.title.toUpperCase(),
+        fullTitleText,
         maxInnerW,
         (s) => ctx.measureText(s).width,
         titleFont
       );
-      ctx.fillText(displayTitle, header.x, titleY);
-      literalFrame.labels.push({ id: `role:${header.role}`, x: panX + (header.x - ctx.measureText(displayTitle).width / 2) * zoom,
+      ctx.fillText(displayTitle, headerCenterX, titleY);
+      literalFrame.labels.push({ id: `role:${header.role}`, x: panX + (headerCenterX - ctx.measureText(displayTitle).width / 2) * zoom,
         y: panY + (titleY - 6 / Math.min(1, zoom)) * zoom, width: ctx.measureText(displayTitle).width * zoom, height: 12, fontSize: 11.5 * Math.max(1, zoom) });
 
       // 2. Subtitle (for focus node, it's a file path: use prefix ellipsis to preserve filename & directory)
@@ -1558,7 +1587,7 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
         header.role === 'focus'
           ? fitTextPrefix(header.subtitle, maxInnerW, (s) => ctx.measureText(s).width, subtitleFont)
           : fitTextEnd(header.subtitle, maxInnerW, (s) => ctx.measureText(s).width, subtitleFont);
-      if (zoom >= 1.05) ctx.fillText(displaySubtitle, header.x, subtitleY);
+      if (zoom >= 1.05) ctx.fillText(displaySubtitle, headerCenterX, subtitleY);
 
       // 3. Omitted files count badge
       if (header.omittedCount > 0 && zoom >= 1.16) {
@@ -1572,7 +1601,7 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
           (s) => ctx.measureText(s).width,
           omittedFont
         );
-        ctx.fillText(displayOmitted, header.x, omittedY);
+        ctx.fillText(displayOmitted, headerCenterX, omittedY);
       }
 
       ctx.restore(); // clip
@@ -1580,10 +1609,12 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
     }
 
     // 2. Draw Edges
+    const drawAsDot = !isDetailed || zoom < 0.62;
     for (const edge of curLayout.edges) {
       if (!literalIds.has(edge.id)) continue;
       const isSelected = edge.id === curSelectedEdge;
       const isHovered = edge.id === curHoveredEdge;
+      const isPathEdge = Boolean(highlightedPathEdgeIds?.has(edge.id));
       const isConnectedToHoveredNode =
         curHoveredNode && (edge.sourceId === curHoveredNode || edge.targetId === curHoveredNode);
       const isConnectedToSelectedNode =
@@ -1598,7 +1629,7 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
       let drawEndX = edge.endX;
       let drawEndY = edge.endY;
       let drawArrowAngle = edge.arrowAngle;
-      if (!isDetailed && !edge.isSelfLoop && srcNodeLayout && tgtNodeLayout) {
+      if (drawAsDot && !edge.isSelfLoop && srcNodeLayout && tgtNodeLayout) {
         const sr = srcNodeLayout.isFocus ? 18 : 11;
         const tr = tgtNodeLayout.isFocus ? 18 : 11;
         const dx = tgtNodeLayout.x - srcNodeLayout.x;
@@ -1608,23 +1639,50 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
         const uy = dy / dist;
         drawStartX = srcNodeLayout.x + ux * (sr + 1);
         drawStartY = srcNodeLayout.y + uy * (sr + 1);
-        drawEndX = tgtNodeLayout.x - ux * (tr + 3);
-        drawEndY = tgtNodeLayout.y - uy * (tr + 3);
-        const mx = (drawStartX + drawEndX) / 2;
-        const my = (drawStartY + drawEndY) / 2;
-        drawArrowAngle = Math.atan2(drawEndY - my, drawEndX - mx);
+        drawEndX = tgtNodeLayout.x - ux * (tr + 2);
+        drawEndY = tgtNodeLayout.y - uy * (tr + 2);
+        const curveSign = edge.isMutual ? (edge.sourceId < edge.targetId ? 1 : -1) : 0;
+        const curveAmp = curveSign * Math.min(28, dist * 0.14);
+        const ctrlX = (drawStartX + drawEndX) / 2 - uy * curveAmp;
+        const ctrlY = (drawStartY + drawEndY) / 2 + ux * curveAmp;
+        drawArrowAngle = curveAmp !== 0
+          ? Math.atan2(drawEndY - ctrlY, drawEndX - ctrlX)
+          : Math.atan2(drawEndY - drawStartY, drawEndX - drawStartX);
         ctx.moveTo(drawStartX, drawStartY);
-        ctx.lineTo(drawEndX, drawEndY);
+        if (curveAmp !== 0) {
+          ctx.quadraticCurveTo(ctrlX, ctrlY, drawEndX, drawEndY);
+        } else {
+          ctx.lineTo(drawEndX, drawEndY);
+        }
+        literalFrame.edges.push({
+          id: edge.id,
+          contributorIds: [edge.id],
+          points: Array.from({ length: 17 }, (_, i) => {
+            const t = i / 16, u = 1 - t;
+            const wx = curveAmp !== 0
+              ? u * u * drawStartX + 2 * u * t * ctrlX + t * t * drawEndX
+              : drawStartX + t * (drawEndX - drawStartX);
+            const wy = curveAmp !== 0
+              ? u * u * drawStartY + 2 * u * t * ctrlY + t * t * drawEndY
+              : drawStartY + t * (drawEndY - drawStartY);
+            return { x: panX + wx * zoom, y: panY + wy * zoom };
+          }),
+        });
       } else {
         ctx.moveTo(edge.startX, edge.startY);
         ctx.bezierCurveTo(edge.cp1X, edge.cp1Y, edge.cp2X, edge.cp2Y, edge.endX, edge.endY);
+        literalFrame.edges.push({
+          id: edge.id,
+          contributorIds: [edge.id],
+          points: Array.from({ length: 25 }, (_, i) => {
+            const t = i / 24, u = 1 - t;
+            return {
+              x: panX + (u * u * u * edge.startX + 3 * u * u * t * edge.cp1X + 3 * u * t * t * edge.cp2X + t * t * t * edge.endX) * zoom,
+              y: panY + (u * u * u * edge.startY + 3 * u * u * t * edge.cp1Y + 3 * u * t * t * edge.cp2Y + t * t * t * edge.endY) * zoom,
+            };
+          }),
+        });
       }
-      literalFrame.edges.push({ id: edge.id, contributorIds: [edge.id], points: Array.from({ length: 25 }, (_, i) => {
-        const t = i / 24, u = 1 - t;
-        const straight = !isDetailed && !edge.isSelfLoop;
-        return { x: panX + (straight ? drawStartX + t * (drawEndX - drawStartX) : u*u*u*edge.startX + 3*u*u*t*edge.cp1X + 3*u*t*t*edge.cp2X + t*t*t*edge.endX) * zoom,
-          y: panY + (straight ? drawStartY + t * (drawEndY - drawStartY) : u*u*u*edge.startY + 3*u*u*t*edge.cp1Y + 3*u*t*t*edge.cp2Y + t*t*t*edge.endY) * zoom };
-      }) });
 
       // Line stroke style based on relationship kind
       if (edge.relationshipKind === 'TypeOnly') {
@@ -1636,7 +1694,12 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
       }
 
       // Colors
-      if (isSelected) {
+      if (isPathEdge) {
+        ctx.strokeStyle = isLight ? '#4f46e5' : '#818cf8';
+        ctx.lineWidth = 2.8;
+        ctx.shadowColor = isLight ? 'rgba(79, 70, 229, 0.35)' : 'rgba(129, 140, 248, 0.4)';
+        ctx.shadowBlur = 8;
+      } else if (isSelected) {
         ctx.strokeStyle = palette.edgeSelected;
         ctx.lineWidth = 2.8;
         ctx.shadowColor = isLight ? 'rgba(13, 148, 136, 0.35)' : 'rgba(45, 212, 191, 0.4)';
@@ -1700,23 +1763,27 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
       const top = node.y - node.height / 2;
       const radius = 6;
       const drawDot = !isDetailed || zoom < 0.62;
-      const paintedW = !drawDot ? node.width : (node.isFocus ? 28 : 18);
-      const paintedH = !drawDot ? node.height : paintedW;
-      literalFrame.cards.push({ id: node.id, x: panX + (node.x - paintedW / 2) * zoom,
-        y: panY + (node.y - paintedH / 2) * zoom, width: paintedW * zoom, height: paintedH * zoom });
+      const glyphR = isFocus ? 18 : 11;
+      const paintedW = !drawDot ? node.width : glyphR * 2;
+      const paintedH = !drawDot ? node.height : glyphR * 2;
+      const areaColor = getAreaColor(getAreaIdForPath(node.node.relative_path), theme);
+      const isPathNode = Boolean(highlightedPathNodeIds?.has(node.id));
+      literalFrame.cards.push({
+        id: node.id, x: panX + (node.x - paintedW / 2) * zoom,
+        y: panY + (node.y - paintedH / 2) * zoom, width: paintedW * zoom, height: paintedH * zoom
+      });
 
       ctx.save();
       const langOpacity = getLanguageFilterOpacity(node.node, languageFilter);
       ctx.globalAlpha = langOpacity;
 
       if (drawDot) {
-        const glyphR = isFocus ? 18 : 11;
-        if (isFocus || isSelected || isHovered || isKeyFocused) {
+        if (isFocus || isSelected || isHovered || isKeyFocused || isPathNode) {
           ctx.beginPath();
           ctx.arc(node.x, node.y, glyphR + 4, 0, Math.PI * 2);
           ctx.strokeStyle = isFocus
             ? palette.cardBorderFocus
-            : isSelected
+            : isSelected || isPathNode
               ? palette.cardBorderSelected
               : palette.cardBorderHover;
           ctx.lineWidth = isFocus ? 2.5 : 2;
@@ -1724,28 +1791,30 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
         }
         ctx.beginPath();
         ctx.arc(node.x, node.y, glyphR, 0, Math.PI * 2);
-        ctx.fillStyle = isFocus ? palette.cardBgFocus : isSelected ? palette.cardBgSelected : palette.cardBgNormal;
+        ctx.fillStyle = areaColor;
         ctx.fill();
         ctx.strokeStyle = isFocus
           ? palette.cardBorderFocus
-          : isSelected
+          : isSelected || isPathNode
             ? palette.cardBorderSelected
-            : node.role.startsWith('dependent')
-              ? (isLight ? '#0284c7' : '#38bdf8')
-              : (isLight ? '#0d9488' : '#2dd4bf');
-        ctx.lineWidth = isFocus ? 2 : 1.5;
+            : isHovered
+              ? (isLight ? '#0f172a' : '#f8fafc')
+              : (isLight ? 'rgba(15, 23, 42, 0.28)' : 'rgba(15, 23, 42, 0.65)');
+        ctx.lineWidth = isFocus || isSelected || isPathNode ? 2.2 : 1.3;
         ctx.stroke();
 
-        if ((zoom >= 1.05 || isSelected) && (isFocus || isSelected || isHovered || zoom >= 1.05)) {
+        if (isFocus || isSelected) {
           ctx.font = `${isFocus ? 600 : 500} ${Math.max(11 / zoom, 11)}px system-ui, -apple-system, sans-serif`;
           ctx.textAlign = 'center';
           ctx.textBaseline = 'top';
-          ctx.fillStyle = isFocus ? palette.textFocus : isSelected ? palette.textSelected : palette.textNormal;
+          ctx.fillStyle = isFocus ? palette.textFocus : palette.textSelected;
           const label = fitTextMiddle(node.node.filename, 130, (s) => ctx.measureText(s).width, ctx.font);
           ctx.fillText(label, node.x, node.y + glyphR + 4);
           const textW = ctx.measureText(label).width * zoom;
-          literalFrame.labels.push({ id: node.id, x: panX + node.x * zoom - textW / 2,
-            y: panY + (node.y + glyphR + 4) * zoom, width: textW, height: 13 * Math.max(1, zoom), fontSize: 11 * Math.max(1, zoom) });
+          literalFrame.labels.push({
+            id: node.id, x: panX + node.x * zoom - textW / 2,
+            y: panY + (node.y + glyphR + 4) * zoom, width: textW, height: 13 * Math.max(1, zoom), fontSize: 11 * Math.max(1, zoom)
+          });
         }
         ctx.restore();
         continue;
@@ -1858,8 +1927,10 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
         nameFont
       );
       ctx.fillText(displayFilename, textX, nameY);
-      literalFrame.labels.push({ id: node.id, x: panX + textX * zoom, y: panY + nameY * zoom - nameScreenPx,
-        width: ctx.measureText(displayFilename).width * zoom, height: nameScreenPx, fontSize: nameScreenPx });
+      literalFrame.labels.push({
+        id: node.id, x: panX + textX * zoom, y: panY + nameY * zoom - nameScreenPx,
+        width: ctx.measureText(displayFilename).width * zoom, height: nameScreenPx, fontSize: nameScreenPx
+      });
 
       // Relative Path (omitted when too small for >=11px CSS readability)
       if (!isGlyphOverview && 11 * zoom >= 10.5) {
@@ -1876,8 +1947,10 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
           pathFont
         );
         ctx.fillText(displayPath, textX, pathY);
-        literalFrame.labels.push({ id: node.id, x: panX + textX * zoom, y: panY + pathY * zoom - pathScreenPx,
-          width: ctx.measureText(displayPath).width * zoom, height: pathScreenPx, fontSize: pathScreenPx });
+        literalFrame.labels.push({
+          id: node.id, x: panX + textX * zoom, y: panY + pathY * zoom - pathScreenPx,
+          width: ctx.measureText(displayPath).width * zoom, height: pathScreenPx, fontSize: pathScreenPx
+        });
       }
 
       // Badges for Focus Node (dependencies and dependents counts in clear, plain language)
@@ -2172,11 +2245,25 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
         };
       }
       const frame = denseInteractionFrameRef.current;
-      const camera = viewportRef.current;
-      if (denseFrameRef.current || !frame || paintedDenseLayoutRef.current !== layoutRef.current || frame.viewport.x !== camera.panX || frame.viewport.y !== camera.panY || frame.viewport.k !== camera.zoom) return null;
-      const sx = worldX * camera.zoom + camera.panX, sy = worldY * camera.zoom + camera.panY;
-      const card = frame.cards.find(mark => sx >= mark.x && sx <= mark.x + mark.width && sy >= mark.y && sy <= mark.y + mark.height);
-      if (card) return layoutRef.current.nodes.find(node => node.id === card.id) ?? null;
+      if (denseFrameRef.current || !frame || paintedDenseLayoutRef.current !== layoutRef.current) return null;
+      const sx = worldX * frame.viewport.k + frame.viewport.x;
+      const sy = worldY * frame.viewport.k + frame.viewport.y;
+      const drawAsDot = nodeAppearanceRef.current !== 'detailed' || frame.viewport.k < 0.62;
+      const pick = pickGlyphAtScreenPoint(
+        sx,
+        sy,
+        frame.cards.map((mark, idx) => ({
+          id: mark.id,
+          shape: drawAsDot ? 'circle' : 'rect',
+          sx: mark.x + mark.width / 2,
+          sy: mark.y + mark.height / 2,
+          rx: mark.width / 2,
+          ry: mark.height / 2,
+          order: idx,
+        })),
+        6,
+      );
+      if (pick) return layoutRef.current.nodes.find((node) => node.id === pick.id) ?? null;
       return null;
     },
     [findSimNodeAt]
@@ -2234,18 +2321,12 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
         return null;
       }
       const frame = denseInteractionFrameRef.current;
-      const camera = viewportRef.current;
-      if (!frame || paintedDenseLayoutRef.current !== layoutRef.current || frame.viewport.x !== camera.panX || frame.viewport.y !== camera.panY || frame.viewport.k !== camera.zoom) return null;
-      const sx = worldX * camera.zoom + camera.panX, sy = worldY * camera.zoom + camera.panY;
-      for (const mark of frame.edges) {
-        for (let i = 1; i < mark.points.length; i++) {
-          const a = mark.points[i - 1], b = mark.points[i];
-          const dx = b.x - a.x, dy = b.y - a.y;
-          const t = Math.max(0, Math.min(1, ((sx - a.x) * dx + (sy - a.y) * dy) / (dx * dx + dy * dy || 1)));
-          if (Math.hypot(sx - a.x - t * dx, sy - a.y - t * dy) <= 6) {
-            return layoutRef.current.edges.find(edge => edge.id === mark.id) ?? null;
-          }
-        }
+      if (!frame || paintedDenseLayoutRef.current !== layoutRef.current) return null;
+      const sx = worldX * frame.viewport.k + frame.viewport.x;
+      const sy = worldY * frame.viewport.k + frame.viewport.y;
+      const pickedEdge = pickEdgeAtScreenPoint(sx, sy, frame.edges, 7);
+      if (pickedEdge) {
+        return layoutRef.current.edges.find((edge) => edge.id === pickedEdge.id) ?? null;
       }
       return null;
     },
@@ -2353,7 +2434,73 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
         return;
       }
 
-      // Hit test hover
+      // Compact grouped mode hover & tooltip
+      const compactFrame = effectiveArrangementRef.current === 'dense' ? denseFrameRef.current : null;
+      if (compactFrame) {
+        const cardPick = pickGlyphAtScreenPoint(
+          screenX,
+          screenY,
+          compactFrame.cards.map((c, idx) => ({
+            id: c.id,
+            shape: 'rect' as const,
+            sx: c.x + c.width / 2,
+            sy: c.y + c.height / 2,
+            rx: c.width / 2,
+            ry: c.height / 2,
+            order: idx,
+          })),
+          5,
+        );
+        const labelHit = !cardPick
+          ? compactFrame.labels.find((c) => screenX >= c.x && screenX <= c.x + c.width && screenY >= c.y && screenY <= c.y + c.height)
+          : undefined;
+        const groupId = cardPick?.id ?? labelHit?.id;
+        const group = groupId ? denseGroupsRef.current.find((g) => g.id === groupId) : undefined;
+        if (group) {
+          hoverControllerRef.current?.handlePointerMoveOverEmpty();
+          if (hoveredEdgeIdRef.current !== null) setHoveredEdgeId(null);
+          setHoveredCompactId(group.id);
+          const card = compactFrame.cards.find((c) => c.id === group.id);
+          setHoverTooltip({
+            id: group.id,
+            kind: group.nodes.length === 1 ? 'node' : 'group',
+            screenX: card ? card.x + card.width / 2 : screenX,
+            screenY: card ? card.y + card.height / 2 : screenY,
+            radiusX: card ? card.width / 2 : 12,
+            radiusY: card ? card.height / 2 : 12,
+            title: group.nodes.length === 1 ? group.nodes[0].node.filename : group.title,
+            subtitle: group.nodes.length === 1 ? group.nodes[0].node.relative_path : group.role,
+            meta: group.nodes.length === 1 ? undefined : `${group.nodes.length} files`,
+          });
+          return;
+        }
+        const edgePick = pickEdgeAtScreenPoint(screenX, screenY, compactFrame.edges, 7);
+        if (edgePick) {
+          hoverControllerRef.current?.handlePointerMoveOverEmpty();
+          if (hoveredEdgeIdRef.current !== edgePick.id) setHoveredEdgeId(edgePick.id);
+          setHoveredCompactId(edgePick.id);
+          const link = denseProjectionRef.current.links.find((l) => l.id === edgePick.id);
+          const srcGroup = link ? denseGroupsRef.current.find((g) => g.id === link.sourceId) : undefined;
+          const tgtGroup = link ? denseGroupsRef.current.find((g) => g.id === link.targetId) : undefined;
+          setHoverTooltip({
+            id: edgePick.id,
+            kind: 'edge',
+            screenX,
+            screenY,
+            radiusX: 6,
+            radiusY: 6,
+            title: `${srcGroup?.title ?? link?.sourceId ?? ''} → ${tgtGroup?.title ?? link?.targetId ?? ''}`,
+            meta: link ? `${link.contributors.length} ${link.contributors.length === 1 ? 'relationship' : 'relationships'}` : undefined,
+          });
+          return;
+        }
+        if (hoveredCompactId !== null) setHoveredCompactId(null);
+        if (hoveredEdgeIdRef.current !== null) setHoveredEdgeId(null);
+        setHoverTooltip(null);
+        return;
+      }
+
+      // Hit test hover (literal / network)
       const world = screenToWorld(screenX, screenY);
       const hitNode = findNodeAt(world.x, world.y);
       if (hitNode) {
@@ -2362,10 +2509,27 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
           setHoveredEdgeId(null);
           requestRender();
         }
+        if (hoveredCompactId !== null) setHoveredCompactId(null);
+        const rel = hitNode.node.relative_path;
+        const slash = rel.lastIndexOf('/');
+        const parent = slash > 0 ? rel.slice(0, slash) : getAreaIdForPath(hitNode.node.relative_path);
+        const card = denseInteractionFrameRef.current?.cards.find((c) => c.id === hitNode.id);
+        setHoverTooltip({
+          id: hitNode.id,
+          kind: 'node',
+          screenX: card ? card.x + card.width / 2 : screenX,
+          screenY: card ? card.y + card.height / 2 : screenY,
+          radiusX: card ? card.width / 2 : 12,
+          radiusY: card ? card.height / 2 : 12,
+          title: hitNode.node.filename,
+          subtitle: parent,
+          accentColor: getAreaColor(getAreaIdForPath(hitNode.node.relative_path), theme),
+        });
         return;
       }
 
       hoverControllerRef.current?.handlePointerMoveOverEmpty();
+      if (hoveredCompactId !== null) setHoveredCompactId(null);
 
       const hitEdge = findEdgeAt(world.x, world.y);
       if (hitEdge) {
@@ -2373,12 +2537,27 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
           setHoveredEdgeId(hitEdge.id);
           requestRender();
         }
-      } else if (hoveredEdgeIdRef.current !== null) {
-        setHoveredEdgeId(null);
-        requestRender();
+        const srcNode = graphData.nodesById.get(hitEdge.sourceId)?.node;
+        const tgtNode = graphData.nodesById.get(hitEdge.targetId)?.node;
+        setHoverTooltip({
+          id: hitEdge.id,
+          kind: 'edge',
+          screenX,
+          screenY,
+          radiusX: 6,
+          radiusY: 6,
+          title: `${srcNode?.filename ?? hitEdge.sourceId} → ${tgtNode?.filename ?? hitEdge.targetId}`,
+          subtitle: hitEdge.relationshipKind,
+        });
+      } else {
+        if (hoveredEdgeIdRef.current !== null) {
+          setHoveredEdgeId(null);
+          requestRender();
+        }
+        setHoverTooltip(null);
       }
     },
-    [screenToWorld, findNodeAt, findEdgeAt, onViewportChange, requestRender]
+    [screenToWorld, findNodeAt, findEdgeAt, onViewportChange, requestRender, hoveredCompactId, theme, graphData.nodesById]
   );
 
   const handlePointerUp = useCallback(
@@ -2723,6 +2902,8 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
         selectedNodeId={selectedNodeId}
         selectedAreaId={selectedAreaId}
         selectedEdgeId={selectedEdgeId}
+        highlightedPathNodeIds={highlightedPathNodeIds}
+        highlightedPathEdgeIds={highlightedPathEdgeIds}
         focusedAreaId={areaMapFocusedAreaId}
         onFocusedAreaChange={onAreaMapFocusedAreaChange}
         languageFilter={languageFilter}
@@ -2756,8 +2937,8 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
               type="button"
               className="hud-icon-btn hud-exit-btn"
               onClick={onExit2D}
-              title="Return to 3D overview"
-              aria-label="Exit 2D relationships"
+              title="Return to 2D overview"
+              aria-label="Return to 2D overview"
             >
               <X size={14} />
             </button>
@@ -2834,203 +3015,219 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
   // ---------------------------------------------------------------------------
   return (
     <div className="relationship-shell">
-    <div
-      className="relationship-toolbar-region"
-      tabIndex={-1}
-      onKeyDown={handleKeyDown}
-      role="region"
-      aria-label="2D Relationship Explorer"
-    >
-      {/* HUD Controls Overlay */}
-      <div className="relationship-hud">
-        {/* Left Toolbar: Back button & Navigation Depth */}
-        <div className="hud-left-group">
-          {canGoBack && onBackFocus && (
-            <button
-              className="hud-btn back-btn"
-              onClick={() => {
-                onBackFocus();
-                onAnnounce?.(`Navigated back to ${backTargetName || 'previous file'}`);
-              }}
-              title={`Back to ${backTargetName || 'previous file'}`}
-            >
-              <ArrowLeft size={14} />
-              <span>Back</span>
-            </button>
-          )}
-
-          <div className="hud-segmented-group" title="Traversal Depth" role="radiogroup" aria-label="Traversal Depth">
-            <button
-              className={`hud-segment ${depth === 1 ? 'active' : ''}`}
-              onClick={() => setDepth(1)}
-              role="radio"
-              aria-checked={depth === 1}
-            >
-              1 Hop
-            </button>
-            <button
-              className={`hud-segment ${depth === 2 ? 'active' : ''}`}
-              onClick={() => setDepth(2)}
-              role="radio"
-              aria-checked={depth === 2}
-            >
-              2 Hops
-            </button>
-          </div>
-
-          <div className="hud-segmented-group" title="Direction Filter" role="radiogroup" aria-label="Direction Filter">
-            <button
-              className={`hud-segment ${direction === 'both' ? 'active' : ''}`}
-              onClick={() => setDirection('both')}
-              role="radio"
-              aria-checked={direction === 'both'}
-            >
-              All
-            </button>
-            <button
-              className={`hud-segment ${direction === 'dependents' ? 'active' : ''}`}
-              onClick={() => setDirection('dependents')}
-              role="radio"
-              aria-checked={direction === 'dependents'}
-            >
-              Dependents
-            </button>
-            <button
-              className={`hud-segment ${direction === 'dependencies' ? 'active' : ''}`}
-              onClick={() => setDirection('dependencies')}
-              role="radio"
-              aria-checked={direction === 'dependencies'}
-            >
-              Dependencies
-            </button>
-          </div>
-
-          {onNodeAppearanceChange && (
-            <div className="hud-segmented-group" title="Node appearance" role="radiogroup" aria-label="Node appearance">
+      <div
+        className="relationship-toolbar-region"
+        tabIndex={-1}
+        onKeyDown={handleKeyDown}
+        role="region"
+        aria-label="2D Relationship Explorer"
+      >
+        {/* HUD Controls Overlay */}
+        <div className="relationship-hud">
+          {/* Left Toolbar: Back button & Navigation Depth */}
+          <div className="hud-left-group">
+            {canGoBack && onBackFocus && (
               <button
-                className={`hud-segment ${nodeAppearance === 'compact' ? 'active' : ''}`}
-                onClick={() => onNodeAppearanceChange('compact')}
-                role="radio"
-                aria-checked={nodeAppearance === 'compact'}
+                className="hud-btn back-btn"
+                onClick={() => {
+                  onBackFocus();
+                  onAnnounce?.(`Navigated back to ${backTargetName || 'previous file'}`);
+                }}
+                title={`Back to ${backTargetName || 'previous file'}`}
               >
-                Compact
+                <ArrowLeft size={14} />
+                <span>Back</span>
+              </button>
+            )}
+
+            <div className="hud-segmented-group" title="Traversal Depth" role="radiogroup" aria-label="Traversal Depth">
+              <button
+                className={`hud-segment ${depth === 1 ? 'active' : ''}`}
+                onClick={() => setDepth(1)}
+                role="radio"
+                aria-checked={depth === 1}
+              >
+                1 Hop
               </button>
               <button
-                className={`hud-segment ${nodeAppearance === 'detailed' ? 'active' : ''}`}
-                onClick={() => onNodeAppearanceChange('detailed')}
+                className={`hud-segment ${depth === 2 ? 'active' : ''}`}
+                onClick={() => setDepth(2)}
                 role="radio"
-                aria-checked={nodeAppearance === 'detailed'}
+                aria-checked={depth === 2}
               >
-                Detailed
+                2 Hops
               </button>
             </div>
-          )}
-          <ProductSelect ariaLabel="Link visibility" prefixLabel="Links" value={linkVisibility}
-            options={[{value:'auto',label:'Auto'},{value:'focused',label:'Focused'},{value:'all',label:'All links'}]}
-            onChange={value => setLinkVisibility(value as LinkVisibility)} />
-          <ProductSelect ariaLabel="Relationship layout" value={spatialLayout ? 'spatial' : 'directed'}
-            options={[{value:'directed',label:'Horizontal'},{value:'spatial',label:'Spatial network'}]}
-            onChange={value => setSpatialLayout(value === 'spatial')} />
-        </div>
 
-        {/* Right Toolbar: Dense hint, Omission badge & Local View fit */}
-        <div className="hud-right-group">
-          {graphData.omission.isCapped && (
-            <div
-              className="hud-omission-badge"
-              title={`Showing ${layout.nodes.length} files (${(graphData.omission.omittedMembers ?? 0) +
-                graphData.omission.omittedDirectDependents +
-                graphData.omission.omittedDirectDependencies +
-                graphData.omission.omittedSecondHopDependents +
-                graphData.omission.omittedSecondHopDependencies
-                } omitted). Showing ${layout.edges.length} edges (${graphData.omission.omittedEdges} omitted).`}
-            >
-              <AlertCircle size={13} color="#f59e0b" />
-              <span>
-                {layout.nodes.length} files
-                {((graphData.omission.omittedMembers ?? 0) +
+            <div className="hud-segmented-group" title="Direction Filter" role="radiogroup" aria-label="Direction Filter">
+              <button
+                className={`hud-segment ${direction === 'both' ? 'active' : ''}`}
+                onClick={() => setDirection('both')}
+                role="radio"
+                aria-checked={direction === 'both'}
+              >
+                All
+              </button>
+              <button
+                className={`hud-segment ${direction === 'dependents' ? 'active' : ''}`}
+                onClick={() => setDirection('dependents')}
+                role="radio"
+                aria-checked={direction === 'dependents'}
+              >
+                Dependents
+              </button>
+              <button
+                className={`hud-segment ${direction === 'dependencies' ? 'active' : ''}`}
+                onClick={() => setDirection('dependencies')}
+                role="radio"
+                aria-checked={direction === 'dependencies'}
+              >
+                Dependencies
+              </button>
+            </div>
+
+            {onNodeAppearanceChange && (
+              <div className="hud-segmented-group" title="Node appearance" role="radiogroup" aria-label="Node appearance">
+                <button
+                  className={`hud-segment ${nodeAppearance === 'compact' ? 'active' : ''}`}
+                  onClick={() => onNodeAppearanceChange('compact')}
+                  role="radio"
+                  aria-checked={nodeAppearance === 'compact'}
+                >
+                  Compact
+                </button>
+                <button
+                  className={`hud-segment ${nodeAppearance === 'detailed' ? 'active' : ''}`}
+                  onClick={() => onNodeAppearanceChange('detailed')}
+                  role="radio"
+                  aria-checked={nodeAppearance === 'detailed'}
+                >
+                  Detailed
+                </button>
+              </div>
+            )}
+            <ProductSelect ariaLabel="Link visibility" prefixLabel="Links" value={linkVisibility}
+              options={[{ value: 'auto', label: 'Auto' }, { value: 'focused', label: 'Focused' }, { value: 'all', label: 'All links' }]}
+              onChange={value => setLinkVisibility(value as LinkVisibility)} />
+            <ProductSelect ariaLabel="Relationship layout" value={spatialLayout ? 'spatial' : 'directed'}
+              options={[{ value: 'directed', label: 'Horizontal' }, { value: 'spatial', label: 'Spatial network' }]}
+              onChange={value => setSpatialLayout(value === 'spatial')} />
+          </div>
+
+          {/* Right Toolbar: Dense hint, Omission badge & Local View fit */}
+          <div className="hud-right-group">
+            {graphData.omission.isCapped && (
+              <div
+                className="hud-omission-badge"
+                title={`Showing ${layout.nodes.length} files (${(graphData.omission.omittedMembers ?? 0) +
                   graphData.omission.omittedDirectDependents +
                   graphData.omission.omittedDirectDependencies +
                   graphData.omission.omittedSecondHopDependents +
-                  graphData.omission.omittedSecondHopDependencies) > 0
-                  ? ` (+${
-                      (graphData.omission.omittedMembers ?? 0) +
-                      graphData.omission.omittedDirectDependents +
-                      graphData.omission.omittedDirectDependencies +
-                      graphData.omission.omittedSecondHopDependents +
-                      graphData.omission.omittedSecondHopDependencies
+                  graphData.omission.omittedSecondHopDependencies
+                  } omitted). Showing ${layout.edges.length} edges (${graphData.omission.omittedEdges} omitted).`}
+              >
+                <AlertCircle size={13} color="#f59e0b" />
+                <span>
+                  {layout.nodes.length} files
+                  {((graphData.omission.omittedMembers ?? 0) +
+                    graphData.omission.omittedDirectDependents +
+                    graphData.omission.omittedDirectDependencies +
+                    graphData.omission.omittedSecondHopDependents +
+                    graphData.omission.omittedSecondHopDependencies) > 0
+                    ? ` (+${(graphData.omission.omittedMembers ?? 0) +
+                    graphData.omission.omittedDirectDependents +
+                    graphData.omission.omittedDirectDependencies +
+                    graphData.omission.omittedSecondHopDependents +
+                    graphData.omission.omittedSecondHopDependencies
                     } files omitted)`
-                  : ''}
-              </span>
-            </div>
-          )}
+                    : ''}
+                </span>
+              </div>
+            )}
 
-          {effectiveArrangement === 'network' && onResetNetworkLayout && (
+            {effectiveArrangement === 'network' && onResetNetworkLayout && (
+              <button
+                className="hud-btn"
+                onClick={() => {
+                  onResetNetworkLayout();
+                  onAnnounce?.('Reset 2D network layout to original preset arrangement');
+                }}
+                title="Reset network node positions to original layout"
+                aria-label="Reset layout"
+              >
+                <RotateCcw size={13} />
+                <span>Reset layout</span>
+              </button>
+            )}
+
             <button
-              className="hud-btn"
+              className="hud-icon-btn"
               onClick={() => {
-                onResetNetworkLayout();
-                onAnnounce?.('Reset 2D network layout to original preset arrangement');
+                hasUserAdjustedViewRef.current = false;
+                const targetBounds = effectiveArrangement === 'network' ? computeSimBounds(simRef.current) : denseFitBounds;
+                fitToGraph(targetBounds, dimensions.width, dimensions.height);
+                onAnnounce?.('Fitted 2D relationship view to all visible nodes');
               }}
-              title="Reset network node positions to original layout"
-              aria-label="Reset layout"
+              title="Fit 2D Relationship View"
+              aria-label="Fit 2D Relationship View"
             >
-              <RotateCcw size={13} />
-              <span>Reset layout</span>
+              <Maximize2 size={14} />
             </button>
-          )}
-
-          <button
-            className="hud-icon-btn"
-            onClick={() => {
-              hasUserAdjustedViewRef.current = false;
-              const targetBounds = effectiveArrangement === 'network' ? computeSimBounds(simRef.current) : denseFitBounds;
-              fitToGraph(targetBounds, dimensions.width, dimensions.height);
-              onAnnounce?.('Fitted 2D relationship view to all visible nodes');
-            }}
-            title="Fit 2D Relationship View"
-            aria-label="Fit 2D Relationship View"
-          >
-            <Maximize2 size={14} />
-          </button>
-          <button
-            className="hud-icon-btn"
-            onClick={() => {
-              resetToCenter(dimensions.width, dimensions.height);
-              onAnnounce?.('Reset 2D relationship camera to center');
-            }}
-            title="Reset 2D Camera"
-            aria-label="Reset 2D Camera"
-          >
-            <RotateCcw size={14} />
-          </button>
-          {onExit2D && (
             <button
               type="button"
               className="hud-icon-btn hud-exit-btn"
               onClick={onExit2D}
-              title="Return to 3D overview"
-              aria-label="Exit 2D relationships"
+              title="Return to 2D overview"
+              aria-label="Return to 2D overview"
             >
-              <X size={14} />
+              <RotateCcw size={14} />
             </button>
-          )}
+            {onExit2D && (
+              <button
+                type="button"
+                className="hud-icon-btn hud-exit-btn"
+                onClick={onExit2D}
+                title="Return to 2D overview"
+                aria-label="Return to 2D overview"
+              >
+                <X size={14} />
+              </button>
+            )}
+          </div>
         </div>
-      </div>
 
-    </div>
+      </div>
     <div ref={containerRef} className="relationship-container" tabIndex={0} onKeyDown={handleKeyDown}>
       {/* Main Canvas Element */}
       <canvas
         ref={canvasRef}
         className="relationship-canvas"
+        style={{
+          cursor: isDraggingRef.current
+            ? 'grabbing'
+            : hoveredNodeId || hoveredEdgeId || hoveredCompactId || hoverTooltip
+              ? 'pointer'
+              : 'grab',
+        }}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerCancel}
-        onPointerLeave={() => hoverControllerRef.current?.handlePointerLeaveCanvas()}
+        onPointerLeave={() => {
+          hoverControllerRef.current?.handlePointerLeaveCanvas();
+          setHoveredEdgeId(null);
+          setHoveredCompactId(null);
+          setHoverTooltip(null);
+        }}
         onLostPointerCapture={handlePointerCancel}
         onDoubleClick={handleDoubleClick}
+      />
+      <GraphHoverTooltip
+        target={hoverTooltip}
+        stageWidth={dimensions.width}
+        stageHeight={dimensions.height}
+        topSafePx={8}
+        bottomSafePx={8}
       />
     </div>
       {effectiveArrangement === 'dense' && (() => {

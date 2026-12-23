@@ -27,6 +27,8 @@ import {
   DEFAULT_MAX_ZOOM_2D,
   fitBoundsToViewport,
 } from '../utils/viewport2DMath';
+import { getAreaColor } from '../graphs/network/fileTypeColors';
+import { GraphHoverTooltip, type GraphHoverTooltipTarget } from '../graphs/relationship/GraphHoverTooltip';
 
 interface Comparison2DCanvasProps {
   layout: Comparison2DLayout;
@@ -155,6 +157,7 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
     kind: 'node' | 'area' | 'edge';
     id: string;
   } | null>(null);
+  const [hoverTooltip, setHoverTooltip] = useState<GraphHoverTooltipTarget | null>(null);
   const isVisibleRef = useRef(isVisible);
   isVisibleRef.current = isVisible;
   const drawRef = useRef<() => void>(() => {});
@@ -504,6 +507,11 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
             ? (isLight ? '#f8fafc' : '#1b2640')
             : (isLight ? '#ffffff' : '#0f172a');
         ctx.fill();
+        ctx.save();
+        ctx.globalAlpha = 0.22;
+        ctx.fillStyle = getAreaColor(item.areaId, theme);
+        ctx.fill();
+        ctx.restore();
         ctx.strokeStyle = col;
         ctx.lineWidth = isSel ? 2.2 : 1.5;
         if (item.status === 'Removed') {
@@ -813,16 +821,6 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
     };
   }, [layout, showLineChanges]);
 
-  const toWorld = (clientX: number, clientY: number) => {
-    const canvas = canvasRef.current;
-    if (!canvas) return { x: 0, y: 0 };
-    const rect = canvas.getBoundingClientRect();
-    const sx = clientX - rect.left;
-    const sy = clientY - rect.top;
-    const vp = paintedLayoutRef.current?.vp ?? viewportRef.current;
-    return { x: (sx - vp.x) / vp.k, y: (sy - vp.y) / vp.k };
-  };
-
   return (
     <div
       ref={containerRef}
@@ -845,6 +843,13 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
         className="history-2d-canvas"
         tabIndex={0}
         aria-label="Comparison dependency graph"
+        style={{
+          cursor: dragRef.current.active
+            ? 'grabbing'
+            : hoveredTarget
+              ? 'pointer'
+              : 'grab',
+        }}
         onPointerDown={(e) => {
           if (e.button !== 0) return;
           e.currentTarget.focus({ preventScroll: true });
@@ -863,19 +868,33 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
           if (dragRef.current.active) {
             const dx = e.clientX - dragRef.current.startX;
             const dy = e.clientY - dragRef.current.startY;
-            if (Math.hypot(dx, dy) > 4) {
+            if (Math.hypot(dx, dy) > 5) {
               dragRef.current.moved = true;
+              setHoverTooltip(null);
             }
-            viewportRef.current = {
-              ...viewportRef.current,
-              x: dragRef.current.vpStartX + dx,
-              y: dragRef.current.vpStartY + dy,
-            };
-            requestDraw();
+            if (dragRef.current.moved) {
+              viewportRef.current = {
+                ...viewportRef.current,
+                x: dragRef.current.vpStartX + dx,
+                y: dragRef.current.vpStartY + dy,
+              };
+              requestDraw();
+            }
             return;
           }
-          const w = toWorld(e.clientX, e.clientY);
-          const hit = paintedLayoutRef.current?.source === layout && paintedLayoutRef.current.vp.x === viewportRef.current.x && paintedLayoutRef.current.vp.y === viewportRef.current.y && paintedLayoutRef.current.vp.k === viewportRef.current.k ? hitTestComparison2D(paintedLayoutRef.current.painted, w.x, w.y, paintedLayoutRef.current.vp.k) : null;
+          const painted = paintedLayoutRef.current;
+          const canvas = canvasRef.current;
+          if (!painted || painted.source !== layout || !canvas) {
+            setHoveredTarget(null);
+            setHoverTooltip(null);
+            return;
+          }
+          const rect = canvas.getBoundingClientRect();
+          const sx = e.clientX - rect.left;
+          const sy = e.clientY - rect.top;
+          const wx = (sx - painted.vp.x) / painted.vp.k;
+          const wy = (sy - painted.vp.y) / painted.vp.k;
+          const hit = hitTestComparison2D(painted.painted, wx, wy, painted.vp.k);
           const next =
             hit?.kind === 'node'
               ? { kind: 'node' as const, id: hit.node.id }
@@ -887,6 +906,48 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
           setHoveredTarget((prev) =>
             prev?.kind === next?.kind && prev?.id === next?.id ? prev : next
           );
+          if (hit?.kind === 'node') {
+            const renameFrom = hit.node.entry?.old_path;
+            const statusText = renameFrom ? `${hit.node.status} (from ${renameFrom})` : String(hit.node.status);
+            setHoverTooltip({
+              id: hit.node.id,
+              kind: 'node',
+              screenX: painted.vp.x + hit.node.cx * painted.vp.k,
+              screenY: painted.vp.y + hit.node.cy * painted.vp.k,
+              radiusX: hit.node.radius * painted.vp.k,
+              radiusY: hit.node.radius * painted.vp.k,
+              title: hit.node.label,
+              subtitle: hit.node.entry?.path ?? hit.node.areaId,
+              meta: statusText,
+              accentColor: getAreaColor(hit.node.areaId, theme),
+            });
+          } else if (hit?.kind === 'area' && !hit.area.isFocused) {
+            setHoverTooltip({
+              id: hit.area.areaId,
+              kind: 'area',
+              screenX: painted.vp.x + hit.area.cx * painted.vp.k,
+              screenY: painted.vp.y + hit.area.cy * painted.vp.k,
+              radiusX: hit.area.radius * painted.vp.k,
+              radiusY: hit.area.radius * painted.vp.k,
+              title: hit.area.title,
+              subtitle: hit.area.areaId !== hit.area.title ? hit.area.areaId : undefined,
+              meta: `${hit.area.totalCount} files`,
+              accentColor: getAreaColor(hit.area.areaId, theme),
+            });
+          } else if (hit?.kind === 'edge') {
+            setHoverTooltip({
+              id: hit.edge.id,
+              kind: 'edge',
+              screenX: sx,
+              screenY: sy,
+              radiusX: 6,
+              radiusY: 6,
+              title: `${hit.edge.sourceAreaId} → ${hit.edge.targetAreaId}`,
+              meta: `${hit.edge.status} · ${hit.edge.count} ${hit.edge.count === 1 ? 'relation' : 'relations'}`,
+            });
+          } else {
+            setHoverTooltip(null);
+          }
         }}
         onPointerUp={(e) => {
           if (e.button !== 0 || !dragRef.current.active) return;
@@ -897,8 +958,13 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
             e.currentTarget.releasePointerCapture(e.pointerId);
           }
           if (!wasMoved) {
-            const w = toWorld(e.clientX, e.clientY);
-            const hit = paintedLayoutRef.current?.source === layout && paintedLayoutRef.current.vp.x === viewportRef.current.x && paintedLayoutRef.current.vp.y === viewportRef.current.y && paintedLayoutRef.current.vp.k === viewportRef.current.k ? hitTestComparison2D(paintedLayoutRef.current.painted, w.x, w.y, paintedLayoutRef.current.vp.k) : null;
+            const painted = paintedLayoutRef.current;
+            const canvas = canvasRef.current;
+            if (!painted || painted.source !== layout || !canvas) return;
+            const rect = canvas.getBoundingClientRect();
+            const wx = (e.clientX - rect.left - painted.vp.x) / painted.vp.k;
+            const wy = (e.clientY - rect.top - painted.vp.y) / painted.vp.k;
+            const hit = hitTestComparison2D(painted.painted, wx, wy, painted.vp.k);
             if (hit?.kind === 'node') {
               onSelectNode(hit.node);
             } else if (hit?.kind === 'area' && !hit.area.isFocused && onFocusArea) {
@@ -916,10 +982,20 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
         onPointerCancel={() => {
           dragRef.current.active = false;
           dragRef.current.moved = false;
+          setHoveredTarget(null);
+          setHoverTooltip(null);
         }}
         onPointerLeave={() => {
           setHoveredTarget(null);
+          setHoverTooltip(null);
         }}
+      />
+      <GraphHoverTooltip
+        target={hoverTooltip}
+        stageWidth={metricsRef.current.cssWidth}
+        stageHeight={metricsRef.current.cssHeight}
+        topSafePx={8}
+        bottomSafePx={28}
       />
     </div>
   );
