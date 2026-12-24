@@ -3,7 +3,7 @@
 > **Local-first codebase intelligence application featuring interactive 3D/2D Network graphs, Git Temporal DAGs, branch comparison, and optional BYOK Gemini repository explanations, powered by a standalone Rust engine.**
 
 [![Rust 1.99.0](https://img.shields.io/badge/rust-1.99.0-orange.svg)](https://www.rust-lang.org)
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![CI](https://github.com/Qtrick/prebase-cli/actions/workflows/ci.yml/badge.svg)](https://github.com/Qtrick/prebase-cli/actions/workflows/ci.yml)
 
 ---
@@ -132,4 +132,4 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) for the internal development roadmap and 
 
 ## License
 
-Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
+Licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE.md](NOTICE.md) for project and third-party attributions.

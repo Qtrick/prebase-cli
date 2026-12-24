@@ -107,6 +107,9 @@ jobs:
       - name: Run Release Binary Smoke Verification
         run: python3 scripts/smoke_test_release_binary.py
 
+      - name: Run Offline Apache-2.0 License & Packaging Verification
+        run: python3 scripts/verify_license_compliance.py
+
       - name: Run CLI Workflow & Lifecycle Verification
         run: python3 scripts/verify_cli_workflows.py
 
@@ -248,6 +251,9 @@ jobs:
       - name: Run Campaign 32 Graph Identity, Interaction, and Navigation Verification
         run: python3 scripts/verify_campaign32_graph_identity_interaction_and_navigation_browser.py
 
+      - name: Run Campaign 33 Area Rearrangement, Motion, and Parity Verification
+        run: python3 scripts/verify_campaign33_area_rearrangement_and_motion_browser.py
+
       - name: Run Performance Benchmarks
         run: ./scripts/benchmark.sh
 
@@ -327,6 +333,9 @@ jobs:
       - name: Run Release Binary Smoke Verification
         run: python scripts/smoke_test_release_binary.py target/release/prebase.exe
 
+      - name: Run Offline Apache-2.0 License & Packaging Verification
+        run: python scripts/verify_license_compliance.py
+
       - name: Install Browser Verification Dependencies
         run: |
           python -m pip install -r requirements-test.txt
@@ -393,6 +402,8 @@ jobs:
           python scripts/verify_campaign31_explicit_relationships_and_graph_motion_browser.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/verify_campaign32_graph_identity_interaction_and_navigation_browser.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/verify_campaign33_area_rearrangement_and_motion_browser.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload browser failure artifacts on failure

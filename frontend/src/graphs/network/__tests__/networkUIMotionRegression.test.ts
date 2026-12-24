@@ -13,6 +13,8 @@ import {
   shouldInitiateInertia,
   clampLaunchVelocity,
   stepRotationalInertia,
+  areQuaternionsEquivalent,
+  areCamerasEquivalent,
 } from '../render/networkRenderMath';
 import {
   pushFocusHistory,
@@ -897,6 +899,45 @@ describe('PreBase UI/UX & Motion Design Behavioral Regression Suite', () => {
 
       expect(matched.length).toBe(1);
       expect(matched[0].id).toBe('NetworkCanvas');
+    });
+  });
+
+  // =========================================================================
+  // 5. Sign-Invariant Quaternion & Camera Pose Equivalence (CI #82 Gate A)
+  // =========================================================================
+  describe('5. Sign-Invariant Quaternion & Camera Pose Equivalence', () => {
+    it('treats q and -q as equivalent 3D orientations', () => {
+      const q = eulerToQuaternion(0.85, -0.35);
+      const negQ: [number, number, number, number] = [-q[0], -q[1], -q[2], -q[3]];
+      expect(areQuaternionsEquivalent(q, negQ)).toBe(true);
+      const rotated = eulerToQuaternion(0.95, -0.35);
+      expect(areQuaternionsEquivalent(q, rotated)).toBe(false);
+    });
+
+    it('detects camera differences in orientation, pan, or zoom accurately', () => {
+      const q = eulerToQuaternion(0.55, 0.28);
+      const camA: NetworkCamera = {
+        orientation: q,
+        yaw: 0.55,
+        pitch: 0.28,
+        panX: 487,
+        panY: 338.5,
+        zoom: 1.55,
+      };
+      const camNegQ: NetworkCamera = {
+        ...camA,
+        orientation: [-q[0], -q[1], -q[2], -q[3]],
+      };
+      expect(areCamerasEquivalent(camA, camNegQ)).toBe(true);
+      expect(areCamerasEquivalent(camA, { ...camA, panX: 487.5 })).toBe(false);
+      expect(areCamerasEquivalent(camA, { ...camA, zoom: 1.56 })).toBe(false);
+      expect(
+        areCamerasEquivalent(camA, {
+          ...camA,
+          orientation: eulerToQuaternion(0.57, 0.28),
+          yaw: 0.57,
+        })
+      ).toBe(false);
     });
   });
 });

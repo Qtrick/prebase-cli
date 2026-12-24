@@ -23,13 +23,23 @@ import {
   GRAPH_MOTION_TIMINGS,
   interpolateViewport2D,
   isDocumentMotionEnabled,
+  useDocumentMotionEnabled,
 } from '../../utils/motionPolicy';
 import {
   buildNormal2DOverviewModel,
+  type Normal2DOverviewModel,
   type OverviewEdge,
   type OverviewFileNode,
   type OverviewHub,
 } from './normal2DOverviewModel';
+import {
+  buildAreaFocusTransitionPlan,
+  buildPresentedAreaScene,
+  sampleAreaFocusTransition,
+  type AreaFocusTransitionPlan,
+  type PresentedAreaScene,
+  type PresentedMark,
+} from './areaFocusTransition';
 import { GraphHoverTooltip, type GraphHoverTooltipTarget } from './GraphHoverTooltip';
 import {
   pickEdgeAtScreenPoint,
@@ -171,6 +181,23 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
   const prevScopeKeyRef = useRef<string | null>(null);
   const rafIdRef = useRef<number | null>(null);
   const animRafRef = useRef<number | null>(null);
+  const transitionRafRef = useRef<number | null>(null);
+  const transitionGenRef = useRef(0);
+  const prevRevisionKeyRef = useRef<string | null>(null);
+  const lastPaintedSceneRef = useRef<PresentedAreaScene<
+    OverviewHub,
+    OverviewFileNode,
+    OverviewEdge
+  > | null>(null);
+  const activeTransitionRef = useRef<{
+    plan: AreaFocusTransitionPlan<OverviewHub, OverviewFileNode, OverviewEdge>;
+    startTime: number;
+    durationMs: number;
+    generation: number;
+  } | null>(null);
+  const presentedFrameRef = useRef<Record<string, unknown> | null>(null);
+  const lastHubLabelChoiceRef = useRef<Map<string, { drawn: boolean; dyCss: number }>>(new Map());
+  const documentMotionEnabled = useDocumentMotionEnabled();
   const prevFitTriggerRef = useRef(fitViewTrigger);
   const prevResetTriggerRef = useRef(resetViewTrigger);
   const prevZoomInTriggerRef = useRef(zoomInTrigger);
@@ -218,6 +245,14 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
     [snapshot, effectiveStructure, validFocusedAreaId, nodeAppearance, languageFilter]
   );
 
+  const cancelTransition = useCallback(() => {
+    if (transitionRafRef.current !== null) {
+      cancelAnimationFrame(transitionRafRef.current);
+      transitionRafRef.current = null;
+    }
+    activeTransitionRef.current = null;
+  }, []);
+
   const cancelAnimation = useCallback(() => {
     if (animRafRef.current !== null) {
       cancelAnimationFrame(animRafRef.current);
@@ -228,7 +263,7 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
   const requestDraw = useCallback(() => {
     if (!isVisibleRef.current) return;
     if (typeof document !== 'undefined' && document.hidden) return;
-    if (rafIdRef.current !== null) return;
+    if (rafIdRef.current !== null || transitionRafRef.current !== null) return;
     rafIdRef.current = requestAnimationFrame(() => {
       rafIdRef.current = null;
       drawRef.current();
@@ -291,23 +326,140 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
   );
 
   const fitToView = useCallback(
-    (immediate = true, safeStructuralTransition = false) => {
+    (immediate = true) => {
+      cancelTransition();
       const target = computeTargetViewport();
-      if (safeStructuralTransition && !immediate && isDocumentMotionEnabled()) {
-        const m = metricsRef.current;
-        const startPose = buildSafeTransitionStartViewport(target, m.cssWidth, m.cssHeight, 0.88);
-        animateToViewport(target, false, {
-          startPose,
-          durationMs: GRAPH_MOTION_TIMINGS.modeTransitionMs,
-        });
-        return;
-      }
       animateToViewport(target, immediate);
     },
-    [animateToViewport, computeTargetViewport]
+    [animateToViewport, cancelTransition, computeTargetViewport]
   );
   const fitToViewRef = useRef(fitToView);
   fitToViewRef.current = fitToView;
+
+  const selectTargetEdges = useCallback(
+    (
+      model: Normal2DOverviewModel,
+      hoveredNodeId: string | null,
+      hoveredAreaId: string | null
+    ): OverviewEdge[] => {
+      let autoFocusedLiteralBudget =
+        validFocusedAreaId && !selectedNodeId && !hoveredNodeId ? 32 : 0;
+      return model.edges.filter((e) => {
+        if (e.kind === 'membership') return nodeAppearance === 'detailed';
+        if (e.kind === 'file') {
+          if (nodeAppearance !== 'detailed') return false;
+          const isPathEdge = Boolean(e.rawEdge && highlightedPathEdgeIds?.has(e.rawEdge.id));
+          const isIncident =
+            e.sourceId === selectedNodeId ||
+            e.targetId === selectedNodeId ||
+            e.sourceId === hoveredNodeId ||
+            e.targetId === hoveredNodeId ||
+            e.id === selectedEdgeId ||
+            isPathEdge;
+          if (links === 'all') return true;
+          if (links === 'focused') return isIncident;
+          if (isIncident) return true;
+          if (validFocusedAreaId && autoFocusedLiteralBudget > 0) {
+            const touchesFocused =
+              e.sourceAreaId === validFocusedAreaId || e.targetAreaId === validFocusedAreaId;
+            if (touchesFocused) {
+              autoFocusedLiteralBudget--;
+              return true;
+            }
+          }
+          return false;
+        }
+        if (links === 'focused') {
+          return (
+            e.sourceAreaId === selectedAreaId ||
+            e.targetAreaId === selectedAreaId ||
+            e.sourceAreaId === hoveredAreaId ||
+            e.targetAreaId === hoveredAreaId ||
+            (validFocusedAreaId !== null &&
+              (e.sourceAreaId === validFocusedAreaId || e.targetAreaId === validFocusedAreaId))
+          );
+        }
+        return true;
+      });
+    },
+    [
+      highlightedPathEdgeIds,
+      links,
+      nodeAppearance,
+      selectedAreaId,
+      selectedEdgeId,
+      selectedNodeId,
+      validFocusedAreaId,
+    ]
+  );
+
+  const buildTargetScene = useCallback(
+    (
+      targetVp: { x: number; y: number; k: number },
+      cssWidth: number,
+      cssHeight: number
+    ): PresentedAreaScene<OverviewHub, OverviewFileNode, OverviewEdge> => {
+      const hoveredNodeId = hovered?.kind === 'node' ? hovered.id : null;
+      const hoveredAreaId = hovered?.kind === 'area' ? hovered.id : null;
+      const targetEdges = selectTargetEdges(overview, hoveredNodeId, hoveredAreaId);
+      const revisionKey = `${snapshot.repository_id}:${snapshot.revision}`;
+      const scopeKey = `${validFocusedAreaId ?? '__all__'}:${nodeAppearance}`;
+      return buildPresentedAreaScene<OverviewHub, OverviewFileNode, OverviewEdge>({
+        revisionKey,
+        scopeKey,
+        appearance: nodeAppearance,
+        cssWidth,
+        cssHeight,
+        viewport: targetVp,
+        hubs: overview.hubs.map((h) => ({
+          id: h.id,
+          areaId: h.areaId,
+          title: h.title,
+          cx: h.cx,
+          cy: h.cy,
+          radius: h.radius,
+          isFocused: h.isFocused,
+          isExternalContext: h.isExternalContext,
+          totalCount: h.totalCount,
+          visibleCount: h.visibleCount,
+          collapsedCount: h.collapsedCount,
+          meta: h,
+        })),
+        files: overview.nodes.map((n) => ({
+          id: n.id,
+          areaId: n.areaId,
+          label: n.label,
+          cx: n.cx,
+          cy: n.cy,
+          radius: n.radius,
+          width: n.width,
+          height: n.height,
+          dotMode: targetVp.k < 0.62,
+          meta: n,
+        })),
+        edges: targetEdges.map((e) => ({
+          id: e.id,
+          kind: e.kind,
+          sourceId: e.sourceId,
+          targetId: e.targetId,
+          sourceAreaId: e.sourceAreaId,
+          targetAreaId: e.targetAreaId,
+          count: e.count,
+          isBidirectional: e.isBidirectional,
+          meta: e,
+        })),
+      });
+    },
+    [
+      hovered,
+      nodeAppearance,
+      overview,
+      selectTargetEdges,
+      snapshot.repository_id,
+      snapshot.revision,
+      validFocusedAreaId,
+    ]
+  );
 
   const drawFrame = useCallback(() => {
     if (!isVisibleRef.current) return;
@@ -332,86 +484,106 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
     const isLight = theme === 'light';
     const vp = viewportRef.current;
     frameGenRef.current += 1;
-
-    ctx.save();
-    ctx.translate(vp.x, vp.y);
-    ctx.scale(vp.k, vp.k);
-
-    // Explicit node visibility: Compact models 0 files; Detailed models and draws every
-    // eligible file in the viewport (only culling offscreen marks).
     detailRef.current = nodeAppearance === 'detailed';
-    const paintedLabels: Array<{id:string;x:number;y:number;width:number;height:number;fontSize:number}> = [];
-    const visibleNodes: OverviewFileNode[] = [];
-    if (nodeAppearance === 'detailed') {
-      for (const n of overview.nodes) {
-        const sx = vp.x + n.cx * vp.k;
-        const sy = vp.y + n.cy * vp.k;
-        const sw = Math.max(8, n.width * vp.k);
-        const sh = Math.max(8, n.height * vp.k);
-        if (sx + sw / 2 < 0 || sy + sh / 2 < 0 || sx - sw / 2 > live.cssWidth || sy - sh / 2 > live.cssHeight) {
-          continue;
+
+    let scene: PresentedAreaScene<OverviewHub, OverviewFileNode, OverviewEdge>;
+    let activePlan: AreaFocusTransitionPlan<OverviewHub, OverviewFileNode, OverviewEdge> | null =
+      null;
+    let activeTransitionGen = transitionGenRef.current;
+
+    const activeTr = activeTransitionRef.current;
+    if (activeTr) {
+      if (!isDocumentMotionEnabled() || document.hidden) {
+        activeTransitionRef.current = null;
+        if (transitionRafRef.current !== null) {
+          cancelAnimationFrame(transitionRafRef.current);
+          transitionRafRef.current = null;
         }
-        visibleNodes.push(n);
+        scene = buildTargetScene(vp, live.cssWidth, live.cssHeight);
+      } else {
+        const rawP = Math.min(1, Math.max(0, (performance.now() - activeTr.startTime) / activeTr.durationMs));
+        scene = sampleAreaFocusTransition(activeTr.plan, rawP, vp);
+        activePlan = activeTr.plan;
+        activeTransitionGen = activeTr.generation;
+        if (rawP >= 1) {
+          activeTransitionRef.current = null;
+          if (transitionRafRef.current !== null) {
+            cancelAnimationFrame(transitionRafRef.current);
+            transitionRafRef.current = null;
+          }
+          // Rebuild target scene from current props/state so mid-flight hover/selection/filter updates land cleanly.
+          scene = buildTargetScene(vp, live.cssWidth, live.cssHeight);
+        }
       }
+    } else {
+      scene = buildTargetScene(vp, live.cssWidth, live.cssHeight);
     }
-    const visibleIds = new Set(visibleNodes.map(n => n.id));
+
+    lastPaintedSceneRef.current = scene;
+
+    const paintedLabels: Array<{
+      id: string;
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+      fontSize: number;
+    }> = [];
     const hoveredNodeId = hovered?.kind === 'node' ? hovered.id : null;
     const hoveredAreaId = hovered?.kind === 'area' ? hovered.id : null;
     const hasPathHighlight = Boolean(highlightedPathEdgeIds && highlightedPathEdgeIds.size > 0);
-
-    // Calm Auto edge policy: no 160-node cliff or focused-area all-edges hairball.
-    // Always include active selection/hover/path edges; in focused Auto without a selected file,
-    // admit area architecture aggregates plus a bounded set of direct area-boundary literal edges.
-    let autoFocusedLiteralBudget = validFocusedAreaId && !selectedNodeId && !hoveredNodeId ? 32 : 0;
-    const visibleEdges = overview.edges.filter((e) => {
-      if (e.kind === 'membership') return visibleIds.has(e.targetId);
-      if (e.kind === 'file') {
-        if (!visibleIds.has(e.sourceId) && !visibleIds.has(e.targetId)) return false;
-        const isPathEdge = Boolean(e.rawEdge && highlightedPathEdgeIds?.has(e.rawEdge.id));
-        const isIncident =
-          e.sourceId === selectedNodeId ||
-          e.targetId === selectedNodeId ||
-          e.sourceId === hoveredNodeId ||
-          e.targetId === hoveredNodeId ||
-          e.id === selectedEdgeId ||
-          isPathEdge;
-        if (links === 'all') return true;
-        if (links === 'focused') return isIncident;
-        // Auto
-        if (isIncident) return true;
-        if (validFocusedAreaId && autoFocusedLiteralBudget > 0) {
-          const touchesFocused =
-            e.sourceAreaId === validFocusedAreaId || e.targetAreaId === validFocusedAreaId;
-          if (touchesFocused) {
-            autoFocusedLiteralBudget--;
-            return true;
-          }
-        }
-        return false;
-      }
-      // area_aggregate edges
-      if (links === 'focused') {
-        return (
-          e.sourceAreaId === selectedAreaId ||
-          e.targetAreaId === selectedAreaId ||
-          e.sourceAreaId === hoveredAreaId ||
-          e.targetAreaId === hoveredAreaId ||
-          (validFocusedAreaId !== null &&
-            (e.sourceAreaId === validFocusedAreaId || e.targetAreaId === validFocusedAreaId))
-        );
-      }
-      return true;
-    });
     const activeEdgeId = selectedEdgeId ?? selectedAggEdgeId;
     const hoverAlpha = hoverProgressRef.current;
     const hasHoverContext = hovered !== null;
 
-    // 1. Dependency edges (area-to-area aggregates and focused/hovered/path file-to-file edges)
-    for (const edge of visibleEdges) {
-      if (edge.kind === 'membership') continue;
+    // Cull offscreen file marks in CSS coordinates while keeping logical target identity intact
+    const visibleFileMarks: PresentedMark<OverviewFileNode>[] = [];
+    const visibleFileIds = new Set<string>();
+    if (nodeAppearance === 'detailed') {
+      for (const mark of scene.files.values()) {
+        if (mark.alpha <= 0.01) continue;
+        const sw =
+          mark.shape.kind === 'circle'
+            ? Math.max(8, mark.shape.radiusPx * 2)
+            : Math.max(8, mark.shape.widthPx);
+        const sh =
+          mark.shape.kind === 'circle'
+            ? Math.max(8, mark.shape.radiusPx * 2)
+            : Math.max(8, mark.shape.heightPx);
+        if (
+          mark.sx + sw / 2 < 0 ||
+          mark.sy + sh / 2 < 0 ||
+          mark.sx - sw / 2 > live.cssWidth ||
+          mark.sy - sh / 2 > live.cssHeight
+        ) {
+          continue;
+        }
+        visibleFileMarks.push(mark);
+        visibleFileIds.add(mark.id);
+      }
+    }
+
+    const screenScale = Math.max(0.55, vp.k);
+    const arrowScale = Math.max(0.6, vp.k);
+    const pickableEdges: PickableEdge[] = [];
+    const edgeById = new Map<string, OverviewEdge>();
+    const presentedEdgesDiag: Array<Record<string, unknown>> = [];
+
+    // 1. Dependency edges (area-to-area aggregates and file-to-file edges) in CSS space
+    for (const edge of scene.edges.values()) {
+      if (edge.kind === 'membership' || edge.alpha <= 0.01) continue;
+      if (
+        edge.kind === 'file' &&
+        !visibleFileIds.has(edge.sourceId) &&
+        !visibleFileIds.has(edge.targetId)
+      ) {
+        continue;
+      }
+
       const isEdgeSel = activeEdgeId === edge.id;
       const isEdgeHov = hovered?.kind === 'edge' && hovered.id === edge.id;
-      const isPathEdge = Boolean(edge.rawEdge && highlightedPathEdgeIds?.has(edge.rawEdge.id));
+      const rawEdge = edge.meta?.rawEdge;
+      const isPathEdge = Boolean(rawEdge && highlightedPathEdgeIds?.has(rawEdge.id));
       const isIncidentToSel =
         selectedNodeId !== null &&
         (edge.sourceId === selectedNodeId || edge.targetId === selectedNodeId);
@@ -421,6 +593,7 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
       const isIncidentToHovArea =
         hoveredAreaId !== null &&
         (edge.sourceAreaId === hoveredAreaId || edge.targetAreaId === hoveredAreaId);
+
       const col = isPathEdge
         ? isLight
           ? '#4f46e5'
@@ -445,11 +618,14 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
           ? Math.min(2.6, 1.2 + Math.log2(edge.count + 1) * 0.4)
           : 1.25;
       ctx.lineWidth =
-        (isPathEdge || isEdgeSel || isEdgeHov
+        ((isPathEdge || isEdgeSel || isEdgeHov
           ? baseWidth + 1.2
           : isIncidentToHov || isIncidentToSel
             ? baseWidth + 0.6
-            : baseWidth) / Math.max(0.55, vp.k);
+            : baseWidth) /
+          screenScale) *
+        vp.k;
+
       const dimOthers =
         (selectedNodeId !== null || hasHoverContext || hasPathHighlight) &&
         !isPathEdge &&
@@ -458,7 +634,7 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
         !isIncidentToSel &&
         !isIncidentToHov &&
         !isIncidentToHovArea;
-      ctx.globalAlpha =
+      const baseAlpha =
         isPathEdge || isEdgeSel || isEdgeHov || isIncidentToSel || isIncidentToHov
           ? 0.96
           : dimOthers
@@ -468,56 +644,39 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
                 ? 0.34
                 : 0.48
               : 0.42;
-
-      const dx = edge.targetX - edge.sourceX;
-      const dy = edge.targetY - edge.sourceY;
-      const len = Math.hypot(dx, dy) || 1;
-      const nx = -dy / len;
-      const ny = dx / len;
-      const curveOffset = edge.isBidirectional ? Math.min(26, len * 0.14) : 0;
-      const ctrlX = (edge.sourceX + edge.targetX) / 2 + nx * curveOffset;
-      const ctrlY = (edge.sourceY + edge.targetY) / 2 + ny * curveOffset;
+      ctx.globalAlpha = baseAlpha * edge.alpha;
 
       ctx.beginPath();
-      ctx.moveTo(edge.sourceX, edge.sourceY);
-      if (curveOffset > 0) {
-        ctx.quadraticCurveTo(ctrlX, ctrlY, edge.targetX, edge.targetY);
-      } else {
-        ctx.lineTo(edge.targetX, edge.targetY);
-      }
+      ctx.moveTo(edge.q0x, edge.q0y);
+      ctx.quadraticCurveTo(edge.q1x, edge.q1y, edge.q2x, edge.q2y);
       ctx.stroke();
 
-      const angle =
-        curveOffset > 0
-          ? Math.atan2(edge.targetY - ctrlY, edge.targetX - ctrlX)
-          : Math.atan2(dy, dx);
-      const headLen = (edge.kind === 'area_aggregate' ? 8 : 6.5) / Math.max(0.6, vp.k);
-      ctx.beginPath();
-      ctx.moveTo(edge.targetX, edge.targetY);
-      ctx.lineTo(
-        edge.targetX - headLen * Math.cos(angle - Math.PI / 6),
-        edge.targetY - headLen * Math.sin(angle - Math.PI / 6)
-      );
-      ctx.lineTo(
-        edge.targetX - headLen * Math.cos(angle + Math.PI / 6),
-        edge.targetY - headLen * Math.sin(angle + Math.PI / 6)
-      );
-      ctx.closePath();
-      ctx.fill();
+      if (edge.hasArrow) {
+        const headLen =
+          ((edge.kind === 'area_aggregate' ? 8 : 6.5) / arrowScale) * vp.k;
+        const clampedHeadLen = Math.min(
+          headLen,
+          Math.max(4, Math.hypot(edge.q2x - edge.q0x, edge.q2y - edge.q0y) * 0.65)
+        );
+        ctx.beginPath();
+        ctx.moveTo(edge.q2x, edge.q2y);
+        ctx.lineTo(
+          edge.q2x - clampedHeadLen * Math.cos(edge.arrowAngle - Math.PI / 6),
+          edge.q2y - clampedHeadLen * Math.sin(edge.arrowAngle - Math.PI / 6)
+        );
+        ctx.lineTo(
+          edge.q2x - clampedHeadLen * Math.cos(edge.arrowAngle + Math.PI / 6),
+          edge.q2y - clampedHeadLen * Math.sin(edge.arrowAngle + Math.PI / 6)
+        );
+        ctx.closePath();
+        ctx.fill();
+      }
 
-      if (edge.kind === 'area_aggregate' && (isEdgeSel || isEdgeHov)) {
-        const lx =
-          curveOffset > 0
-            ? (edge.sourceX + 2 * ctrlX + edge.targetX) / 4
-            : (edge.sourceX + edge.targetX) / 2;
-        const ly =
-          curveOffset > 0
-            ? (edge.sourceY + 2 * ctrlY + edge.targetY) / 4
-            : (edge.sourceY + edge.targetY) / 2;
-        const invScale = 1 / Math.max(0.45, vp.k);
+      if (edge.kind === 'area_aggregate' && edge.pickable && (isEdgeSel || isEdgeHov)) {
+        const lx = (edge.q0x + 2 * edge.q1x + edge.q2x) / 4;
+        const ly = (edge.q0y + 2 * edge.q1y + edge.q2y) / 4;
         ctx.save();
         ctx.translate(lx, ly);
-        ctx.scale(invScale, invScale);
         ctx.font = '600 11px ui-monospace, SFMono-Regular, Menlo, monospace';
         const txt = `${edge.count}`;
         const tw = Math.max(18, ctx.measureText(txt).width + 10);
@@ -535,187 +694,311 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
       }
 
       ctx.restore();
+
+      if (edge.pickable) {
+        pickableEdges.push({ id: edge.id, points: edge.points });
+        if (edge.meta) edgeById.set(edge.id, edge.meta);
+      }
+      presentedEdgesDiag.push({
+        id: edge.id,
+        kind: edge.kind,
+        sourceId: edge.sourceId,
+        targetId: edge.targetId,
+        sourceAreaId: edge.sourceAreaId,
+        targetAreaId: edge.targetAreaId,
+        classKind: edge.classKind,
+        trimStart: edge.trimStart,
+        trimEnd: edge.trimEnd,
+        alpha: edge.alpha,
+        hasArrow: edge.hasArrow,
+        arrowAngle: edge.arrowAngle,
+        pickable: edge.pickable,
+        points: edge.points,
+      });
     }
 
     // 2. Subordinate membership spokes (faint containment cue, never dependency)
-    ctx.save();
-    ctx.strokeStyle = isLight ? 'rgba(100, 116, 139, 0.14)' : 'rgba(148, 163, 184, 0.14)';
-    ctx.lineWidth = 0.85 / Math.max(0.6, vp.k);
-    ctx.beginPath();
-    for (const edge of visibleEdges) {
-      if (edge.kind !== 'membership') continue;
-      ctx.moveTo(edge.sourceX, edge.sourceY);
-      ctx.lineTo(edge.targetX, edge.targetY);
+    for (const edge of scene.edges.values()) {
+      if (edge.kind !== 'membership' || edge.alpha <= 0.01) continue;
+      if (!visibleFileIds.has(edge.targetId)) continue;
+      ctx.save();
+      ctx.strokeStyle = isLight ? 'rgba(100, 116, 139, 0.14)' : 'rgba(148, 163, 184, 0.14)';
+      ctx.globalAlpha = edge.alpha;
+      ctx.lineWidth = (0.85 / arrowScale) * vp.k;
+      ctx.beginPath();
+      ctx.moveTo(edge.q0x, edge.q0y);
+      ctx.lineTo(edge.q2x, edge.q2y);
+      ctx.stroke();
+      ctx.restore();
     }
-    ctx.stroke();
-    ctx.restore();
 
-    // 3. Area Hub Nodes (canonical 3D area color, no permanent monogram/count text)
-    const hubLabelScale = 1 / Math.max(0.15, vp.k);
-    const nodeScreenRects = (nodeAppearance === 'detailed' ? visibleNodes : []).map((n) => {
-      if (vp.k < 0.62) {
-        const r = Math.max(4, n.radius * vp.k);
-        return { x: vp.x + n.cx * vp.k - r, y: vp.y + n.cy * vp.k - r, width: r * 2, height: r * 2 };
+    // 3. Area Hub Nodes (drawn in CSS coordinates; exiting hubs fade stationary, non-pickable)
+    const nodeScreenRects = (nodeAppearance === 'detailed' ? visibleFileMarks : []).map((m) => {
+      if (m.shape.kind === 'circle') {
+        const r = m.shape.radiusPx;
+        return { x: m.sx - r, y: m.sy - r, width: r * 2, height: r * 2 };
       }
-      return { x: vp.x + (n.cx - n.width / 2) * vp.k, y: vp.y + (n.cy - n.height / 2) * vp.k, width: n.width * vp.k, height: n.height * vp.k };
+      return {
+        x: m.sx - m.shape.widthPx / 2,
+        y: m.sy - m.shape.heightPx / 2,
+        width: m.shape.widthPx,
+        height: m.shape.heightPx,
+      };
     });
+
     const pickableHubs: PickableGlyph[] = [];
     const hubById = new Map<string, OverviewHub>();
-    for (let hIdx = 0; hIdx < overview.hubs.length; hIdx++) {
-      const hub = overview.hubs[hIdx];
-      hubById.set(hub.areaId, hub);
-      const areaColor = getAreaColor(hub.areaId, theme);
-      const isSel = selectedAreaId === hub.areaId || hub.isFocused;
-      const isHov = hovered?.kind === 'area' && hovered.id === hub.areaId;
-      const minWorldR = Math.max(hub.radius, 11 / Math.max(0.15, vp.k));
-      pickableHubs.push({
-        id: hub.areaId,
-        shape: 'circle',
-        sx: vp.x + hub.cx * vp.k,
-        sy: vp.y + hub.cy * vp.k,
-        rx: minWorldR * vp.k,
-        ry: minWorldR * vp.k,
-        order: hIdx,
-      });
+    const presentedHubsDiag: Array<Record<string, unknown>> = [];
+    const hubList = Array.from(scene.hubs.values());
+
+    // Paint exiting hubs beneath shared/entering hubs so surviving marks sit cleanly on top
+    hubList.sort((a, b) => (a.phase === 'exiting' ? 0 : 1) - (b.phase === 'exiting' ? 0 : 1));
+
+    for (let hIdx = 0; hIdx < hubList.length; hIdx++) {
+      const hubMark = hubList[hIdx];
+      if (hubMark.alpha <= 0.01) continue;
+      const radiusCss = hubMark.shape.kind === 'circle' ? hubMark.shape.radiusPx : 18;
+      const areaColor = getAreaColor(hubMark.areaId, theme);
+      const isExiting = hubMark.phase === 'exiting';
+      const isSel = !isExiting && (selectedAreaId === hubMark.areaId || Boolean(hubMark.isFocused));
+      const isHov = hubMark.pickable && hovered?.kind === 'area' && hovered.id === hubMark.areaId;
+
+      if (hubMark.pickable) {
+        pickableHubs.push({
+          id: hubMark.areaId,
+          shape: 'circle',
+          sx: hubMark.sx,
+          sy: hubMark.sy,
+          rx: radiusCss,
+          ry: radiusCss,
+          order: hIdx,
+        });
+        if (hubMark.meta) hubById.set(hubMark.areaId, hubMark.meta);
+      }
 
       ctx.save();
+      ctx.globalAlpha = hubMark.alpha;
+
       if (isSel || isHov) {
         const haloAlpha = isHov && !isSel ? Math.max(0.25, hoverAlpha) : 0.85;
         ctx.save();
-        ctx.globalAlpha = haloAlpha;
+        ctx.globalAlpha = hubMark.alpha * haloAlpha;
         ctx.beginPath();
-        ctx.arc(hub.cx, hub.cy, minWorldR + 5 / Math.max(0.2, vp.k), 0, Math.PI * 2);
+        ctx.arc(hubMark.sx, hubMark.sy, radiusCss + 5, 0, Math.PI * 2);
         ctx.strokeStyle = isSel ? (isLight ? '#4f46e5' : '#818cf8') : areaColor;
-        ctx.lineWidth = 2.2 / Math.max(0.4, vp.k);
+        ctx.lineWidth = (2.2 / Math.max(0.4, vp.k)) * vp.k;
         ctx.stroke();
         ctx.restore();
       }
+
       ctx.beginPath();
-      ctx.arc(hub.cx, hub.cy, minWorldR, 0, Math.PI * 2);
+      ctx.arc(hubMark.sx, hubMark.sy, radiusCss, 0, Math.PI * 2);
       ctx.fillStyle = isLight ? '#ffffff' : '#0f172a';
       ctx.fill();
       ctx.save();
-      ctx.globalAlpha = hub.isExternalContext ? 0.16 : isSel || isHov ? 0.34 : 0.24;
+      ctx.globalAlpha =
+        hubMark.alpha * (hubMark.isExternalContext ? 0.16 : isSel || isHov ? 0.34 : 0.24);
       ctx.fillStyle = areaColor;
       ctx.fill();
       ctx.restore();
       ctx.strokeStyle = isSel ? (isLight ? '#4f46e5' : '#818cf8') : areaColor;
-      ctx.lineWidth = (isSel || isHov ? 2.4 : 1.8) / Math.max(0.4, vp.k);
+      ctx.lineWidth = ((isSel || isHov ? 2.4 : 1.8) / Math.max(0.4, vp.k)) * vp.k;
       ctx.stroke();
 
       ctx.font = '600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
-      const title = fitTextMiddle(hub.title, 180, (s) => ctx.measureText(s).width, ctx.font);
+      const title = fitTextMiddle(hubMark.label, 180, (s) => ctx.measureText(s).width, ctx.font);
       const tw = ctx.measureText(title).width;
       const lblW = tw + 10;
       const lblH = 18;
+      const offsetCss = radiusCss + 6;
       const collidesLabelOrHub = (rx: number, ry: number, rw: number, rh: number) =>
-        paintedLabels.some((l) => rx < l.x + l.width + 2 && rx + rw + 2 > l.x && ry < l.y + l.height + 2 && ry + rh + 2 > l.y) ||
+        paintedLabels.some(
+          (l) =>
+            rx < l.x + l.width + 2 &&
+            rx + rw + 2 > l.x &&
+            ry < l.y + l.height + 2 &&
+            ry + rh + 2 > l.y
+        ) ||
         (nodeAppearance === 'detailed' &&
-          nodeScreenRects.some((c) => rx < c.x + c.width + 1 && rx + rw + 1 > c.x && ry < c.y + c.height + 1 && ry + rh + 1 > c.y));
+          nodeScreenRects.some(
+            (c) =>
+              rx < c.x + c.width + 1 &&
+              rx + rw + 1 > c.x &&
+              ry < c.y + c.height + 1 &&
+              ry + rh + 1 > c.y
+          ));
 
-      const baseWorldX = hub.cx;
-      const offsetWorld = minWorldR + 6 / Math.max(0.15, vp.k);
       const candidatesY = [
-        hub.cy + offsetWorld,
-        hub.cy - offsetWorld - lblH * hubLabelScale,
-        hub.cy + offsetWorld + 20 * hubLabelScale,
-        hub.cy - offsetWorld - 38 * hubLabelScale,
+        hubMark.sy + offsetCss,
+        hubMark.sy - offsetCss - lblH,
+        hubMark.sy + offsetCss + 20,
+        hubMark.sy - offsetCss - 38,
       ];
-      let chosenWorldY = candidatesY[0];
-      let placed = false;
-      for (const cyWorld of candidatesY) {
-        const sx = vp.x + baseWorldX * vp.k - lblW / 2;
-        const sy = vp.y + cyWorld * vp.k;
-        if (!collidesLabelOrHub(sx, sy, lblW, lblH)) {
-          chosenWorldY = cyWorld;
-          placed = true;
-          break;
+      let chosenCssY = candidatesY[0];
+      let shouldDrawLabel = false;
+      if (!isExiting) {
+        let placed = false;
+        for (const cyCss of candidatesY) {
+          const sx = hubMark.sx - lblW / 2;
+          if (!collidesLabelOrHub(sx, cyCss, lblW, lblH)) {
+            chosenCssY = cyCss;
+            placed = true;
+            break;
+          }
+        }
+        shouldDrawLabel = placed || nodeAppearance === 'compact' || isSel || isHov;
+        lastHubLabelChoiceRef.current.set(hubMark.id, {
+          drawn: shouldDrawLabel,
+          dyCss: chosenCssY - hubMark.sy,
+        });
+      } else {
+        const priorLabel = lastHubLabelChoiceRef.current.get(hubMark.id);
+        if (priorLabel) {
+          chosenCssY = hubMark.sy + priorLabel.dyCss;
+          shouldDrawLabel = priorLabel.drawn;
+        } else {
+          shouldDrawLabel = nodeAppearance === 'compact' || isSel || isHov;
         }
       }
-      if (placed || nodeAppearance === 'compact' || isSel || isHov) {
-        const sx = vp.x + baseWorldX * vp.k - lblW / 2;
-        const sy = vp.y + chosenWorldY * vp.k;
-        ctx.save();
-        ctx.translate(baseWorldX, chosenWorldY);
-        ctx.scale(hubLabelScale, hubLabelScale);
-        paintedLabels.push({ id: hub.id, x: sx, y: sy, width: lblW, height: lblH, fontSize: 12 });
+      if (shouldDrawLabel) {
+        const sx = hubMark.sx - lblW / 2;
+        if (!isExiting) {
+          paintedLabels.push({
+            id: hubMark.id,
+            x: sx,
+            y: chosenCssY,
+            width: lblW,
+            height: lblH,
+            fontSize: 12,
+          });
+        }
         ctx.fillStyle = isLight ? 'rgba(248, 250, 252, 0.92)' : 'rgba(11, 17, 32, 0.88)';
-        roundRect2D(ctx, -tw / 2 - 5, 0, tw + 10, lblH, 4);
+        roundRect2D(ctx, hubMark.sx - tw / 2 - 5, chosenCssY, tw + 10, lblH, 4);
         ctx.fill();
         ctx.fillStyle = isLight ? '#0f172a' : '#f1f5f9';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'top';
-        ctx.fillText(title, 0, 2.5);
-        ctx.restore();
+        ctx.fillText(title, hubMark.sx, chosenCssY + 2.5);
       }
 
       ctx.restore();
+
+      presentedHubsDiag.push({
+        id: hubMark.id,
+        areaId: hubMark.areaId,
+        title: hubMark.label,
+        phase: hubMark.phase,
+        alpha: hubMark.alpha,
+        sx: hubMark.sx,
+        sy: hubMark.sy,
+        radiusPx: radiusCss,
+        labelAnchorX: hubMark.sx,
+        labelAnchorY: chosenCssY,
+        pickable: hubMark.pickable,
+        isFocused: Boolean(hubMark.isFocused),
+      });
     }
 
-    // 4. File Satellites (drawn in Detailed mode; semantic zoom adapts mark/label density only)
+    // 4. File Satellites (drawn in Detailed mode; exiting files fade stationary, non-pickable)
     const showFileLabels = vp.k >= 0.62 || Boolean(validFocusedAreaId);
-    const drawAsDotMark = vp.k < 0.62;
-    const occupiedFileLabels: Array<{ x: number; y: number; w: number; h: number }> = overview.hubs.map((h) => ({
-      x: vp.x + h.cx * vp.k - 70,
-      y: vp.y + (h.cy - h.radius) * vp.k - 4,
-      w: 140,
-      h: (h.radius * 2 + 28) * vp.k,
-    }));
+    const occupiedFileLabels: Array<{ x: number; y: number; w: number; h: number }> = hubList
+      .filter((h) => h.phase !== 'exiting')
+      .map((h) => {
+        const r = h.shape.kind === 'circle' ? h.shape.radiusPx : 24;
+        return {
+          x: h.sx - 70,
+          y: h.sy - r - 4,
+          w: 140,
+          h: r * 2 + 28 * vp.k,
+        };
+      });
     const pickableNodes: PickableGlyph[] = [];
     const nodeById = new Map<string, OverviewFileNode>();
-    for (let nIdx = 0; nIdx < visibleNodes.length; nIdx++) {
-      const item = visibleNodes[nIdx];
-      nodeById.set(item.id, item);
-      const isSel = selectedNodeId === item.id;
-      const isHov = hovered?.kind === 'node' && hovered.id === item.id;
-      const isPathNode = Boolean(highlightedPathNodeIds?.has(item.id));
-      const col = getAreaColor(item.areaId, theme);
+    const presentedNodesDiag: Array<Record<string, unknown>> = [];
+
+    for (let nIdx = 0; nIdx < visibleFileMarks.length; nIdx++) {
+      const fMark = visibleFileMarks[nIdx];
+      const isExiting = fMark.phase === 'exiting';
+      const isSel = !isExiting && selectedNodeId === fMark.id;
+      const isHov = fMark.pickable && hovered?.kind === 'node' && hovered.id === fMark.id;
+      const isPathNode = !isExiting && Boolean(highlightedPathNodeIds?.has(fMark.id));
+      const col = getAreaColor(fMark.areaId, theme);
+
       ctx.save();
-      if (drawAsDotMark) {
-        const dotR = Math.max(4.5 / Math.max(0.15, vp.k), item.radius);
-        pickableNodes.push({
-          id: item.id,
-          shape: 'circle',
-          sx: vp.x + item.cx * vp.k,
-          sy: vp.y + item.cy * vp.k,
-          rx: dotR * vp.k,
-          ry: dotR * vp.k,
-          order: nIdx,
-        });
+      ctx.globalAlpha = fMark.alpha;
+
+      if (fMark.shape.kind === 'circle') {
+        const dotR = fMark.shape.radiusPx;
+        if (fMark.pickable) {
+          pickableNodes.push({
+            id: fMark.id,
+            shape: 'circle',
+            sx: fMark.sx,
+            sy: fMark.sy,
+            rx: dotR,
+            ry: dotR,
+            order: nIdx,
+          });
+          if (fMark.meta) nodeById.set(fMark.id, fMark.meta);
+        }
         if (isSel || isHov || isPathNode) {
           ctx.save();
-          ctx.globalAlpha = isHov && !isSel && !isPathNode ? Math.max(0.25, hoverAlpha) : 0.95;
+          ctx.globalAlpha =
+            fMark.alpha * (isHov && !isSel && !isPathNode ? Math.max(0.25, hoverAlpha) : 0.95);
           ctx.beginPath();
-          ctx.arc(item.cx, item.cy, dotR + 3.5 / Math.max(0.15, vp.k), 0, Math.PI * 2);
-          ctx.strokeStyle = isPathNode || isSel ? (isLight ? '#4f46e5' : '#818cf8') : (isLight ? '#0f172a' : '#f8fafc');
-          ctx.lineWidth = 2.2 / Math.max(0.15, vp.k);
+          ctx.arc(fMark.sx, fMark.sy, dotR + 3.5, 0, Math.PI * 2);
+          ctx.strokeStyle =
+            isPathNode || isSel
+              ? isLight
+                ? '#4f46e5'
+                : '#818cf8'
+              : isLight
+                ? '#0f172a'
+                : '#f8fafc';
+          ctx.lineWidth = 2.2;
           ctx.stroke();
           ctx.restore();
         }
         ctx.beginPath();
-        ctx.arc(item.cx, item.cy, dotR, 0, Math.PI * 2);
+        ctx.arc(fMark.sx, fMark.sy, dotR, 0, Math.PI * 2);
         ctx.fillStyle = col;
-        ctx.globalAlpha = (selectedNodeId !== null || hasPathHighlight) && !isSel && !isHov && !isPathNode ? 0.42 : 0.92;
+        const dimOpacity =
+          (selectedNodeId !== null || hasPathHighlight) && !isSel && !isHov && !isPathNode
+            ? 0.42
+            : 0.92;
+        ctx.globalAlpha = fMark.alpha * dimOpacity;
         ctx.fill();
-        ctx.strokeStyle = isSel || isPathNode
-          ? (isLight ? '#4f46e5' : '#f8fafc')
-          : isHov
-            ? (isLight ? '#0f172a' : '#f8fafc')
-            : (isLight ? 'rgba(15, 23, 42, 0.28)' : 'rgba(15, 23, 42, 0.65)');
-        ctx.lineWidth = (isSel || isHov || isPathNode ? 2 : 1) / Math.max(0.2, vp.k);
+        ctx.strokeStyle =
+          isSel || isPathNode
+            ? isLight
+              ? '#4f46e5'
+              : '#f8fafc'
+            : isHov
+              ? isLight
+                ? '#0f172a'
+                : '#f8fafc'
+              : isLight
+                ? 'rgba(15, 23, 42, 0.28)'
+                : 'rgba(15, 23, 42, 0.65)';
+        ctx.lineWidth = (isSel || isHov || isPathNode ? 2 : 1) * Math.min(1, vp.k / Math.max(0.2, vp.k));
         ctx.stroke();
       } else {
-        const x = item.cx - item.width / 2;
-        const y = item.cy - item.height / 2;
-        pickableNodes.push({
-          id: item.id,
-          shape: 'rect',
-          sx: vp.x + item.cx * vp.k,
-          sy: vp.y + item.cy * vp.k,
-          rx: (item.width / 2) * vp.k,
-          ry: (item.height / 2) * vp.k,
-          order: nIdx,
-        });
+        const { widthPx, heightPx, cornerRadiusPx } = fMark.shape;
+        const x = fMark.sx - widthPx / 2;
+        const y = fMark.sy - heightPx / 2;
+        const cardScale = widthPx / 128;
+        if (fMark.pickable) {
+          pickableNodes.push({
+            id: fMark.id,
+            shape: 'rect',
+            sx: fMark.sx,
+            sy: fMark.sy,
+            rx: widthPx / 2,
+            ry: heightPx / 2,
+            order: nIdx,
+          });
+          if (fMark.meta) nodeById.set(fMark.id, fMark.meta);
+        }
         ctx.fillStyle = isSel
           ? isLight
             ? '#e0e7ff'
@@ -735,55 +1018,103 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
             : isLight
               ? '#cbd5e1'
               : '#2a3752';
-        ctx.lineWidth = isSel || isPathNode ? 2 : isHov ? 1.6 : 1;
-        roundRect2D(ctx, x, y, item.width, item.height, 6);
+        ctx.lineWidth = (isSel || isPathNode ? 2 : isHov ? 1.6 : 1) * cardScale;
+        roundRect2D(ctx, x, y, widthPx, heightPx, cornerRadiusPx);
         ctx.fill();
         ctx.stroke();
         ctx.fillStyle = col;
-        roundRect2D(ctx, x + 2, y + 4, 4, item.height - 8, 2);
+        roundRect2D(
+          ctx,
+          x + 2 * cardScale,
+          y + 4 * cardScale,
+          4 * cardScale,
+          Math.max(2, heightPx - 8 * cardScale),
+          2 * cardScale
+        );
         ctx.fill();
+
+        ctx.save();
+        ctx.translate(x, y);
+        ctx.scale(cardScale, cardScale);
         ctx.font = '500 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
         ctx.fillStyle = isLight ? '#0f172a' : '#f1f5f9';
         ctx.textAlign = 'left';
         ctx.textBaseline = 'middle';
         const lbl = fitTextMiddle(
-          item.label,
-          item.width - 18,
+          fMark.label,
+          128 - 18,
           (s) => ctx.measureText(s).width,
           ctx.font
         );
         const labelBox = {
-          x: vp.x + (x + 12) * vp.k,
-          y: vp.y + (item.cy - 6) * vp.k,
-          w: Math.min(item.width - 14, ctx.measureText(lbl).width) * vp.k,
-          h: 12 * vp.k,
+          x: x + 12 * cardScale,
+          y: fMark.sy - 6 * cardScale,
+          w: Math.min(128 - 14, ctx.measureText(lbl).width) * cardScale,
+          h: 12 * cardScale,
         };
-        const overlapsLabel = !isSel && !isHov && occupiedFileLabels.some(
-          (o) => labelBox.x < o.x + o.w && labelBox.x + labelBox.w > o.x && labelBox.y < o.y + o.h && labelBox.y + labelBox.h > o.y
-        );
+        const overlapsLabel =
+          !isSel &&
+          !isHov &&
+          occupiedFileLabels.some(
+            (o) =>
+              labelBox.x < o.x + o.w &&
+              labelBox.x + labelBox.w > o.x &&
+              labelBox.y < o.y + o.h &&
+              labelBox.y + labelBox.h > o.y
+          );
         if ((showFileLabels && !overlapsLabel) || isSel || isHov) {
-          occupiedFileLabels.push(labelBox);
-          ctx.fillText(lbl, x + 12, item.cy);
+          if (!isExiting) occupiedFileLabels.push(labelBox);
+          ctx.fillText(lbl, 12, 16);
         }
+        ctx.restore();
       }
+
       ctx.restore();
+
+      presentedNodesDiag.push({
+        id: fMark.id,
+        areaId: fMark.areaId,
+        label: fMark.label,
+        phase: fMark.phase,
+        alpha: fMark.alpha,
+        sx: fMark.sx,
+        sy: fMark.sy,
+        shape: fMark.shape.kind,
+        widthPx:
+          fMark.shape.kind === 'circle' ? fMark.shape.radiusPx * 2 : fMark.shape.widthPx,
+        heightPx:
+          fMark.shape.kind === 'circle' ? fMark.shape.radiusPx * 2 : fMark.shape.heightPx,
+        pickable: fMark.pickable,
+      });
     }
 
-    ctx.restore();
-    const pickableEdges: PickableEdge[] = [];
-    const edgeById = new Map<string, OverviewEdge>();
+    // Logical target edge representation & ledger (strictly excludes exiting ghosts)
+    const targetVisibleEdges = selectTargetEdges(overview, hoveredNodeId, hoveredAreaId);
     const represented = new Set<string>();
-    const edgeMarks = visibleEdges.filter((e) => e.kind !== 'membership').map((e) => {
-      const ids = e.rawEdge ? [e.rawEdge.id] : (effectiveStructure.areaEdges.find((a) => a.id === e.id)?.contributingEdges.map((c) => c.id) ?? []);
-      ids.forEach((id) => represented.add(id));
-      const pts = edgePoints(e).map((p) => ({ x: vp.x + p.x * vp.k, y: vp.y + p.y * vp.k }));
-      pickableEdges.push({ id: e.id, points: pts });
-      edgeById.set(e.id, e);
-      return { id: e.id, contributorIds: ids, points: pts };
-    });
+    const edgeMarks = targetVisibleEdges
+      .filter((e) => e.kind !== 'membership')
+      .map((e) => {
+        const ids = e.rawEdge
+          ? [e.rawEdge.id]
+          : effectiveStructure.areaEdges
+              .find((a) => a.id === e.id)
+              ?.contributingEdges.map((c) => c.id) ?? [];
+        ids.forEach((id) => represented.add(id));
+        const presented = scene.edges.get(`${e.kind}:${e.id}`);
+        const pts =
+          presented && presented.points.length >= 2
+            ? presented.points
+            : edgePoints(e).map((p) => ({ x: vp.x + p.x * vp.k, y: vp.y + p.y * vp.k }));
+        return { id: e.id, contributorIds: ids, points: pts };
+      });
+
+    const visibleNodes = visibleFileMarks
+      .filter((m) => m.phase !== 'exiting' && m.meta)
+      .map((m) => m.meta!);
+
     paintedRef.current = {
       nodes: visibleNodes,
-      edges: visibleEdges,
+      edges: targetVisibleEdges,
       hubs: overview.hubs,
       pickableNodes,
       pickableHubs,
@@ -794,33 +1125,158 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
       model: overview,
       vp: { ...vp },
     };
-    (window as unknown as Record<string,unknown>).__prebaseGraphPresentation = {
-      view:'areas',scopeKey:validFocusedAreaId,revisionKey:`${snapshot.repository_id}:${snapshot.revision}`,appearance:nodeAppearance,lod:detailRef.current?'detail':'overview',transitionPhase:animRafRef.current!==null?'animating':'settled',frameGeneration:frameGenRef.current,viewport:{...vp},safeBounds:{x:12,y:12,width:live.cssWidth-24,height:live.cssHeight-24},
-      cards:(nodeAppearance === 'detailed' ? visibleNodes : []).map(n => {
-        if (vp.k < 0.62) {
-          const r = Math.max(3.5, n.radius * vp.k);
-          return { id: n.id, x: vp.x + n.cx * vp.k - r, y: vp.y + n.cy * vp.k - r, width: r * 2, height: r * 2 };
-        }
-        return { id: n.id, x: vp.x + (n.cx - n.width / 2) * vp.k, y: vp.y + (n.cy - n.height / 2) * vp.k, width: n.width * vp.k, height: n.height * vp.k, fontSize: 11 };
-      }),
-      labels:paintedLabels,edges:edgeMarks,
-      ledger:{eligible:snapshot.edges.length,individual:visibleEdges.filter(e=>e.kind==='file').length,aggregate:visibleEdges.filter(e=>e.kind==='area_aggregate').length,represented:represented.size,deferred:snapshot.edges.length-represented.size,omitted:0}
+
+    const isAnimating =
+      activeTransitionRef.current !== null || animRafRef.current !== null;
+
+    presentedFrameRef.current = {
+      frameGeneration: frameGenRef.current,
+      transitionGeneration: activeTransitionGen,
+      fromScopeKey: activePlan ? activePlan.fromScopeKey : scene.scopeKey,
+      toScopeKey: scene.scopeKey,
+      appearance: nodeAppearance,
+      phase: isAnimating ? 'animating' : 'settled',
+      progress: scene.progress,
+      cssWidth: live.cssWidth,
+      cssHeight: live.cssHeight,
+      dpr: live.dpr,
+      viewport: { ...vp },
+      finalViewport: activePlan ? { ...activePlan.targetViewport } : { ...vp },
+      logicalTargetHubIds: scene.logicalTargetHubIds,
+      logicalTargetFileIds: scene.logicalTargetFileIds,
+      hubs: presentedHubsDiag,
+      nodes: presentedNodesDiag,
+      edges: presentedEdgesDiag,
+    };
+
+    (window as unknown as Record<string, unknown>).__prebaseGraphPresentation = {
+      view: 'areas',
+      scopeKey: validFocusedAreaId,
+      revisionKey: `${snapshot.repository_id}:${snapshot.revision}`,
+      appearance: nodeAppearance,
+      lod: detailRef.current ? 'detail' : 'overview',
+      transitionPhase: isAnimating ? 'animating' : 'settled',
+      frameGeneration: frameGenRef.current,
+      viewport: { ...vp },
+      safeBounds: {
+        x: 12,
+        y: 12,
+        width: live.cssWidth - 24,
+        height: live.cssHeight - 24,
+      },
+      cards: visibleFileMarks
+        .filter((m) => m.phase !== 'exiting')
+        .map((m) => {
+          if (m.shape.kind === 'circle') {
+            const r = Math.max(3.5, m.shape.radiusPx);
+            return { id: m.id, x: m.sx - r, y: m.sy - r, width: r * 2, height: r * 2 };
+          }
+          return {
+            id: m.id,
+            x: m.sx - m.shape.widthPx / 2,
+            y: m.sy - m.shape.heightPx / 2,
+            width: m.shape.widthPx,
+            height: m.shape.heightPx,
+            fontSize: 11,
+          };
+        }),
+      labels: paintedLabels,
+      edges: edgeMarks,
+      ledger: {
+        eligible: snapshot.edges.length,
+        individual: targetVisibleEdges.filter((e) => e.kind === 'file').length,
+        aggregate: targetVisibleEdges.filter((e) => e.kind === 'area_aggregate').length,
+        represented: represented.size,
+        deferred: Math.max(0, snapshot.edges.length - represented.size),
+        omitted: 0,
+      },
     };
   }, [
+    buildTargetScene,
     computeTargetViewport,
-    links, effectiveStructure, snapshot.edges,
+    effectiveStructure,
+    highlightedPathEdgeIds,
     hovered,
+    links,
     nodeAppearance,
     overview,
+    selectTargetEdges,
     selectedAggEdgeId,
     selectedAreaId,
     selectedEdgeId,
     selectedNodeId,
+    snapshot.edges.length,
+    snapshot.repository_id,
+    snapshot.revision,
     theme,
     validFocusedAreaId,
   ]);
 
   drawRef.current = drawFrame;
+
+  const startRearrangeTransition = useCallback(
+    (
+      sourceScene: PresentedAreaScene<OverviewHub, OverviewFileNode, OverviewEdge>,
+      targetVp: { x: number; y: number; k: number }
+    ) => {
+      cancelAnimation();
+      cancelTransition();
+      const m = metricsRef.current;
+      if (!m.valid || !isDocumentMotionEnabled() || !isVisibleRef.current || document.hidden) {
+        viewportRef.current = targetVp;
+        hasFittedRef.current = true;
+        requestDraw();
+        return;
+      }
+      const targetScene = buildTargetScene(targetVp, m.cssWidth, m.cssHeight);
+      const gen = ++transitionGenRef.current;
+      const plan = buildAreaFocusTransitionPlan({
+        transitionGeneration: gen,
+        sourceScene,
+        targetScene,
+      });
+      viewportRef.current = targetVp;
+      hasFittedRef.current = true;
+      activeTransitionRef.current = {
+        plan,
+        startTime: performance.now(),
+        durationMs: GRAPH_MOTION_TIMINGS.areaRearrangeMs,
+        generation: gen,
+      };
+      // Paint exact t=0 frame immediately so frame 1 never flashes destination layout
+      drawRef.current();
+      const step = () => {
+        const cur = activeTransitionRef.current;
+        if (!cur || cur.generation !== gen) {
+          transitionRafRef.current = null;
+          return;
+        }
+        if (!isVisibleRef.current || document.hidden || !isDocumentMotionEnabled()) {
+          activeTransitionRef.current = null;
+          transitionRafRef.current = null;
+          if (isVisibleRef.current && !document.hidden) {
+            drawRef.current();
+          }
+          return;
+        }
+        drawRef.current();
+        if (activeTransitionRef.current && activeTransitionRef.current.generation === gen) {
+          transitionRafRef.current = requestAnimationFrame(step);
+        } else {
+          transitionRafRef.current = null;
+        }
+      };
+      if (activeTransitionRef.current && activeTransitionRef.current.generation === gen) {
+        transitionRafRef.current = requestAnimationFrame(step);
+      }
+    },
+    [buildTargetScene, cancelAnimation, cancelTransition, requestDraw]
+  );
+
+  const computeTargetViewportRef = useRef(computeTargetViewport);
+  computeTargetViewportRef.current = computeTargetViewport;
+  const startRearrangeTransitionRef = useRef(startRearrangeTransition);
+  startRearrangeTransitionRef.current = startRearrangeTransition;
 
   useLayoutEffect(() => {
     const container = containerRef.current;
@@ -829,59 +1285,144 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
       const next = measureCanvasFrameMetrics(container);
       if (next.valid) {
         const prevValid = metricsRef.current.valid;
+        const sizeChanged =
+          prevValid &&
+          (Math.abs(next.cssWidth - metricsRef.current.cssWidth) > 0.5 ||
+            Math.abs(next.cssHeight - metricsRef.current.cssHeight) > 0.5);
         metricsRef.current = next;
         if (!prevValid || !hasFittedRef.current) {
           fitToViewRef.current(true);
+        } else if (sizeChanged && activeTransitionRef.current && lastPaintedSceneRef.current) {
+          const rebasedTarget = computeTargetViewportRef.current();
+          startRearrangeTransitionRef.current(lastPaintedSceneRef.current, rebasedTarget);
+          return;
         }
-        if (rafIdRef.current !== null) { cancelAnimationFrame(rafIdRef.current); rafIdRef.current = null; }
+        if (rafIdRef.current !== null) {
+          cancelAnimationFrame(rafIdRef.current);
+          rafIdRef.current = null;
+        }
         drawRef.current();
       }
     };
     measureAndDraw();
     const ro = new ResizeObserver(measureAndDraw);
     ro.observe(container);
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        cancelAnimation();
+        cancelTransition();
+        if (hoverAnimRafRef.current !== null) {
+          cancelAnimationFrame(hoverAnimRafRef.current);
+          hoverAnimRafRef.current = null;
+        }
+      } else {
+        requestDraw();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       ro.disconnect();
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       cancelAnimation();
+      cancelTransition();
       if (rafIdRef.current !== null) {
         cancelAnimationFrame(rafIdRef.current);
         rafIdRef.current = null;
       }
     };
-  }, [cancelAnimation]);
+  }, [cancelAnimation, cancelTransition, requestDraw]);
+
+  useEffect(() => {
+    if (!documentMotionEnabled && activeTransitionRef.current) {
+      cancelTransition();
+      requestDraw();
+    }
+  }, [documentMotionEnabled, cancelTransition, requestDraw]);
+
+  useEffect(() => {
+    if (!isVisible && activeTransitionRef.current) {
+      cancelTransition();
+    }
+  }, [isVisible, cancelTransition]);
 
   const prevAppearanceRef = useRef(nodeAppearance);
-  // Animate on area focus or appearance transitions and restore prior scope camera if saved
+  const prevFocusedAreaRef = useRef<string | null>(validFocusedAreaId);
+  // Continuity-preserving keyed rearrangement on area focus changes;
+  // appearance-only toggles preserve Campaign 31's immediate all-mark fit flight,
+  // and revision switches invalidate all ghosts cleanly.
   useLayoutEffect(() => {
+    const revisionKey = `${snapshot.repository_id}:${snapshot.revision}`;
     const nextScope = `${validFocusedAreaId ?? '__all__'}:${nodeAppearance}`;
-    if (prevScopeKeyRef.current === null) {
+    if (prevScopeKeyRef.current === null || prevRevisionKeyRef.current === null) {
       prevScopeKeyRef.current = nextScope;
+      prevRevisionKeyRef.current = revisionKey;
       prevAppearanceRef.current = nodeAppearance;
+      prevFocusedAreaRef.current = validFocusedAreaId;
       return;
     }
+
+    const revisionChanged = prevRevisionKeyRef.current !== revisionKey;
+    if (revisionChanged) {
+      prevRevisionKeyRef.current = revisionKey;
+      prevScopeKeyRef.current = nextScope;
+      prevAppearanceRef.current = nodeAppearance;
+      prevFocusedAreaRef.current = validFocusedAreaId;
+      cancelTransition();
+      lastPaintedSceneRef.current = null;
+      viewportByScopeRef.current.clear();
+      lastHubLabelChoiceRef.current.clear();
+      fitToView(true);
+      return;
+    }
+
+    const focusedAreaChanged = prevFocusedAreaRef.current !== validFocusedAreaId;
     const appearanceChanged = prevAppearanceRef.current !== nodeAppearance;
+    prevFocusedAreaRef.current = validFocusedAreaId;
     prevAppearanceRef.current = nodeAppearance;
     if (prevScopeKeyRef.current !== nextScope || appearanceChanged) {
       viewportByScopeRef.current.set(prevScopeKeyRef.current, { ...viewportRef.current });
       prevScopeKeyRef.current = nextScope;
+
       const saved = !appearanceChanged ? viewportByScopeRef.current.get(nextScope) : undefined;
-      if (saved && nextScope.startsWith('__all__:')) {
-        animateToViewport(saved, false, {
-          startPose: buildSafeTransitionStartViewport(
-            saved,
-            metricsRef.current.cssWidth,
-            metricsRef.current.cssHeight,
-            0.88
-          ),
+      const computed = computeTargetViewport();
+      const targetVp = saved && nextScope.startsWith('__all__:') ? saved : computed;
+      const priorScene = lastPaintedSceneRef.current;
+
+      if (
+        focusedAreaChanged &&
+        priorScene &&
+        priorScene.revisionKey === revisionKey &&
+        isDocumentMotionEnabled() &&
+        isVisibleRef.current &&
+        !document.hidden &&
+        metricsRef.current.valid
+      ) {
+        startRearrangeTransition(priorScene, targetVp);
+      } else if (
+        appearanceChanged &&
+        isDocumentMotionEnabled() &&
+        isVisibleRef.current &&
+        !document.hidden &&
+        metricsRef.current.valid
+      ) {
+        cancelTransition();
+        const m = metricsRef.current;
+        animateToViewport(targetVp, false, {
+          startPose: buildSafeTransitionStartViewport(targetVp, m.cssWidth, m.cssHeight, 0.88),
           durationMs: GRAPH_MOTION_TIMINGS.modeTransitionMs,
         });
       } else {
-        fitToView(false, true);
+        cancelTransition();
+        viewportRef.current = targetVp;
+        hasFittedRef.current = true;
+        requestDraw();
       }
     } else {
       requestDraw();
     }
   }, [
+    snapshot.repository_id,
+    snapshot.revision,
     validFocusedAreaId,
     nodeAppearance,
     overview,
@@ -892,9 +1433,11 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
     links,
     theme,
     isVisible,
-    animateToViewport,
+    cancelTransition,
+    computeTargetViewport,
     fitToView,
     requestDraw,
+    startRearrangeTransition,
   ]);
 
   useEffect(() => {
@@ -971,6 +1514,7 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
       const ready = () => {
         const painted = paintedRef.current, vp = viewportRef.current;
         return painted && painted.model === overview && animRafRef.current === null &&
+          transitionRafRef.current === null && activeTransitionRef.current === null &&
           painted.vp.x === vp.x && painted.vp.y === vp.y && painted.vp.k === vp.k ? painted : null;
       };
       (window as unknown as Record<string, unknown>).__prebaseNormal2DOverviewDebug = {
@@ -979,6 +1523,8 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
         getBounds: () => ({ ...overview.bounds }),
         getFitZoom: () => fitZoomRef.current,
         getFocusedAreaId: () => validFocusedAreaId,
+        getPresentedFrame: () =>
+          presentedFrameRef.current ? structuredClone(presentedFrameRef.current) : null,
         getAreas: () =>
           (ready()?.hubs ?? []).map((h) => ({
             areaId: h.areaId,
@@ -1036,6 +1582,10 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
     const duration = hovered ? 130 : 90;
     const t0 = performance.now();
     const step = (now: number) => {
+      if (!isVisibleRef.current || document.hidden) {
+        hoverAnimRafRef.current = null;
+        return;
+      }
       const p = Math.min(1, (now - t0) / duration);
       hoverProgressRef.current = startVal + (targetVal - startVal) * p;
       drawRef.current();
@@ -1243,7 +1793,9 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
           onChange={value => setLinks(value as typeof links)} />
         <span className="graph-context-hint">
           {nodeAppearance === 'compact'
-            ? `${overview.totalAreaCount} areas · ${overview.eligibleFileCount} files`
+            ? validFocusedAreaId
+              ? `${overview.hubs.length} of ${overview.totalAreaCount} areas · ${overview.eligibleFileCount} files in scope`
+              : `${overview.totalAreaCount} areas · ${overview.eligibleFileCount} files`
             : `${overview.nodes.length} files in scope`}
         </span>
         {validFocusedAreaId && <button type="button" className="hud-btn" onClick={() => {

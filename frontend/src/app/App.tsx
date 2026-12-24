@@ -1378,6 +1378,7 @@ export const App: React.FC = () => {
         setMissingFocusPath(null);
       } else if (selectedAreaId) {
         setRelationshipFocus({ kind: 'area', areaId: selectedAreaId });
+        setAreaMapFocusedAreaId(selectedAreaId);
         setMissingFocusPath(null);
       }
       setNetworkViewMode('2d');
@@ -2360,6 +2361,20 @@ export const App: React.FC = () => {
       setSelectedCycleGroup(null);
     }
   }, []);
+
+  const selectAreaInActiveView = useCallback(
+    (areaId: string | null) => {
+      handleSelectArea(areaId);
+      if (networkViewMode === '2d') {
+        if (network2DView === 'areas') {
+          setAreaMapFocusedAreaId(areaId);
+        } else if (network2DView === 'relationships') {
+          setRelationshipFocus(areaId ? { kind: 'area', areaId } : null);
+        }
+      }
+    },
+    [handleSelectArea, networkViewMode, network2DView]
+  );
 
   const handleSelectAreaEdge = useCallback((edge: AreaEdge | null) => {
     setSelectedAreaEdge(edge);
@@ -3783,7 +3798,7 @@ export const App: React.FC = () => {
                               setMissingFocusPath(null);
                             }
                           }}
-                          onSelectArea={(areaId) => handleSelectArea(areaId)}
+                          onSelectArea={(areaId) => selectAreaInActiveView(areaId)}
                           networkViewMode={networkViewMode}
                           onSwitchTo3D={() => handleSwitchNetworkMode('3d')}
                           aiEnabled={Boolean(aiReady?.enabled)}
@@ -3796,7 +3811,7 @@ export const App: React.FC = () => {
                           selectedAreaIds={selectedAreaIds}
                           selectedAreaEdge={selectedAreaEdge}
                           onSelectAreaEdge={handleSelectAreaEdge}
-                          onSelectArea={handleSelectArea}
+                          onSelectArea={selectAreaInActiveView}
                           onToggleArea={handleToggleArea}
                           onClearAreas={() => {
                             if (networkViewMode === '2d') {
@@ -4093,10 +4108,7 @@ export const App: React.FC = () => {
                             handleSelectFolder(folderPath);
                           }}
                           onSelectArea={(areaId) => {
-                            handleSelectArea(areaId);
-                            if (networkViewMode === '2d' && network2DView === 'relationships') {
-                              setRelationshipFocus({ kind: 'area', areaId });
-                            }
+                            selectAreaInActiveView(areaId);
                           }}
                         />
                       ) : (

@@ -50,6 +50,7 @@ import {
   quaternionSlerp,
   computeQuaternionToFacePoint,
   ensureCameraOrientation,
+  areCamerasEquivalent,
   LabelCollisionGrid,
   computeLabelPriorityScore,
   ScreenRect,
@@ -478,6 +479,13 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
           frameSnapshotMetaRef.current
             ? {
               ...frameSnapshotMetaRef.current,
+              committedCamera: { ...cameraRef.current },
+              isCameraAnimating: cameraAnimRef.current !== null,
+              isCameraSettled:
+                inertiaRafRef.current === null &&
+                cameraAnimRef.current === null &&
+                !isGraphGestureHeldRef.current &&
+                areCamerasEquivalent(frameSnapshotMetaRef.current.camera, cameraRef.current),
               anchors: Array.from(projectedAreaAnchorsRef.current.values()).map((a) => ({
                 areaId: a.area.id,
                 name: a.area.name,
@@ -494,8 +502,9 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
                 ...v,
               })),
               isInertiaActive: inertiaRafRef.current !== null,
+              isGestureHeld: isGraphGestureHeldRef.current,
               hasPendingRender:
-                isDirtyRef.current || rafIdRef.current !== null || inertiaRafRef.current !== null,
+                isDirtyRef.current || rafIdRef.current !== null || inertiaRafRef.current !== null || cameraAnimRef.current !== null,
             }
             : null,
         getRenderedAreaLabels: () => Array.from(renderedAreaLabelsRef.current.values()),

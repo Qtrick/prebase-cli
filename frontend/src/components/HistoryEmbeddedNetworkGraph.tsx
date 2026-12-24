@@ -434,6 +434,7 @@ export const HistoryEmbeddedNetworkGraph: React.FC<HistoryEmbeddedNetworkGraphPr
           layout2D && (
             <Comparison2DCanvas
               layout={layout2D}
+              revisionKey={pairKey}
               showLineChanges={showLineChanges}
               selectedNodeId={selectedNode?.id ?? null}
               selectedEdgeId={selectedEdge?.id ?? null}

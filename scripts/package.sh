@@ -19,10 +19,22 @@ PACKAGE_NAME="prebase-v${VERSION}-${OS}-${ARCH}"
 PACKAGE_PATH="${DIST_DIR}/${PACKAGE_NAME}.tar.gz"
 
 echo "--> Archiving ${PACKAGE_NAME}..."
-tar -czf "$PACKAGE_PATH" -C "$TARGET_DIR" prebase
+STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/prebase-pkg.XXXXXX")"
+trap 'rm -rf "$STAGE_DIR"' EXIT
+cp "$TARGET_DIR/prebase" "$STAGE_DIR/prebase"
+chmod 755 "$STAGE_DIR/prebase"
+cp "$ROOT_DIR/LICENSE" "$STAGE_DIR/LICENSE"
+cp "$ROOT_DIR/NOTICE.md" "$STAGE_DIR/NOTICE.md"
+tar -czf "$PACKAGE_PATH" -C "$STAGE_DIR" prebase LICENSE NOTICE.md
 
-# Verify archive integrity and non-emptiness
-tar -tzf "$PACKAGE_PATH" | grep -qx 'prebase'
+# Verify archive integrity, exact member allowlist, and non-emptiness
+ACTUAL_MEMBERS="$(tar -tzf "$PACKAGE_PATH" | sed 's|^\./||' | LC_ALL=C sort)"
+EXPECTED_MEMBERS="$(printf 'LICENSE\nNOTICE.md\nprebase\n' | LC_ALL=C sort)"
+if [ "$ACTUAL_MEMBERS" != "$EXPECTED_MEMBERS" ]; then
+    echo "Unexpected archive members:" >&2
+    echo "$ACTUAL_MEMBERS" >&2
+    exit 1
+fi
 test -s "$PACKAGE_PATH"
 
 echo "--> Computing SHA256 checksum..."

@@ -1,10 +1,10 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
+  Comparison2DAreaHub,
   Comparison2DEdge,
   Comparison2DLayout,
   Comparison2DNode,
   formatLineStatsLabel,
-  hitTestComparison2D,
   projectComparisonPaint,
 } from '../utils/comparison2DLayout';
 import {
@@ -12,6 +12,7 @@ import {
   GRAPH_MOTION_TIMINGS,
   interpolateViewport2D,
   isDocumentMotionEnabled,
+  useDocumentMotionEnabled,
 } from '../utils/motionPolicy';
 import { chooseDetailLevel } from '../utils/graphPresentation';
 import { fitTextMiddle } from '../utils/textFitting';
@@ -29,9 +30,24 @@ import {
 } from '../utils/viewport2DMath';
 import { getAreaColor } from '../graphs/network/fileTypeColors';
 import { GraphHoverTooltip, type GraphHoverTooltipTarget } from '../graphs/relationship/GraphHoverTooltip';
+import {
+  buildAreaFocusTransitionPlan,
+  buildPresentedAreaScene,
+  sampleAreaFocusTransition,
+  type AreaFocusTransitionPlan,
+  type PresentedAreaScene,
+  type PresentedMark,
+} from '../graphs/relationship/areaFocusTransition';
+import {
+  pickEdgeAtScreenPoint,
+  pickGlyphAtScreenPoint,
+  type PickableEdge,
+  type PickableGlyph,
+} from '../graphs/relationship/graphPicking';
 
 interface Comparison2DCanvasProps {
   layout: Comparison2DLayout;
+  revisionKey?: string;
   showLineChanges: boolean;
   selectedNodeId: string | null;
   selectedEdgeId: string | null;
@@ -113,6 +129,7 @@ function edgeColor(status: Comparison2DEdge['status'], isLight: boolean): string
 
 export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
   layout,
+  revisionKey = 'comparison-default',
   showLineChanges,
   selectedNodeId,
   selectedEdgeId,
@@ -138,13 +155,38 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
   });
   const viewportRef = useRef<{ x: number; y: number; k: number }>({ x: 0, y: 0, k: 1 });
   const detailRef = useRef(false);
-  const paintedLayoutRef = useRef<{source: Comparison2DLayout;painted:Comparison2DLayout;vp:{x:number;y:number;k:number}} | null>(null);
+  const paintedLayoutRef = useRef<{
+    source: Comparison2DLayout;
+    vp: { x: number; y: number; k: number };
+    pickableNodes: PickableGlyph[];
+    pickableHubs: PickableGlyph[];
+    pickableEdges: PickableEdge[];
+    nodeById: Map<string, PresentedMark<Comparison2DNode>>;
+    hubById: Map<string, PresentedMark<Comparison2DAreaHub>>;
+    edgeById: Map<string, Comparison2DEdge>;
+  } | null>(null);
   const fitZoomRef = useRef<number>(1);
   const hasFittedRef = useRef(false);
   const prevFocusedAreaRef = useRef<string | null>(layout.focusedAreaId);
+  const prevRevisionKeyRef = useRef<string>(revisionKey);
   const frameGenRef = useRef(0);
   const rafIdRef = useRef<number | null>(null);
   const animRafRef = useRef<number | null>(null);
+  const transitionRafRef = useRef<number | null>(null);
+  const transitionGenRef = useRef(0);
+  const lastPaintedSceneRef = useRef<PresentedAreaScene<
+    Comparison2DAreaHub,
+    Comparison2DNode,
+    Comparison2DEdge
+  > | null>(null);
+  const activeTransitionRef = useRef<{
+    plan: AreaFocusTransitionPlan<Comparison2DAreaHub, Comparison2DNode, Comparison2DEdge>;
+    startTime: number;
+    durationMs: number;
+    generation: number;
+  } | null>(null);
+  const presentedFrameRef = useRef<Record<string, unknown> | null>(null);
+  const documentMotionEnabled = useDocumentMotionEnabled();
   const dragRef = useRef<{
     active: boolean;
     moved: boolean;
@@ -162,6 +204,14 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
   isVisibleRef.current = isVisible;
   const drawRef = useRef<() => void>(() => {});
 
+  const cancelTransition = useCallback(() => {
+    if (transitionRafRef.current !== null) {
+      cancelAnimationFrame(transitionRafRef.current);
+      transitionRafRef.current = null;
+    }
+    activeTransitionRef.current = null;
+  }, []);
+
   const cancelAnimation = useCallback(() => {
     if (animRafRef.current !== null) {
       cancelAnimationFrame(animRafRef.current);
@@ -172,7 +222,7 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
   const requestDraw = useCallback(() => {
     if (!isVisibleRef.current) return;
     if (typeof document !== 'undefined' && document.hidden) return;
-    if (rafIdRef.current !== null) return;
+    if (rafIdRef.current !== null || transitionRafRef.current !== null) return;
     rafIdRef.current = requestAnimationFrame(() => {
       rafIdRef.current = null;
       drawRef.current();
@@ -235,23 +285,77 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
   );
 
   const fitToBounds = useCallback(
-    (immediate = false, safeStructuralTransition = false) => {
+    (immediate = false) => {
+      cancelTransition();
       const target = computeTargetViewport();
-      if (safeStructuralTransition && !immediate && isDocumentMotionEnabled()) {
-        const m = metricsRef.current;
-        const startPose = buildSafeTransitionStartViewport(target, m.cssWidth, m.cssHeight, 0.88);
-        animateToViewport(target, false, {
-          startPose,
-          durationMs: GRAPH_MOTION_TIMINGS.modeTransitionMs,
-        });
-        return;
-      }
       animateToViewport(target, immediate);
     },
-    [animateToViewport, computeTargetViewport]
+    [animateToViewport, cancelTransition, computeTargetViewport]
   );
   const computeTargetViewportRef = useRef(computeTargetViewport);
   computeTargetViewportRef.current = computeTargetViewport;
+
+  const buildComparisonTargetScene = useCallback(
+    (
+      targetVp: { x: number; y: number; k: number },
+      cssWidth: number,
+      cssHeight: number
+    ): PresentedAreaScene<Comparison2DAreaHub, Comparison2DNode, Comparison2DEdge> => {
+      const targetFiles = layout.appearance === 'compact' ? [] : layout.nodes;
+      const targetEdges =
+        layout.appearance === 'compact'
+          ? layout.edges.filter((e) => e.kind === 'area_aggregate')
+          : layout.edges;
+      return buildPresentedAreaScene<Comparison2DAreaHub, Comparison2DNode, Comparison2DEdge>({
+        revisionKey,
+        scopeKey: `${layout.focusedAreaId ?? '__all__'}:${layout.appearance}`,
+        appearance: layout.appearance,
+        cssWidth,
+        cssHeight,
+        viewport: targetVp,
+        minHubScreenRadius: 13,
+        minDotScreenRadius: 4.5,
+        hubs: layout.areas.map((a) => ({
+          id: a.id,
+          areaId: a.areaId,
+          title: a.title,
+          cx: a.cx,
+          cy: a.cy,
+          radius: a.radius,
+          isFocused: a.isFocused,
+          isExternalContext: a.isExternalContext,
+          totalCount: a.totalCount,
+          visibleCount: a.visibleNodeCount,
+          collapsedCount: a.collapsedCount,
+          meta: a,
+        })),
+        files: targetFiles.map((n) => ({
+          id: n.id,
+          areaId: n.areaId,
+          label: n.label,
+          cx: n.cx,
+          cy: n.cy,
+          radius: n.radius,
+          width: n.width,
+          height: n.height,
+          dotMode: targetVp.k < 0.62,
+          meta: n,
+        })),
+        edges: targetEdges.map((e) => ({
+          id: e.id,
+          kind: e.kind,
+          sourceId: e.sourceId,
+          targetId: e.targetId,
+          sourceAreaId: e.sourceAreaId,
+          targetAreaId: e.targetAreaId,
+          count: e.count,
+          isBidirectional: e.isBidirectional,
+          meta: e,
+        })),
+      });
+    },
+    [layout, revisionKey]
+  );
 
   const drawFrame = useCallback(() => {
     if (!isVisibleRef.current) return;
@@ -278,89 +382,164 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
     const vp = viewportRef.current;
     frameGenRef.current += 1;
 
-    ctx.save();
-    ctx.translate(vp.x, vp.y);
-    ctx.scale(vp.k, vp.k);
+    detailRef.current =
+      chooseDetailLevel(vp.k, detailRef.current ? 'detail' : 'overview') === 'detail';
 
-    detailRef.current = chooseDetailLevel(vp.k,detailRef.current?'detail':'overview') === 'detail';
-    const painted = projectComparisonPaint(layout,vp,live.cssWidth,live.cssHeight,detailRef.current);
+    let scene: PresentedAreaScene<Comparison2DAreaHub, Comparison2DNode, Comparison2DEdge>;
+    let activePlan: AreaFocusTransitionPlan<
+      Comparison2DAreaHub,
+      Comparison2DNode,
+      Comparison2DEdge
+    > | null = null;
+    let activeTransitionGen = transitionGenRef.current;
+
+    const activeTr = activeTransitionRef.current;
+    if (activeTr) {
+      if (!isDocumentMotionEnabled() || document.hidden) {
+        activeTransitionRef.current = null;
+        if (transitionRafRef.current !== null) {
+          cancelAnimationFrame(transitionRafRef.current);
+          transitionRafRef.current = null;
+        }
+        scene = buildComparisonTargetScene(vp, live.cssWidth, live.cssHeight);
+      } else {
+        const rawP = Math.min(
+          1,
+          Math.max(0, (performance.now() - activeTr.startTime) / activeTr.durationMs)
+        );
+        scene = sampleAreaFocusTransition(activeTr.plan, rawP, vp);
+        activePlan = activeTr.plan;
+        activeTransitionGen = activeTr.generation;
+        if (rawP >= 1) {
+          activeTransitionRef.current = null;
+          if (transitionRafRef.current !== null) {
+            cancelAnimationFrame(transitionRafRef.current);
+            transitionRafRef.current = null;
+          }
+          // Rebuild target scene from current props/state so mid-flight filter/selection updates land cleanly.
+          scene = buildComparisonTargetScene(vp, live.cssWidth, live.cssHeight);
+        }
+      }
+    } else {
+      scene = buildComparisonTargetScene(vp, live.cssWidth, live.cssHeight);
+    }
+
+    lastPaintedSceneRef.current = scene;
+
     const showFileLabels = vp.k >= 0.54 || Boolean(layout.focusedAreaId);
     const hoveredNodeId = hoveredTarget?.kind === 'node' ? hoveredTarget.id : null;
     const hoveredEdgeId = hoveredTarget?.kind === 'edge' ? hoveredTarget.id : null;
     const hoveredAreaId = hoveredTarget?.kind === 'area' ? hoveredTarget.id : null;
 
-    // 1. Dependency edges (area-to-area aggregates and focused file-to-file edges) behind hubs & spokes
-    for (const edge of painted.edges) {
-      if (edge.kind === 'membership') continue;
+    const visibleFileMarks: PresentedMark<Comparison2DNode>[] = [];
+    const visibleFileIds = new Set<string>();
+    if (layout.appearance === 'detailed') {
+      for (const mark of scene.files.values()) {
+        if (mark.alpha <= 0.01) continue;
+        const sw =
+          mark.shape.kind === 'circle'
+            ? Math.max(8, mark.shape.radiusPx * 2)
+            : Math.max(8, mark.shape.widthPx);
+        const sh =
+          mark.shape.kind === 'circle'
+            ? Math.max(8, mark.shape.radiusPx * 2)
+            : Math.max(8, mark.shape.heightPx);
+        if (
+          mark.sx + sw / 2 < 0 ||
+          mark.sy + sh / 2 < 0 ||
+          mark.sx - sw / 2 > live.cssWidth ||
+          mark.sy - sh / 2 > live.cssHeight
+        ) {
+          continue;
+        }
+        visibleFileMarks.push(mark);
+        visibleFileIds.add(mark.id);
+      }
+    }
+
+    const screenScale = Math.max(0.55, vp.k);
+    const arrowScale = Math.max(0.6, vp.k);
+    const pickableEdges: PickableEdge[] = [];
+    const edgeById = new Map<string, Comparison2DEdge>();
+    const presentedEdgesDiag: Array<Record<string, unknown>> = [];
+
+    // 1. Dependency edges behind hubs & spokes
+    for (const edge of scene.edges.values()) {
+      if (edge.kind === 'membership' || edge.alpha <= 0.01) continue;
+      if (
+        edge.kind === 'file' &&
+        !visibleFileIds.has(edge.sourceId) &&
+        !visibleFileIds.has(edge.targetId)
+      ) {
+        continue;
+      }
+      const compEdge = edge.meta;
+      const edgeStatus = compEdge?.status ?? 'context';
+      const uncertain = Boolean(compEdge?.uncertain);
       const isEdgeSel = selectedEdgeId === edge.id;
       const isEdgeHov = hoveredEdgeId === edge.id;
       const isIncidentToSel =
         selectedNodeId !== null &&
         (edge.sourceId === selectedNodeId || edge.targetId === selectedNodeId);
-      const col = isEdgeSel || isEdgeHov
-        ? (isLight ? '#4f46e5' : '#818cf8')
-        : edgeColor(edge.status, isLight);
+      const col =
+        isEdgeSel || isEdgeHov
+          ? isLight
+            ? '#4f46e5'
+            : '#818cf8'
+          : edgeColor(edgeStatus, isLight);
 
       ctx.save();
       ctx.strokeStyle = col;
       ctx.fillStyle = col;
-      const baseWidth = edge.kind === 'area_aggregate' ? Math.min(2.8, 1.3 + Math.log2(edge.count + 1) * 0.45) : 1.3;
-      ctx.lineWidth = (isEdgeSel || isEdgeHov ? baseWidth + 1.1 : baseWidth) / Math.max(0.55, vp.k);
-      ctx.globalAlpha =
+      const baseWidth =
+        edge.kind === 'area_aggregate'
+          ? Math.min(2.8, 1.3 + Math.log2(edge.count + 1) * 0.45)
+          : 1.3;
+      ctx.lineWidth =
+        ((isEdgeSel || isEdgeHov ? baseWidth + 1.1 : baseWidth) / screenScale) * vp.k;
+      const baseAlpha =
         isEdgeSel || isEdgeHov || isIncidentToSel
           ? 0.96
           : edge.kind === 'area_aggregate'
             ? 0.62
             : 0.72;
-      if (edge.uncertain || edge.status === 'removed') {
-        ctx.setLineDash([5 / Math.max(0.6, vp.k), 4 / Math.max(0.6, vp.k)]);
+      ctx.globalAlpha = baseAlpha * edge.alpha;
+      if (uncertain || edgeStatus === 'removed') {
+        const dashScale = vp.k / Math.max(0.6, vp.k);
+        ctx.setLineDash([5 * dashScale, 4 * dashScale]);
       }
-
-      const dx = edge.targetX - edge.sourceX;
-      const dy = edge.targetY - edge.sourceY;
-      const len = Math.hypot(dx, dy) || 1;
-      const nx = -dy / len;
-      const ny = dx / len;
-      const curveOffset = edge.isBidirectional ? Math.min(26, len * 0.14) : 0;
-      const ctrlX = (edge.sourceX + edge.targetX) / 2 + nx * curveOffset;
-      const ctrlY = (edge.sourceY + edge.targetY) / 2 + ny * curveOffset;
 
       ctx.beginPath();
-      ctx.moveTo(edge.sourceX, edge.sourceY);
-      if (curveOffset > 0) {
-        ctx.quadraticCurveTo(ctrlX, ctrlY, edge.targetX, edge.targetY);
-      } else {
-        ctx.lineTo(edge.targetX, edge.targetY);
-      }
+      ctx.moveTo(edge.q0x, edge.q0y);
+      ctx.quadraticCurveTo(edge.q1x, edge.q1y, edge.q2x, edge.q2y);
       ctx.stroke();
       ctx.setLineDash([]);
 
-      // Arrowhead at target boundary
-      const angle = curveOffset > 0
-        ? Math.atan2(edge.targetY - ctrlY, edge.targetX - ctrlX)
-        : Math.atan2(dy, dx);
-      const headLen = (edge.kind === 'area_aggregate' ? 8 : 6.5) / Math.max(0.6, vp.k);
-      ctx.beginPath();
-      ctx.moveTo(edge.targetX, edge.targetY);
-      ctx.lineTo(
-        edge.targetX - headLen * Math.cos(angle - Math.PI / 6),
-        edge.targetY - headLen * Math.sin(angle - Math.PI / 6)
-      );
-      ctx.lineTo(
-        edge.targetX - headLen * Math.cos(angle + Math.PI / 6),
-        edge.targetY - headLen * Math.sin(angle + Math.PI / 6)
-      );
-      ctx.closePath();
-      ctx.fill();
+      if (edge.hasArrow) {
+        const headLen = ((edge.kind === 'area_aggregate' ? 8 : 6.5) / arrowScale) * vp.k;
+        const clampedHeadLen = Math.min(
+          headLen,
+          Math.max(4, Math.hypot(edge.q2x - edge.q0x, edge.q2y - edge.q0y) * 0.65)
+        );
+        ctx.beginPath();
+        ctx.moveTo(edge.q2x, edge.q2y);
+        ctx.lineTo(
+          edge.q2x - clampedHeadLen * Math.cos(edge.arrowAngle - Math.PI / 6),
+          edge.q2y - clampedHeadLen * Math.sin(edge.arrowAngle - Math.PI / 6)
+        );
+        ctx.lineTo(
+          edge.q2x - clampedHeadLen * Math.cos(edge.arrowAngle + Math.PI / 6),
+          edge.q2y - clampedHeadLen * Math.sin(edge.arrowAngle + Math.PI / 6)
+        );
+        ctx.closePath();
+        ctx.fill();
+      }
 
-      // Restrained count pill on selected/hovered aggregate edge
-      if (edge.kind === 'area_aggregate' && (isEdgeSel || isEdgeHov)) {
-        const lx = curveOffset > 0 ? (edge.sourceX + 2 * ctrlX + edge.targetX) / 4 : (edge.sourceX + edge.targetX) / 2;
-        const ly = curveOffset > 0 ? (edge.sourceY + 2 * ctrlY + edge.targetY) / 4 : (edge.sourceY + edge.targetY) / 2;
-        const invScale = 1 / Math.max(0.45, vp.k);
+      if (edge.kind === 'area_aggregate' && edge.pickable && (isEdgeSel || isEdgeHov)) {
+        const lx = (edge.q0x + 2 * edge.q1x + edge.q2x) / 4;
+        const ly = (edge.q0y + 2 * edge.q1y + edge.q2y) / 4;
         ctx.save();
         ctx.translate(lx, ly);
-        ctx.scale(invScale, invScale);
         ctx.font = '600 11px ui-monospace, SFMono-Regular, Menlo, monospace';
         const txt = `${edge.count}`;
         const tw = Math.max(18, ctx.measureText(txt).width + 10);
@@ -378,73 +557,134 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
       }
 
       ctx.restore();
+
+      if (edge.pickable && compEdge) {
+        pickableEdges.push({ id: edge.id, points: edge.points });
+        edgeById.set(edge.id, compEdge);
+      }
+      presentedEdgesDiag.push({
+        id: edge.id,
+        kind: edge.kind,
+        sourceId: edge.sourceId,
+        targetId: edge.targetId,
+        sourceAreaId: edge.sourceAreaId,
+        targetAreaId: edge.targetAreaId,
+        classKind: edge.classKind,
+        trimStart: edge.trimStart,
+        trimEnd: edge.trimEnd,
+        alpha: edge.alpha,
+        hasArrow: edge.hasArrow,
+        arrowAngle: edge.arrowAngle,
+        pickable: edge.pickable,
+        points: edge.points,
+      });
     }
 
     // 2. Subordinate membership spokes (hub -> file)
-    ctx.save();
-    ctx.strokeStyle = isLight ? 'rgba(100, 116, 139, 0.28)' : 'rgba(148, 163, 184, 0.24)';
-    ctx.lineWidth = 1 / Math.max(0.6, vp.k);
-    ctx.beginPath();
-    for (const edge of painted.edges) {
-      if (edge.kind !== 'membership') continue;
-      ctx.moveTo(edge.sourceX, edge.sourceY);
-      ctx.lineTo(edge.targetX, edge.targetY);
+    for (const edge of scene.edges.values()) {
+      if (edge.kind !== 'membership' || edge.alpha <= 0.01) continue;
+      if (!visibleFileIds.has(edge.targetId)) continue;
+      ctx.save();
+      ctx.strokeStyle = isLight ? 'rgba(100, 116, 139, 0.28)' : 'rgba(148, 163, 184, 0.24)';
+      ctx.globalAlpha = edge.alpha;
+      ctx.lineWidth = (1 / arrowScale) * vp.k;
+      ctx.beginPath();
+      ctx.moveTo(edge.q0x, edge.q0y);
+      ctx.lineTo(edge.q2x, edge.q2y);
+      ctx.stroke();
+      ctx.restore();
     }
-    ctx.stroke();
-    ctx.restore();
 
-    // 3. Area Hub Nodes (circular hubs — never rectangular boxes)
-    const hubLabelScale = Math.max(1, 11.5 / Math.max(0.2, 12 * vp.k));
-    for (const hub of layout.areas) {
-      const isAreaHovered = !hub.isFocused && hoveredAreaId === hub.areaId;
+    // 3. Area Hub Nodes
+    const pickableHubs: PickableGlyph[] = [];
+    const hubById = new Map<string, PresentedMark<Comparison2DAreaHub>>();
+    const presentedHubsDiag: Array<Record<string, unknown>> = [];
+    const hubList = Array.from(scene.hubs.values());
+    hubList.sort((a, b) => (a.phase === 'exiting' ? 0 : 1) - (b.phase === 'exiting' ? 0 : 1));
+
+    for (let hIdx = 0; hIdx < hubList.length; hIdx++) {
+      const hubMark = hubList[hIdx];
+      if (hubMark.alpha <= 0.01 || !hubMark.meta) continue;
+      const hub = hubMark.meta;
+      const radiusCss = hubMark.shape.kind === 'circle' ? hubMark.shape.radiusPx : hub.radius * vp.k;
+      const isExiting = hubMark.phase === 'exiting';
+      const isAreaHovered =
+        !isExiting && !hub.isFocused && hubMark.pickable && hoveredAreaId === hub.areaId;
       const dominantStatusColor =
         hub.addedCount > 0 && hub.removedCount === 0 && hub.modifiedCount === 0
           ? statusColor('Added', isLight)
           : hub.removedCount > 0 && hub.addedCount === 0 && hub.modifiedCount === 0
             ? statusColor('Removed', isLight)
             : hub.changedCount > 0
-              ? (isLight ? '#4f46e5' : '#818cf8')
-              : (isLight ? '#64748b' : '#94a3b8');
+              ? isLight
+                ? '#4f46e5'
+                : '#818cf8'
+              : isLight
+                ? '#64748b'
+                : '#94a3b8';
+
+      if (hubMark.pickable) {
+        pickableHubs.push({
+          id: hub.areaId,
+          shape: 'circle',
+          sx: hubMark.sx,
+          sy: hubMark.sy,
+          rx: radiusCss,
+          ry: radiusCss,
+          order: hIdx,
+        });
+        hubById.set(hub.areaId, hubMark);
+      }
 
       ctx.save();
-      // Outer subtle ring when focused or hovered
-      if (hub.isFocused || isAreaHovered) {
+      ctx.globalAlpha = hubMark.alpha;
+
+      if (!isExiting && (hub.isFocused || isAreaHovered)) {
         ctx.beginPath();
-        ctx.arc(hub.cx, hub.cy, hub.radius + 5, 0, Math.PI * 2);
+        ctx.arc(hubMark.sx, hubMark.sy, radiusCss + 5 * vp.k, 0, Math.PI * 2);
         ctx.strokeStyle = isLight ? 'rgba(79, 70, 229, 0.45)' : 'rgba(129, 140, 248, 0.45)';
-        ctx.lineWidth = 2 / Math.max(0.6, vp.k);
+        ctx.lineWidth = (2 / arrowScale) * vp.k;
         ctx.stroke();
       }
 
-      // Main hub circle
       ctx.beginPath();
-      ctx.arc(hub.cx, hub.cy, hub.radius, 0, Math.PI * 2);
-      ctx.fillStyle = hub.isFocused
-        ? (isLight ? '#eef2ff' : '#1e2b4d')
+      ctx.arc(hubMark.sx, hubMark.sy, radiusCss, 0, Math.PI * 2);
+      ctx.fillStyle = !isExiting && hub.isFocused
+        ? isLight
+          ? '#eef2ff'
+          : '#1e2b4d'
         : isAreaHovered
-          ? (isLight ? '#e0e7ff' : '#233154')
+          ? isLight
+            ? '#e0e7ff'
+            : '#233154'
           : hub.isExternalContext
-            ? (isLight ? '#f1f5f9' : '#141d31')
-            : (isLight ? '#ffffff' : '#111a2e');
+            ? isLight
+              ? '#f1f5f9'
+              : '#141d31'
+            : isLight
+              ? '#ffffff'
+              : '#111a2e';
       ctx.fill();
       ctx.strokeStyle = dominantStatusColor;
-      ctx.lineWidth = (hub.isFocused || isAreaHovered ? 2.4 : 1.8) / Math.max(0.6, vp.k);
+      ctx.lineWidth = ((!isExiting && hub.isFocused) || isAreaHovered ? 2.4 : 1.8) * (vp.k / Math.max(0.6, vp.k));
       ctx.stroke();
 
-      // Count inside hub
+      const innerScale = radiusCss / Math.max(1, hub.radius);
+      ctx.save();
+      ctx.translate(hubMark.sx, hubMark.sy);
+      ctx.scale(innerScale, innerScale);
       ctx.font = '600 11px ui-monospace, SFMono-Regular, Menlo, monospace';
       ctx.fillStyle = isLight ? '#0f172a' : '#f1f5f9';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(String(hub.changedCount || hub.totalCount), hub.cx, hub.cy);
+      ctx.fillText(String(hub.changedCount || hub.totalCount), 0, 0);
 
-      // Collapsed satellite indicator (+N) at top-right of hub
       if (hub.collapsedCount > 0) {
         const badgeText = `+${hub.collapsedCount}`;
         ctx.font = '600 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
         const bw = Math.max(20, ctx.measureText(badgeText).width + 8);
-        const bx = hub.cx + hub.radius * 0.65;
-        const by = hub.cy - hub.radius * 0.78;
+        const bx = hub.radius * 0.65;
+        const by = -hub.radius * 0.78;
         ctx.fillStyle = isLight ? '#eef2ff' : '#1e293b';
         ctx.strokeStyle = isLight ? '#a5b4fc' : '#475569';
         ctx.lineWidth = 1;
@@ -454,12 +694,12 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
         ctx.fillStyle = isLight ? '#4338ca' : '#c7d2fe';
         ctx.fillText(badgeText, bx, by);
       }
+      ctx.restore();
 
-      // Concise area hub label below hub at readable screen-space size
+      const lblScale = Math.max(vp.k, 12 / 11.5);
       ctx.save();
-      ctx.translate(hub.cx, hub.cy + hub.radius + 6);
-      const effectiveScale = Math.max(hubLabelScale,12/(11.5*vp.k));
-      ctx.scale(effectiveScale, effectiveScale);
+      ctx.translate(hubMark.sx, hubMark.sy + radiusCss + 6 * Math.max(0.85, vp.k));
+      ctx.scale(lblScale, lblScale);
       ctx.font = '600 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
       const title = fitTextMiddle(
         hub.title,
@@ -478,37 +718,87 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
       ctx.restore();
 
       ctx.restore();
+
+      presentedHubsDiag.push({
+        id: hubMark.id,
+        areaId: hub.areaId,
+        title: hub.title,
+        phase: hubMark.phase,
+        alpha: hubMark.alpha,
+        sx: hubMark.sx,
+        sy: hubMark.sy,
+        radiusPx: radiusCss,
+        pickable: hubMark.pickable,
+        isFocused: hub.isFocused,
+      });
     }
 
     // 4. File Satellite Nodes
-    for (const item of painted.nodes) {
-      const isSel = selectedNodeId === item.id;
-      const isHov = hoveredNodeId === item.id;
+    const pickableNodes: PickableGlyph[] = [];
+    const nodeById = new Map<string, PresentedMark<Comparison2DNode>>();
+    const presentedNodesDiag: Array<Record<string, unknown>> = [];
+
+    for (let nIdx = 0; nIdx < visibleFileMarks.length; nIdx++) {
+      const fMark = visibleFileMarks[nIdx];
+      const item = fMark.meta;
+      if (!item) continue;
+      const isExiting = fMark.phase === 'exiting';
+      const isSel = !isExiting && selectedNodeId === item.id;
+      const isHov = fMark.pickable && hoveredNodeId === item.id;
       const col = statusColor(item.status, isLight);
       const glyph = statusGlyph(item.status);
       const stats = showLineChanges ? formatLineStatsLabel(item.entry) : null;
 
       ctx.save();
-      if (layout.appearance === 'compact' || vp.k < 0.62) {
+      ctx.globalAlpha = fMark.alpha;
+
+      if (fMark.shape.kind === 'circle') {
+        const dotR = fMark.shape.radiusPx;
+        const unitScale = dotR / Math.max(1, item.radius);
+        if (fMark.pickable) {
+          pickableNodes.push({
+            id: item.id,
+            shape: 'circle',
+            sx: fMark.sx,
+            sy: fMark.sy,
+            rx: dotR,
+            ry: dotR,
+            order: nIdx,
+          });
+          nodeById.set(item.id, fMark);
+        }
+        ctx.save();
+        ctx.translate(fMark.sx, fMark.sy);
+        ctx.scale(unitScale, unitScale);
         if (isSel || isHov) {
           ctx.beginPath();
-          ctx.arc(item.cx, item.cy, item.radius + 4, 0, Math.PI * 2);
+          ctx.arc(0, 0, item.radius + 4, 0, Math.PI * 2);
           ctx.strokeStyle = isSel
-            ? (isLight ? '#4f46e5' : '#818cf8')
-            : (isLight ? 'rgba(79,70,229,0.4)' : 'rgba(129,140,248,0.4)');
+            ? isLight
+              ? '#4f46e5'
+              : '#818cf8'
+            : isLight
+              ? 'rgba(79,70,229,0.4)'
+              : 'rgba(129,140,248,0.4)';
           ctx.lineWidth = 2;
           ctx.stroke();
         }
         ctx.beginPath();
-        ctx.arc(item.cx, item.cy, item.radius, 0, Math.PI * 2);
+        ctx.arc(0, 0, item.radius, 0, Math.PI * 2);
         ctx.fillStyle = isSel
-          ? (isLight ? '#e0e7ff' : '#1e2b4d')
+          ? isLight
+            ? '#e0e7ff'
+            : '#1e2b4d'
           : isHov
-            ? (isLight ? '#f8fafc' : '#1b2640')
-            : (isLight ? '#ffffff' : '#0f172a');
+            ? isLight
+              ? '#f8fafc'
+              : '#1b2640'
+            : isLight
+              ? '#ffffff'
+              : '#0f172a';
         ctx.fill();
         ctx.save();
-        ctx.globalAlpha = 0.22;
+        ctx.globalAlpha = fMark.alpha * 0.22;
         ctx.fillStyle = getAreaColor(item.areaId, theme);
         ctx.fill();
         ctx.restore();
@@ -524,7 +814,7 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
         ctx.fillStyle = col;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
-        ctx.fillText(glyph, item.cx, item.cy + 0.5);
+        ctx.fillText(glyph, 0, 0.5);
 
         if (showFileLabels || isSel || isHov) {
           ctx.font = `${item.status !== 'unchanged' ? '600' : '400'} 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
@@ -538,38 +828,89 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
             (s: string) => ctx.measureText(s).width,
             ctx.font
           );
-          ctx.fillText(label, item.cx, item.cy + item.radius + 4);
+          ctx.fillText(label, 0, item.radius + 4);
         }
+        if (stats && stats.kind !== 'none' && (showFileLabels || isSel || isHov)) {
+          const topY = -item.radius - 12;
+          ctx.font = '600 11px ui-monospace, SFMono-Regular, Menlo, monospace';
+          ctx.textBaseline = 'middle';
+          if (stats.kind === 'counts' && stats.additions !== null && stats.deletions !== null) {
+            const addText = `+${stats.additions}`;
+            const delText = `−${stats.deletions}`;
+            const addW = ctx.measureText(addText).width;
+            const delW = ctx.measureText(delText).width;
+            const gap = 5;
+            const startX = -(addW + gap + delW) / 2;
+            ctx.textAlign = 'left';
+            ctx.fillStyle = isLight ? '#15803d' : '#34d399';
+            ctx.fillText(addText, startX, topY);
+            ctx.fillStyle = isLight ? '#b91c1c' : '#f87171';
+            ctx.fillText(delText, startX + addW + gap, topY);
+          } else {
+            ctx.textAlign = 'center';
+            ctx.fillStyle = isLight ? '#64748b' : '#94a3b8';
+            ctx.fillText(stats.text, 0, topY);
+          }
+        }
+        ctx.restore();
       } else {
-        // Detailed file card centered at same (cx, cy)
+        const { widthPx, heightPx, cornerRadiusPx } = fMark.shape;
+        const unitScale = widthPx / Math.max(1, item.width);
+        if (fMark.pickable) {
+          pickableNodes.push({
+            id: item.id,
+            shape: 'rect',
+            sx: fMark.sx,
+            sy: fMark.sy,
+            rx: widthPx / 2,
+            ry: heightPx / 2,
+            order: nIdx,
+          });
+          nodeById.set(item.id, fMark);
+        }
+        ctx.save();
+        ctx.translate(fMark.sx, fMark.sy);
+        ctx.scale(unitScale, unitScale);
+        const rx = -item.width / 2;
+        const ry = -item.height / 2;
         ctx.fillStyle = isSel
-          ? (isLight ? '#e0e7ff' : '#1e2b4d')
+          ? isLight
+            ? '#e0e7ff'
+            : '#1e2b4d'
           : isHov
-            ? (isLight ? '#f8fafc' : '#19243d')
-            : (isLight ? '#ffffff' : '#0f172a');
+            ? isLight
+              ? '#f8fafc'
+              : '#19243d'
+            : isLight
+              ? '#ffffff'
+              : '#0f172a';
         ctx.strokeStyle = isSel
-          ? (isLight ? '#4f46e5' : '#818cf8')
+          ? isLight
+            ? '#4f46e5'
+            : '#818cf8'
           : isHov
             ? col
-            : (isLight ? '#cbd5e1' : '#2a3752');
+            : isLight
+              ? '#cbd5e1'
+              : '#2a3752';
         ctx.lineWidth = isSel ? 2 : 1;
         if (item.status === 'Removed') {
           ctx.setLineDash([4, 2]);
         }
-        roundRect2D(ctx, item.x, item.y, item.width, item.height, 6);
+        roundRect2D(ctx, rx, ry, item.width, item.height, cornerRadiusPx / Math.max(0.01, unitScale));
         ctx.fill();
         ctx.stroke();
         ctx.setLineDash([]);
 
         ctx.fillStyle = col;
-        roundRect2D(ctx, item.x + 2, item.y + 4, 4, item.height - 8, 2);
+        roundRect2D(ctx, rx + 2, ry + 4, 4, item.height - 8, 2);
         ctx.fill();
 
         ctx.font = '700 11px ui-monospace, SFMono-Regular, Menlo, monospace';
         ctx.fillStyle = col;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
-        ctx.fillText(glyph, item.x + 15, item.cy);
+        ctx.fillText(glyph, rx + 15, 0);
 
         if (showFileLabels || isSel || isHov) {
           ctx.font = `${item.status !== 'unchanged' ? '600' : '400'} 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
@@ -582,7 +923,7 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
             (s: string) => ctx.measureText(s).width,
             ctx.font
           );
-          ctx.fillText(label, item.x + 24, item.cy - 6);
+          ctx.fillText(label, rx + 24, -6);
 
           ctx.font = '400 11px ui-monospace, SFMono-Regular, Menlo, monospace';
           ctx.fillStyle = isLight ? '#64748b' : '#94a3b8';
@@ -592,43 +933,153 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
             (s: string) => ctx.measureText(s).width,
             ctx.font
           );
-          ctx.fillText(sub, item.x + 24, item.cy + 9);
+          ctx.fillText(sub, rx + 24, 9);
         }
-      }
-
-      // Line-change annotations above node when enabled
-      if (stats && stats.kind !== 'none' && (showFileLabels || isSel || isHov)) {
-        const topY = layout.appearance === 'compact' ? item.cy - item.radius - 12 : item.y - 11;
-        ctx.font = '600 11px ui-monospace, SFMono-Regular, Menlo, monospace';
-        ctx.textBaseline = 'middle';
-        if (stats.kind === 'counts' && stats.additions !== null && stats.deletions !== null) {
-          const addText = `+${stats.additions}`;
-          const delText = `−${stats.deletions}`;
-          const addW = ctx.measureText(addText).width;
-          const delW = ctx.measureText(delText).width;
-          const gap = 5;
-          const totalW = addW + gap + delW;
-          const startX = item.cx - totalW / 2;
-          ctx.textAlign = 'left';
-          ctx.fillStyle = isLight ? '#15803d' : '#34d399';
-          ctx.fillText(addText, startX, topY);
-          ctx.fillStyle = isLight ? '#b91c1c' : '#f87171';
-          ctx.fillText(delText, startX + addW + gap, topY);
-        } else {
-          ctx.textAlign = 'center';
-          ctx.fillStyle = isLight ? '#64748b' : '#94a3b8';
-          ctx.fillText(stats.text, item.cx, topY);
+        if (stats && stats.kind !== 'none' && (showFileLabels || isSel || isHov)) {
+          const topY = ry - 11;
+          ctx.font = '600 11px ui-monospace, SFMono-Regular, Menlo, monospace';
+          ctx.textBaseline = 'middle';
+          if (stats.kind === 'counts' && stats.additions !== null && stats.deletions !== null) {
+            const addText = `+${stats.additions}`;
+            const delText = `−${stats.deletions}`;
+            const addW = ctx.measureText(addText).width;
+            const delW = ctx.measureText(delText).width;
+            const gap = 5;
+            const startX = -(addW + gap + delW) / 2;
+            ctx.textAlign = 'left';
+            ctx.fillStyle = isLight ? '#15803d' : '#34d399';
+            ctx.fillText(addText, startX, topY);
+            ctx.fillStyle = isLight ? '#b91c1c' : '#f87171';
+            ctx.fillText(delText, startX + addW + gap, topY);
+          } else {
+            ctx.textAlign = 'center';
+            ctx.fillStyle = isLight ? '#64748b' : '#94a3b8';
+            ctx.fillText(stats.text, 0, topY);
+          }
         }
+        ctx.restore();
       }
 
       ctx.restore();
+
+      presentedNodesDiag.push({
+        id: item.id,
+        areaId: item.areaId,
+        label: item.label,
+        phase: fMark.phase,
+        alpha: fMark.alpha,
+        sx: fMark.sx,
+        sy: fMark.sy,
+        pickable: fMark.pickable,
+      });
     }
 
-    ctx.restore();
-    paintedLayoutRef.current = {source:layout,painted,vp:{...vp}};
-  }, [computeTargetViewport, hoveredTarget, layout, selectedEdgeId, selectedNodeId, showLineChanges, theme]);
+    const isAnimating =
+      activeTransitionRef.current !== null || animRafRef.current !== null;
+
+    presentedFrameRef.current = {
+      frameGeneration: frameGenRef.current,
+      transitionGeneration: activeTransitionGen,
+      fromScopeKey: activePlan ? activePlan.fromScopeKey : scene.scopeKey,
+      toScopeKey: scene.scopeKey,
+      appearance: layout.appearance,
+      phase: isAnimating ? 'animating' : 'settled',
+      progress: scene.progress,
+      cssWidth: live.cssWidth,
+      cssHeight: live.cssHeight,
+      dpr: live.dpr,
+      viewport: { ...vp },
+      finalViewport: activePlan ? { ...activePlan.targetViewport } : { ...vp },
+      logicalTargetHubIds: scene.logicalTargetHubIds,
+      logicalTargetFileIds: scene.logicalTargetFileIds,
+      hubs: presentedHubsDiag,
+      nodes: presentedNodesDiag,
+      edges: presentedEdgesDiag,
+    };
+
+    paintedLayoutRef.current = {
+      source: layout,
+      vp: { ...vp },
+      pickableNodes,
+      pickableHubs,
+      pickableEdges,
+      nodeById,
+      hubById,
+      edgeById,
+    };
+  }, [
+    buildComparisonTargetScene,
+    computeTargetViewport,
+    hoveredTarget,
+    layout,
+    selectedEdgeId,
+    selectedNodeId,
+    showLineChanges,
+    theme,
+  ]);
 
   drawRef.current = drawFrame;
+
+  const startRearrangeTransition = useCallback(
+    (
+      sourceScene: PresentedAreaScene<Comparison2DAreaHub, Comparison2DNode, Comparison2DEdge>,
+      targetVp: { x: number; y: number; k: number }
+    ) => {
+      cancelAnimation();
+      cancelTransition();
+      const m = metricsRef.current;
+      if (!m.valid || !isDocumentMotionEnabled() || !isVisibleRef.current || document.hidden) {
+        viewportRef.current = targetVp;
+        hasFittedRef.current = true;
+        requestDraw();
+        return;
+      }
+      const targetScene = buildComparisonTargetScene(targetVp, m.cssWidth, m.cssHeight);
+      const gen = ++transitionGenRef.current;
+      const plan = buildAreaFocusTransitionPlan({
+        transitionGeneration: gen,
+        sourceScene,
+        targetScene,
+      });
+      viewportRef.current = targetVp;
+      hasFittedRef.current = true;
+      activeTransitionRef.current = {
+        plan,
+        startTime: performance.now(),
+        durationMs: GRAPH_MOTION_TIMINGS.areaRearrangeMs,
+        generation: gen,
+      };
+      drawRef.current();
+      const step = () => {
+        const cur = activeTransitionRef.current;
+        if (!cur || cur.generation !== gen) {
+          transitionRafRef.current = null;
+          return;
+        }
+        if (!isVisibleRef.current || document.hidden || !isDocumentMotionEnabled()) {
+          activeTransitionRef.current = null;
+          transitionRafRef.current = null;
+          if (isVisibleRef.current && !document.hidden) {
+            drawRef.current();
+          }
+          return;
+        }
+        drawRef.current();
+        if (activeTransitionRef.current && activeTransitionRef.current.generation === gen) {
+          transitionRafRef.current = requestAnimationFrame(step);
+        } else {
+          transitionRafRef.current = null;
+        }
+      };
+      if (activeTransitionRef.current && activeTransitionRef.current.generation === gen) {
+        transitionRafRef.current = requestAnimationFrame(step);
+      }
+    },
+    [buildComparisonTargetScene, cancelAnimation, cancelTransition, requestDraw]
+  );
+
+  const startRearrangeTransitionRef = useRef(startRearrangeTransition);
+  startRearrangeTransitionRef.current = startRearrangeTransition;
 
   // ResizeObserver & DPR sync
   useEffect(() => {
@@ -638,10 +1089,20 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
       const next = measureCanvasFrameMetrics(container);
       if (next.valid) {
         const prevValid = metricsRef.current.valid;
+        const sizeChanged =
+          prevValid &&
+          (Math.abs(next.cssWidth - metricsRef.current.cssWidth) > 0.5 ||
+            Math.abs(next.cssHeight - metricsRef.current.cssHeight) > 0.5);
         metricsRef.current = next;
         if (!prevValid || !hasFittedRef.current) {
           viewportRef.current = computeTargetViewportRef.current();
           hasFittedRef.current = true;
+        } else if (sizeChanged && activeTransitionRef.current && lastPaintedSceneRef.current) {
+          startRearrangeTransitionRef.current(
+            lastPaintedSceneRef.current,
+            computeTargetViewportRef.current()
+          );
+          return;
         }
         requestDraw();
       }
@@ -652,6 +1113,7 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
     const onVis = () => {
       if (document.hidden) {
         cancelAnimation();
+        cancelTransition();
       } else {
         requestDraw();
       }
@@ -661,25 +1123,91 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
       ro.disconnect();
       document.removeEventListener('visibilitychange', onVis);
       cancelAnimation();
+      cancelTransition();
       if (rafIdRef.current !== null) {
         cancelAnimationFrame(rafIdRef.current);
         rafIdRef.current = null;
       }
     };
-  }, [cancelAnimation, requestDraw]);
+  }, [cancelAnimation, cancelTransition, requestDraw]);
+
+  useEffect(() => {
+    if (!documentMotionEnabled && activeTransitionRef.current) {
+      cancelTransition();
+      requestDraw();
+    }
+  }, [documentMotionEnabled, cancelTransition, requestDraw]);
+
+  useEffect(() => {
+    if (!isVisible && activeTransitionRef.current) {
+      cancelTransition();
+    }
+  }, [isVisible, cancelTransition]);
 
   const prevAppearanceRef = useRef(layout.appearance);
-  // Animate on area focus or appearance transitions; keep camera stable on annotation toggles
-  useEffect(() => {
-    const appearanceChanged = prevAppearanceRef.current !== layout.appearance;
-    prevAppearanceRef.current = layout.appearance;
-    if (prevFocusedAreaRef.current !== layout.focusedAreaId || appearanceChanged) {
+  // Continuity-preserving rearrangement on area focus or appearance changes;
+  // revision switches invalidate all ghosts cleanly.
+  useLayoutEffect(() => {
+    if (prevRevisionKeyRef.current !== revisionKey) {
+      prevRevisionKeyRef.current = revisionKey;
       prevFocusedAreaRef.current = layout.focusedAreaId;
-      fitToBounds(false, true);
+      prevAppearanceRef.current = layout.appearance;
+      cancelTransition();
+      lastPaintedSceneRef.current = null;
+      fitToBounds(true);
+      return;
+    }
+
+    const focusedAreaChanged = prevFocusedAreaRef.current !== layout.focusedAreaId;
+    const appearanceChanged = prevAppearanceRef.current !== layout.appearance;
+    prevFocusedAreaRef.current = layout.focusedAreaId;
+    prevAppearanceRef.current = layout.appearance;
+    if (focusedAreaChanged || appearanceChanged) {
+      const targetVp = computeTargetViewport();
+      const priorScene = lastPaintedSceneRef.current;
+      if (
+        focusedAreaChanged &&
+        priorScene &&
+        priorScene.revisionKey === revisionKey &&
+        isDocumentMotionEnabled() &&
+        isVisibleRef.current &&
+        !document.hidden &&
+        metricsRef.current.valid
+      ) {
+        startRearrangeTransition(priorScene, targetVp);
+      } else if (
+        appearanceChanged &&
+        isDocumentMotionEnabled() &&
+        isVisibleRef.current &&
+        !document.hidden &&
+        metricsRef.current.valid
+      ) {
+        cancelTransition();
+        const m = metricsRef.current;
+        animateToViewport(targetVp, false, {
+          startPose: buildSafeTransitionStartViewport(targetVp, m.cssWidth, m.cssHeight, 0.88),
+          durationMs: GRAPH_MOTION_TIMINGS.modeTransitionMs,
+        });
+      } else {
+        fitToBounds(true);
+      }
     } else {
       requestDraw();
     }
-  }, [layout, selectedNodeId, selectedEdgeId, showLineChanges, theme, isVisible, fitToBounds, requestDraw]);
+  }, [
+    revisionKey,
+    layout,
+    selectedNodeId,
+    selectedEdgeId,
+    showLineChanges,
+    theme,
+    isVisible,
+    cancelTransition,
+    computeTargetViewport,
+    fitToBounds,
+    requestDraw,
+    startRearrangeTransition,
+  ]);
 
   const lastFitTriggerRef = useRef(fitViewTrigger);
   useEffect(() => {
@@ -720,12 +1248,20 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
     [cancelAnimation, requestDraw]
   );
 
+  const lastZoomInTriggerRef = useRef(zoomInTrigger);
   useEffect(() => {
-    if (zoomInTrigger > 0) applyZoomFactor(1.14);
+    if (zoomInTrigger > 0 && zoomInTrigger !== lastZoomInTriggerRef.current) {
+      lastZoomInTriggerRef.current = zoomInTrigger;
+      applyZoomFactor(1.14);
+    }
   }, [zoomInTrigger, applyZoomFactor]);
 
+  const lastZoomOutTriggerRef = useRef(zoomOutTrigger);
   useEffect(() => {
-    if (zoomOutTrigger > 0) applyZoomFactor(1 / 1.14);
+    if (zoomOutTrigger > 0 && zoomOutTrigger !== lastZoomOutTriggerRef.current) {
+      lastZoomOutTriggerRef.current = zoomOutTrigger;
+      applyZoomFactor(1 / 1.14);
+    }
   }, [zoomOutTrigger, applyZoomFactor]);
 
   useEffect(() => {
@@ -761,11 +1297,22 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
       const ready = () => {
         const frame = paintedLayoutRef.current, vp = viewportRef.current;
         return frame && frame.source === layout && animRafRef.current === null &&
+          transitionRafRef.current === null && activeTransitionRef.current === null &&
           frame.vp.x === vp.x && frame.vp.y === vp.y && frame.vp.k === vp.k ? frame : null;
+      };
+      const readyPainted = () => {
+        const frame = ready();
+        if (!frame) return null;
+        const m = metricsRef.current;
+        const w = m.valid ? m.cssWidth : 480;
+        const h = m.valid ? m.cssHeight : 360;
+        return projectComparisonPaint(layout, frame.vp, w, h, detailRef.current);
       };
       (window as unknown as Record<string, unknown>).__prebaseHistoryCompare2DDebug = {
         getFrameGeneration: () => frameGenRef.current,
         getViewport: () => ({ ...viewportRef.current }),
+        getPresentedFrame: () =>
+          presentedFrameRef.current ? structuredClone(presentedFrameRef.current) : null,
         getMetrics: () => ({
           ...metricsRef.current,
           counts: layout.counts,
@@ -776,7 +1323,7 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
           showLineChanges,
         }),
         getAreas: () =>
-          (ready()?.painted.areas ?? []).map((a) => ({
+          (readyPainted()?.areas ?? []).map((a) => ({
             areaId: a.areaId,
             title: a.title,
             changedCount: a.changedCount,
@@ -789,7 +1336,7 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
             screenY: paintedLayoutRef.current!.vp.y + a.cy * paintedLayoutRef.current!.vp.k,
           })),
         getEdges: () =>
-          (ready()?.painted.edges ?? [])
+          (readyPainted()?.edges ?? [])
             .filter((e) => e.kind !== 'membership')
             .map((e) => ({
               id: e.id,
@@ -802,7 +1349,7 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
             })),
         getProjectedNodes: () => {
           const vp = viewportRef.current;
-          return (ready()?.painted.nodes ?? []).map((n) => ({
+          return (readyPainted()?.nodes ?? []).map((n) => ({
             id: n.id,
             relativePath: n.relativePath,
             status: n.status,
@@ -892,58 +1439,64 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
           const rect = canvas.getBoundingClientRect();
           const sx = e.clientX - rect.left;
           const sy = e.clientY - rect.top;
-          const wx = (sx - painted.vp.x) / painted.vp.k;
-          const wy = (sy - painted.vp.y) / painted.vp.k;
-          const hit = hitTestComparison2D(painted.painted, wx, wy, painted.vp.k);
+          const nodePick = pickGlyphAtScreenPoint(sx, sy, painted.pickableNodes, 6);
+          const pickedNode = nodePick ? painted.nodeById.get(nodePick.id) : undefined;
+          const hubPick = !pickedNode ? pickGlyphAtScreenPoint(sx, sy, painted.pickableHubs, 6) : null;
+          const pickedHub = hubPick ? painted.hubById.get(hubPick.id) : undefined;
+          const edgePick = !pickedNode && !pickedHub ? pickEdgeAtScreenPoint(sx, sy, painted.pickableEdges, 7) : null;
+          const pickedEdge = edgePick ? painted.edgeById.get(edgePick.id) : undefined;
+
           const next =
-            hit?.kind === 'node'
-              ? { kind: 'node' as const, id: hit.node.id }
-              : hit?.kind === 'area' && !hit.area.isFocused
-                ? { kind: 'area' as const, id: hit.area.areaId }
-                : hit?.kind === 'edge'
-                  ? { kind: 'edge' as const, id: hit.edge.id }
+            pickedNode && pickedNode.meta
+              ? { kind: 'node' as const, id: pickedNode.meta.id }
+              : pickedHub && pickedHub.meta && !pickedHub.meta.isFocused
+                ? { kind: 'area' as const, id: pickedHub.meta.areaId }
+                : pickedEdge
+                  ? { kind: 'edge' as const, id: pickedEdge.id }
                   : null;
           setHoveredTarget((prev) =>
             prev?.kind === next?.kind && prev?.id === next?.id ? prev : next
           );
-          if (hit?.kind === 'node') {
-            const renameFrom = hit.node.entry?.old_path;
-            const statusText = renameFrom ? `${hit.node.status} (from ${renameFrom})` : String(hit.node.status);
+          if (pickedNode && pickedNode.meta) {
+            const node = pickedNode.meta;
+            const renameFrom = node.entry?.old_path;
+            const statusText = renameFrom ? `${node.status} (from ${renameFrom})` : String(node.status);
             setHoverTooltip({
-              id: hit.node.id,
+              id: node.id,
               kind: 'node',
-              screenX: painted.vp.x + hit.node.cx * painted.vp.k,
-              screenY: painted.vp.y + hit.node.cy * painted.vp.k,
-              radiusX: hit.node.radius * painted.vp.k,
-              radiusY: hit.node.radius * painted.vp.k,
-              title: hit.node.label,
-              subtitle: hit.node.entry?.path ?? hit.node.areaId,
+              screenX: pickedNode.sx,
+              screenY: pickedNode.sy,
+              radiusX: pickedNode.shape.kind === 'circle' ? pickedNode.shape.radiusPx : pickedNode.shape.widthPx / 2,
+              radiusY: pickedNode.shape.kind === 'circle' ? pickedNode.shape.radiusPx : pickedNode.shape.heightPx / 2,
+              title: node.label,
+              subtitle: node.entry?.path ?? node.areaId,
               meta: statusText,
-              accentColor: getAreaColor(hit.node.areaId, theme),
+              accentColor: getAreaColor(node.areaId, theme),
             });
-          } else if (hit?.kind === 'area' && !hit.area.isFocused) {
+          } else if (pickedHub && pickedHub.meta && !pickedHub.meta.isFocused) {
+            const area = pickedHub.meta;
             setHoverTooltip({
-              id: hit.area.areaId,
+              id: area.areaId,
               kind: 'area',
-              screenX: painted.vp.x + hit.area.cx * painted.vp.k,
-              screenY: painted.vp.y + hit.area.cy * painted.vp.k,
-              radiusX: hit.area.radius * painted.vp.k,
-              radiusY: hit.area.radius * painted.vp.k,
-              title: hit.area.title,
-              subtitle: hit.area.areaId !== hit.area.title ? hit.area.areaId : undefined,
-              meta: `${hit.area.totalCount} files`,
-              accentColor: getAreaColor(hit.area.areaId, theme),
+              screenX: pickedHub.sx,
+              screenY: pickedHub.sy,
+              radiusX: pickedHub.shape.kind === 'circle' ? pickedHub.shape.radiusPx : area.radius,
+              radiusY: pickedHub.shape.kind === 'circle' ? pickedHub.shape.radiusPx : area.radius,
+              title: area.title,
+              subtitle: area.areaId !== area.title ? area.areaId : undefined,
+              meta: `${area.totalCount} files`,
+              accentColor: getAreaColor(area.areaId, theme),
             });
-          } else if (hit?.kind === 'edge') {
+          } else if (pickedEdge) {
             setHoverTooltip({
-              id: hit.edge.id,
+              id: pickedEdge.id,
               kind: 'edge',
               screenX: sx,
               screenY: sy,
               radiusX: 6,
               radiusY: 6,
-              title: `${hit.edge.sourceAreaId} → ${hit.edge.targetAreaId}`,
-              meta: `${hit.edge.status} · ${hit.edge.count} ${hit.edge.count === 1 ? 'relation' : 'relations'}`,
+              title: `${pickedEdge.sourceAreaId} → ${pickedEdge.targetAreaId}`,
+              meta: `${pickedEdge.status} · ${pickedEdge.count} ${pickedEdge.count === 1 ? 'relation' : 'relations'}`,
             });
           } else {
             setHoverTooltip(null);
@@ -962,17 +1515,26 @@ export const Comparison2DCanvas: React.FC<Comparison2DCanvasProps> = ({
             const canvas = canvasRef.current;
             if (!painted || painted.source !== layout || !canvas) return;
             const rect = canvas.getBoundingClientRect();
-            const wx = (e.clientX - rect.left - painted.vp.x) / painted.vp.k;
-            const wy = (e.clientY - rect.top - painted.vp.y) / painted.vp.k;
-            const hit = hitTestComparison2D(painted.painted, wx, wy, painted.vp.k);
-            if (hit?.kind === 'node') {
-              onSelectNode(hit.node);
-            } else if (hit?.kind === 'area' && !hit.area.isFocused && onFocusArea) {
+            const sx = e.clientX - rect.left;
+            const sy = e.clientY - rect.top;
+            const nodePick = pickGlyphAtScreenPoint(sx, sy, painted.pickableNodes, 6);
+            const pickedNode = nodePick ? painted.nodeById.get(nodePick.id) : undefined;
+            if (pickedNode && pickedNode.meta) {
+              onSelectNode(pickedNode.meta);
+              return;
+            }
+            const hubPick = pickGlyphAtScreenPoint(sx, sy, painted.pickableHubs, 6);
+            const pickedHub = hubPick ? painted.hubById.get(hubPick.id) : undefined;
+            if (pickedHub && pickedHub.meta && !pickedHub.meta.isFocused && onFocusArea) {
               onSelectNode(null);
               onSelectEdge(null);
-              onFocusArea(hit.area.areaId);
-            } else if (hit?.kind === 'edge') {
-              onSelectEdge(hit.edge);
+              onFocusArea(pickedHub.meta.areaId);
+              return;
+            }
+            const edgePick = pickEdgeAtScreenPoint(sx, sy, painted.pickableEdges, 7);
+            const pickedEdge = edgePick ? painted.edgeById.get(edgePick.id) : undefined;
+            if (pickedEdge) {
+              onSelectEdge(pickedEdge);
             } else {
               onSelectNode(null);
               onSelectEdge(null);

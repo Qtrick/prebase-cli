@@ -1,6 +1,13 @@
-# PreBase CLI — Third-Party Notices and Attributions
+# PreBase — Notices and Attributions
 
-PreBase CLI is a local-first codebase intelligence tool licensed under either the MIT License or Apache License 2.0.
+Copyright 2026 PreBase
+
+PreBase is a local-first codebase intelligence tool licensed under the
+Apache License, Version 2.0 (see [LICENSE](LICENSE)).
+
+Earlier revisions of PreBase were offered under dual MIT / Apache-2.0 terms.
+Current distributions are licensed exclusively under the Apache License, Version 2.0,
+while retaining all applicable historical and third-party notices below.
 
 ## Open Source Software Attributions
 

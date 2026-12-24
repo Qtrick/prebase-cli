@@ -15,6 +15,7 @@ export const MOTION_TIMINGS = {
 export const GRAPH_MOTION_TIMINGS = {
   fitMs: 400,
   modeTransitionMs: 480,
+  areaRearrangeMs: 520,
 } as const;
 
 export interface CameraPose2D {

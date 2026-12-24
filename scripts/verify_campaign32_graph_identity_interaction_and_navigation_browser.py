@@ -109,12 +109,15 @@ def main() -> int:
                     # 2. Focused Area map: crates/prebase-server calm Auto edges (< 80 vs baseline 207)
                     page.locator('input.search-input').fill('crates/prebase-server')
                     page.locator('[role="option"], .search-result-item').first.click()
-                    area = page.evaluate('() => window.__prebaseNormal2DOverviewDebug.getAreas().find(a => a.areaId === "crates/prebase-server")')
-                    assert area is not None
+                    area = poll_until(
+                        page,
+                        '() => window.__prebaseNormal2DOverviewDebug?.getAreas?.().find(a => a.areaId === "crates/prebase-server") || null',
+                        description='prebase-server area settled after search selection',
+                    )
                     page.mouse.click(box['x'] + area['screenX'], box['y'] + area['screenY'])
                     poll_until(
                         page,
-                        '() => window.__prebaseGraphPresentation?.scopeKey === "crates/prebase-server" ? window.__prebaseGraphPresentation : null',
+                        '() => window.__prebaseGraphPresentation?.scopeKey === "crates/prebase-server" && window.__prebaseGraphPresentation?.transitionPhase === "settled" ? window.__prebaseGraphPresentation : null',
                         description='prebase-server focused',
                     )
                     wait_settled(page)

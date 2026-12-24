@@ -152,8 +152,11 @@ def main() -> int:
                     # Focus frontend/src/graphs while Compact -> must stay Compact
                     page.locator('input.search-input').fill('frontend/src/graphs')
                     page.locator('[role="option"], .search-result-item').first.click()
-                    area = page.evaluate('() => window.__prebaseNormal2DOverviewDebug.getAreas().find(a => a.areaId === "frontend/src/graphs")')
-                    assert area is not None
+                    area = poll_until(
+                        page,
+                        '() => window.__prebaseNormal2DOverviewDebug?.getAreas?.().find(a => a.areaId === "frontend/src/graphs") || null',
+                        description='graphs area settled after search selection',
+                    )
                     page.mouse.click(box['x'] + area['screenX'], box['y'] + area['screenY'])
                     poll_until(page, '() => window.__prebaseNormal2DOverviewDebug?.getFocusedAreaId() === "frontend/src/graphs"', description='graphs focused')
                     compact_focused = poll_until(
@@ -184,7 +187,7 @@ def main() -> int:
                     page.get_by_role('button', name='Detailed', exact=True).click()
                     detailed_focused = poll_until(
                         page,
-                        '() => window.__prebaseGraphPresentation?.appearance === "detailed" && window.__prebaseGraphPresentation?.cards?.length > 60 ? window.__prebaseGraphPresentation : null',
+                        '() => window.__prebaseGraphPresentation?.appearance === "detailed" && window.__prebaseGraphPresentation?.transitionPhase !== "animating" && window.__prebaseGraphPresentation?.cards?.length > 60 ? window.__prebaseGraphPresentation : null',
                         description='detailed focused files painted',
                     )
                     assert len(data_requests) == req_before, 'Appearance toggle must not refetch'
@@ -196,7 +199,7 @@ def main() -> int:
                     page.get_by_role('button', name='All areas', exact=True).click()
                     detailed_all = poll_until(
                         page,
-                        '() => window.__prebaseGraphPresentation?.scopeKey === null && window.__prebaseGraphPresentation?.cards?.length > 160 ? window.__prebaseGraphPresentation : null',
+                        '() => window.__prebaseGraphPresentation?.scopeKey === null && window.__prebaseGraphPresentation?.transitionPhase !== "animating" && window.__prebaseGraphPresentation?.cards?.length > 160 ? window.__prebaseGraphPresentation : null',
                         description='detailed all-areas files painted',
                     )
                     assert len(detailed_all['cards']) > 300, f"Expected >300 files in all-areas Detailed, got {len(detailed_all['cards'])}"
@@ -207,7 +210,7 @@ def main() -> int:
                     page.get_by_role('button', name='Compact', exact=True).click()
                     back_compact = poll_until(
                         page,
-                        '() => window.__prebaseGraphPresentation?.appearance === "compact" && window.__prebaseGraphPresentation?.cards?.length === 0 ? window.__prebaseGraphPresentation : null',
+                        '() => window.__prebaseGraphPresentation?.appearance === "compact" && window.__prebaseGraphPresentation?.transitionPhase !== "animating" && window.__prebaseGraphPresentation?.cards?.length === 0 ? window.__prebaseGraphPresentation : null',
                         description='back to compact',
                     )
                     assert len(back_compact['cards']) == 0

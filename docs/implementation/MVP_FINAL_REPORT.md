@@ -22,7 +22,7 @@ The final product delivers:
 4. **Demand-Driven Canvas Rendering**: Zero idle CPU utilization across both graph canvases.
 5. **Real-Time Synchronization**: Rust `notify` watcher with debounce, buffer overflow detection, atomic snapshot publication, and automatic browser updates via SSE with reconnection reconciliation.
 6. **Hardened Security Model**: Exact loopback host and origin validation, single-use bootstrap token exchange, indexed set boundary checks, bounded subprocesses (10s timeout / 10MB buffer), and 100% offline system fonts with strict CSP.
-7. **Release Infrastructure**: Automation scripts (`scripts/build.sh`, `scripts/check.sh`, `scripts/package.sh`, `scripts/benchmark.sh`), dual MIT / Apache-2.0 licensing, and GitHub Actions CI/release matrix.
+7. **Release Infrastructure**: Automation scripts (`scripts/build.sh`, `scripts/check.sh`, `scripts/package.sh`, `scripts/benchmark.sh`), dual MIT / Apache-2.0 licensing *(historical at MVP; superseded by Apache-2.0 only in Campaign 33)*, and GitHub Actions CI/release matrix.
 
 ---
 
@@ -121,7 +121,7 @@ Vite build:
    - `ci.yml`: Multi-OS verification matrix across Ubuntu and macOS.
    - `release.yml`: Cross-platform release artifact building (`x86_64-linux`, `aarch64-macos`, `x86_64-macos`), checksumming, and GitHub Release publication.
 3. **Licensing**:
-   - `LICENSE-MIT` and `LICENSE-APACHE` placed in project root.
+   - `LICENSE-MIT` and `LICENSE-APACHE` placed in project root. *(Historical MVP record; superseded by the Apache-2.0-only migration in Campaign 33 — see root `LICENSE` and `NOTICE.md`.)*
    - `NOTICE.md` documenting open source attributions (Tree-sitter, Axum, Tokio, React, Lucide, Rust-Embed).
 
 ---

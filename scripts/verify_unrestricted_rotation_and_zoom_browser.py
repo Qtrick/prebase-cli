@@ -28,6 +28,9 @@ import tempfile
 import shutil
 from playwright.sync_api import sync_playwright
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from browser_test_helpers import wait_for_3d_camera_settled
+
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 BIN = os.path.join(ROOT_DIR, "target", "release", "prebase")
 PORT = 19991
@@ -165,9 +168,7 @@ def main():
             page.mouse.down()
             page.mouse.move(cx, cy + 250, steps=10)
             page.mouse.up()
-            time.sleep(0.3)
-
-            cam_pole = page.evaluate("() => window.__prebaseNetworkDebug.getCamera()")
+            cam_pole = wait_for_3d_camera_settled(page, description="pole drag settled")["camera"]
             log(f"Camera after crossing pole: pitch={cam_pole['pitch']:.4f}, orientation={cam_pole.get('orientation')}")
             # Ensure orientation is valid and pitch moved without crashing or freezing
             assert cam_pole.get("orientation") is not None
@@ -180,8 +181,7 @@ def main():
             page.mouse.down()
             page.mouse.move(cx, cy + 200, steps=10)
             page.mouse.up()
-            time.sleep(0.3)
-            cam_inv = page.evaluate("() => window.__prebaseNetworkDebug.getCamera()")
+            cam_inv = wait_for_3d_camera_settled(page, description="inverted drag settled")["camera"]
             log(f"Inverted camera: orientation={cam_inv.get('orientation')}")
             page.screenshot(path=os.path.join(SCREENSHOT_DIR, "18_inverted_sphere.png"))
             log("Saved 18_inverted_sphere.png")
@@ -193,9 +193,9 @@ def main():
                 page.mouse.down()
                 page.mouse.move(cx, cy + 250, steps=8)
                 page.mouse.up()
-                time.sleep(0.1)
-            
-            cam_360 = page.evaluate("() => window.__prebaseNetworkDebug.getCamera()")
+                wait_for_3d_camera_settled(page, description="360 step settled")
+
+            cam_360 = wait_for_3d_camera_settled(page, description="360 revolution settled")["camera"]
             log(f"Camera after 360-deg revolution: orientation={cam_360.get('orientation')}")
             page.screenshot(path=os.path.join(SCREENSHOT_DIR, "19_complete_revolution.png"))
             log("Saved 19_complete_revolution.png")
@@ -208,9 +208,7 @@ def main():
             # Dispatch wheel event directly on canvas
             page.mouse.move(cx, cy)
             page.mouse.wheel(0, -300) # zoom in
-            time.sleep(0.3)
-
-            cam_zoomed_in = page.evaluate("() => window.__prebaseNetworkDebug.getCamera()")
+            cam_zoomed_in = wait_for_3d_camera_settled(page, description="wheel zoom-in settled")["camera"]
             log(f"Camera after wheel zoom-in: zoom={cam_zoomed_in['zoom']:.2f}")
             assert cam_zoomed_in["zoom"] > 1.0, "Graph zoom increased"
             
@@ -224,8 +222,8 @@ def main():
             for _ in range(12):
                 page.locator("#zoomOut").click()
                 time.sleep(0.05)
-            
-            cam_zoomed_out = page.evaluate("() => window.__prebaseNetworkDebug.getCamera()")
+
+            cam_zoomed_out = wait_for_3d_camera_settled(page, description="zoom-out settled")["camera"]
             log(f"Camera after zoom out: zoom={cam_zoomed_out['zoom']:.2f}")
             assert cam_zoomed_out["zoom"] < 1.0, "Graph zoom decreased"
             page.screenshot(path=os.path.join(SCREENSHOT_DIR, "21_zoomed_out_sphere.png"))
@@ -233,7 +231,7 @@ def main():
 
             # Reset view
             page.locator("#resetCam").click()
-            time.sleep(0.3)
+            wait_for_3d_camera_settled(page, description="resetCam settled")
 
             # 6. Dependency Path Explorer
             log("6. Opening Dependency Path Explorer...")

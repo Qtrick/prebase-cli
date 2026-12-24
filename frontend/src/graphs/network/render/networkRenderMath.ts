@@ -169,6 +169,44 @@ export function ensureCameraOrientation(camera: NetworkCamera): NetworkCamera {
   };
 }
 
+/**
+ * Sign-invariant unit quaternion equivalence (`q` and `-q` represent identical 3D rotations).
+ */
+export function areQuaternionsEquivalent(
+  q1: Quaternion | undefined,
+  q2: Quaternion | undefined,
+  dotTolerance = 1e-6
+): boolean {
+  if (!q1 || !q2 || q1.length !== 4 || q2.length !== 4) return false;
+  const n1 = quaternionNormalize(q1);
+  const n2 = quaternionNormalize(q2);
+  const dot = Math.abs(n1[0] * n2[0] + n1[1] * n2[1] + n1[2] * n2[2] + n1[3] * n2[3]);
+  return 1 - Math.min(1, dot) <= dotTolerance;
+}
+
+/**
+ * Compares two 3D NetworkCamera poses using sign-invariant orientation equivalence
+ * plus pan and zoom tolerances.
+ */
+export function areCamerasEquivalent(
+  a: NetworkCamera | null | undefined,
+  b: NetworkCamera | null | undefined,
+  posTolerance = 1e-4,
+  dotTolerance = 1e-6
+): boolean {
+  if (!a || !b) return false;
+  if (
+    Math.abs(a.panX - b.panX) > posTolerance ||
+    Math.abs(a.panY - b.panY) > posTolerance ||
+    Math.abs(a.zoom - b.zoom) > posTolerance
+  ) {
+    return false;
+  }
+  const oa = ensureCameraOrientation(a).orientation;
+  const ob = ensureCameraOrientation(b).orientation;
+  return areQuaternionsEquivalent(oa, ob, dotTolerance);
+}
+
 export function computeGraphCentroid(positions: Iterable<Point3D>): Point3D {
   let count = 0;
   let sx = 0;

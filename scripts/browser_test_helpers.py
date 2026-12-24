@@ -55,3 +55,128 @@ def poll_until(
                 f"Timed out after {elapsed:.2f}s waiting for {description} ({detail})"
             )
         time.sleep(min(interval_s, max(0.005, deadline - now)))
+
+
+def cameras_equivalent_3d(
+    cam_a: dict[str, Any],
+    cam_b: dict[str, Any],
+    *,
+    angle_tol: float = 1e-4,
+    pos_tol: float = 1e-4,
+    zoom_tol: float = 1e-4,
+    quat_dot_tol: float = 1e-6,
+) -> bool:
+    """Sign-invariant 3D camera comparison covering orientation, Euler fallback, pan, and zoom."""
+    if not cam_a or not cam_b:
+        return False
+    if (
+        abs(float(cam_a.get("panX", 0.0)) - float(cam_b.get("panX", 0.0))) > pos_tol
+        or abs(float(cam_a.get("panY", 0.0)) - float(cam_b.get("panY", 0.0))) > pos_tol
+        or abs(float(cam_a.get("zoom", 1.0)) - float(cam_b.get("zoom", 1.0))) > zoom_tol
+    ):
+        return False
+    qa = cam_a.get("orientation")
+    qb = cam_b.get("orientation")
+    if isinstance(qa, list) and isinstance(qb, list) and len(qa) == 4 and len(qb) == 4:
+        dot = abs(sum(float(a) * float(b) for a, b in zip(qa, qb)))
+        return (1.0 - min(1.0, dot)) <= quat_dot_tol
+    return (
+        abs(float(cam_a.get("yaw", 0.0)) - float(cam_b.get("yaw", 0.0))) <= angle_tol
+        and abs(float(cam_a.get("pitch", 0.0)) - float(cam_b.get("pitch", 0.0))) <= angle_tol
+    )
+
+
+def wait_for_3d_camera_settled(
+    page: Any,
+    *,
+    timeout_s: float = 6.0,
+    description: str = "3D camera settled",
+) -> dict[str, Any]:
+    """Wait until 3D orb camera motion (inertia, animation, gesture) settles and painted pose matches committed pose across consecutive animation frames."""
+    def _settled_state() -> dict[str, Any] | None:
+        return page.evaluate(
+            """() => {
+                const dbg = window.__prebaseNetworkDebug;
+                if (!dbg) return null;
+                const snap = dbg.getFrameSnapshot?.();
+                const cam = dbg.getCamera?.();
+                if (!snap || !cam) return null;
+                if (snap.isInertiaActive || snap.isCameraAnimating || snap.isGestureHeld) return null;
+                if (snap.isCameraSettled === false) return null;
+                return {
+                    snap,
+                    camera: cam,
+                    nodes: dbg.getProjectedNodes?.() || [],
+                    selectedNodeId: dbg.getSelectedNodeId?.() ?? null,
+                };
+            }"""
+        )
+
+    first = poll_until(
+        page,
+        """() => {
+            const dbg = window.__prebaseNetworkDebug;
+            if (!dbg) return null;
+            const snap = dbg.getFrameSnapshot?.();
+            if (!snap) return null;
+            if (snap.isInertiaActive || snap.isCameraAnimating || snap.isGestureHeld) return null;
+            if (snap.isCameraSettled === false) return null;
+            return {
+                frameGeneration: snap.frameGeneration,
+                camera: dbg.getCamera?.(),
+                snapCamera: snap.camera,
+            };
+        }""",
+        timeout_s=timeout_s,
+        interval_s=0.03,
+        description=f"{description} (initial)",
+    )
+    # Confirm camera remains stable across subsequent animation frames
+    page.evaluate(
+        """() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))"""
+    )
+    second = poll_until(
+        page,
+        """() => {
+            const dbg = window.__prebaseNetworkDebug;
+            if (!dbg) return null;
+            const snap = dbg.getFrameSnapshot?.();
+            if (!snap) return null;
+            if (snap.isInertiaActive || snap.isCameraAnimating || snap.isGestureHeld) return null;
+            if (snap.isCameraSettled === false) return null;
+            return {
+                frameGeneration: snap.frameGeneration,
+                camera: dbg.getCamera?.(),
+                snap,
+                nodes: dbg.getProjectedNodes?.() || [],
+                selectedNodeId: dbg.getSelectedNodeId?.() ?? null,
+            };
+        }""",
+        timeout_s=timeout_s,
+        interval_s=0.03,
+        description=f"{description} (raf stability)",
+    )
+    if not cameras_equivalent_3d(first["camera"], second["camera"]):
+        # Re-poll for two consecutive settled frames if the first boundary still moved
+        second = poll_until(
+            page,
+            """() => {
+                const dbg = window.__prebaseNetworkDebug;
+                if (!dbg) return null;
+                const snap = dbg.getFrameSnapshot?.();
+                if (!snap) return null;
+                if (snap.isInertiaActive || snap.isCameraAnimating || snap.isGestureHeld) return null;
+                if (snap.isCameraSettled === false) return null;
+                return {
+                    frameGeneration: snap.frameGeneration,
+                    camera: dbg.getCamera?.(),
+                    snap,
+                    nodes: dbg.getProjectedNodes?.() || [],
+                    selectedNodeId: dbg.getSelectedNodeId?.() ?? null,
+                };
+            }""",
+            timeout_s=timeout_s,
+            interval_s=0.03,
+            description=f"{description} (re-settle)",
+        )
+    return second
