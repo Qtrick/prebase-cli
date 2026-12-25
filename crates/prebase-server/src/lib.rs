@@ -469,6 +469,7 @@ mod tests {
                 total_excluded: 0,
                 total_issues: 0,
                 is_complete: true,
+                ..Default::default()
             },
             issues: vec![],
             insights: None,
@@ -1290,6 +1291,7 @@ mod tests {
                         column: 1,
                         relationship_kind: RelationshipKind::Import,
                         is_type_only: false,
+                        ..Default::default()
                     }],
                 },
                 DependencyEdge {
@@ -1305,6 +1307,7 @@ mod tests {
                         column: 1,
                         relationship_kind: RelationshipKind::Import,
                         is_type_only: false,
+                        ..Default::default()
                     }],
                 },
                 DependencyEdge {
@@ -1320,6 +1323,7 @@ mod tests {
                         column: 1,
                         relationship_kind: RelationshipKind::Import,
                         is_type_only: false,
+                        ..Default::default()
                     }],
                 },
             ],
@@ -1459,6 +1463,7 @@ mod tests {
                         column: 1,
                         relationship_kind: RelationshipKind::Import,
                         is_type_only: false,
+                        ..Default::default()
                     }],
                 },
                 DependencyEdge {
@@ -1474,6 +1479,7 @@ mod tests {
                         column: 1,
                         relationship_kind: RelationshipKind::TypeOnly,
                         is_type_only: true,
+                        ..Default::default()
                     }],
                 },
             ],

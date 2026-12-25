@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-pub const CURRENT_SCHEMA_VERSION: &str = "1.0.0";
+pub const CURRENT_SCHEMA_VERSION: &str = "1.1.0";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IndexingStatus {
@@ -64,12 +64,26 @@ pub struct FileNode {
     pub direct_dependent_count: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
 pub enum RelationshipKind {
+    #[default]
     Import,
     Export,
     DynamicImport,
     TypeOnly,
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
+pub enum ResolutionBasis {
+    ExactFile,
+    ModuleConvention,
+    CrateFallback,
+    #[default]
+    LegacyUnknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,7 +94,7 @@ pub enum ResolutionStatus {
     Unsupported,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct DependencyEvidence {
     pub source_file_id: String,
     pub import_specifier: String,
@@ -88,6 +102,8 @@ pub struct DependencyEvidence {
     pub column: usize,
     pub relationship_kind: RelationshipKind,
     pub is_type_only: bool,
+    #[serde(default)]
+    pub resolution_basis: ResolutionBasis,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,7 +118,74 @@ pub struct DependencyEdge {
 
 impl DependencyEdge {
     pub fn make_edge_id(source: &str, target: &str) -> String {
-        format!("{source}->{target}")
+        if !source.contains("->")
+            && !target.contains("->")
+            && !source.contains('%')
+            && !target.contains('%')
+        {
+            format!("{source}->{target}")
+        } else {
+            let esc = |s: &str| s.replace('%', "%25").replace("->", "%2D%3E");
+            format!("{}->{}", esc(source), esc(target))
+        }
+    }
+
+    pub fn relationship_priority(kind: RelationshipKind) -> u8 {
+        match kind {
+            RelationshipKind::Import => 4,
+            RelationshipKind::Export => 3,
+            RelationshipKind::DynamicImport => 2,
+            RelationshipKind::TypeOnly => 1,
+        }
+    }
+
+    /// Derive the backward-compatible summary `RelationshipKind` from canonical evidence.
+    pub fn derive_summary_kind(
+        evidence: &[DependencyEvidence],
+        fallback: RelationshipKind,
+    ) -> RelationshipKind {
+        if evidence.is_empty() {
+            return fallback;
+        }
+        if evidence.iter().all(|e| e.is_type_only) {
+            return RelationshipKind::TypeOnly;
+        }
+        evidence
+            .iter()
+            .filter(|e| !e.is_type_only)
+            .map(|e| e.relationship_kind)
+            .max_by_key(|k| Self::relationship_priority(*k))
+            .unwrap_or(fallback)
+    }
+
+    /// Canonical predicate: true iff all evidence is type-only (or legacy empty-evidence `TypeOnly`).
+    pub fn is_type_only(&self) -> bool {
+        if self.evidence.is_empty() {
+            self.relationship_kind == RelationshipKind::TypeOnly
+        } else {
+            self.evidence.iter().all(|e| e.is_type_only)
+        }
+    }
+
+    pub fn has_runtime_relevant(&self) -> bool {
+        !self.is_type_only()
+    }
+
+    pub fn distinct_kinds(&self) -> Vec<RelationshipKind> {
+        if self.evidence.is_empty() {
+            return vec![self.relationship_kind];
+        }
+        let mut kinds: Vec<RelationshipKind> =
+            self.evidence.iter().map(|e| e.relationship_kind).collect();
+        kinds.sort_by_key(|k| std::cmp::Reverse(Self::relationship_priority(*k)));
+        kinds.dedup();
+        kinds
+    }
+
+    pub fn is_mixed_kinds(&self) -> bool {
+        self.distinct_kinds().len() > 1
+            || (self.evidence.iter().any(|e| e.is_type_only)
+                && self.evidence.iter().any(|e| !e.is_type_only))
     }
 }
 
@@ -113,6 +196,12 @@ pub struct AnalysisCoverage {
     pub total_excluded: usize,
     pub total_issues: usize,
     pub is_complete: bool,
+    #[serde(default)]
+    pub total_external_references: usize,
+    #[serde(default)]
+    pub total_unresolved_references: usize,
+    #[serde(default)]
+    pub total_unsupported_files: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

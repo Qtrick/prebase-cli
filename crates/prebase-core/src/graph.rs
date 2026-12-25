@@ -8,18 +8,32 @@ use crate::model::{
 #[derive(Debug, Clone, Default)]
 pub struct CanonicalGraph {
     nodes: BTreeMap<String, FileNode>,
-    // Keyed by "source->target" for deterministic deduplication
-    edges: BTreeMap<String, DependencyEdge>,
+    // Collision-free ordered pair key (source_file_id, target_file_id)
+    edges: BTreeMap<(String, String), DependencyEdge>,
     issues: Vec<AnalysisIssue>,
 }
 
-fn relationship_priority(kind: RelationshipKind) -> u8 {
-    match kind {
-        RelationshipKind::Import => 4,
-        RelationshipKind::Export => 3,
-        RelationshipKind::DynamicImport => 2,
-        RelationshipKind::TypeOnly => 1,
-    }
+fn sort_and_dedup_evidence(evidence: &mut Vec<DependencyEvidence>) {
+    evidence.sort_by(|a, b| {
+        a.line
+            .cmp(&b.line)
+            .then_with(|| a.column.cmp(&b.column))
+            .then_with(|| a.import_specifier.cmp(&b.import_specifier))
+            .then_with(|| {
+                DependencyEdge::relationship_priority(b.relationship_kind)
+                    .cmp(&DependencyEdge::relationship_priority(a.relationship_kind))
+            })
+            .then_with(|| a.is_type_only.cmp(&b.is_type_only))
+            .then_with(|| a.resolution_basis.cmp(&b.resolution_basis))
+    });
+    evidence.dedup_by(|a, b| {
+        a.line == b.line
+            && a.column == b.column
+            && a.import_specifier == b.import_specifier
+            && a.relationship_kind == b.relationship_kind
+            && a.is_type_only == b.is_type_only
+            && a.resolution_basis == b.resolution_basis
+    });
 }
 
 impl CanonicalGraph {
@@ -52,38 +66,30 @@ impl CanonicalGraph {
         self.nodes.contains_key(id)
     }
 
-    pub fn add_edge(&mut self, edge: DependencyEdge) {
+    pub fn add_edge(&mut self, mut edge: DependencyEdge) {
         // Enforce both endpoints exist in confirmed internal edges
         if edge.resolution_status == ResolutionStatus::ResolvedInternal
             && (!self.has_node(&edge.source_file_id) || !self.has_node(&edge.target_file_id))
         {
             return;
         }
+        // Keep only evidence belonging to this edge's source_file_id when non-empty
+        edge.evidence
+            .retain(|ev| ev.source_file_id.is_empty() || ev.source_file_id == edge.source_file_id);
 
+        let pair_key = (edge.source_file_id.clone(), edge.target_file_id.clone());
         let edge_id = DependencyEdge::make_edge_id(&edge.source_file_id, &edge.target_file_id);
-        if let Some(existing) = self.edges.get_mut(&edge_id) {
-            // Escalate relationship kind if incoming kind has higher semantic precedence
-            if relationship_priority(edge.relationship_kind)
-                > relationship_priority(existing.relationship_kind)
-            {
-                existing.relationship_kind = edge.relationship_kind;
-            }
-            // Deduplicate evidence while strictly preserving semantic distinctions
-            for ev in edge.evidence {
-                if !existing.evidence.iter().any(|e| {
-                    e.line == ev.line
-                        && e.column == ev.column
-                        && e.import_specifier == ev.import_specifier
-                        && e.relationship_kind == ev.relationship_kind
-                        && e.is_type_only == ev.is_type_only
-                }) {
-                    existing.evidence.push(ev);
-                }
-            }
+        if let Some(existing) = self.edges.get_mut(&pair_key) {
+            existing.evidence.extend(edge.evidence);
+            sort_and_dedup_evidence(&mut existing.evidence);
+            existing.relationship_kind =
+                DependencyEdge::derive_summary_kind(&existing.evidence, existing.relationship_kind);
         } else {
-            let mut new_edge = edge;
-            new_edge.id = edge_id.clone();
-            self.edges.insert(edge_id, new_edge);
+            sort_and_dedup_evidence(&mut edge.evidence);
+            edge.id = edge_id;
+            edge.relationship_kind =
+                DependencyEdge::derive_summary_kind(&edge.evidence, edge.relationship_kind);
+            self.edges.insert(pair_key, edge);
         }
     }
 
@@ -95,40 +101,14 @@ impl CanonicalGraph {
         relationship_kind: RelationshipKind,
         resolution_status: ResolutionStatus,
     ) {
-        if resolution_status == ResolutionStatus::ResolvedInternal
-            && (!self.has_node(source_id) || !self.has_node(target_id))
-        {
-            return;
-        }
-
-        let edge_id = DependencyEdge::make_edge_id(source_id, target_id);
-        if let Some(existing) = self.edges.get_mut(&edge_id) {
-            // Escalate relationship kind if incoming kind has higher semantic precedence
-            if relationship_priority(relationship_kind)
-                > relationship_priority(existing.relationship_kind)
-            {
-                existing.relationship_kind = relationship_kind;
-            }
-            if !existing.evidence.iter().any(|e| {
-                e.line == evidence.line
-                    && e.column == evidence.column
-                    && e.import_specifier == evidence.import_specifier
-                    && e.relationship_kind == evidence.relationship_kind
-                    && e.is_type_only == evidence.is_type_only
-            }) {
-                existing.evidence.push(evidence);
-            }
-        } else {
-            let new_edge = DependencyEdge {
-                id: edge_id.clone(),
-                source_file_id: source_id.to_string(),
-                target_file_id: target_id.to_string(),
-                relationship_kind,
-                resolution_status,
-                evidence: vec![evidence],
-            };
-            self.edges.insert(edge_id, new_edge);
-        }
+        self.add_edge(DependencyEdge {
+            id: DependencyEdge::make_edge_id(source_id, target_id),
+            source_file_id: source_id.to_string(),
+            target_file_id: target_id.to_string(),
+            relationship_kind,
+            resolution_status,
+            evidence: vec![evidence],
+        });
     }
 
     pub fn add_issue(&mut self, issue: AnalysisIssue) {

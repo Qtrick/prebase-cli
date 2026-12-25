@@ -3,7 +3,7 @@ use std::collections::HashMap;
 
 use crate::model::{
     ArchitecturalInsights, DependencyEdge, DependencyPath, DependencyPathResult,
-    FileImpactAnalysis, FileNode, GraphSnapshot, PathDirection, RelationshipKind, ResolutionStatus,
+    FileImpactAnalysis, FileNode, GraphSnapshot, PathDirection, ResolutionStatus,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -210,10 +210,7 @@ impl GraphIndex {
                         if edge.resolution_status == ResolutionStatus::ResolvedInternal {
                             let src = &edge.source_file_id;
                             if src != u {
-                                let is_type = edge.relationship_kind
-                                    == crate::model::RelationshipKind::TypeOnly
-                                    || (!edge.evidence.is_empty()
-                                        && edge.evidence.iter().all(|ev| ev.is_type_only));
+                                let is_type = edge.is_type_only();
                                 deps_map
                                     .entry(src.clone())
                                     .and_modify(|t| *t = *t && is_type)
@@ -281,115 +278,61 @@ impl GraphIndex {
 
         let mut queue = std::collections::VecDeque::new();
         let mut visited = std::collections::HashSet::new();
+        visited.insert(from_id.to_string());
+        queue.push_back((from_id.to_string(), vec![from_id.to_string()], Vec::new()));
 
-        match direction {
-            PathDirection::Outgoing => {
-                visited.insert(from_id.to_string());
-                queue.push_back((from_id.to_string(), vec![from_id.to_string()], Vec::new()));
-
-                while let Some((curr, path_nodes, path_edges)) = queue.pop_front() {
-                    if path_edges.len() >= max_hops || visited.len() >= max_visited {
-                        continue;
-                    }
-                    if let Some(edge_ids) = self.outgoing_by_source.get(&curr) {
-                        for eid in edge_ids {
-                            if let Some(edge) = self.edges_by_id.get(eid) {
-                                if edge.resolution_status != ResolutionStatus::ResolvedInternal {
-                                    continue;
-                                }
-                                let is_type = edge.relationship_kind == RelationshipKind::TypeOnly
-                                    || (!edge.evidence.is_empty()
-                                        && edge.evidence.iter().all(|ev| ev.is_type_only));
-                                if !include_types && is_type {
-                                    continue;
-                                }
-
-                                let next_id = &edge.target_file_id;
-                                if next_id == to_id {
-                                    let mut final_nodes = path_nodes.clone();
-                                    final_nodes.push(next_id.clone());
-                                    let mut final_edges = path_edges.clone();
-                                    final_edges.push(edge.clone());
-                                    let hops = final_edges.len();
-                                    let path_is_type = final_edges.iter().all(|e| {
-                                        e.relationship_kind == RelationshipKind::TypeOnly
-                                            || (!e.evidence.is_empty()
-                                                && e.evidence.iter().all(|ev| ev.is_type_only))
-                                    });
-                                    return DependencyPathResult::Found(DependencyPath {
-                                        nodes: final_nodes,
-                                        edges: final_edges,
-                                        hops,
-                                        is_type_only: path_is_type,
-                                    });
-                                }
-
-                                if visited.insert(next_id.clone()) {
-                                    let mut next_nodes = path_nodes.clone();
-                                    next_nodes.push(next_id.clone());
-                                    let mut next_edges = path_edges.clone();
-                                    next_edges.push(edge.clone());
-                                    queue.push_back((next_id.clone(), next_nodes, next_edges));
-                                }
-                            }
-                        }
-                    }
-                }
+        while let Some((curr, path_nodes, path_edges)) = queue.pop_front() {
+            if path_edges.len() >= max_hops || visited.len() >= max_visited {
+                continue;
             }
-            PathDirection::Incoming => {
-                // "Direction 'incoming' (used by): D is used by A -> returns [A, B, C, D]"
-                visited.insert(from_id.to_string());
-                queue.push_back((from_id.to_string(), vec![from_id.to_string()], Vec::new()));
+            let edge_ids = match direction {
+                PathDirection::Outgoing => self.outgoing_by_source.get(&curr),
+                PathDirection::Incoming => self.incoming_by_target.get(&curr),
+            };
+            let Some(edge_ids) = edge_ids else {
+                continue;
+            };
+            for eid in edge_ids {
+                let Some(edge) = self.edges_by_id.get(eid) else {
+                    continue;
+                };
+                if edge.resolution_status != ResolutionStatus::ResolvedInternal {
+                    continue;
+                }
+                if !include_types && edge.is_type_only() {
+                    continue;
+                }
 
-                while let Some((curr, path_nodes, path_edges)) = queue.pop_front() {
-                    if path_edges.len() >= max_hops || visited.len() >= max_visited {
-                        continue;
+                let next_id = match direction {
+                    PathDirection::Outgoing => &edge.target_file_id,
+                    PathDirection::Incoming => &edge.source_file_id,
+                };
+                if next_id == to_id {
+                    let mut final_nodes = path_nodes.clone();
+                    final_nodes.push(next_id.clone());
+                    let mut final_edges = path_edges.clone();
+                    final_edges.push(edge.clone());
+                    if direction == PathDirection::Incoming {
+                        // "Direction 'incoming' (used by): D is used by A -> returns [A, B, C, D]"
+                        final_nodes.reverse();
+                        final_edges.reverse();
                     }
-                    if let Some(edge_ids) = self.incoming_by_target.get(&curr) {
-                        for eid in edge_ids {
-                            if let Some(edge) = self.edges_by_id.get(eid) {
-                                if edge.resolution_status != ResolutionStatus::ResolvedInternal {
-                                    continue;
-                                }
-                                let is_type = edge.relationship_kind == RelationshipKind::TypeOnly
-                                    || (!edge.evidence.is_empty()
-                                        && edge.evidence.iter().all(|ev| ev.is_type_only));
-                                if !include_types && is_type {
-                                    continue;
-                                }
+                    let hops = final_edges.len();
+                    let path_is_type = final_edges.iter().all(DependencyEdge::is_type_only);
+                    return DependencyPathResult::Found(DependencyPath {
+                        nodes: final_nodes,
+                        edges: final_edges,
+                        hops,
+                        is_type_only: path_is_type,
+                    });
+                }
 
-                                let next_id = &edge.source_file_id;
-                                if next_id == to_id {
-                                    let mut final_nodes = path_nodes.clone();
-                                    final_nodes.push(next_id.clone());
-                                    final_nodes.reverse();
-                                    let mut final_edges = path_edges.clone();
-                                    final_edges.push(edge.clone());
-                                    final_edges.reverse();
-                                    let hops = final_edges.len();
-                                    let path_is_type = final_edges.iter().all(|e| {
-                                        e.relationship_kind == RelationshipKind::TypeOnly
-                                            || (!e.evidence.is_empty()
-                                                && e.evidence.iter().all(|ev| ev.is_type_only))
-                                    });
-                                    return DependencyPathResult::Found(DependencyPath {
-                                        nodes: final_nodes,
-                                        edges: final_edges,
-                                        hops,
-                                        is_type_only: path_is_type,
-                                    });
-                                }
-
-                                if visited.insert(next_id.clone()) {
-                                    let mut next_nodes = path_nodes.clone();
-                                    next_nodes.push(next_id.clone());
-                                    let mut next_edges = path_edges.clone();
-                                    next_edges.push(edge.clone());
-                                    queue.push_back((next_id.clone(), next_nodes, next_edges));
-                                }
-                            }
-                        }
-                    }
+                if visited.insert(next_id.clone()) {
+                    let mut next_nodes = path_nodes.clone();
+                    next_nodes.push(next_id.clone());
+                    let mut next_edges = path_edges.clone();
+                    next_edges.push(edge.clone());
+                    queue.push_back((next_id.clone(), next_nodes, next_edges));
                 }
             }
         }

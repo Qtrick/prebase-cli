@@ -78,7 +78,18 @@ import type { SpatialSourceFrame, SpatialSourceMark } from './spatialTransition'
 import { fitTextEnd, fitTextPrefix, fitTextMiddle } from '../../utils/textFitting';
 import { computeNormalizedWheelZoom } from '../../utils/viewport2DMath';
 import { Normal2DOverview } from './Normal2DOverview';
-import { chooseDetailLevel, projectLinks, limitLiteralLinks, type DetailLevel, type LinkVisibility, type LinkLedger, type PresentationFrame } from '../../utils/graphPresentation';
+import {
+  chooseDetailLevel,
+  getEdgeSemanticCategory,
+  projectLinks,
+  limitLiteralLinks,
+  summarizeEdgesSemantics,
+  type DetailLevel,
+  type LinkVisibility,
+  type LinkLedger,
+  type PresentationFrame,
+} from '../../utils/graphPresentation';
+import { resolveSemanticEdgeStyle } from '../network/render/networkEdgeVisual';
 import { groupRelationshipLayout, type RelationshipGroup } from './relationshipPresentation';
 import { routeLayeredEdges } from './relationshipRouting';
 import { ProductSelect } from '../../components/ProductSelect';
@@ -843,7 +854,7 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
             curSelectedNode === sEdge.targetId ||
             curHoveredNode === sEdge.sourceId ||
             curHoveredNode === sEdge.targetId;
-          const isExport = sEdge.edge.relationship_kind === 'Export';
+          const semStyle = resolveSemanticEdgeStyle(getEdgeSemanticCategory(sEdge.edge), theme);
 
           ctx.save();
           if (isSelected) {
@@ -852,20 +863,20 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
             ctx.globalAlpha = 1;
           } else if (isHovered) {
             ctx.strokeStyle = palette.edgeHovered;
-            ctx.lineWidth = 2.2;
-            ctx.globalAlpha = 0.95;
+            ctx.lineWidth = 2.4;
+            ctx.globalAlpha = 0.98;
           } else if (isConnected) {
             ctx.strokeStyle = palette.edgeConnectedSelected;
             ctx.lineWidth = 1.8;
-            ctx.globalAlpha = 0.85;
+            ctx.globalAlpha = 0.88;
           } else {
-            ctx.strokeStyle = isExport ? palette.edgeExport : palette.edgeDefault;
+            ctx.strokeStyle = semStyle.color;
             ctx.lineWidth = 1.25;
-            ctx.globalAlpha = sim.nodes.length > 32 ? 0.35 : 0.72;
+            ctx.globalAlpha = curHoveredEdge ? 0.2 : sim.nodes.length > 32 ? 0.55 : 0.78;
           }
 
-          if (sEdge.edge.relationship_kind === 'DynamicImport' || sEdge.edge.relationship_kind === 'TypeOnly') {
-            ctx.setLineDash([4, 4]);
+          if (semStyle.dash.length > 0) {
+            ctx.setLineDash(semStyle.dash);
           }
 
           if (sEdge.isSelfLoop) {
@@ -1571,8 +1582,10 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
         titleFont
       );
       ctx.fillText(displayTitle, headerCenterX, titleY);
-      literalFrame.labels.push({ id: `role:${header.role}`, x: panX + (headerCenterX - ctx.measureText(displayTitle).width / 2) * zoom,
-        y: panY + (titleY - 6 / Math.min(1, zoom)) * zoom, width: ctx.measureText(displayTitle).width * zoom, height: 12, fontSize: 11.5 * Math.max(1, zoom) });
+      literalFrame.labels.push({
+        id: `role:${header.role}`, x: panX + (headerCenterX - ctx.measureText(displayTitle).width / 2) * zoom,
+        y: panY + (titleY - 6 / Math.min(1, zoom)) * zoom, width: ctx.measureText(displayTitle).width * zoom, height: 12, fontSize: 11.5 * Math.max(1, zoom)
+      });
 
       // 2. Subtitle (for focus node, it's a file path: use prefix ellipsis to preserve filename & directory)
       const subtitleFont =
@@ -1684,14 +1697,9 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
         });
       }
 
-      // Line stroke style based on relationship kind
-      if (edge.relationshipKind === 'TypeOnly') {
-        ctx.setLineDash([5, 4]);
-      } else if (edge.relationshipKind === 'DynamicImport') {
-        ctx.setLineDash([2, 3]);
-      } else {
-        ctx.setLineDash([]);
-      }
+      // Line stroke style based on canonical semantic category
+      const litSemStyle = resolveSemanticEdgeStyle(getEdgeSemanticCategory(edge.edge), theme);
+      ctx.setLineDash(litSemStyle.dash);
 
       // Colors
       if (isPathEdge) {
@@ -1706,16 +1714,18 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
         ctx.shadowBlur = 8;
       } else if (isHovered || isConnectedToHoveredNode) {
         ctx.strokeStyle = palette.edgeHovered;
-        ctx.lineWidth = 2.2;
+        ctx.lineWidth = 2.4;
         ctx.shadowColor = isLight ? 'rgba(2, 132, 199, 0.3)' : 'rgba(56, 189, 248, 0.3)';
         ctx.shadowBlur = 6;
       } else if (isConnectedToSelectedNode) {
         ctx.strokeStyle = palette.edgeConnectedSelected;
         ctx.lineWidth = 1.8;
       } else {
-        ctx.strokeStyle =
-          edge.relationshipKind === 'Export' ? palette.edgeExport : palette.edgeDefault;
+        ctx.strokeStyle = litSemStyle.color;
         ctx.lineWidth = 1.4;
+        if (curHoveredEdge) {
+          ctx.globalAlpha = 0.22;
+        }
       }
 
       if (languageFilter && languageFilter !== 'all') {
@@ -2482,6 +2492,8 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
           const link = denseProjectionRef.current.links.find((l) => l.id === edgePick.id);
           const srcGroup = link ? denseGroupsRef.current.find((g) => g.id === link.sourceId) : undefined;
           const tgtGroup = link ? denseGroupsRef.current.find((g) => g.id === link.targetId) : undefined;
+          const sem = link ? summarizeEdgesSemantics(link.contributors) : null;
+          const semStyle = resolveSemanticEdgeStyle(sem?.category ?? 'import', theme);
           setHoverTooltip({
             id: edgePick.id,
             kind: 'edge',
@@ -2490,7 +2502,11 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
             radiusX: 6,
             radiusY: 6,
             title: `${srcGroup?.title ?? link?.sourceId ?? ''} → ${tgtGroup?.title ?? link?.targetId ?? ''}`,
-            meta: link ? `${link.contributors.length} ${link.contributors.length === 1 ? 'relationship' : 'relationships'}` : undefined,
+            subtitle: link
+              ? `${semStyle.label} · ${link.contributors.length} ${link.contributors.length === 1 ? 'file pair' : 'file pairs'}`
+              : undefined,
+            meta: 'Click to inspect evidence',
+            accentColor: semStyle.color,
           });
           return;
         }
@@ -2539,6 +2555,8 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
         }
         const srcNode = graphData.nodesById.get(hitEdge.sourceId)?.node;
         const tgtNode = graphData.nodesById.get(hitEdge.targetId)?.node;
+        const semStyle = resolveSemanticEdgeStyle(getEdgeSemanticCategory(hitEdge.edge), theme);
+        const occCount = hitEdge.edge.evidence.length;
         setHoverTooltip({
           id: hitEdge.id,
           kind: 'edge',
@@ -2547,7 +2565,9 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
           radiusX: 6,
           radiusY: 6,
           title: `${srcNode?.filename ?? hitEdge.sourceId} → ${tgtNode?.filename ?? hitEdge.targetId}`,
-          subtitle: hitEdge.relationshipKind,
+          subtitle: `${semStyle.label}${occCount > 0 ? ` · ${occCount} ${occCount === 1 ? 'ref' : 'refs'}` : ''}`,
+          meta: `${hitEdge.edge.resolution_status} · Click to inspect`,
+          accentColor: semStyle.color,
         });
       } else {
         if (hoveredEdgeIdRef.current !== null) {
@@ -3197,39 +3217,39 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
         </div>
 
       </div>
-    <div ref={containerRef} className="relationship-container" tabIndex={0} onKeyDown={handleKeyDown}>
-      {/* Main Canvas Element */}
-      <canvas
-        ref={canvasRef}
-        className="relationship-canvas"
-        style={{
-          cursor: isDraggingRef.current
-            ? 'grabbing'
-            : hoveredNodeId || hoveredEdgeId || hoveredCompactId || hoverTooltip
-              ? 'pointer'
-              : 'grab',
-        }}
-        onPointerDown={handlePointerDown}
-        onPointerMove={handlePointerMove}
-        onPointerUp={handlePointerUp}
-        onPointerCancel={handlePointerCancel}
-        onPointerLeave={() => {
-          hoverControllerRef.current?.handlePointerLeaveCanvas();
-          setHoveredEdgeId(null);
-          setHoveredCompactId(null);
-          setHoverTooltip(null);
-        }}
-        onLostPointerCapture={handlePointerCancel}
-        onDoubleClick={handleDoubleClick}
-      />
-      <GraphHoverTooltip
-        target={hoverTooltip}
-        stageWidth={dimensions.width}
-        stageHeight={dimensions.height}
-        topSafePx={8}
-        bottomSafePx={8}
-      />
-    </div>
+      <div ref={containerRef} className="relationship-container" tabIndex={0} onKeyDown={handleKeyDown}>
+        {/* Main Canvas Element */}
+        <canvas
+          ref={canvasRef}
+          className="relationship-canvas"
+          style={{
+            cursor: isDraggingRef.current
+              ? 'grabbing'
+              : hoveredNodeId || hoveredEdgeId || hoveredCompactId || hoverTooltip
+                ? 'pointer'
+                : 'grab',
+          }}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerCancel}
+          onPointerLeave={() => {
+            hoverControllerRef.current?.handlePointerLeaveCanvas();
+            setHoveredEdgeId(null);
+            setHoveredCompactId(null);
+            setHoverTooltip(null);
+          }}
+          onLostPointerCapture={handlePointerCancel}
+          onDoubleClick={handleDoubleClick}
+        />
+        <GraphHoverTooltip
+          target={hoverTooltip}
+          stageWidth={dimensions.width}
+          stageHeight={dimensions.height}
+          topSafePx={8}
+          bottomSafePx={8}
+        />
+      </div>
       {effectiveArrangement === 'dense' && (() => {
         const activeLedger = paintLedger ?? denseProjection.ledger;
         const dockFiles = (openGroupId ? groupedLayout.groups.find(g => g.id === openGroupId)?.nodes ?? [] : layout.nodes)

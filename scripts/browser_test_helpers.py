@@ -8,8 +8,36 @@ Playwright's ``page.wait_for_function(str)`` can trigger ``EvalError`` under
 
 from __future__ import annotations
 
+import re
 import time
-from typing import Any, Callable
+from pathlib import PurePosixPath
+from typing import Any, Callable, Iterable
+
+_WINDOWS_RESERVED_STEMS = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+_WINDOWS_INVALID_CHARS_RE = re.compile(r'[<>:"|?*\x00-\x1f]')
+
+
+def validate_portable_fixture_paths(rel_paths: Iterable[str]) -> None:
+    """Validate that fixture relative paths are portable across macOS, Linux, and Windows."""
+    seen_lower: dict[str, str] = {}
+    for raw in rel_paths:
+        norm = raw.replace("\\", "/").strip("/")
+        lower = norm.lower()
+        if lower in seen_lower and seen_lower[lower] != norm:
+            raise ValueError(f"Case-colliding fixture paths: {seen_lower[lower]!r} vs {norm!r}")
+        seen_lower[lower] = norm
+        for segment in PurePosixPath(norm).parts:
+            if segment.endswith((" ", ".")):
+                raise ValueError(f"Non-portable trailing space/dot in path segment {segment!r} ({norm})")
+            if _WINDOWS_INVALID_CHARS_RE.search(segment):
+                raise ValueError(f"Windows-disallowed character in path segment {segment!r} ({norm})")
+            stem = segment.split(".", 1)[0].upper()
+            if stem in _WINDOWS_RESERVED_STEMS:
+                raise ValueError(f"Windows-reserved device basename {stem!r} in path {norm!r}")
 
 
 def poll_until(

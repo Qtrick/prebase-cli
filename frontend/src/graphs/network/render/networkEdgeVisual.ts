@@ -1,6 +1,11 @@
 import { DependencyEdge } from '../../../types/graph';
 import { AreaEdge } from '../../../utils/repositoryAreas';
-import { getCanvasThemeTokens } from '../../../utils/canvasTheme';
+import { CanvasThemeMode, getCanvasThemeTokens } from '../../../utils/canvasTheme';
+import {
+  EdgeSemanticCategory,
+  getEdgeSemanticCategory,
+  isTypeOnlyEdge,
+} from '../../../utils/graphPresentation';
 
 export interface EdgeVisualDescriptor {
   color: string;
@@ -11,22 +16,45 @@ export interface EdgeVisualDescriptor {
   showArrow: boolean;
 }
 
+export function resolveSemanticEdgeStyle(
+  category: EdgeSemanticCategory,
+  theme: CanvasThemeMode = 'dark'
+): { color: string; dash: number[]; label: string } {
+  const tokens = getCanvasThemeTokens(theme);
+  switch (category) {
+    case 'import':
+      return { color: tokens.edgeImport, dash: [], label: 'Source import' };
+    case 'export':
+      return { color: tokens.edgeExport, dash: [], label: 'Re-export' };
+    case 'dynamic':
+      return { color: tokens.edgeDynamic, dash: [6, 3], label: 'Dynamic import' };
+    case 'type_only':
+      return { color: tokens.edgeTypeOnly, dash: [4, 4], label: 'Type-only' };
+    case 'mixed':
+      return { color: tokens.edgeMixed, dash: [], label: 'Mixed sources' };
+    default:
+      return { color: tokens.areaEdgeDefault, dash: [], label: 'Unclassified' };
+  }
+}
+
 export function resolveAreaEdgeVisual(
   areaEdge: AreaEdge,
   isSelected: boolean,
   isHovered: boolean,
   zoom: number,
-  theme: 'dark' | 'light' = 'dark'
+  theme: 'dark' | 'light' = 'dark',
+  semanticCategory?: EdgeSemanticCategory
 ): EdgeVisualDescriptor {
   const tokens = getCanvasThemeTokens(theme);
   const baseWeight = Math.min(3.4, Math.max(1.3, 0.95 + 0.55 * Math.log2(1 + areaEdge.edgeCount)));
+  const sem = semanticCategory ? resolveSemanticEdgeStyle(semanticCategory, theme) : null;
 
   if (isSelected) {
     return {
       color: tokens.accentSky,
       width: Math.max(2.6, (baseWeight + 1.4) / zoom),
       alpha: 1.0,
-      dash: [],
+      dash: sem?.dash ?? [],
       priority: 150,
       showArrow: true,
     };
@@ -34,20 +62,20 @@ export function resolveAreaEdgeVisual(
 
   if (isHovered) {
     return {
-      color: tokens.accentBrand,
-      width: Math.max(2.2, (baseWeight + 0.9) / zoom),
+      color: sem?.color ?? tokens.accentBrand,
+      width: Math.max(2.3, (baseWeight + 1.0) / zoom),
       alpha: 0.95,
-      dash: [],
+      dash: sem?.dash ?? [],
       priority: 120,
       showArrow: true,
     };
   }
 
   return {
-    color: tokens.areaEdgeDefault,
+    color: sem?.color ?? tokens.areaEdgeDefault,
     width: Math.max(1.2, baseWeight / Math.max(0.6, zoom)),
-    alpha: 0.38,
-    dash: [],
+    alpha: sem ? 0.68 : 0.56,
+    dash: sem?.dash ?? [],
     priority: 50,
     showArrow: zoom >= 0.45,
   };
@@ -124,25 +152,28 @@ export function resolveNetworkEdgeVisual(
     };
   }
 
-  if (edge.relationship_kind === 'DynamicImport') {
+  const category = getEdgeSemanticCategory(edge);
+  const sem = resolveSemanticEdgeStyle(category, theme);
+
+  if (category === 'dynamic') {
     if (zoom < 0.25) return null;
     return {
-      color: isLight ? 'rgba(219, 39, 119, 0.75)' : 'rgba(244, 114, 182, 0.75)',
-      width: Math.max(1.1, 1.2 / zoom),
-      alpha: 0.75,
-      dash: [4, 4],
+      color: sem.color,
+      width: Math.max(1.1, 1.25 / zoom),
+      alpha: 0.8,
+      dash: sem.dash,
       priority: 8,
       showArrow: zoom >= 0.6,
     };
   }
 
-  if (edge.relationship_kind === 'TypeOnly') {
+  if (isTypeOnlyEdge(edge) || category === 'type_only') {
     if (zoom < 0.3) return null;
     return {
-      color: isLight ? 'rgba(37, 99, 235, 0.50)' : 'rgba(96, 165, 250, 0.50)',
-      width: Math.max(0.9, 1.0 / zoom),
-      alpha: 0.50,
-      dash: [3, 3],
+      color: sem.color,
+      width: Math.max(1.0, 1.05 / zoom),
+      alpha: 0.62,
+      dash: sem.dash,
       priority: 2,
       showArrow: false,
     };
@@ -150,11 +181,11 @@ export function resolveNetworkEdgeVisual(
 
   if (zoom < 0.2) return null;
   return {
-    color: isLight ? 'rgba(71, 85, 105, 0.45)' : 'rgba(148, 163, 184, 0.48)',
-    width: Math.max(1.0, 1.05 / zoom),
-    alpha: 0.48,
-    dash: [],
-    priority: 3,
+    color: sem.color,
+    width: Math.max(1.0, 1.1 / zoom),
+    alpha: 0.62,
+    dash: sem.dash,
+    priority: category === 'mixed' ? 5 : 3,
     showArrow: zoom >= 0.8,
   };
 }

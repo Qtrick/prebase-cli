@@ -42,6 +42,11 @@ import {
 } from './areaFocusTransition';
 import { GraphHoverTooltip, type GraphHoverTooltipTarget } from './GraphHoverTooltip';
 import {
+  getEdgeSemanticCategory,
+  summarizeEdgesSemantics,
+} from '../../utils/graphPresentation';
+import { resolveSemanticEdgeStyle } from '../network/render/networkEdgeVisual';
+import {
   pickEdgeAtScreenPoint,
   pickGlyphAtScreenPoint,
   type PickableEdge,
@@ -149,6 +154,7 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
   );
 
   const [links, setLinks] = useState<'auto' | 'focused' | 'all'>('auto');
+  const [showLegend, setShowLegend] = useState(false);
 
   const detailRef = useRef(false);
   const paintedRef = useRef<{
@@ -531,6 +537,15 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
     }> = [];
     const hoveredNodeId = hovered?.kind === 'node' ? hovered.id : null;
     const hoveredAreaId = hovered?.kind === 'area' ? hovered.id : null;
+    const hoveredEdgeId = hovered?.kind === 'edge' ? hovered.id : null;
+    const hoveredEdgeObj = hoveredEdgeId ? scene.edges.get(hoveredEdgeId) ?? null : null;
+    const hoveredEdgeEndpoints = new Set<string>(
+      hoveredEdgeObj
+        ? [hoveredEdgeObj.sourceId, hoveredEdgeObj.targetId, hoveredEdgeObj.sourceAreaId, hoveredEdgeObj.targetAreaId].filter(
+            (x): x is string => Boolean(x)
+          )
+        : []
+    );
     const hasPathHighlight = Boolean(highlightedPathEdgeIds && highlightedPathEdgeIds.size > 0);
     const activeEdgeId = selectedEdgeId ?? selectedAggEdgeId;
     const hoverAlpha = hoverProgressRef.current;
@@ -583,6 +598,18 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
       const isEdgeSel = activeEdgeId === edge.id;
       const isEdgeHov = hovered?.kind === 'edge' && hovered.id === edge.id;
       const rawEdge = edge.meta?.rawEdge;
+      const areaEdge =
+        edge.kind === 'area_aggregate'
+          ? effectiveStructure.areaEdges.find(
+              (ae) => ae.sourceAreaId === edge.sourceAreaId && ae.targetAreaId === edge.targetAreaId
+            )
+          : undefined;
+      const edgeSemCategory = rawEdge
+        ? getEdgeSemanticCategory(rawEdge)
+        : areaEdge
+          ? summarizeEdgesSemantics(areaEdge.contributingEdges).category
+          : 'import';
+      const semStyle = resolveSemanticEdgeStyle(edgeSemCategory, theme);
       const isPathEdge = Boolean(rawEdge && highlightedPathEdgeIds?.has(rawEdge.id));
       const isIncidentToSel =
         selectedNodeId !== null &&
@@ -606,23 +633,27 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
             ? isLight
               ? '#0284c7'
               : '#38bdf8'
-            : isLight
-              ? '#475569'
-              : '#94a3b8';
+            : semStyle.color;
 
       ctx.save();
       ctx.strokeStyle = col;
       ctx.fillStyle = col;
+      if (semStyle.dash.length > 0) {
+        ctx.setLineDash(semStyle.dash);
+      }
       const baseWidth =
         edge.kind === 'area_aggregate'
           ? Math.min(2.6, 1.2 + Math.log2(edge.count + 1) * 0.4)
           : 1.25;
+      const hovBoost = isEdgeHov ? 1.4 * Math.max(0.35, hoverAlpha) : 0;
       ctx.lineWidth =
-        ((isPathEdge || isEdgeSel || isEdgeHov
-          ? baseWidth + 1.2
-          : isIncidentToHov || isIncidentToSel
-            ? baseWidth + 0.6
-            : baseWidth) /
+        ((isPathEdge || isEdgeSel
+          ? baseWidth + 1.4
+          : isEdgeHov
+            ? baseWidth + hovBoost
+            : isIncidentToHov || isIncidentToSel
+              ? baseWidth + 0.6
+              : baseWidth) /
           screenScale) *
         vp.k;
 
@@ -636,14 +667,14 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
         !isIncidentToHovArea;
       const baseAlpha =
         isPathEdge || isEdgeSel || isEdgeHov || isIncidentToSel || isIncidentToHov
-          ? 0.96
+          ? 0.98
           : dimOthers
             ? 0.16
             : edge.kind === 'area_aggregate'
               ? validFocusedAreaId
-                ? 0.34
-                : 0.48
-              : 0.42;
+                ? 0.56
+                : 0.68
+              : 0.62;
       ctx.globalAlpha = baseAlpha * edge.alpha;
 
       ctx.beginPath();
@@ -761,7 +792,8 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
       const areaColor = getAreaColor(hubMark.areaId, theme);
       const isExiting = hubMark.phase === 'exiting';
       const isSel = !isExiting && (selectedAreaId === hubMark.areaId || Boolean(hubMark.isFocused));
-      const isHov = hubMark.pickable && hovered?.kind === 'area' && hovered.id === hubMark.areaId;
+      const isEdgeEndpointHov = !isExiting && hoveredEdgeEndpoints.has(hubMark.areaId);
+      const isHov = (hubMark.pickable && hovered?.kind === 'area' && hovered.id === hubMark.areaId) || isEdgeEndpointHov;
 
       if (hubMark.pickable) {
         pickableHubs.push({
@@ -920,7 +952,8 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
       const fMark = visibleFileMarks[nIdx];
       const isExiting = fMark.phase === 'exiting';
       const isSel = !isExiting && selectedNodeId === fMark.id;
-      const isHov = fMark.pickable && hovered?.kind === 'node' && hovered.id === fMark.id;
+      const isEdgeEndpointHov = !isExiting && hoveredEdgeEndpoints.has(fMark.id);
+      const isHov = (fMark.pickable && hovered?.kind === 'node' && hovered.id === fMark.id) || isEdgeEndpointHov;
       const isPathNode = !isExiting && Boolean(highlightedPathNodeIds?.has(fMark.id));
       const col = getAreaColor(fMark.areaId, theme);
 
@@ -1683,6 +1716,20 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
       const sx = clientX - rect.left;
       const sy = clientY - rect.top;
       if (edge.kind === 'area_aggregate') {
+        const matchedAreaEdge = effectiveStructure.areaEdges.find(
+          (ae) => ae.sourceAreaId === edge.sourceAreaId && ae.targetAreaId === edge.targetAreaId
+        );
+        const sem = matchedAreaEdge
+          ? summarizeEdgesSemantics(matchedAreaEdge.contributingEdges)
+          : null;
+        const semStyle = resolveSemanticEdgeStyle(sem?.category ?? 'import', theme);
+        const kindParts: string[] = [];
+        if (sem) {
+          if (sem.kindCounts.Import > 0) kindParts.push(`${sem.kindCounts.Import} import`);
+          if (sem.kindCounts.Export > 0) kindParts.push(`${sem.kindCounts.Export} re-export`);
+          if (sem.kindCounts.DynamicImport > 0) kindParts.push(`${sem.kindCounts.DynamicImport} dynamic`);
+          if (sem.kindCounts.TypeOnly > 0) kindParts.push(`${sem.kindCounts.TypeOnly} type-only`);
+        }
         return {
           id: edge.id,
           kind: 'edge',
@@ -1691,7 +1738,9 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
           radiusX: 6,
           radiusY: 6,
           title: `${edge.sourceAreaId} → ${edge.targetAreaId}`,
-          meta: `${edge.count} ${edge.count === 1 ? 'relationship' : 'relationships'}`,
+          subtitle: `${semStyle.label} · ${edge.count} ${edge.count === 1 ? 'file pair' : 'file pairs'}${sem && sem.totalOccurrences !== edge.count ? ` (${sem.totalOccurrences} refs)` : ''}`,
+          meta: kindParts.length > 0 ? `${kindParts.join(' · ')} · Click to inspect` : 'Click to inspect evidence',
+          accentColor: semStyle.color,
         };
       }
       const srcName = edge.rawEdge
@@ -1700,6 +1749,9 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
       const tgtName = edge.rawEdge
         ? snapshot.nodes.find((n) => n.id === edge.rawEdge?.target_file_id)?.filename ?? edge.targetId
         : edge.targetId;
+      const rawSem = edge.rawEdge ? getEdgeSemanticCategory(edge.rawEdge) : 'import';
+      const rawStyle = resolveSemanticEdgeStyle(rawSem, theme);
+      const occCount = edge.rawEdge?.evidence.length ?? 0;
       return {
         id: edge.id,
         kind: 'edge',
@@ -1708,7 +1760,9 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
         radiusX: 6,
         radiusY: 6,
         title: `${srcName} → ${tgtName}`,
-        subtitle: edge.rawEdge?.relationship_kind,
+        subtitle: `${rawStyle.label}${occCount > 0 ? ` · ${occCount} ${occCount === 1 ? 'ref' : 'refs'}` : ''}`,
+        meta: edge.rawEdge?.resolution_status ? `${edge.rawEdge.resolution_status} · Click to inspect` : 'Click to inspect evidence',
+        accentColor: rawStyle.color,
       };
     },
     [snapshot.nodes, theme]
@@ -1791,6 +1845,61 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
         <ProductSelect ariaLabel="Area map links" prefixLabel="Links" value={links}
           options={[{value:'auto',label:'Auto'},{value:'focused',label:'Focused'},{value:'all',label:'All links'}]}
           onChange={value => setLinks(value as typeof links)} />
+        <div style={{ position: 'relative', display: 'inline-flex' }}>
+          <button
+            type="button"
+            className={`comparison-seg-btn ${showLegend ? 'active' : ''}`}
+            aria-expanded={showLegend}
+            onClick={() => setShowLegend((v) => !v)}
+            data-testid="edge-legend-toggle"
+            title="Show connection color & pattern legend"
+          >
+            Edge key
+          </button>
+          {showLegend && (
+            <div
+              role="region"
+              aria-label="Connection semantics legend"
+              data-testid="edge-legend-popover"
+              style={{
+                position: 'absolute',
+                top: 'calc(100% + 6px)',
+                left: 0,
+                zIndex: 30,
+                minWidth: 210,
+                padding: '8px 10px',
+                borderRadius: 8,
+                background: theme === 'light' ? 'rgba(255,255,255,0.98)' : 'rgba(15,23,42,0.97)',
+                border: `1px solid ${theme === 'light' ? 'rgba(23,34,56,0.14)' : 'rgba(216,226,248,0.16)'}`,
+                boxShadow: '0 8px 24px rgba(0,0,0,0.22)',
+                fontSize: 11,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 5,
+              }}
+            >
+              {(['import', 'export', 'dynamic', 'type_only', 'mixed'] as const).map((cat) => {
+                const st = resolveSemanticEdgeStyle(cat, theme);
+                return (
+                  <div key={cat} style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <svg width="24" height="8" aria-hidden="true">
+                      <line
+                        x1="0"
+                        y1="4"
+                        x2="24"
+                        y2="4"
+                        stroke={st.color}
+                        strokeWidth="2.2"
+                        strokeDasharray={st.dash.length ? st.dash.join(' ') : undefined}
+                      />
+                    </svg>
+                    <span style={{ color: theme === 'light' ? '#172238' : '#eef1fa' }}>{st.label}</span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
         <span className="graph-context-hint">
           {nodeAppearance === 'compact'
             ? validFocusedAreaId

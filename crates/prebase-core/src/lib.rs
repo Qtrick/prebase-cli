@@ -87,6 +87,7 @@ mod tests {
             column: 1,
             relationship_kind: RelationshipKind::Import,
             is_type_only: false,
+            ..Default::default()
         };
         graph.add_evidence_or_edge(
             "src/a.ts",
@@ -103,6 +104,7 @@ mod tests {
             column: 1,
             relationship_kind: RelationshipKind::Import,
             is_type_only: false,
+            ..Default::default()
         };
         graph.add_evidence_or_edge(
             "src/b.ts",
@@ -113,7 +115,7 @@ mod tests {
         );
 
         let snapshot = graph.build_snapshot("test-repo", 1, AnalysisCoverage::default());
-        assert_eq!(snapshot.schema_version, "1.0.0");
+        assert_eq!(snapshot.schema_version, crate::CURRENT_SCHEMA_VERSION);
         assert_eq!(snapshot.nodes.len(), 3);
         assert_eq!(snapshot.edges.len(), 2);
 
@@ -186,6 +188,7 @@ mod tests {
                 column: 1,
                 relationship_kind: RelationshipKind::TypeOnly,
                 is_type_only: true,
+                ..Default::default()
             },
             RelationshipKind::TypeOnly,
             ResolutionStatus::ResolvedInternal,
@@ -202,6 +205,7 @@ mod tests {
                 column: 1,
                 relationship_kind: RelationshipKind::TypeOnly,
                 is_type_only: true,
+                ..Default::default()
             },
             RelationshipKind::TypeOnly,
             ResolutionStatus::ResolvedInternal,
@@ -219,6 +223,7 @@ mod tests {
                 column: 1,
                 relationship_kind: RelationshipKind::Import,
                 is_type_only: false,
+                ..Default::default()
             },
             RelationshipKind::Import,
             ResolutionStatus::ResolvedInternal,
@@ -235,6 +240,7 @@ mod tests {
                 column: 1,
                 relationship_kind: RelationshipKind::Export,
                 is_type_only: false,
+                ..Default::default()
             },
             RelationshipKind::Export,
             ResolutionStatus::ResolvedInternal,
@@ -248,12 +254,12 @@ mod tests {
         assert_eq!(edge.relationship_kind, RelationshipKind::Import);
         assert_eq!(edge.evidence.len(), 3);
         assert_eq!(edge.evidence[0].line, 1);
+        assert_eq!(edge.evidence[0].relationship_kind, RelationshipKind::Import);
+        assert_eq!(edge.evidence[1].line, 1);
         assert_eq!(
-            edge.evidence[0].relationship_kind,
+            edge.evidence[1].relationship_kind,
             RelationshipKind::TypeOnly
         );
-        assert_eq!(edge.evidence[1].line, 1);
-        assert_eq!(edge.evidence[1].relationship_kind, RelationshipKind::Import);
         assert_eq!(edge.evidence[2].line, 5);
         assert_eq!(edge.evidence[2].relationship_kind, RelationshipKind::Export);
     }
@@ -295,6 +301,7 @@ mod tests {
                 column: 1,
                 relationship_kind: RelationshipKind::TypeOnly,
                 is_type_only: true,
+                ..Default::default()
             },
             RelationshipKind::TypeOnly,
             ResolutionStatus::ResolvedInternal,
@@ -313,6 +320,7 @@ mod tests {
                 column: 5,
                 relationship_kind: RelationshipKind::DynamicImport,
                 is_type_only: false,
+                ..Default::default()
             },
             RelationshipKind::DynamicImport,
             ResolutionStatus::ResolvedInternal,
@@ -334,6 +342,7 @@ mod tests {
                 column: 1,
                 relationship_kind: RelationshipKind::Export,
                 is_type_only: false,
+                ..Default::default()
             },
             RelationshipKind::Export,
             ResolutionStatus::ResolvedInternal,
@@ -352,6 +361,7 @@ mod tests {
                 column: 1,
                 relationship_kind: RelationshipKind::Import,
                 is_type_only: false,
+                ..Default::default()
             },
             RelationshipKind::Import,
             ResolutionStatus::ResolvedInternal,
@@ -370,6 +380,7 @@ mod tests {
                 column: 1,
                 relationship_kind: RelationshipKind::TypeOnly,
                 is_type_only: true,
+                ..Default::default()
             },
             RelationshipKind::TypeOnly,
             ResolutionStatus::ResolvedInternal,
@@ -395,6 +406,7 @@ mod tests {
                 column: 1,
                 relationship_kind: RelationshipKind::TypeOnly,
                 is_type_only: true,
+                ..Default::default()
             }],
         });
         graph2.add_edge(DependencyEdge {
@@ -410,6 +422,7 @@ mod tests {
                 column: 1,
                 relationship_kind: RelationshipKind::Import,
                 is_type_only: false,
+                ..Default::default()
             }],
         });
         let snap_g2 = graph2.build_snapshot("test2", 1, AnalysisCoverage::default());

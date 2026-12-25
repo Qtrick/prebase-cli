@@ -112,7 +112,40 @@ pub fn is_safe_relative_path(path_str: &str) -> bool {
     }
     for component in path.components() {
         match component {
-            std::path::Component::Normal(_) | std::path::Component::CurDir => {}
+            std::path::Component::Normal(seg) => {
+                if let Some(s) = seg.to_str() {
+                    let stem = s.split('.').next().unwrap_or(s);
+                    let upper = stem.to_ascii_uppercase();
+                    if matches!(
+                        upper.as_str(),
+                        "CON"
+                            | "PRN"
+                            | "AUX"
+                            | "NUL"
+                            | "COM1"
+                            | "COM2"
+                            | "COM3"
+                            | "COM4"
+                            | "COM5"
+                            | "COM6"
+                            | "COM7"
+                            | "COM8"
+                            | "COM9"
+                            | "LPT1"
+                            | "LPT2"
+                            | "LPT3"
+                            | "LPT4"
+                            | "LPT5"
+                            | "LPT6"
+                            | "LPT7"
+                            | "LPT8"
+                            | "LPT9"
+                    ) {
+                        return false;
+                    }
+                }
+            }
+            std::path::Component::CurDir => {}
             std::path::Component::ParentDir
             | std::path::Component::RootDir
             | std::path::Component::Prefix(_) => return false,

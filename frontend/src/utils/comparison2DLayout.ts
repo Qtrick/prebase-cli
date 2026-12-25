@@ -345,7 +345,7 @@ export function buildComparison2DLayout(params: {
   const interAreaWeights = new Map<string, number>();
   const addAreaWeight = (src: string, tgt: string) => {
     if (src === tgt) return;
-    const key = `${src}->${tgt}`;
+    const key = JSON.stringify([src, tgt]);
     interAreaWeights.set(key, (interAreaWeights.get(key) ?? 0) + 1);
     if (validFocusedArea) {
       if (src === validFocusedArea) externalNeighborAreas.add(tgt);
@@ -412,7 +412,7 @@ export function buildComparison2DLayout(params: {
 
   // 3. Place Area Hubs deterministically
   const hubEdgesInput = Array.from(interAreaWeights.entries()).map(([k, weight]) => {
-    const [sourceAreaId, targetAreaId] = k.split('->');
+    const [sourceAreaId, targetAreaId] = JSON.parse(k) as [string, string];
     return { sourceAreaId, targetAreaId, weight };
   });
 

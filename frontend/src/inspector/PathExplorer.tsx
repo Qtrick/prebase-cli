@@ -411,7 +411,22 @@ export const PathExplorer: React.FC<PathExplorerProps> = ({
               <div className="path-status-card warning">
                 <AlertCircle size={14} color="#f59e0b" />
                 <span>
-                  No dependency path found between these files in analyzed relationships.
+                  No directed source dependency path found between these files
+                  {!includeTypes ? ' (type-only references are currently excluded)' : ''}.
+                  {(() => {
+                    const srcNode = snapshot?.nodes.find((n) => n.id === sourceId || n.relative_path === sourceQuery);
+                    const tgtNode = snapshot?.nodes.find((n) => n.id === targetId || n.relative_path === targetQuery);
+                    const notes: string[] = [];
+                    if (srcNode && srcNode.analysis_status !== 'Analyzed') {
+                      notes.push(`source status is ${srcNode.analysis_status}`);
+                    }
+                    if (tgtNode && tgtNode.analysis_status !== 'Analyzed') {
+                      notes.push(`target status is ${tgtNode.analysis_status}`);
+                    }
+                    return notes.length > 0
+                      ? ` Note: ${notes.join(', ')}; build/API/runtime links are not indexed yet.`
+                      : ' Absence of an import path does not rule out build, API, or configuration links.';
+                  })()}
                 </span>
               </div>
             )}
@@ -419,7 +434,9 @@ export const PathExplorer: React.FC<PathExplorerProps> = ({
             {result.status === 'missing_endpoint' && (
               <div className="path-status-card warning">
                 <AlertCircle size={14} color="#f59e0b" />
-                <span>One or both files are not part of the analyzed graph.</span>
+                <span>
+                  Endpoint &ldquo;{result.missing_file_id}&rdquo; is not in the indexed repository snapshot.
+                </span>
               </div>
             )}
 

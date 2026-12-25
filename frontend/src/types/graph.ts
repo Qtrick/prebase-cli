@@ -15,6 +15,7 @@ export interface FileNode {
 
 export type RelationshipKind = 'Import' | 'Export' | 'DynamicImport' | 'TypeOnly';
 export type ResolutionStatus = 'ResolvedInternal' | 'ExternalPackage' | 'Unresolved' | 'Unsupported';
+export type ResolutionBasis = 'ExactFile' | 'ModuleConvention' | 'CrateFallback' | 'LegacyUnknown';
 
 export interface DependencyEvidence {
   source_file_id: string;
@@ -23,6 +24,7 @@ export interface DependencyEvidence {
   column: number;
   relationship_kind: RelationshipKind;
   is_type_only: boolean;
+  resolution_basis?: ResolutionBasis;
 }
 
 export interface DependencyEdge {
@@ -40,6 +42,9 @@ export interface AnalysisCoverage {
   total_excluded: number;
   total_issues: number;
   is_complete: boolean;
+  total_external_references?: number;
+  total_unresolved_references?: number;
+  total_unsupported_files?: number;
 }
 
 export interface AnalysisIssue {

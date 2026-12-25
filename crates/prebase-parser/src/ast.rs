@@ -202,19 +202,87 @@ impl SourceParser {
         }
     }
 
+    fn sanitize_specifier(raw: &str) -> String {
+        let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+        if cleaned.len() <= 512 {
+            cleaned
+        } else {
+            let mut end = 512;
+            while !cleaned.is_char_boundary(end) {
+                end -= 1;
+            }
+            cleaned[..end].to_string()
+        }
+    }
+
+    fn has_inline_all_type_specifiers(
+        clause_parent: Node,
+        source: &[u8],
+        clause_kind: &str,
+        spec_kind: &str,
+    ) -> bool {
+        let mut cursor = clause_parent.walk();
+        for child in clause_parent.children(&mut cursor) {
+            if child.kind() == "export_clause" && clause_kind == "export_clause" {
+                return Self::all_specifiers_are_type(child, source, spec_kind);
+            } else if child.kind() == clause_kind {
+                // If there is a default or namespace import alongside named_imports, it is mixed (not type-only)
+                let mut c_cur = child.walk();
+                let mut named_node = None;
+                for sub in child.children(&mut c_cur) {
+                    if sub.kind() == "named_imports" {
+                        named_node = Some(sub);
+                    } else if sub.kind() == "identifier" || sub.kind() == "namespace_import" {
+                        return false;
+                    }
+                }
+                if let Some(named) = named_node {
+                    return Self::all_specifiers_are_type(named, source, spec_kind);
+                }
+            }
+        }
+        false
+    }
+
+    fn all_specifiers_are_type(container: Node, source: &[u8], spec_kind: &str) -> bool {
+        let mut cursor = container.walk();
+        let mut count = 0usize;
+        for child in container.children(&mut cursor) {
+            if child.kind() == spec_kind {
+                count += 1;
+                let mut s_cur = child.walk();
+                let has_type = child.children(&mut s_cur).any(|sc| {
+                    sc.kind() == "type"
+                        || sc.utf8_text(source).map(|t| t == "type").unwrap_or(false)
+                });
+                if !has_type {
+                    return false;
+                }
+            }
+        }
+        count > 0
+    }
+
     fn extract_import_statement(&self, node: Node, source: &[u8]) -> Option<ParsedImport> {
         let source_node = node
             .child_by_field_name("source")
             .or_else(|| self.find_first_child_of_kind(node, "string"))?;
 
-        let specifier = self.strip_quotes(source_node.utf8_text(source).ok()?);
+        let specifier =
+            Self::sanitize_specifier(&self.strip_quotes(source_node.utf8_text(source).ok()?));
         if specifier.is_empty() {
             return None;
         }
 
         let node_text = node.utf8_text(source).ok()?;
         let is_type_only = node_text.starts_with("import type")
-            || self.has_child_with_kind_and_text(node, source, "type");
+            || self.has_child_with_kind_and_text(node, source, "type")
+            || Self::has_inline_all_type_specifiers(
+                node,
+                source,
+                "import_clause",
+                "import_specifier",
+            );
 
         let relationship_kind = if is_type_only {
             RelationshipKind::TypeOnly
@@ -234,22 +302,25 @@ impl SourceParser {
     }
 
     fn extract_export_statement(&self, node: Node, source: &[u8]) -> Option<ParsedImport> {
-        let source_node = node
-            .child_by_field_name("source")
-            .or_else(|| self.find_first_child_of_kind(node, "string"))?;
+        // Only re-exports with a `source` field (`export ... from '...'`) are module references;
+        // `export default './literal'` has no `source` field and must not be extracted.
+        let source_node = node.child_by_field_name("source")?;
 
-        let specifier = self.strip_quotes(source_node.utf8_text(source).ok()?);
+        let specifier =
+            Self::sanitize_specifier(&self.strip_quotes(source_node.utf8_text(source).ok()?));
         if specifier.is_empty() {
             return None;
         }
 
         let node_text = node.utf8_text(source).ok()?;
-        let is_type_only = node_text.starts_with("export type");
-        let relationship_kind = if is_type_only {
-            RelationshipKind::TypeOnly
-        } else {
-            RelationshipKind::Export
-        };
+        let is_type_only = node_text.starts_with("export type")
+            || Self::has_inline_all_type_specifiers(
+                node,
+                source,
+                "export_clause",
+                "export_specifier",
+            );
+        let relationship_kind = RelationshipKind::Export;
 
         let start_pos = node.start_position();
 
@@ -266,13 +337,6 @@ impl SourceParser {
         let func_node = node.child_by_field_name("function")?;
         let func_text = func_node.utf8_text(source).ok()?;
 
-        let args_node = node.child_by_field_name("arguments")?;
-        let arg_string_node = self.find_first_child_of_kind(args_node, "string")?;
-        let specifier = self.strip_quotes(arg_string_node.utf8_text(source).ok()?);
-        if specifier.is_empty() {
-            return None;
-        }
-
         let (relationship_kind, _) = if func_text == "require" {
             (RelationshipKind::Import, false)
         } else if func_text == "import" || func_node.kind() == "import" {
@@ -280,6 +344,32 @@ impl SourceParser {
         } else {
             return None;
         };
+
+        let args_node = node.child_by_field_name("arguments")?;
+        // Inspect ONLY the first argument so require(dynamicVar, './fake') is not misextracted
+        let mut args_cursor = args_node.walk();
+        let first_arg = args_node.named_children(&mut args_cursor).next()?;
+
+        let raw_spec = if first_arg.kind() == "string" {
+            self.strip_quotes(first_arg.utf8_text(source).ok()?)
+        } else if first_arg.kind() == "template_string" {
+            // Only accept no-substitution template literals
+            let mut t_cur = first_arg.walk();
+            let has_subst = first_arg
+                .children(&mut t_cur)
+                .any(|c| c.kind() == "template_substitution");
+            if has_subst {
+                return None;
+            }
+            self.strip_quotes(first_arg.utf8_text(source).ok()?)
+        } else {
+            return None;
+        };
+
+        let specifier = Self::sanitize_specifier(&raw_spec);
+        if specifier.is_empty() {
+            return None;
+        }
 
         let start_pos = node.start_position();
 
@@ -305,29 +395,31 @@ impl SourceParser {
                                 .children(&mut cursor)
                                 .any(|c| c.kind() == "visibility_modifier");
 
-                            // Check for #[path = "..."] attribute
+                            // Check ONLY immediately preceding #[path = "..."] attribute siblings
                             let mut path_attr = None;
-                            if let Some(parent) = node.parent() {
-                                let mut p_cursor = parent.walk();
-                                for sibling in parent.children(&mut p_cursor) {
-                                    if sibling.end_position() <= node.start_position()
-                                        && sibling.kind() == "attribute_item"
-                                    {
-                                        if let Ok(attr_text) = sibling.utf8_text(source) {
-                                            if attr_text.contains("path") {
-                                                if let Some(start) = attr_text.find('"') {
-                                                    if let Some(end) =
-                                                        attr_text[start + 1..].find('"')
-                                                    {
-                                                        path_attr = Some(
-                                                            attr_text[start + 1..start + 1 + end]
-                                                                .to_string(),
-                                                        );
-                                                    }
+                            let mut prev = node.prev_sibling();
+                            while let Some(sib) = prev {
+                                if sib.kind() == "attribute_item" {
+                                    if let Ok(attr_text) = sib.utf8_text(source) {
+                                        if attr_text.contains("path") {
+                                            if let Some(start) = attr_text.find('"') {
+                                                if let Some(end) = attr_text[start + 1..].find('"')
+                                                {
+                                                    path_attr = Some(
+                                                        attr_text[start + 1..start + 1 + end]
+                                                            .to_string(),
+                                                    );
                                                 }
                                             }
                                         }
                                     }
+                                    prev = sib.prev_sibling();
+                                } else if sib.kind() == "line_comment"
+                                    || sib.kind() == "block_comment"
+                                {
+                                    prev = sib.prev_sibling();
+                                } else {
+                                    break;
                                 }
                             }
 

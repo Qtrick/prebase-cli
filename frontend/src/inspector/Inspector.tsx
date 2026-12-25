@@ -17,6 +17,7 @@ import {
   AreaEdgeContributingFilePair,
 } from '../utils/repositoryAreas';
 import { computeAreaMonograms } from '../utils/monogramDisambiguation';
+import { isTypeOnlyEdge, summarizeEdgesSemantics } from '../utils/graphPresentation';
 import { useCopyFeedback } from '../utils/clipboard';
 import { PathExplorer } from './PathExplorer';
 import { CycleGroupInspector } from './CycleGroupInspector';
@@ -132,8 +133,11 @@ export function getNodeRelationshipSentence(
 }
 
 export function getEdgeRelationshipSentence(edge: DependencyEdge): string {
-  const isTypeOnly =
-    edge.relationship_kind === 'TypeOnly' || edge.evidence.every((e) => e.is_type_only);
+  const isTypeOnly = isTypeOnlyEdge(edge);
+  const summary = summarizeEdgesSemantics([edge]);
+  if (summary.category === 'mixed') {
+    return `"${edge.source_file_id}" has mixed source relationships (${summary.totalOccurrences} references) to "${edge.target_file_id}".`;
+  }
   if (edge.relationship_kind === 'Export') {
     return `"${edge.source_file_id}" re-exports from "${edge.target_file_id}".`;
   }
@@ -930,7 +934,9 @@ export const Inspector: React.FC<InspectorProps> = ({
     if (!snapshot) return null;
     const totalDiscovered = snapshot.coverage.total_discovered;
     const totalAnalyzed = snapshot.coverage.total_analyzed;
-    const unsupportedCount = snapshot.nodes.filter((n) => n.analysis_status === 'Unsupported').length;
+    const unsupportedCount = snapshot.coverage.total_unsupported_files ?? snapshot.nodes.filter((n) => n.analysis_status === 'Unsupported').length;
+    const unresolvedRefs = snapshot.coverage.total_unresolved_references ?? snapshot.coverage.total_issues;
+    const externalRefs = snapshot.coverage.total_external_references ?? 0;
 
     return (
       <aside className="inspector-panel">
@@ -958,10 +964,19 @@ export const Inspector: React.FC<InspectorProps> = ({
               <span className="overview-metric-label">Areas</span>
             </div>
           </div>
-          <p className="beginner-card-text overview-subtle-hint">
-            PreBase discovered {totalDiscovered} files across {repoStructure?.areas.length || 0} areas ({totalAnalyzed} analyzed
-            {unsupportedCount > 0 ? `, ${unsupportedCount} unsupported files represented without dependency analysis` : ''}).
-          </p>
+          <div className="limitations-box" data-testid="coverage-explanation-box" style={{ marginTop: '8px', marginBottom: '10px' }}>
+            <div className="limitations-title">
+              <Info size={13} color="var(--accent-sky, #38bdf8)" />
+              <span>Analysis coverage · Static source references</span>
+            </div>
+            <p className="limitations-desc">
+              PreBase static analysis covers JS/TS, Rust, and Python imports, re-exports, dynamic literal imports, and type-only references.
+              {unsupportedCount > 0 ? ` ${unsupportedCount} unsupported files represented without dependency analysis.` : ''}
+              {unresolvedRefs > 0 ? ` ${unresolvedRefs} unresolved or unsupported references.` : ''}
+              {externalRefs > 0 ? ` ${externalRefs} external package references excluded from internal graph.` : ''}
+              {' '}Build, API/contract, test, and co-change links are not indexed yet.
+            </p>
+          </div>
 
           <div className="overview-actions-stack">
             <AiTaskPanel
@@ -1296,7 +1311,11 @@ export const Inspector: React.FC<InspectorProps> = ({
             </button>
             <div className="rel-arrow">
               <ArrowRight size={16} color="#2dd4bf" />
-              <span className="rel-kind">{selectedEdge.relationship_kind}</span>
+              <span className="rel-kind">
+                {summarizeEdgesSemantics([selectedEdge]).category === 'mixed'
+                  ? 'Mixed'
+                  : selectedEdge.relationship_kind}
+              </span>
             </div>
             <button
               type="button"
@@ -1313,7 +1332,10 @@ export const Inspector: React.FC<InspectorProps> = ({
           </div>
 
           <div className="evidence-section">
-            <h4>Import Evidence ({selectedEdge.evidence.length})</h4>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '6px', marginBottom: '8px' }}>
+              <h4 style={{ margin: 0, whiteSpace: 'nowrap' }}>Import Evidence ({selectedEdge.evidence.length})</h4>
+              <span className="type-badge" title="Resolution status" style={{ padding: '2px 7px', borderRadius: '4px', border: '1px solid var(--border-subtle, rgba(148,163,184,0.28))' }}>{selectedEdge.resolution_status}</span>
+            </div>
             {selectedEdge.evidence.map((ev, idx) => (
               <div key={idx} className="evidence-card">
                 <div className="evidence-header">
@@ -1322,7 +1344,13 @@ export const Inspector: React.FC<InspectorProps> = ({
                     line {ev.line}:{ev.column}
                   </span>
                 </div>
-                {ev.is_type_only && <span className="type-badge">type-only</span>}
+                <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginTop: '4px' }}>
+                  <span className="type-badge">{ev.relationship_kind}</span>
+                  {ev.is_type_only && <span className="type-badge">type-only</span>}
+                  {ev.resolution_basis && ev.resolution_basis !== 'LegacyUnknown' && (
+                    <span className="type-badge">{ev.resolution_basis}</span>
+                  )}
+                </div>
               </div>
             ))}
           </div>

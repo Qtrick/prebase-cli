@@ -26,7 +26,7 @@ from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
-from browser_test_helpers import poll_until  # noqa: E402
+from browser_test_helpers import poll_until, validate_portable_fixture_paths  # noqa: E402
 
 OUT_DIR = ROOT / "test-results" / "campaign33-browser"
 FAILURE_DIR = ROOT / "test-results" / "failure-artifacts"
@@ -60,7 +60,7 @@ def find_free_port() -> int:
         return s.getsockname()[1]
 
 
-def git(cwd: Path, *args: str, env: dict[str, str] | None = None) -> str:
+def git(cwd: Path, *args: str, env: dict[str, str] | None = None, stage: str = "git") -> str:
     full_env = os.environ.copy()
     if env:
         full_env.update(env)
@@ -70,12 +70,34 @@ def git(cwd: Path, *args: str, env: dict[str, str] | None = None) -> str:
         env=full_env,
         capture_output=True,
         text=True,
-        check=True,
+        check=False,
     )
+    if res.returncode != 0:
+        stdout_s = mask_credentials((res.stdout or "")[-2000:])
+        stderr_s = mask_credentials((res.stderr or "")[-2000:])
+        diag = {
+            "stage": stage,
+            "command": ["git", *[mask_credentials(a) for a in args]],
+            "returncode": res.returncode,
+            "stdout": stdout_s,
+            "stderr": stderr_s,
+        }
+        try:
+            (FAILURE_DIR / "c33_fixture_git_failure.json").write_text(
+                json.dumps(diag, indent=2), encoding="utf-8"
+            )
+        except Exception:
+            pass
+        raise RuntimeError(
+            f"{stage} failed (exit {res.returncode}): git {' '.join(args)}\n"
+            f"stderr: {stderr_s}\nstdout: {stdout_s}"
+        )
     return res.stdout.strip()
 
 
-def write_file(path: Path, content: str) -> None:
+def write_file(path: Path, content: str, written_rel: list[str] | None = None, root: Path | None = None) -> None:
+    if written_rel is not None and root is not None:
+        written_rel.append(path.relative_to(root).as_posix())
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
 
@@ -115,7 +137,7 @@ def build_c33_fixture(repo_dir: Path, dense: bool = True) -> None:
 
     # src/delta (alpha-only neighbor)
     write_file(repo_dir / "src/delta/only.ts", "export const deltaOnly = () => 7;\n")
-    write_file(repo_dir / "src/delta/aux.ts", "import { deltaOnly } from './only'; export const deltaAux = () => deltaOnly() + 1;\n")
+    write_file(repo_dir / "src/delta/delta_helper.ts", "import { deltaOnly } from './only'; export const deltaAux = () => deltaOnly() + 1;\n")
 
     # src/epsilon -> src/beta (beta-only neighbor, bidirectional with beta)
     write_file(repo_dir / "src/epsilon/worker.ts", (
@@ -138,7 +160,13 @@ def build_c33_fixture(repo_dir: Path, dense: bool = True) -> None:
             lines.append(f"export const ref{i} = () => {i} + betaHelper();\n")
         write_file(repo_dir / "src/dense/hub.ts", "".join(lines))
 
-    git(repo_dir, "add", ".")
+    written_c1 = [
+        p.relative_to(repo_dir).as_posix()
+        for p in repo_dir.rglob("*")
+        if p.is_file() and ".git" not in p.parts
+    ]
+    validate_portable_fixture_paths(written_c1)
+    git(repo_dir, "add", ".", stage="c33_fixture_commit_1_add")
     git(
         repo_dir,
         "commit",
@@ -151,9 +179,15 @@ def build_c33_fixture(repo_dir: Path, dense: bool = True) -> None:
     write_file(repo_dir / "src/alpha/added_in_c2.ts", "import { betaHelper } from '../beta/helper'; export const a2 = () => betaHelper();\n")
     write_file(repo_dir / "src/beta/helper.ts", "export const betaHelper = () => 84;\n")
     write_file(repo_dir / "src/gamma/sub.ts", "import { gammaHelper } from './core'; export const g2 = () => gammaHelper() + 2;\n")
-    write_file(repo_dir / "src/delta/aux.ts", "import { deltaOnly } from './only'; export const deltaAux = () => deltaOnly() + 9;\n")
+    write_file(repo_dir / "src/delta/delta_helper.ts", "import { deltaOnly } from './only'; export const deltaAux = () => deltaOnly() + 9;\n")
     write_file(repo_dir / "src/epsilon/support.ts", "import { betaHelper } from '../beta/helper'; export const epsSup = () => betaHelper();\n")
-    git(repo_dir, "add", ".")
+    written_c2 = [
+        p.relative_to(repo_dir).as_posix()
+        for p in repo_dir.rglob("*")
+        if p.is_file() and ".git" not in p.parts
+    ]
+    validate_portable_fixture_paths(written_c2)
+    git(repo_dir, "add", ".", stage="c33_fixture_commit_2_add")
     git(
         repo_dir,
         "commit",

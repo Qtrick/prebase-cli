@@ -26,6 +26,7 @@ fn snapshot(paths: &[&str], edges: &[(&str, &str)]) -> GraphSnapshot {
                 column: 1,
                 relationship_kind: RelationshipKind::Import,
                 is_type_only: false,
+                ..Default::default()
             },
             RelationshipKind::Import,
             ResolutionStatus::ResolvedInternal,

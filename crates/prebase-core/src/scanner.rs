@@ -307,7 +307,17 @@ impl RepositoryScanner {
 
         let is_supported = matches!(
             ext.as_str(),
-            ".js" | ".jsx" | ".ts" | ".tsx" | ".mjs" | ".cjs" | ".mts" | ".cts" | ".rs" | ".py"
+            ".js"
+                | ".jsx"
+                | ".ts"
+                | ".tsx"
+                | ".mjs"
+                | ".cjs"
+                | ".mts"
+                | ".cts"
+                | ".rs"
+                | ".py"
+                | ".pyi"
         );
 
         let is_test_file = rel.contains(".test.")

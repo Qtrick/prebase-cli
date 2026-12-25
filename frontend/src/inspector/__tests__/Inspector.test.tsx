@@ -326,7 +326,7 @@ describe('Inspector Unit & Behavioral Tests', () => {
         ],
       });
       expect(getEdgeRelationshipSentence(edge)).toBe(
-        '"src/main.ts" directly imports from "src/utils.ts".'
+        '"src/main.ts" has mixed source relationships (2 references) to "src/utils.ts".'
       );
     });
   });

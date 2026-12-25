@@ -15,6 +15,11 @@ export interface CanvasThemeTokens {
   accentAmber: string;
   accentRose: string;
   accentViolet: string;
+  edgeImport: string;
+  edgeExport: string;
+  edgeDynamic: string;
+  edgeTypeOnly: string;
+  edgeMixed: string;
   areaEdgeDefault: string;
   fileEdgeDefault: string;
   fileEdgeMuted: string;
@@ -35,9 +40,14 @@ const DARK_CANVAS_TOKENS: CanvasThemeTokens = {
   accentAmber: '#f59e0b',
   accentRose: '#f472b6',
   accentViolet: '#a78bfa',
-  areaEdgeDefault: 'rgba(148, 163, 184, 0.36)',
-  fileEdgeDefault: 'rgba(148, 163, 184, 0.42)',
-  fileEdgeMuted: 'rgba(148, 163, 184, 0.06)',
+  edgeImport: '#38bdf8',
+  edgeExport: '#a78bfa',
+  edgeDynamic: '#fbbf24',
+  edgeTypeOnly: '#93c5fd',
+  edgeMixed: '#2dd4bf',
+  areaEdgeDefault: 'rgba(148, 163, 184, 0.56)',
+  fileEdgeDefault: 'rgba(148, 163, 184, 0.58)',
+  fileEdgeMuted: 'rgba(148, 163, 184, 0.08)',
 };
 
 const LIGHT_CANVAS_TOKENS: CanvasThemeTokens = {
@@ -55,9 +65,14 @@ const LIGHT_CANVAS_TOKENS: CanvasThemeTokens = {
   accentAmber: '#d97706',
   accentRose: '#db2777',
   accentViolet: '#7c3aed',
-  areaEdgeDefault: 'rgba(100, 116, 139, 0.34)',
-  fileEdgeDefault: 'rgba(71, 85, 105, 0.40)',
-  fileEdgeMuted: 'rgba(100, 116, 139, 0.08)',
+  edgeImport: '#0284c7',
+  edgeExport: '#7c3aed',
+  edgeDynamic: '#d97706',
+  edgeTypeOnly: '#2563eb',
+  edgeMixed: '#0f766e',
+  areaEdgeDefault: 'rgba(71, 85, 105, 0.56)',
+  fileEdgeDefault: 'rgba(71, 85, 105, 0.58)',
+  fileEdgeMuted: 'rgba(100, 116, 139, 0.09)',
 };
 
 /**

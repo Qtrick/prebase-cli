@@ -274,7 +274,7 @@ describe('PathExplorer Component Tests', () => {
       );
 
       expect(html).toContain('path-status-card warning');
-      expect(html).toContain('No dependency path found between these files in analyzed relationships.');
+      expect(html).toContain('No directed source dependency path found between these files');
     });
 
     it('renders missing_endpoint warning banner when endpoint is not in analyzed graph', () => {
@@ -293,7 +293,7 @@ describe('PathExplorer Component Tests', () => {
       );
 
       expect(html).toContain('path-status-card warning');
-      expect(html).toContain('One or both files are not part of the analyzed graph.');
+      expect(html).toContain('is not in the indexed repository snapshot.');
     });
   });
 

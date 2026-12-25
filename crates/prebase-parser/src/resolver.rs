@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use prebase_core::model::ResolutionStatus;
+use prebase_core::model::{ResolutionBasis, ResolutionStatus};
 
 use crate::tsconfig::TsConfig;
 
@@ -137,6 +137,61 @@ impl ImportResolver {
         p
     }
 
+    pub fn resolve_with_basis(
+        &self,
+        from_file: &str,
+        specifier: &str,
+    ) -> (ResolvedTarget, ResolutionBasis) {
+        let resolved = self.resolve(from_file, specifier);
+        let basis = match &resolved {
+            ResolvedTarget::Internal(target) => {
+                if from_file.ends_with(".rs") {
+                    if specifier.starts_with("mod ") {
+                        ResolutionBasis::ExactFile
+                    } else if !specifier.starts_with("crate::")
+                        && !specifier.starts_with("super::")
+                        && !specifier.starts_with("self::")
+                    {
+                        let first_seg = specifier.split("::").next().unwrap_or(specifier);
+                        let is_fallback = self.rust_crates.get(first_seg).is_some_and(|tc| {
+                            let rem = specifier
+                                .strip_prefix(first_seg)
+                                .unwrap_or("")
+                                .trim_start_matches("::");
+                            (rem.is_empty()
+                                || self.resolve_rust_module_path(&tc.src_dir, rem).is_none())
+                                && tc.lib_entry.as_ref().or(tc.main_entry.as_ref()) == Some(target)
+                        });
+                        if is_fallback {
+                            ResolutionBasis::CrateFallback
+                        } else {
+                            ResolutionBasis::ModuleConvention
+                        }
+                    } else {
+                        ResolutionBasis::ModuleConvention
+                    }
+                } else if from_file.ends_with(".py") || from_file.ends_with(".pyi") {
+                    ResolutionBasis::ModuleConvention
+                } else {
+                    let clean = specifier.split('?').next().unwrap_or(specifier).trim();
+                    let base = Path::new(from_file)
+                        .parent()
+                        .unwrap_or_else(|| Path::new(""))
+                        .join(clean);
+                    if (clean.starts_with("./") || clean.starts_with("../"))
+                        && Self::normalize_path(&base).as_deref() == Some(target.as_str())
+                    {
+                        ResolutionBasis::ExactFile
+                    } else {
+                        ResolutionBasis::ModuleConvention
+                    }
+                }
+            }
+            _ => ResolutionBasis::LegacyUnknown,
+        };
+        (resolved, basis)
+    }
+
     pub fn resolve(&self, from_file: &str, specifier: &str) -> ResolvedTarget {
         if from_file.ends_with(".rs") {
             return self.resolve_rust(from_file, specifier);
@@ -244,7 +299,17 @@ impl ImportResolver {
             }
         }
 
-        // 3. Absolute path and Windows drive path rejection
+        // 3. Absolute path, Windows drive path, and URL/protocol scheme rejection
+        if clean_spec.starts_with("http://")
+            || clean_spec.starts_with("https://")
+            || clean_spec.starts_with("file://")
+            || clean_spec.starts_with("data:")
+            || clean_spec.starts_with("javascript:")
+        {
+            return ResolvedTarget::Unsupported(format!(
+                "URL/protocol specifier '{clean_spec}' is not a local file dependency"
+            ));
+        }
         if clean_spec.starts_with('/') || clean_spec.starts_with('\\') {
             return ResolvedTarget::Unresolved(
                 UnresolvedReasonKind::InvalidSpecifier,
@@ -505,14 +570,6 @@ impl ImportResolver {
 
             if let Some(target) = self.resolve_rust_module_path(src_dir, crate_sub) {
                 return ResolvedTarget::Internal(target);
-            }
-
-            if let Some(ci) = &crate_info {
-                if let Some(entry) = ci.lib_entry.as_ref().or(ci.main_entry.as_ref()) {
-                    if self.known_files.contains(entry) {
-                        return ResolvedTarget::Internal(entry.clone());
-                    }
-                }
             }
 
             return ResolvedTarget::Unresolved(
@@ -828,6 +885,16 @@ impl ImportResolver {
             return Some(cand2);
         }
 
+        let cand_pyi = format!("{clean_base}.pyi");
+        if self.known_files.contains(&cand_pyi) {
+            return Some(cand_pyi);
+        }
+
+        let cand_init_pyi = format!("{clean_base}/__init__.pyi");
+        if self.known_files.contains(&cand_init_pyi) {
+            return Some(cand_init_pyi);
+        }
+
         None
     }
 
@@ -841,14 +908,17 @@ impl ImportResolver {
                 | "base64"
                 | "builtins"
                 | "collections"
+                | "concurrent"
                 | "contextlib"
                 | "copy"
                 | "csv"
+                | "ctypes"
                 | "dataclasses"
                 | "datetime"
                 | "decimal"
                 | "difflib"
                 | "dis"
+                | "email"
                 | "enum"
                 | "errno"
                 | "fcntl"
@@ -877,6 +947,7 @@ impl ImportResolver {
                 | "operator"
                 | "os"
                 | "pathlib"
+                | "pdb"
                 | "pickle"
                 | "platform"
                 | "pprint"
@@ -896,6 +967,7 @@ impl ImportResolver {
                 | "struct"
                 | "subprocess"
                 | "sys"
+                | "sysconfig"
                 | "tarfile"
                 | "tempfile"
                 | "textwrap"
@@ -904,6 +976,7 @@ impl ImportResolver {
                 | "timeit"
                 | "token"
                 | "tokenize"
+                | "tomllib"
                 | "traceback"
                 | "types"
                 | "typing"
@@ -911,11 +984,14 @@ impl ImportResolver {
                 | "unittest"
                 | "urllib"
                 | "uuid"
+                | "venv"
                 | "warnings"
                 | "weakref"
+                | "wsgiref"
                 | "xml"
                 | "zipfile"
                 | "zlib"
+                | "zoneinfo"
         )
     }
 

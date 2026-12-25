@@ -337,6 +337,7 @@ impl RepositoryAnalyzer {
         if let Some(root_cfg) = TsConfig::load_from_source(source, "tsconfig.json") {
             configs.push(root_cfg);
         }
+
         for file in &discovered_files {
             if file.filename == "tsconfig.json"
                 && !file.relative_path.is_empty()
@@ -350,6 +351,7 @@ impl RepositoryAnalyzer {
 
         // Discover workspace package.json manifests and index package names to entry files
         let mut workspace_packages = std::collections::HashMap::new();
+
         for file in &discovered_files {
             if file.filename == "package.json" {
                 if let Ok(content) = source.read_file_to_string(&file.relative_path, 256 * 1024) {
@@ -402,6 +404,7 @@ impl RepositoryAnalyzer {
 
         // Discover Cargo.toml manifests and index Rust crate names and source directories
         let mut rust_crates = std::collections::HashMap::new();
+
         for file in &discovered_files {
             if file.filename == "Cargo.toml" {
                 if let Ok(content) = source.read_file_to_string(&file.relative_path, 256 * 1024) {
@@ -471,6 +474,13 @@ impl RepositoryAnalyzer {
         }
 
         let mut stats = ExtractionStats::default();
+
+        let mut external_ref_count = 0usize;
+        let mut unresolved_ref_count = 0usize;
+        let unsupported_file_count = discovered_files
+            .iter()
+            .filter(|f| !f.is_supported_language)
+            .count();
 
         for file in &discovered_files {
             if is_cancelled() {
@@ -560,19 +570,23 @@ impl RepositoryAnalyzer {
             analyzed_counter.fetch_add(1, Ordering::Relaxed);
 
             for imp in parsed_imports {
-                let resolved = resolver.resolve(&file.relative_path, &imp.specifier);
+                let (resolved, resolution_basis) =
+                    resolver.resolve_with_basis(&file.relative_path, &imp.specifier);
+                let is_type_only = imp.is_type_only || file.extension == ".pyi";
                 let evidence = prebase_core::model::DependencyEvidence {
                     source_file_id: file.relative_path.clone(),
                     import_specifier: imp.specifier.clone(),
                     line: imp.line,
                     column: imp.column,
                     relationship_kind: imp.relationship_kind,
-                    is_type_only: imp.is_type_only,
+                    is_type_only,
+                    resolution_basis,
                 };
 
                 match resolved {
                     ResolvedTarget::Internal(target_rel_path) => {
                         if !graph.has_node(&target_rel_path) {
+                            unresolved_ref_count += 1;
                             issues.push(AnalysisIssue {
                                 file_path: file.relative_path.clone(),
                                 issue_kind: "UnresolvedInternalTarget".to_string(),
@@ -594,6 +608,7 @@ impl RepositoryAnalyzer {
                         }
                     }
                     ResolvedTarget::Unresolved(unresolved_kind, reason) => {
+                        unresolved_ref_count += 1;
                         debug!("Unresolved import in {}: {reason}", file.relative_path);
                         let issue_kind = match unresolved_kind {
                             UnresolvedReasonKind::MissingInternalTarget
@@ -606,19 +621,28 @@ impl RepositoryAnalyzer {
                         issues.push(AnalysisIssue {
                             file_path: file.relative_path.clone(),
                             issue_kind,
-                            message: reason,
+                            message: reason
+                                .chars()
+                                .filter(|c| !c.is_control())
+                                .take(512)
+                                .collect(),
                             line: Some(imp.line),
                             column: Some(imp.column),
                         });
                     }
                     ResolvedTarget::External(_) => {
-                        // External package reference (e.g. "react"); not added to file-level internal graph
+                        external_ref_count += 1;
                     }
                     ResolvedTarget::Unsupported(reason) => {
+                        unresolved_ref_count += 1;
                         issues.push(AnalysisIssue {
                             file_path: file.relative_path.clone(),
                             issue_kind: "UnsupportedImport".to_string(),
-                            message: reason,
+                            message: reason
+                                .chars()
+                                .filter(|c| !c.is_control())
+                                .take(512)
+                                .collect(),
                             line: Some(imp.line),
                             column: Some(imp.column),
                         });
@@ -643,6 +667,9 @@ impl RepositoryAnalyzer {
             total_excluded: excluded_count,
             total_issues: issues.len(),
             is_complete: issues.is_empty() && total_analyzed == supported_count,
+            total_external_references: external_ref_count,
+            total_unresolved_references: unresolved_ref_count,
+            total_unsupported_files: unsupported_file_count,
         };
 
         let snapshot = graph.build_snapshot(repository_id, revision, coverage);

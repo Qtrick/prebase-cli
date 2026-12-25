@@ -4384,6 +4384,7 @@ async fn test_campaign06_relationship_overview_paths_cycles_schema_and_staleness
             column: 1,
             relationship_kind: RelationshipKind::Import,
             is_type_only: false,
+            ..Default::default()
         }],
     };
 
@@ -4416,6 +4417,7 @@ async fn test_campaign06_relationship_overview_paths_cycles_schema_and_staleness
             total_excluded: 0,
             total_issues: 0,
             is_complete: true,
+            ..Default::default()
         },
         issues: vec![],
         insights: Some(ArchitecturalInsights {
@@ -6841,6 +6843,7 @@ async fn test_campaign14_graph_context_references_validation_digest_and_gemini_p
                 column: 1,
                 relationship_kind: RelationshipKind::Import,
                 is_type_only: false,
+                ..Default::default()
             }],
         }],
         coverage: AnalysisCoverage::default(),

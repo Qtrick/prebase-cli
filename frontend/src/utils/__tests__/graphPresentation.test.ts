@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { chooseDetailLevel, projectLinks, limitLiteralLinks } from '../graphPresentation';
+import {
+  chooseDetailLevel,
+  getEdgeSemanticCategory,
+  isTypeOnlyEdge,
+  limitLiteralLinks,
+  projectLinks,
+  summarizeEdgesSemantics,
+} from '../graphPresentation';
+import { resolveSemanticEdgeStyle } from '../../graphs/network/render/networkEdgeVisual';
 import type { DependencyEdge, RelationshipKind } from '../../types/graph';
 
 const edge = (id: string, source: string, target: string, kind: RelationshipKind = 'Import'): DependencyEdge => ({
@@ -20,14 +28,14 @@ describe('screen-space graph presentation', () => {
     expect(chooseDetailLevel(1.1, lod)).toBe('overview');
   });
 
-  it('groups only matching ordered endpoints and relationship kinds with exact contributors', () => {
+  it('groups matching ordered endpoints without splitting by winner-first kind and preserves exact contributors', () => {
     const edges = [edge('ac', 'a', 'c'), edge('bd', 'b', 'd'), edge('ca', 'c', 'a'), edge('typed', 'a', 'c', 'TypeOnly'), edge('local', 'a', 'b')];
     const before = JSON.stringify(edges);
     const p = projectLinks(edges, groups, 'auto', new Set(), true);
-    expect(p.links.map(l => l.contributors.map(e => e.id))).toEqual([['ac', 'bd'], ['ca'], ['typed'], ['local']]);
+    expect(p.links.map(l => l.contributors.map(e => e.id))).toEqual([['ac', 'bd', 'typed'], ['ca'], ['local']]);
     expect(p.links[0]).toMatchObject({ sourceId: 'in', targetId: 'out' });
     expect(p.links[1]).toMatchObject({ sourceId: 'out', targetId: 'in' });
-    expect(p.ledger).toEqual({ eligible: 5, individual: 3, aggregate: 1, represented: 5, deferred: 0, omitted: 0 });
+    expect(p.ledger).toEqual({ eligible: 5, individual: 2, aggregate: 1, represented: 5, deferred: 0, omitted: 0 });
     expect(JSON.stringify(edges)).toBe(before);
   });
 
@@ -69,5 +77,33 @@ describe('screen-space graph presentation', () => {
     const bounded = limitLiteralLinks(full, 0, 'ac');
     expect(bounded.links).toEqual([]);
     expect(bounded.ledger).toMatchObject({eligible:1, represented:0, deferred:1, omitted:0});
+  });
+
+  it('derives canonical edge semantics without empty-evidence type-only bug', () => {
+    const emptyImport = edge('ab', 'a', 'b', 'Import');
+    expect(isTypeOnlyEdge(emptyImport)).toBe(false);
+    expect(getEdgeSemanticCategory(emptyImport)).toBe('import');
+
+    const emptyType = edge('ab-t', 'a', 'b', 'TypeOnly');
+    expect(isTypeOnlyEdge(emptyType)).toBe(true);
+    expect(getEdgeSemanticCategory(emptyType)).toBe('type_only');
+
+    const mixed: DependencyEdge = {
+      id: 'a->b',
+      source_file_id: 'a',
+      target_file_id: 'b',
+      relationship_kind: 'Import',
+      resolution_status: 'ResolvedInternal',
+      evidence: [
+        { source_file_id: 'a', import_specifier: './b', line: 1, column: 1, relationship_kind: 'Import', is_type_only: false, resolution_basis: 'ExactFile' },
+        { source_file_id: 'a', import_specifier: './b', line: 2, column: 1, relationship_kind: 'Export', is_type_only: true, resolution_basis: 'ExactFile' },
+      ],
+    };
+    expect(isTypeOnlyEdge(mixed)).toBe(false);
+    expect(getEdgeSemanticCategory(mixed)).toBe('mixed');
+    const summary = summarizeEdgesSemantics([mixed]);
+    expect(summary).toMatchObject({ totalPairs: 1, totalOccurrences: 2, typeOnlyPairs: 0, category: 'mixed', basisSummary: 'ExactFile' });
+    expect(resolveSemanticEdgeStyle('type_only', 'dark').dash.length).toBeGreaterThan(0);
+    expect(resolveSemanticEdgeStyle('dynamic', 'light').dash.length).toBeGreaterThan(0);
   });
 });

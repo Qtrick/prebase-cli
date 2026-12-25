@@ -79,7 +79,8 @@ mod tests {
             .iter()
             .find(|i| i.specifier == "./types/api")
             .unwrap();
-        assert_eq!(exp_type.relationship_kind, RelationshipKind::TypeOnly);
+        assert_eq!(exp_type.relationship_kind, RelationshipKind::Export);
+        assert!(exp_type.is_type_only);
 
         // 8. require("./legacyHelper")
         let req_imp = imports

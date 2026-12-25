@@ -42,6 +42,9 @@ if command -v sha256sum >/dev/null 2>&1; then
     (cd "$DIST_DIR" && sha256sum "${PACKAGE_NAME}.tar.gz" > "${PACKAGE_NAME}.tar.gz.sha256")
 elif command -v shasum >/dev/null 2>&1; then
     (cd "$DIST_DIR" && shasum -a 256 "${PACKAGE_NAME}.tar.gz" > "${PACKAGE_NAME}.tar.gz.sha256")
+else
+    echo "Error: neither sha256sum nor shasum is available to compute SHA256 checksum." >&2
+    exit 1
 fi
 
 echo "==> Package created:"

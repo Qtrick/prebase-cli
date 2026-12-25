@@ -1652,6 +1652,7 @@ pub async fn handle_ai_update_settings(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SetAiCredentialsRequest {
     pub api_key: String,
     #[serde(default)]

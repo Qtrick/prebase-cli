@@ -3,8 +3,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use crate::model::{
     AnalysisCoverage, AnalysisIssue, ArchitecturalInsights, AreaCoupling, ConnectedArea,
     CycleClassification, CycleGroup, DependencyEdge, DiagnosticsSummary, FileImpactAnalysis,
-    FileNode, HighlyDependedFile, ImpactItem, NodeAnalysisStatus, RelationshipKind,
-    ResolutionStatus,
+    FileNode, HighlyDependedFile, ImpactItem, NodeAnalysisStatus, ResolutionStatus,
 };
 
 /// Resolves a relative path to its canonical architectural area identifier.
@@ -111,9 +110,7 @@ pub fn detect_cycles(nodes: &[FileNode], edges: &[DependencyEdge]) -> (Vec<Cycle
             }
             adj[u].push(v);
 
-            let is_type = edge.relationship_kind == RelationshipKind::TypeOnly
-                || (!edge.evidence.is_empty() && edge.evidence.iter().all(|e| e.is_type_only));
-            if !is_type {
+            if !edge.is_type_only() {
                 runtime_edges.insert((u, v));
             }
         }
@@ -756,8 +753,7 @@ pub fn analyze_file_impact(
             let src = edge.source_file_id.as_str();
             let tgt = edge.target_file_id.as_str();
             if src != tgt {
-                let is_type = edge.relationship_kind == RelationshipKind::TypeOnly
-                    || (!edge.evidence.is_empty() && edge.evidence.iter().all(|e| e.is_type_only));
+                let is_type = edge.is_type_only();
                 dependents_adj
                     .entry(tgt)
                     .or_default()
@@ -795,7 +791,7 @@ pub fn analyze_file_impact(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::FileKind;
+    use crate::model::{FileKind, RelationshipKind};
 
     fn make_node(id: &str) -> FileNode {
         FileNode {
@@ -998,6 +994,7 @@ mod tests {
             total_excluded: 0,
             total_issues: 0,
             is_complete: true,
+            ..Default::default()
         };
 
         let summary = compute_diagnostics_summary(&nodes, &[], &coverage);

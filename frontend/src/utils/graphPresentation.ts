@@ -1,4 +1,103 @@
-import type { DependencyEdge } from '../types/graph';
+import type { DependencyEdge, RelationshipKind, ResolutionBasis } from '../types/graph';
+
+export type EdgeSemanticCategory = 'import' | 'export' | 'dynamic' | 'type_only' | 'mixed' | 'unknown';
+
+/** Canonical type-only predicate matching Rust `DependencyEdge::is_type_only()`. */
+export function isTypeOnlyEdge(edge: DependencyEdge): boolean {
+  if (edge.evidence.length > 0) {
+    return edge.evidence.every((e) => e.is_type_only);
+  }
+  return edge.relationship_kind === 'TypeOnly';
+}
+
+export function getEdgeDistinctKinds(edge: DependencyEdge): RelationshipKind[] {
+  if (edge.evidence.length === 0) {
+    return [edge.relationship_kind];
+  }
+  const seen = new Set<RelationshipKind>();
+  for (const ev of edge.evidence) {
+    seen.add(ev.relationship_kind);
+  }
+  return Array.from(seen);
+}
+
+export function getEdgeSemanticCategory(edge: DependencyEdge): EdgeSemanticCategory {
+  if (isTypeOnlyEdge(edge)) return 'type_only';
+  const kinds = getEdgeDistinctKinds(edge);
+  const hasMixedUsage =
+    edge.evidence.some((e) => e.is_type_only) && edge.evidence.some((e) => !e.is_type_only);
+  if (kinds.length > 1 || hasMixedUsage) return 'mixed';
+  const only = kinds[0] ?? edge.relationship_kind;
+  switch (only) {
+    case 'Import':
+      return 'import';
+    case 'Export':
+      return 'export';
+    case 'DynamicImport':
+      return 'dynamic';
+    case 'TypeOnly':
+      return 'type_only';
+    default:
+      return 'unknown';
+  }
+}
+
+export interface EdgeSemanticsSummary {
+  totalPairs: number;
+  totalOccurrences: number;
+  kindCounts: Record<RelationshipKind, number>;
+  typeOnlyPairs: number;
+  category: EdgeSemanticCategory;
+  basisSummary: ResolutionBasis | 'Mixed';
+}
+
+export function summarizeEdgesSemantics(edges: readonly DependencyEdge[]): EdgeSemanticsSummary {
+  const kindCounts: Record<RelationshipKind, number> = {
+    Import: 0,
+    Export: 0,
+    DynamicImport: 0,
+    TypeOnly: 0,
+  };
+  let totalOccurrences = 0;
+  let typeOnlyPairs = 0;
+  const categories = new Set<EdgeSemanticCategory>();
+  const bases = new Set<ResolutionBasis>();
+
+  for (const edge of edges) {
+    if (isTypeOnlyEdge(edge)) typeOnlyPairs++;
+    categories.add(getEdgeSemanticCategory(edge));
+    if (edge.evidence.length === 0) {
+      kindCounts[edge.relationship_kind] = (kindCounts[edge.relationship_kind] ?? 0) + 1;
+      totalOccurrences += 1;
+      bases.add('LegacyUnknown');
+    } else {
+      for (const ev of edge.evidence) {
+        kindCounts[ev.relationship_kind] = (kindCounts[ev.relationship_kind] ?? 0) + 1;
+        totalOccurrences += 1;
+        bases.add(ev.resolution_basis ?? 'LegacyUnknown');
+      }
+    }
+  }
+
+  let category: EdgeSemanticCategory = 'unknown';
+  if (categories.size === 1) {
+    category = Array.from(categories)[0]!;
+  } else if (categories.size > 1) {
+    category = 'mixed';
+  }
+
+  const basisSummary: ResolutionBasis | 'Mixed' =
+    bases.size === 1 ? Array.from(bases)[0]! : bases.size > 1 ? 'Mixed' : 'LegacyUnknown';
+
+  return {
+    totalPairs: edges.length,
+    totalOccurrences,
+    kindCounts,
+    typeOnlyPairs,
+    category,
+    basisSummary,
+  };
+}
 
 export type LinkVisibility = 'auto' | 'focused' | 'all';
 export type DetailLevel = 'overview' | 'detail';
@@ -68,7 +167,7 @@ export function projectLinks(
       continue;
     }
     const key = aggregate && policy !== 'all'
-      ? JSON.stringify([sourceId, targetId, edge.relationship_kind]) : edge.id;
+      ? JSON.stringify([sourceId, targetId]) : edge.id;
     const existing = links.get(key);
     if (existing) existing.contributors.push(edge);
     else links.set(key, { id: key, sourceId, targetId, contributors: [edge] });

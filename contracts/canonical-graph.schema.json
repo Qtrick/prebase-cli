@@ -72,14 +72,21 @@
     },
     "DependencyEvidence": {
       "type": "object",
-      "required": ["source_file_id", "import_specifier", "line", "column", "relationship_kind"],
+      "required": ["source_file_id", "import_specifier", "line", "column", "relationship_kind", "is_type_only"],
       "properties": {
         "source_file_id": { "type": "string" },
         "import_specifier": { "type": "string" },
         "line": { "type": "integer" },
         "column": { "type": "integer" },
-        "relationship_kind": { "type": "string" },
-        "is_type_only": { "type": "boolean" }
+        "relationship_kind": {
+          "type": "string",
+          "enum": ["Import", "Export", "DynamicImport", "TypeOnly"]
+        },
+        "is_type_only": { "type": "boolean" },
+        "resolution_basis": {
+          "type": "string",
+          "enum": ["ExactFile", "ModuleConvention", "CrateFallback", "LegacyUnknown"]
+        }
       }
     },
     "AnalysisCoverage": {
@@ -90,7 +97,10 @@
         "total_analyzed": { "type": "integer" },
         "total_excluded": { "type": "integer" },
         "total_issues": { "type": "integer" },
-        "is_complete": { "type": "boolean" }
+        "is_complete": { "type": "boolean" },
+        "total_external_references": { "type": "integer" },
+        "total_unresolved_references": { "type": "integer" },
+        "total_unsupported_files": { "type": "integer" }
       }
     },
     "AnalysisIssue": {
