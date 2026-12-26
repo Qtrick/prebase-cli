@@ -213,6 +213,67 @@ pub struct AnalysisIssue {
     pub column: Option<usize>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SymbolReferenceRole {
+    Call,
+    Reference,
+    TypeReference,
+    Reexport,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SymbolDefinition {
+    pub id: String,
+    pub file_id: String,
+    pub name: String,
+    pub kind: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub is_exported: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SymbolBinding {
+    pub local_name: String,
+    pub original_name: String,
+    pub specifier: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_file_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defining_file_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_symbol_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reexport_chain: Vec<String>,
+    pub line: usize,
+    pub is_type_only: bool,
+    pub is_reexport: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SymbolOccurrence {
+    pub source_file_id: String,
+    pub line: usize,
+    pub column: usize,
+    pub symbol_name: String,
+    pub role: SymbolReferenceRole,
+    pub target_file_id: String,
+    pub target_symbol_id: String,
+    pub target_line: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub binding_chain: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileSymbolFacts {
+    pub file_id: String,
+    pub definitions: Vec<SymbolDefinition>,
+    pub bindings: Vec<SymbolBinding>,
+    pub outgoing_occurrences: Vec<SymbolOccurrence>,
+    pub incoming_occurrences: Vec<SymbolOccurrence>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GraphSnapshot {
     pub schema_version: String,

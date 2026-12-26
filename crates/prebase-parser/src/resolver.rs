@@ -674,11 +674,26 @@ impl ImportResolver {
             return ResolvedTarget::External(first_seg.to_string());
         }
 
+        // 4b. Submodule-relative `use foo::Bar;` inside module roots (`lib.rs`, `main.rs`, `mod.rs`)
+        let from_filename = Path::new(from_file)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        if matches!(from_filename, "lib.rs" | "main.rs" | "mod.rs") {
+            let from_dir_str = Path::new(from_file)
+                .parent()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            if let Some(target) = self.resolve_rust_module_path(&from_dir_str, clean_spec) {
+                return ResolvedTarget::Internal(target);
+            }
+        }
+
         // 5. External third-party crates
         ResolvedTarget::External(first_seg.to_string())
     }
 
-    fn find_enclosing_crate(&self, from_file: &str) -> Option<&RustCrateInfo> {
+    pub(crate) fn find_enclosing_crate(&self, from_file: &str) -> Option<&RustCrateInfo> {
         let from_path = Path::new(from_file);
         let mut best: Option<&RustCrateInfo> = None;
         let mut best_len = 0;

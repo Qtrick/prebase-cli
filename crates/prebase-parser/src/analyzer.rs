@@ -9,16 +9,18 @@ use tracing::{debug, info, warn};
 use prebase_core::graph::CanonicalGraph;
 use prebase_core::index::GraphIndex;
 use prebase_core::model::{
-    AnalysisCoverage, AnalysisIssue, FileNode, GraphSnapshot, NodeAnalysisStatus, ResolutionStatus,
+    AnalysisCoverage, AnalysisIssue, FileNode, FileSymbolFacts, GraphSnapshot, NodeAnalysisStatus,
+    ResolutionBasis, ResolutionStatus, SymbolBinding, SymbolDefinition, SymbolOccurrence,
+    SymbolReferenceRole,
 };
 use prebase_core::scanner::{DiscoveredFile, RepositoryScanner, ScanOutput, ScannerConfig};
 use prebase_core::{RepoContentSource, WorkingTreeSource};
 
-use crate::ast::{ParseLocation, ParsedImport, SourceParser};
+use crate::ast::{ParsedFileFacts, SourceParser};
 use crate::resolver::{ImportResolver, ResolvedTarget, RustCrateInfo, UnresolvedReasonKind};
 use crate::tsconfig::TsConfig;
 
-const EXTRACTION_CACHE_VERSION: u32 = 1;
+const EXTRACTION_CACHE_VERSION: u32 = 2;
 pub const MAX_EXTRACTION_CACHE_ENTRIES: usize = 8192;
 pub const MAX_EXTRACTION_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -31,8 +33,7 @@ struct ExtractionCacheKey {
 
 #[derive(Debug, Clone)]
 struct CachedExtraction {
-    imports: Vec<ParsedImport>,
-    parse_location: Option<ParseLocation>,
+    facts: ParsedFileFacts,
     approx_bytes: usize,
 }
 
@@ -96,7 +97,7 @@ impl ExtractionCache {
         (inner.entries.len(), inner.approx_bytes, inner.evictions)
     }
 
-    fn get(&self, key: &ExtractionCacheKey) -> Option<(Vec<ParsedImport>, Option<ParseLocation>)> {
+    fn get(&self, key: &ExtractionCacheKey) -> Option<ParsedFileFacts> {
         let mut inner = self.inner.lock().unwrap();
         let new_tick = inner.tick.wrapping_add(1);
         inner.tick = new_tick;
@@ -109,19 +110,16 @@ impl ExtractionCache {
         inner.lru_order.remove(&old_tick);
         inner.lru_order.insert(new_tick, key.clone());
         let entry = &inner.entries.get(key)?.1;
-        Some((entry.imports.clone(), entry.parse_location.clone()))
+        Some(entry.facts.clone())
     }
 
-    fn insert(
-        &self,
-        key: ExtractionCacheKey,
-        imports: Vec<ParsedImport>,
-        parse_location: Option<ParseLocation>,
-    ) {
+    fn insert(&self, key: ExtractionCacheKey, facts: ParsedFileFacts) {
         let mut approx_bytes = 128 + key.extension.len();
-        for imp in &imports {
+        for imp in &facts.imports {
             approx_bytes += 64 + imp.specifier.len();
         }
+        approx_bytes +=
+            facts.definitions.len() * 64 + facts.bindings.len() * 96 + facts.references.len() * 48;
         let mut inner = self.inner.lock().unwrap();
         if approx_bytes > inner.max_bytes {
             return;
@@ -152,8 +150,7 @@ impl ExtractionCache {
             (
                 tick,
                 CachedExtraction {
-                    imports,
-                    parse_location,
+                    facts,
                     approx_bytes,
                 },
             ),
@@ -482,6 +479,9 @@ impl RepositoryAnalyzer {
             .filter(|f| !f.is_supported_language)
             .count();
 
+        let mut all_file_facts: BTreeMap<String, (String, ParsedFileFacts)> = BTreeMap::new();
+        let mut defs_by_file: HashMap<String, HashMap<String, SymbolDefinition>> = HashMap::new();
+
         for file in &discovered_files {
             if is_cancelled() {
                 return Err("Analysis cancelled during AST parsing".to_string());
@@ -523,16 +523,16 @@ impl RepositoryAnalyzer {
                 .as_ref()
                 .and_then(|key| self.extraction_cache.as_ref().and_then(|c| c.get(key)));
 
-            let (parsed_imports, parse_location) = if let Some(hit) = cached {
+            let facts = if let Some(hit) = cached {
                 stats.cache_hits += 1;
                 hit
             } else {
                 stats.cache_misses += 1;
                 stats.files_parsed += 1;
-                match parser.parse_file_with_location(&file.extension, &content) {
+                match parser.parse_file_facts(&file.extension, &content) {
                     Ok(res) => {
                         if let (Some(cache), Some(key)) = (&self.extraction_cache, cache_key) {
-                            cache.insert(key, res.0.clone(), res.1.clone());
+                            cache.insert(key, res.clone());
                         }
                         res
                     }
@@ -553,7 +553,7 @@ impl RepositoryAnalyzer {
                 }
             };
 
-            if let Some(location) = parse_location {
+            if let Some(location) = &facts.parse_location {
                 issues.push(AnalysisIssue {
                     file_path: file.relative_path.clone(),
                     issue_kind: "SyntaxWarning".to_string(),
@@ -569,12 +569,53 @@ impl RepositoryAnalyzer {
             }
             analyzed_counter.fetch_add(1, Ordering::Relaxed);
 
-            for imp in parsed_imports {
-                let (resolved, resolution_basis) =
-                    resolver.resolve_with_basis(&file.relative_path, &imp.specifier);
-                let is_type_only = imp.is_type_only || file.extension == ".pyi";
+            let mut file_def_map = HashMap::new();
+            for sym in &facts.definitions {
+                let def = SymbolDefinition {
+                    id: format!("{}#{}@{}", file.relative_path, sym.name, sym.start_line),
+                    file_id: file.relative_path.clone(),
+                    name: sym.name.clone(),
+                    kind: sym.kind.to_string(),
+                    start_line: sym.start_line,
+                    end_line: sym.end_line,
+                    is_exported: sym.is_exported,
+                };
+                file_def_map.entry(sym.name.clone()).or_insert(def);
+            }
+            defs_by_file.insert(file.relative_path.clone(), file_def_map);
+            all_file_facts.insert(file.relative_path.clone(), (file.extension.clone(), facts));
+        }
+
+        // Phase 2: Contextual resolution of imports, re-export chains (e.g. Rust crate-root pub use),
+        // named bindings, and cross-file symbol references/calls.
+        let mut symbol_facts_map: HashMap<String, FileSymbolFacts> = HashMap::new();
+
+        for (file_path, (file_ext, facts)) in &all_file_facts {
+            for imp in &facts.imports {
+                let (mut resolved, mut resolution_basis) =
+                    resolver.resolve_with_basis(file_path, &imp.specifier);
+
+                if matches!(resolved, ResolvedTarget::Unresolved(_, _))
+                    && file_ext == ".rs"
+                    && (imp.specifier.starts_with("crate::")
+                        || imp.specifier.starts_with("super::")
+                        || imp.specifier.starts_with("self::"))
+                {
+                    if let Some((defining_file, _def, _chain)) = resolve_rust_symbol_specifier(
+                        &all_file_facts,
+                        &defs_by_file,
+                        &resolver,
+                        file_path,
+                        &imp.specifier,
+                    ) {
+                        resolved = ResolvedTarget::Internal(defining_file);
+                        resolution_basis = ResolutionBasis::ExactFile;
+                    }
+                }
+
+                let is_type_only = imp.is_type_only || file_ext == ".pyi";
                 let evidence = prebase_core::model::DependencyEvidence {
-                    source_file_id: file.relative_path.clone(),
+                    source_file_id: file_path.clone(),
                     import_specifier: imp.specifier.clone(),
                     line: imp.line,
                     column: imp.column,
@@ -588,7 +629,7 @@ impl RepositoryAnalyzer {
                         if !graph.has_node(&target_rel_path) {
                             unresolved_ref_count += 1;
                             issues.push(AnalysisIssue {
-                                file_path: file.relative_path.clone(),
+                                file_path: file_path.clone(),
                                 issue_kind: "UnresolvedInternalTarget".to_string(),
                                 message: format!(
                                     "Import '{}' resolved to '{}', but target file is not indexed in repository",
@@ -599,7 +640,7 @@ impl RepositoryAnalyzer {
                             });
                         } else {
                             graph.add_evidence_or_edge(
-                                &file.relative_path,
+                                file_path,
                                 &target_rel_path,
                                 evidence,
                                 imp.relationship_kind,
@@ -609,7 +650,7 @@ impl RepositoryAnalyzer {
                     }
                     ResolvedTarget::Unresolved(unresolved_kind, reason) => {
                         unresolved_ref_count += 1;
-                        debug!("Unresolved import in {}: {reason}", file.relative_path);
+                        debug!("Unresolved import in {file_path}: {reason}");
                         let issue_kind = match unresolved_kind {
                             UnresolvedReasonKind::MissingInternalTarget
                             | UnresolvedReasonKind::MissingWorkspaceTarget
@@ -619,7 +660,7 @@ impl RepositoryAnalyzer {
                             _ => "UnresolvedImport".to_string(),
                         };
                         issues.push(AnalysisIssue {
-                            file_path: file.relative_path.clone(),
+                            file_path: file_path.clone(),
                             issue_kind,
                             message: reason
                                 .chars()
@@ -636,7 +677,7 @@ impl RepositoryAnalyzer {
                     ResolvedTarget::Unsupported(reason) => {
                         unresolved_ref_count += 1;
                         issues.push(AnalysisIssue {
-                            file_path: file.relative_path.clone(),
+                            file_path: file_path.clone(),
                             issue_kind: "UnsupportedImport".to_string(),
                             message: reason
                                 .chars()
@@ -649,6 +690,149 @@ impl RepositoryAnalyzer {
                     }
                 }
             }
+
+            let mut resolved_bindings: Vec<SymbolBinding> = Vec::new();
+            let mut local_binding_map: HashMap<String, (String, SymbolDefinition, Vec<String>)> =
+                HashMap::new();
+            let mut namespace_binding_map: HashMap<String, String> = HashMap::new();
+
+            for b in &facts.bindings {
+                let mut rust_sym_resolved = None;
+                let target_file = match resolver.resolve(file_path, &b.specifier) {
+                    ResolvedTarget::Internal(t) => Some(t),
+                    _ if file_ext == ".rs" => {
+                        rust_sym_resolved = resolve_rust_symbol_specifier(
+                            &all_file_facts,
+                            &defs_by_file,
+                            &resolver,
+                            file_path,
+                            &b.specifier,
+                        );
+                        rust_sym_resolved.as_ref().map(|(f, _, _)| f.clone())
+                    }
+                    _ => None,
+                };
+
+                let mut defining_file_id = None;
+                let mut target_symbol_id = None;
+                let mut reexport_chain = Vec::new();
+
+                if b.is_namespace {
+                    if let Some(ref tf) = target_file {
+                        namespace_binding_map.insert(b.local_name.clone(), tf.clone());
+                    }
+                } else if !b.is_glob {
+                    if let Some((df, def, chain)) = rust_sym_resolved {
+                        defining_file_id = Some(df.clone());
+                        target_symbol_id = Some(def.id.clone());
+                        reexport_chain = chain.clone();
+                        if !b.is_reexport {
+                            local_binding_map
+                                .entry(b.local_name.clone())
+                                .or_insert((df, def, chain));
+                        }
+                    } else if let Some(ref tf) = target_file {
+                        let mut visited = HashSet::new();
+                        if let Some((df, def, chain)) = resolve_exported_symbol(
+                            &all_file_facts,
+                            &defs_by_file,
+                            &resolver,
+                            tf,
+                            &b.original_name,
+                            &mut visited,
+                            0,
+                        ) {
+                            defining_file_id = Some(df.clone());
+                            target_symbol_id = Some(def.id.clone());
+                            reexport_chain = chain.clone();
+                            if !b.is_reexport {
+                                local_binding_map
+                                    .entry(b.local_name.clone())
+                                    .or_insert((df, def, chain));
+                            }
+                        }
+                    }
+                }
+
+                resolved_bindings.push(SymbolBinding {
+                    local_name: b.local_name.clone(),
+                    original_name: b.original_name.clone(),
+                    specifier: b.specifier.clone(),
+                    target_file_id: target_file,
+                    defining_file_id,
+                    target_symbol_id,
+                    reexport_chain,
+                    line: b.line,
+                    is_type_only: b.is_type_only || file_ext == ".pyi",
+                    is_reexport: b.is_reexport,
+                });
+            }
+
+            let mut outgoing_occurrences = Vec::new();
+            for r in &facts.references {
+                let resolved_sym = if let Some(ref qual) = r.qualifier {
+                    namespace_binding_map.get(qual).and_then(|ns_file| {
+                        let mut visited = HashSet::new();
+                        resolve_exported_symbol(
+                            &all_file_facts,
+                            &defs_by_file,
+                            &resolver,
+                            ns_file,
+                            &r.name,
+                            &mut visited,
+                            0,
+                        )
+                    })
+                } else {
+                    local_binding_map.get(&r.name).cloned()
+                };
+
+                if let Some((target_file_id, def, chain)) = resolved_sym {
+                    let role = if r.is_call {
+                        SymbolReferenceRole::Call
+                    } else if r.is_type {
+                        SymbolReferenceRole::TypeReference
+                    } else {
+                        SymbolReferenceRole::Reference
+                    };
+                    let occ = SymbolOccurrence {
+                        source_file_id: file_path.clone(),
+                        line: r.line,
+                        column: r.column,
+                        symbol_name: def.name.clone(),
+                        role,
+                        target_file_id: target_file_id.clone(),
+                        target_symbol_id: def.id.clone(),
+                        target_line: def.start_line,
+                        binding_chain: chain,
+                    };
+                    outgoing_occurrences.push(occ.clone());
+                    symbol_facts_map
+                        .entry(target_file_id.clone())
+                        .or_insert_with(|| FileSymbolFacts {
+                            file_id: target_file_id,
+                            ..Default::default()
+                        })
+                        .incoming_occurrences
+                        .push(occ);
+                }
+            }
+
+            let mut defs: Vec<SymbolDefinition> = defs_by_file
+                .get(file_path)
+                .map(|m| m.values().cloned().collect())
+                .unwrap_or_default();
+            defs.sort_by_key(|d| (d.start_line, d.name.clone()));
+
+            let entry = symbol_facts_map
+                .entry(file_path.clone())
+                .or_insert_with(|| FileSymbolFacts {
+                    file_id: file_path.clone(),
+                    ..Default::default()
+                });
+            entry.definitions = defs;
+            entry.bindings = resolved_bindings;
+            entry.outgoing_occurrences = outgoing_occurrences;
         }
 
         for issue in &issues {
@@ -673,7 +857,8 @@ impl RepositoryAnalyzer {
         };
 
         let snapshot = graph.build_snapshot(repository_id, revision, coverage);
-        let index = GraphIndex::build(&snapshot);
+        let mut index = GraphIndex::build(&snapshot);
+        index.set_symbol_facts(symbol_facts_map);
 
         if let Some(cache) = &self.extraction_cache {
             let (entries, bytes, evictions) = cache.stats_snapshot();
@@ -701,4 +886,123 @@ impl RepositoryAnalyzer {
             _ => "other".to_string(),
         }
     }
+}
+
+fn resolve_exported_symbol(
+    all_file_facts: &BTreeMap<String, (String, ParsedFileFacts)>,
+    defs_by_file: &HashMap<String, HashMap<String, SymbolDefinition>>,
+    resolver: &ImportResolver,
+    file_id: &str,
+    symbol_name: &str,
+    visited: &mut HashSet<(String, String)>,
+    depth: usize,
+) -> Option<(String, SymbolDefinition, Vec<String>)> {
+    if depth > 8 || !visited.insert((file_id.to_string(), symbol_name.to_string())) {
+        return None;
+    }
+    if let Some(def) = defs_by_file.get(file_id).and_then(|m| m.get(symbol_name)) {
+        if def.is_exported || file_id.ends_with(".py") || file_id.ends_with(".pyi") {
+            return Some((file_id.to_string(), def.clone(), vec![file_id.to_string()]));
+        }
+    }
+    let (_ext, facts) = all_file_facts.get(file_id)?;
+    for b in &facts.bindings {
+        let b_is_reexport = b.is_reexport || (file_id.ends_with("__init__.py") && !b.is_glob);
+        if !b_is_reexport || b.is_glob || b.local_name != symbol_name {
+            continue;
+        }
+        if let ResolvedTarget::Internal(next_file) = resolver.resolve(file_id, &b.specifier) {
+            if let Some((df, def, mut chain)) = resolve_exported_symbol(
+                all_file_facts,
+                defs_by_file,
+                resolver,
+                &next_file,
+                &b.original_name,
+                visited,
+                depth + 1,
+            ) {
+                let mut full_chain = vec![file_id.to_string()];
+                full_chain.append(&mut chain);
+                return Some((df, def, full_chain));
+            }
+        }
+    }
+    // Check glob re-exports; reject if ambiguous (>1 distinct origin)
+    let mut glob_matches: Vec<(String, SymbolDefinition, Vec<String>)> = Vec::new();
+    for b in &facts.bindings {
+        if !b.is_reexport || !b.is_glob {
+            continue;
+        }
+        if let ResolvedTarget::Internal(next_file) = resolver.resolve(file_id, &b.specifier) {
+            if let Some((df, def, mut chain)) = resolve_exported_symbol(
+                all_file_facts,
+                defs_by_file,
+                resolver,
+                &next_file,
+                symbol_name,
+                visited,
+                depth + 1,
+            ) {
+                let mut full_chain = vec![file_id.to_string()];
+                full_chain.append(&mut chain);
+                if !glob_matches
+                    .iter()
+                    .any(|(f, d, _)| f == &df && d.id == def.id)
+                {
+                    glob_matches.push((df, def, full_chain));
+                }
+            }
+        }
+    }
+    if glob_matches.len() == 1 {
+        return glob_matches.into_iter().next();
+    }
+    None
+}
+
+fn resolve_rust_symbol_specifier(
+    all_file_facts: &BTreeMap<String, (String, ParsedFileFacts)>,
+    defs_by_file: &HashMap<String, HashMap<String, SymbolDefinition>>,
+    resolver: &ImportResolver,
+    from_file: &str,
+    specifier: &str,
+) -> Option<(String, SymbolDefinition, Vec<String>)> {
+    let clean = specifier.trim();
+    if let Some(crate_sub) = clean.strip_prefix("crate::") {
+        let crate_info = resolver.find_enclosing_crate(from_file)?;
+        let entry = crate_info
+            .lib_entry
+            .as_ref()
+            .or(crate_info.main_entry.as_ref())?;
+        let item_name = crate_sub.rsplit("::").next().unwrap_or(crate_sub);
+        if !crate_sub.contains("::") {
+            let mut visited = HashSet::new();
+            return resolve_exported_symbol(
+                all_file_facts,
+                defs_by_file,
+                resolver,
+                entry,
+                item_name,
+                &mut visited,
+                0,
+            );
+        }
+        // Try resolving the module prefix first
+        if let Some((mod_prefix, sym)) = crate_sub.rsplit_once("::") {
+            let prefix_spec = format!("crate::{mod_prefix}");
+            if let ResolvedTarget::Internal(mod_file) = resolver.resolve(from_file, &prefix_spec) {
+                let mut visited = HashSet::new();
+                return resolve_exported_symbol(
+                    all_file_facts,
+                    defs_by_file,
+                    resolver,
+                    &mod_file,
+                    sym,
+                    &mut visited,
+                    0,
+                );
+            }
+        }
+    }
+    None
 }

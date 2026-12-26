@@ -162,12 +162,58 @@ export interface RepositoryInfo {
   watcher_health: WatcherHealth;
 }
 
+export type SymbolReferenceRole = 'call' | 'reference' | 'type_reference' | 'reexport';
+
+export interface SymbolDefinition {
+  id: string;
+  file_id: string;
+  name: string;
+  kind: string;
+  start_line: number;
+  end_line: number;
+  is_exported: boolean;
+}
+
+export interface SymbolBinding {
+  local_name: string;
+  original_name: string;
+  specifier: string;
+  target_file_id?: string | null;
+  defining_file_id?: string | null;
+  target_symbol_id?: string | null;
+  reexport_chain?: string[];
+  line: number;
+  is_type_only: boolean;
+  is_reexport: boolean;
+}
+
+export interface SymbolOccurrence {
+  source_file_id: string;
+  line: number;
+  column: number;
+  symbol_name: string;
+  role: SymbolReferenceRole;
+  target_file_id: string;
+  target_symbol_id: string;
+  target_line: number;
+  binding_chain?: string[];
+}
+
+export interface FileSymbolFacts {
+  file_id: string;
+  definitions: SymbolDefinition[];
+  bindings: SymbolBinding[];
+  outgoing_occurrences: SymbolOccurrence[];
+  incoming_occurrences: SymbolOccurrence[];
+}
+
 export interface FileInspection {
   file: FileNode;
   dependencies: FileNode[];
   dependents: FileNode[];
   outgoing_edges: DependencyEdge[];
   incoming_edges: DependencyEdge[];
+  symbol_facts?: FileSymbolFacts | null;
 }
 
 export interface Point2D {

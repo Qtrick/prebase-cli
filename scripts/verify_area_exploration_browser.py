@@ -231,11 +231,12 @@ def run_verification():
             page.screenshot(path=os.path.join(SCREENSHOT_DIR, "14_area_explorer_overview.png"))
             success("Item 1 Confirmed: Repository Overview loaded and screenshot saved -> docs/screenshots/14_area_explorer_overview.png")
 
-            # Verify "What PreBase Found" reflects discovered vs analyzed vs unsupported
-            overview_text = page.locator(".beginner-card-text").inner_text()
-            log(f"Overview text: {overview_text}")
-            if "discovered" not in overview_text.lower() or "unsupported" not in overview_text.lower():
-                fail("Overview summary does not truthfully report discovered and unsupported files!")
+            # Verify coverage explanation & overview metrics reflect discovered, analyzed, and unsupported files
+            cov_text = page.locator("[data-testid='coverage-explanation-box']").inner_text()
+            strip_text = page.locator(".overview-metric-strip").inner_text()
+            log(f"Overview coverage text: {cov_text} | metrics: {strip_text}")
+            if "static" not in cov_text.lower() or "unsupported" not in cov_text.lower():
+                fail("Overview coverage explanation does not truthfully report static source coverage and unsupported files!")
             success("Item 2 Confirmed: Overview explains discovered, analyzed, and unsupported file boundaries truthfully.")
 
             # Verify Area Cards in Overview

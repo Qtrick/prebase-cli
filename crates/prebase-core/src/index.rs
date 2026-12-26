@@ -3,7 +3,7 @@ use std::collections::HashMap;
 
 use crate::model::{
     ArchitecturalInsights, DependencyEdge, DependencyPath, DependencyPathResult,
-    FileImpactAnalysis, FileNode, GraphSnapshot, PathDirection, ResolutionStatus,
+    FileImpactAnalysis, FileNode, FileSymbolFacts, GraphSnapshot, PathDirection, ResolutionStatus,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -13,6 +13,8 @@ pub struct FileInspection {
     pub dependents: Vec<FileNode>,
     pub outgoing_edges: Vec<DependencyEdge>,
     pub incoming_edges: Vec<DependencyEdge>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol_facts: Option<FileSymbolFacts>,
 }
 
 #[derive(Debug, Clone)]
@@ -24,6 +26,7 @@ pub struct GraphIndex {
     incoming_by_target: HashMap<String, Vec<String>>, // target_id -> [edge_id]
     all_node_ids: Vec<String>,
     insights: ArchitecturalInsights,
+    symbol_facts_by_file: HashMap<String, FileSymbolFacts>,
 }
 
 impl GraphIndex {
@@ -73,7 +76,16 @@ impl GraphIndex {
             incoming_by_target,
             all_node_ids,
             insights,
+            symbol_facts_by_file: HashMap::new(),
         }
+    }
+
+    pub fn set_symbol_facts(&mut self, facts: HashMap<String, FileSymbolFacts>) {
+        self.symbol_facts_by_file = facts;
+    }
+
+    pub fn get_symbol_facts(&self, file_id: &str) -> Option<&FileSymbolFacts> {
+        self.symbol_facts_by_file.get(file_id)
     }
 
     pub fn get_file(&self, id: &str) -> Option<&FileNode> {
@@ -134,6 +146,7 @@ impl GraphIndex {
         let dependents = self.get_dependents(id);
         let outgoing_edges = self.get_outgoing_edges(id).into_iter().cloned().collect();
         let incoming_edges = self.get_incoming_edges(id).into_iter().cloned().collect();
+        let symbol_facts = self.symbol_facts_by_file.get(id).cloned();
 
         Some(FileInspection {
             file,
@@ -141,6 +154,7 @@ impl GraphIndex {
             dependents,
             outgoing_edges,
             incoming_edges,
+            symbol_facts,
         })
     }
 

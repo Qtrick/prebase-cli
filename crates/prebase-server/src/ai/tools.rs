@@ -107,26 +107,17 @@ pub(crate) fn gemini_function_declarations_for_context(
             serde_json::Value::Array(arr)
         }
         ResolvedChatContext::Multi(_) => {
-            let mut arr = comparison_tool_declarations();
+            let mut arr: Vec<serde_json::Value> =
+                comparison_tool_declarations().into_iter().take(1).collect();
+            arr.push(inspect_commit_declaration());
             arr.push(read_source_excerpt_declaration(true));
             arr.push(inspect_file_declaration(true));
+            arr.push(search_history_declaration());
             serde_json::Value::Array(arr)
         }
-        ResolvedChatContext::History(_) => serde_json::json!([
-            inspect_commit_declaration(),
-            {
-                "name": "search_history",
-                "description": "Search commits within the captured history scope by subject, message, or commit hash.",
-                "parameters": {
-                    "type": "OBJECT",
-                    "properties": {
-                        "query": { "type": "STRING", "description": "Case-insensitive literal substring or commit hash prefix" },
-                        "limit": { "type": "INTEGER", "description": "Maximum matching commits to return (1-20)" }
-                    },
-                    "required": ["query"]
-                }
-            }
-        ]),
+        ResolvedChatContext::History(_) => {
+            serde_json::json!([inspect_commit_declaration(), search_history_declaration(),])
+        }
     }
 }
 
@@ -184,6 +175,21 @@ fn inspect_commit_declaration() -> serde_json::Value {
                 "commit_id": { "type": "STRING", "description": "Full or abbreviated commit SHA within the current scope" }
             },
             "required": ["commit_id"]
+        }
+    })
+}
+
+fn search_history_declaration() -> serde_json::Value {
+    serde_json::json!({
+        "name": "search_history",
+        "description": "Search commits within the captured history scope by subject, message, or commit hash.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "query": { "type": "STRING", "description": "Case-insensitive literal substring or commit hash prefix" },
+                "limit": { "type": "INTEGER", "description": "Maximum matching commits to return (1-20)" }
+            },
+            "required": ["query"]
         }
     })
 }
@@ -409,13 +415,16 @@ async fn resolve_side_snapshot(
         }
         ResolvedChatContext::Multi(multi) => {
             let side = requested_side.as_deref().unwrap_or("reference");
-            let commit_id = if side == "reference" || side == "base" || side.is_empty() {
+            let commit_id = if side == "reference" || side == "base" || side == "target" || side.is_empty() {
                 multi.reference_commit.clone()
             } else {
                 multi
                     .candidate_commits
                     .iter()
-                    .find(|c| c.eq_ignore_ascii_case(side) || c.starts_with(side))
+                    .find(|c| {
+                        c.eq_ignore_ascii_case(side)
+                            || (side.len() >= 4 && c.to_ascii_lowercase().starts_with(&side.to_ascii_lowercase()))
+                    })
                     .cloned()
                     .ok_or_else(|| {
                         AiError::new(

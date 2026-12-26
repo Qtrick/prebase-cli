@@ -19,6 +19,38 @@ pub struct ExtractedSymbol {
     pub is_exported: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedNamedBinding {
+    pub local_name: String,
+    pub original_name: String,
+    pub specifier: String,
+    pub line: usize,
+    pub column: usize,
+    pub is_type_only: bool,
+    pub is_reexport: bool,
+    pub is_namespace: bool,
+    pub is_glob: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedReference {
+    pub name: String,
+    pub qualifier: Option<String>,
+    pub line: usize,
+    pub column: usize,
+    pub is_call: bool,
+    pub is_type: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ParsedFileFacts {
+    pub imports: Vec<ParsedImport>,
+    pub parse_location: Option<ParseLocation>,
+    pub definitions: Vec<ExtractedSymbol>,
+    pub bindings: Vec<ParsedNamedBinding>,
+    pub references: Vec<ParsedReference>,
+}
+
 /// First parser recovery span, using one-based source coordinates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseLocation {
@@ -101,41 +133,47 @@ impl SourceParser {
         extension: &str,
         source_code: &str,
     ) -> Result<(Vec<ParsedImport>, Option<ParseLocation>), String> {
-        let (tree, is_rust, is_python) = match extension {
+        let facts = self.parse_file_facts(extension, source_code)?;
+        Ok((facts.imports, facts.parse_location))
+    }
+
+    /// Single-parse extraction of imports, syntax recovery location, symbol definitions,
+    /// named import/re-export bindings, and bounded non-shadowed references.
+    pub fn parse_file_facts(
+        &mut self,
+        extension: &str,
+        source_code: &str,
+    ) -> Result<ParsedFileFacts, String> {
+        let (tree, family_tag) = match extension {
             ".tsx" | ".jsx" => (
                 self.tsx_parser
                     .parse(source_code, None)
                     .ok_or_else(|| "Tree-sitter failed to parse TSX/JSX".to_string())?,
-                false,
-                false,
+                0u8,
             ),
             ".ts" | ".mts" | ".cts" => (
                 self.ts_parser
                     .parse(source_code, None)
                     .ok_or_else(|| "Tree-sitter failed to parse TS".to_string())?,
-                false,
-                false,
+                0u8,
             ),
             ".rs" => (
                 self.rs_parser
                     .parse(source_code, None)
                     .ok_or_else(|| "Tree-sitter failed to parse Rust".to_string())?,
-                true,
-                false,
+                1u8,
             ),
             ".py" | ".pyi" => (
                 self.py_parser
                     .parse(source_code, None)
                     .ok_or_else(|| "Tree-sitter failed to parse Python".to_string())?,
-                false,
-                true,
+                2u8,
             ),
             _ => (
                 self.js_parser
                     .parse(source_code, None)
                     .ok_or_else(|| "Tree-sitter failed to parse JS".to_string())?,
-                false,
-                false,
+                0u8,
             ),
         };
 
@@ -161,19 +199,53 @@ impl SourceParser {
             }
         }
         let mut imports = Vec::new();
-        if is_rust {
-            self.traverse_rust_node(tree.root_node(), source_code.as_bytes(), &mut imports);
-        } else if is_python {
-            self.traverse_python_node(
+        let mut bindings = Vec::new();
+        let mut references = Vec::new();
+        let mut shadows = std::collections::HashSet::new();
+        let src_bytes = source_code.as_bytes();
+        if family_tag == 1 {
+            self.traverse_rust_node(tree.root_node(), src_bytes, &mut imports);
+            self.collect_rust_bindings_and_refs(
                 tree.root_node(),
-                source_code.as_bytes(),
+                src_bytes,
+                &mut bindings,
+                &mut references,
+                &mut shadows,
+                0,
+            );
+        } else if family_tag == 2 {
+            self.traverse_python_node(tree.root_node(), src_bytes, false, &mut imports);
+            self.collect_python_bindings_and_refs(
+                tree.root_node(),
+                src_bytes,
                 false,
-                &mut imports,
+                &mut bindings,
+                &mut references,
+                &mut shadows,
+                0,
             );
         } else {
-            self.traverse_node(tree.root_node(), source_code.as_bytes(), &mut imports);
+            self.traverse_node(tree.root_node(), src_bytes, &mut imports);
+            self.collect_ts_js_bindings_and_refs(
+                tree.root_node(),
+                src_bytes,
+                &mut bindings,
+                &mut references,
+                &mut shadows,
+                0,
+            );
         }
-        Ok((imports, location))
+        let definitions = extract_symbols_from_tree(&tree, family_tag, source_code, 256);
+        // Unqualified shadow filtering is applied lexically during AST traversal.
+        bindings.truncate(512);
+        references.truncate(512);
+        Ok(ParsedFileFacts {
+            imports,
+            parse_location: location,
+            definitions,
+            bindings,
+            references,
+        })
     }
 
     fn traverse_node(&self, node: Node, source: &[u8], imports: &mut Vec<ParsedImport>) {
@@ -754,50 +826,871 @@ impl SourceParser {
 
         let tree = parse_res.ok_or_else(|| "Tree-sitter parse timed out or failed".to_string())?;
         let has_syntax_errors = tree.root_node().has_error();
-        let mut symbols = Vec::new();
-        let max_symbols = max_symbols.clamp(1, 32);
+        let family_tag = match family {
+            LangFamily::TsJs => 0u8,
+            LangFamily::Rust => 1u8,
+            LangFamily::Python => 2u8,
+        };
+        let symbols =
+            extract_symbols_from_tree(&tree, family_tag, source_code, max_symbols.clamp(1, 32));
+        Ok((symbols, has_syntax_errors))
+    }
 
-        let mut cursor = tree.walk();
-        let mut depth: usize = 0;
-        let mut visited: usize = 0;
-        const MAX_DEPTH: usize = 10;
-        const MAX_VISITED: usize = 4_000;
+    fn collect_rust_bindings_and_refs(
+        &self,
+        node: Node,
+        source: &[u8],
+        bindings: &mut Vec<ParsedNamedBinding>,
+        refs: &mut Vec<ParsedReference>,
+        shadows: &mut std::collections::HashSet<String>,
+        depth: usize,
+    ) {
+        if depth > 64 {
+            return;
+        }
+        let mut cursor = node.walk();
+        match node.kind() {
+            "use_declaration" if bindings.len() < 512 => {
+                let is_pub = node
+                    .children(&mut cursor)
+                    .any(|c| c.kind() == "visibility_modifier");
+                if let Some(arg) = node.child_by_field_name("argument") {
+                    self.collect_rust_use_bindings(arg, source, "", is_pub, bindings);
+                }
+                return;
+            }
+            "parameter" => {
+                if let Some(pat) = node.child_by_field_name("pattern") {
+                    if pat.kind() == "identifier" {
+                        if let Ok(t) = pat.utf8_text(source) {
+                            shadows.insert(t.to_string());
+                        }
+                    }
+                }
+            }
+            "let_declaration" => {
+                if let Some(pat) = node.child_by_field_name("pattern") {
+                    if pat.kind() == "identifier" {
+                        if let Ok(t) = pat.utf8_text(source) {
+                            shadows.insert(t.to_string());
+                        }
+                    }
+                }
+            }
+            "call_expression" if refs.len() < 512 => {
+                if let Some(fn_node) = node.child_by_field_name("function") {
+                    let pos = fn_node.start_position();
+                    if fn_node.kind() == "identifier" {
+                        if let Ok(name) = fn_node.utf8_text(source) {
+                            if let Some(clean) = bounded_ident(name) {
+                                if !shadows.contains(&clean) {
+                                    refs.push(ParsedReference {
+                                        name: clean,
+                                        qualifier: None,
+                                        line: pos.row + 1,
+                                        column: pos.column + 1,
+                                        is_call: true,
+                                        is_type: false,
+                                    });
+                                }
+                            }
+                        }
+                    } else if fn_node.kind() == "scoped_identifier" {
+                        if let (Some(path_n), Some(name_n)) = (
+                            fn_node.child_by_field_name("path"),
+                            fn_node.child_by_field_name("name"),
+                        ) {
+                            if let (Ok(q), Ok(n)) =
+                                (path_n.utf8_text(source), name_n.utf8_text(source))
+                            {
+                                if let (Some(cq), Some(cn)) = (bounded_ident(q), bounded_ident(n)) {
+                                    if !shadows.contains(&cq) {
+                                        refs.push(ParsedReference {
+                                            name: cn,
+                                            qualifier: Some(cq),
+                                            line: pos.row + 1,
+                                            column: pos.column + 1,
+                                            is_call: true,
+                                            is_type: false,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "type_identifier" if refs.len() < 512 => {
+                if let Ok(name) = node.utf8_text(source) {
+                    if let Some(clean) = bounded_ident(name) {
+                        if !shadows.contains(&clean) {
+                            let pos = node.start_position();
+                            refs.push(ParsedReference {
+                                name: clean,
+                                qualifier: None,
+                                line: pos.row + 1,
+                                column: pos.column + 1,
+                                is_call: false,
+                                is_type: true,
+                            });
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        let mut c2 = node.walk();
+        if matches!(
+            node.kind(),
+            "function_item" | "closure_expression" | "block"
+        ) {
+            let mut inner_shadows = shadows.clone();
+            for child in node.children(&mut c2) {
+                self.collect_rust_bindings_and_refs(
+                    child,
+                    source,
+                    bindings,
+                    refs,
+                    &mut inner_shadows,
+                    depth + 1,
+                );
+            }
+        } else {
+            for child in node.children(&mut c2) {
+                self.collect_rust_bindings_and_refs(
+                    child,
+                    source,
+                    bindings,
+                    refs,
+                    shadows,
+                    depth + 1,
+                );
+            }
+        }
+    }
 
-        loop {
-            visited += 1;
-            if visited > MAX_VISITED || symbols.len() >= max_symbols {
+    fn collect_rust_use_bindings(
+        &self,
+        node: Node,
+        source: &[u8],
+        prefix: &str,
+        is_pub: bool,
+        bindings: &mut Vec<ParsedNamedBinding>,
+    ) {
+        match node.kind() {
+            "use_as_clause" => {
+                let path_node = node.child_by_field_name("path");
+                let alias_node = node.child_by_field_name("alias");
+                if let (Some(p), Some(a)) = (path_node, alias_node) {
+                    if let (Ok(p_txt), Ok(a_txt)) = (p.utf8_text(source), a.utf8_text(source)) {
+                        let full_spec = format!("{prefix}{p_txt}");
+                        let orig = p_txt.rsplit("::").next().unwrap_or(p_txt);
+                        if a_txt != "_" {
+                            let pos = node.start_position();
+                            bindings.push(ParsedNamedBinding {
+                                local_name: a_txt.to_string(),
+                                original_name: orig.to_string(),
+                                specifier: full_spec,
+                                line: pos.row + 1,
+                                column: pos.column + 1,
+                                is_type_only: false,
+                                is_reexport: is_pub,
+                                is_namespace: false,
+                                is_glob: false,
+                            });
+                        }
+                    }
+                }
+            }
+            "scoped_use_list" => {
+                let base_path = node
+                    .child_by_field_name("path")
+                    .and_then(|p| p.utf8_text(source).ok())
+                    .unwrap_or("");
+                let new_prefix = if prefix.is_empty() {
+                    format!("{base_path}::")
+                } else {
+                    format!("{prefix}{base_path}::")
+                };
+                if let Some(list_node) = node.child_by_field_name("list") {
+                    self.collect_rust_use_bindings(
+                        list_node,
+                        source,
+                        &new_prefix,
+                        is_pub,
+                        bindings,
+                    );
+                }
+            }
+            "use_list" => {
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    if child.kind() != "{" && child.kind() != "}" && child.kind() != "," {
+                        self.collect_rust_use_bindings(child, source, prefix, is_pub, bindings);
+                    }
+                }
+            }
+            "scoped_identifier" | "identifier" | "use_wildcard" | "self" => {
+                if let Ok(text) = node.utf8_text(source) {
+                    let is_glob =
+                        node.kind() == "use_wildcard" || text.ends_with("::*") || text == "*";
+                    let full_spec = if text == "self" {
+                        prefix.trim_end_matches("::").to_string()
+                    } else {
+                        format!("{prefix}{text}")
+                    };
+                    let orig = full_spec
+                        .rsplit("::")
+                        .next()
+                        .unwrap_or(&full_spec)
+                        .to_string();
+                    let pos = node.start_position();
+                    bindings.push(ParsedNamedBinding {
+                        local_name: orig.clone(),
+                        original_name: orig,
+                        specifier: full_spec,
+                        line: pos.row + 1,
+                        column: pos.column + 1,
+                        is_type_only: false,
+                        is_reexport: is_pub,
+                        is_namespace: false,
+                        is_glob,
+                    });
+                }
+            }
+            _ => {
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    self.collect_rust_use_bindings(child, source, prefix, is_pub, bindings);
+                }
+            }
+        }
+    }
+
+    fn collect_ts_js_bindings_and_refs(
+        &self,
+        node: Node,
+        source: &[u8],
+        bindings: &mut Vec<ParsedNamedBinding>,
+        refs: &mut Vec<ParsedReference>,
+        shadows: &mut std::collections::HashSet<String>,
+        depth: usize,
+    ) {
+        if depth > 64 {
+            return;
+        }
+        match node.kind() {
+            "import_statement" if bindings.len() < 512 => {
+                if let Some(src_n) = node
+                    .child_by_field_name("source")
+                    .or_else(|| self.find_first_child_of_kind(node, "string"))
+                {
+                    let spec = Self::sanitize_specifier(
+                        &self.strip_quotes(src_n.utf8_text(source).unwrap_or("")),
+                    );
+                    if !spec.is_empty() {
+                        let stmt_type = node
+                            .utf8_text(source)
+                            .is_ok_and(|t| t.starts_with("import type"))
+                            || self.has_child_with_kind_and_text(node, source, "type");
+                        let mut c = node.walk();
+                        for child in node.children(&mut c) {
+                            if child.kind() == "import_clause" {
+                                let mut cc = child.walk();
+                                for sub in child.children(&mut cc) {
+                                    if sub.kind() == "identifier" {
+                                        if let Ok(name) = sub.utf8_text(source) {
+                                            let pos = sub.start_position();
+                                            bindings.push(ParsedNamedBinding {
+                                                local_name: name.to_string(),
+                                                original_name: "default".to_string(),
+                                                specifier: spec.clone(),
+                                                line: pos.row + 1,
+                                                column: pos.column + 1,
+                                                is_type_only: stmt_type,
+                                                is_reexport: false,
+                                                is_namespace: false,
+                                                is_glob: false,
+                                            });
+                                        }
+                                    } else if sub.kind() == "namespace_import" {
+                                        let id_opt = {
+                                            let mut nc = sub.walk();
+                                            let x = sub
+                                                .children(&mut nc)
+                                                .find(|n| n.kind() == "identifier");
+                                            x
+                                        };
+                                        if let Some(id_n) = id_opt {
+                                            if let Ok(name) = id_n.utf8_text(source) {
+                                                let pos = id_n.start_position();
+                                                bindings.push(ParsedNamedBinding {
+                                                    local_name: name.to_string(),
+                                                    original_name: "*".to_string(),
+                                                    specifier: spec.clone(),
+                                                    line: pos.row + 1,
+                                                    column: pos.column + 1,
+                                                    is_type_only: stmt_type,
+                                                    is_reexport: false,
+                                                    is_namespace: true,
+                                                    is_glob: false,
+                                                });
+                                            }
+                                        }
+                                    } else if sub.kind() == "named_imports" {
+                                        let mut nc = sub.walk();
+                                        for ispec in sub.children(&mut nc) {
+                                            if ispec.kind() == "import_specifier" {
+                                                let orig = ispec
+                                                    .child_by_field_name("name")
+                                                    .and_then(|n| n.utf8_text(source).ok())
+                                                    .unwrap_or("");
+                                                let alias = ispec
+                                                    .child_by_field_name("alias")
+                                                    .and_then(|n| n.utf8_text(source).ok())
+                                                    .unwrap_or(orig);
+                                                let mut sc = ispec.walk();
+                                                let spec_type = stmt_type
+                                                    || ispec.children(&mut sc).any(|k| {
+                                                        k.kind() == "type"
+                                                            || k.utf8_text(source)
+                                                                .is_ok_and(|t| t == "type")
+                                                    });
+                                                if !alias.is_empty() && !orig.is_empty() {
+                                                    let pos = ispec.start_position();
+                                                    bindings.push(ParsedNamedBinding {
+                                                        local_name: alias.to_string(),
+                                                        original_name: orig.to_string(),
+                                                        specifier: spec.clone(),
+                                                        line: pos.row + 1,
+                                                        column: pos.column + 1,
+                                                        is_type_only: spec_type,
+                                                        is_reexport: false,
+                                                        is_namespace: false,
+                                                        is_glob: false,
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+            "export_statement" => {
+                if let Some(src_n) = node.child_by_field_name("source") {
+                    let spec = Self::sanitize_specifier(
+                        &self.strip_quotes(src_n.utf8_text(source).unwrap_or("")),
+                    );
+                    if !spec.is_empty() {
+                        let stmt_type = node
+                            .utf8_text(source)
+                            .is_ok_and(|t| t.starts_with("export type"));
+                        let mut c = node.walk();
+                        let mut has_clause = false;
+                        for child in node.children(&mut c) {
+                            if child.kind() == "export_clause" {
+                                has_clause = true;
+                                let mut ec = child.walk();
+                                for espec in child.children(&mut ec) {
+                                    if espec.kind() == "export_specifier" {
+                                        let orig = espec
+                                            .child_by_field_name("name")
+                                            .and_then(|n| n.utf8_text(source).ok())
+                                            .unwrap_or("");
+                                        let alias = espec
+                                            .child_by_field_name("alias")
+                                            .and_then(|n| n.utf8_text(source).ok())
+                                            .unwrap_or(orig);
+                                        let mut sc = espec.walk();
+                                        let spec_type = stmt_type
+                                            || espec.children(&mut sc).any(|k| {
+                                                k.kind() == "type"
+                                                    || k.utf8_text(source)
+                                                        .is_ok_and(|t| t == "type")
+                                            });
+                                        if !alias.is_empty() && !orig.is_empty() {
+                                            let pos = espec.start_position();
+                                            bindings.push(ParsedNamedBinding {
+                                                local_name: alias.to_string(),
+                                                original_name: orig.to_string(),
+                                                specifier: spec.clone(),
+                                                line: pos.row + 1,
+                                                column: pos.column + 1,
+                                                is_type_only: spec_type,
+                                                is_reexport: true,
+                                                is_namespace: false,
+                                                is_glob: false,
+                                            });
+                                        }
+                                    }
+                                }
+                            } else if child.kind() == "*" {
+                                has_clause = true;
+                                let pos = child.start_position();
+                                bindings.push(ParsedNamedBinding {
+                                    local_name: "*".to_string(),
+                                    original_name: "*".to_string(),
+                                    specifier: spec.clone(),
+                                    line: pos.row + 1,
+                                    column: pos.column + 1,
+                                    is_type_only: stmt_type,
+                                    is_reexport: true,
+                                    is_namespace: false,
+                                    is_glob: true,
+                                });
+                            }
+                        }
+                        if !has_clause && node.utf8_text(source).is_ok_and(|t| t.contains('*')) {
+                            let pos = node.start_position();
+                            bindings.push(ParsedNamedBinding {
+                                local_name: "*".to_string(),
+                                original_name: "*".to_string(),
+                                specifier: spec,
+                                line: pos.row + 1,
+                                column: pos.column + 1,
+                                is_type_only: stmt_type,
+                                is_reexport: true,
+                                is_namespace: false,
+                                is_glob: true,
+                            });
+                        }
+                    }
+                }
+            }
+            "formal_parameters" => {
+                let mut c = node.walk();
+                for child in node.children(&mut c) {
+                    if let Some(pat) = child.child_by_field_name("pattern") {
+                        if pat.kind() == "identifier" {
+                            if let Ok(t) = pat.utf8_text(source) {
+                                shadows.insert(t.to_string());
+                            }
+                        }
+                    } else if child.kind() == "identifier" {
+                        if let Ok(t) = child.utf8_text(source) {
+                            shadows.insert(t.to_string());
+                        }
+                    }
+                }
+            }
+            "variable_declarator" => {
+                let is_exported = node
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .is_some_and(|gp| gp.kind() == "export_statement");
+                if !is_exported {
+                    if let Some(name_n) = node.child_by_field_name("name") {
+                        if name_n.kind() == "identifier" {
+                            if let Ok(t) = name_n.utf8_text(source) {
+                                shadows.insert(t.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            "call_expression" if refs.len() < 512 => {
+                if let Some(fn_node) = node.child_by_field_name("function") {
+                    let pos = fn_node.start_position();
+                    if fn_node.kind() == "identifier" {
+                        if let Ok(name) = fn_node.utf8_text(source) {
+                            if let Some(clean) = bounded_ident(name) {
+                                if !shadows.contains(&clean) {
+                                    refs.push(ParsedReference {
+                                        name: clean,
+                                        qualifier: None,
+                                        line: pos.row + 1,
+                                        column: pos.column + 1,
+                                        is_call: true,
+                                        is_type: false,
+                                    });
+                                }
+                            }
+                        }
+                    } else if fn_node.kind() == "member_expression" {
+                        if let (Some(obj), Some(prop)) = (
+                            fn_node.child_by_field_name("object"),
+                            fn_node.child_by_field_name("property"),
+                        ) {
+                            if obj.kind() == "identifier" {
+                                if let (Ok(q), Ok(n)) =
+                                    (obj.utf8_text(source), prop.utf8_text(source))
+                                {
+                                    if let (Some(cq), Some(cn)) =
+                                        (bounded_ident(q), bounded_ident(n))
+                                    {
+                                        if !shadows.contains(&cq) {
+                                            refs.push(ParsedReference {
+                                                name: cn,
+                                                qualifier: Some(cq),
+                                                line: pos.row + 1,
+                                                column: pos.column + 1,
+                                                is_call: true,
+                                                is_type: false,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "jsx_opening_element" | "jsx_self_closing_element" if refs.len() < 512 => {
+                if let Some(name_n) = node.child_by_field_name("name") {
+                    if let Ok(name) = name_n.utf8_text(source) {
+                        if name.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                            if let Some(clean) = bounded_ident(name) {
+                                if !shadows.contains(&clean) {
+                                    let pos = name_n.start_position();
+                                    refs.push(ParsedReference {
+                                        name: clean,
+                                        qualifier: None,
+                                        line: pos.row + 1,
+                                        column: pos.column + 1,
+                                        is_call: false,
+                                        is_type: false,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "type_identifier" if refs.len() < 512 => {
+                if let Ok(name) = node.utf8_text(source) {
+                    if let Some(clean) = bounded_ident(name) {
+                        if !shadows.contains(&clean) {
+                            let pos = node.start_position();
+                            refs.push(ParsedReference {
+                                name: clean,
+                                qualifier: None,
+                                line: pos.row + 1,
+                                column: pos.column + 1,
+                                is_call: false,
+                                is_type: true,
+                            });
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        let mut c2 = node.walk();
+        if matches!(
+            node.kind(),
+            "function_declaration" | "arrow_function" | "method_definition" | "statement_block"
+        ) {
+            let mut inner_shadows = shadows.clone();
+            for child in node.children(&mut c2) {
+                self.collect_ts_js_bindings_and_refs(
+                    child,
+                    source,
+                    bindings,
+                    refs,
+                    &mut inner_shadows,
+                    depth + 1,
+                );
+            }
+        } else {
+            for child in node.children(&mut c2) {
+                self.collect_ts_js_bindings_and_refs(
+                    child,
+                    source,
+                    bindings,
+                    refs,
+                    shadows,
+                    depth + 1,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_python_bindings_and_refs(
+        &self,
+        node: Node,
+        source: &[u8],
+        is_type_checking: bool,
+        bindings: &mut Vec<ParsedNamedBinding>,
+        refs: &mut Vec<ParsedReference>,
+        shadows: &mut std::collections::HashSet<String>,
+        depth: usize,
+    ) {
+        if depth > 64 {
+            return;
+        }
+        match node.kind() {
+            "if_statement" => {
+                let cond_is_tc = node
+                    .child_by_field_name("condition")
+                    .and_then(|c| c.utf8_text(source).ok())
+                    .is_some_and(|t| t == "TYPE_CHECKING" || t.ends_with(".TYPE_CHECKING"));
+                let mut c = node.walk();
+                for child in node.children(&mut c) {
+                    self.collect_python_bindings_and_refs(
+                        child,
+                        source,
+                        is_type_checking || cond_is_tc,
+                        bindings,
+                        refs,
+                        shadows,
+                        depth + 1,
+                    );
+                }
+                return;
+            }
+            "import_statement" => {
+                let mut c = node.walk();
+                for child in node.children(&mut c) {
+                    if child.kind() == "dotted_name" {
+                        if let Ok(spec) = child.utf8_text(source) {
+                            let local = spec.split('.').next().unwrap_or(spec);
+                            let pos = child.start_position();
+                            bindings.push(ParsedNamedBinding {
+                                local_name: local.to_string(),
+                                original_name: "*".to_string(),
+                                specifier: spec.to_string(),
+                                line: pos.row + 1,
+                                column: pos.column + 1,
+                                is_type_only: is_type_checking,
+                                is_reexport: false,
+                                is_namespace: true,
+                                is_glob: false,
+                            });
+                        }
+                    } else if child.kind() == "aliased_import" {
+                        if let (Some(n), Some(a)) = (
+                            child.child_by_field_name("name"),
+                            child.child_by_field_name("alias"),
+                        ) {
+                            if let (Ok(spec), Ok(alias)) =
+                                (n.utf8_text(source), a.utf8_text(source))
+                            {
+                                let pos = child.start_position();
+                                bindings.push(ParsedNamedBinding {
+                                    local_name: alias.to_string(),
+                                    original_name: "*".to_string(),
+                                    specifier: spec.to_string(),
+                                    line: pos.row + 1,
+                                    column: pos.column + 1,
+                                    is_type_only: is_type_checking,
+                                    is_reexport: false,
+                                    is_namespace: true,
+                                    is_glob: false,
+                                });
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+            "import_from_statement" => {
+                let mut prefix = String::new();
+                let mut mod_name = String::new();
+                let mut c = node.walk();
+                for child in node.children(&mut c) {
+                    if child.kind() == "relative_import" {
+                        prefix = child.utf8_text(source).unwrap_or("").to_string();
+                    } else if child.kind() == "dotted_name"
+                        && mod_name.is_empty()
+                        && prefix.is_empty()
+                    {
+                        mod_name = child.utf8_text(source).unwrap_or("").to_string();
+                    }
+                }
+                let base_spec = if !prefix.is_empty() { prefix } else { mod_name };
+                if !base_spec.is_empty() {
+                    let mut c2 = node.walk();
+                    let mut seen_import = false;
+                    for child in node.children(&mut c2) {
+                        if child.kind() == "import" {
+                            seen_import = true;
+                            continue;
+                        }
+                        if !seen_import {
+                            continue;
+                        }
+                        if child.kind() == "dotted_name" {
+                            if let Ok(orig) = child.utf8_text(source) {
+                                let pos = child.start_position();
+                                bindings.push(ParsedNamedBinding {
+                                    local_name: orig.to_string(),
+                                    original_name: orig.to_string(),
+                                    specifier: format!("{base_spec}:{orig}"),
+                                    line: pos.row + 1,
+                                    column: pos.column + 1,
+                                    is_type_only: is_type_checking,
+                                    is_reexport: false,
+                                    is_namespace: false,
+                                    is_glob: false,
+                                });
+                            }
+                        } else if child.kind() == "aliased_import" {
+                            if let (Some(n), Some(a)) = (
+                                child.child_by_field_name("name"),
+                                child.child_by_field_name("alias"),
+                            ) {
+                                if let (Ok(orig), Ok(alias)) =
+                                    (n.utf8_text(source), a.utf8_text(source))
+                                {
+                                    let pos = child.start_position();
+                                    bindings.push(ParsedNamedBinding {
+                                        local_name: alias.to_string(),
+                                        original_name: orig.to_string(),
+                                        specifier: format!("{base_spec}:{orig}"),
+                                        line: pos.row + 1,
+                                        column: pos.column + 1,
+                                        is_type_only: is_type_checking,
+                                        is_reexport: false,
+                                        is_namespace: false,
+                                        is_glob: false,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+            "parameters" => {
+                let mut c = node.walk();
+                for child in node.children(&mut c) {
+                    if child.kind() == "identifier" {
+                        if let Ok(t) = child.utf8_text(source) {
+                            shadows.insert(t.to_string());
+                        }
+                    }
+                }
+            }
+            "call" if refs.len() < 512 => {
+                if let Some(fn_node) = node.child_by_field_name("function") {
+                    let pos = fn_node.start_position();
+                    if fn_node.kind() == "identifier" {
+                        if let Ok(name) = fn_node.utf8_text(source) {
+                            if let Some(clean) = bounded_ident(name) {
+                                if !shadows.contains(&clean) {
+                                    refs.push(ParsedReference {
+                                        name: clean,
+                                        qualifier: None,
+                                        line: pos.row + 1,
+                                        column: pos.column + 1,
+                                        is_call: true,
+                                        is_type: false,
+                                    });
+                                }
+                            }
+                        }
+                    } else if fn_node.kind() == "attribute" {
+                        if let (Some(obj), Some(attr)) = (
+                            fn_node.child_by_field_name("object"),
+                            fn_node.child_by_field_name("attribute"),
+                        ) {
+                            if obj.kind() == "identifier" {
+                                if let (Ok(q), Ok(n)) =
+                                    (obj.utf8_text(source), attr.utf8_text(source))
+                                {
+                                    if let (Some(cq), Some(cn)) =
+                                        (bounded_ident(q), bounded_ident(n))
+                                    {
+                                        if !shadows.contains(&cq) {
+                                            refs.push(ParsedReference {
+                                                name: cn,
+                                                qualifier: Some(cq),
+                                                line: pos.row + 1,
+                                                column: pos.column + 1,
+                                                is_call: true,
+                                                is_type: false,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        let mut c2 = node.walk();
+        if matches!(node.kind(), "function_definition" | "lambda") {
+            let mut inner_shadows = shadows.clone();
+            for child in node.children(&mut c2) {
+                self.collect_python_bindings_and_refs(
+                    child,
+                    source,
+                    is_type_checking,
+                    bindings,
+                    refs,
+                    &mut inner_shadows,
+                    depth + 1,
+                );
+            }
+        } else {
+            for child in node.children(&mut c2) {
+                self.collect_python_bindings_and_refs(
+                    child,
+                    source,
+                    is_type_checking,
+                    bindings,
+                    refs,
+                    shadows,
+                    depth + 1,
+                );
+            }
+        }
+    }
+}
+
+fn extract_symbols_from_tree(
+    tree: &tree_sitter::Tree,
+    family_tag: u8,
+    source_code: &str,
+    max_symbols: usize,
+) -> Vec<ExtractedSymbol> {
+    let mut symbols = Vec::new();
+    let mut cursor = tree.walk();
+    let mut depth: usize = 0;
+    let mut visited: usize = 0;
+    const MAX_DEPTH: usize = 10;
+    const MAX_VISITED: usize = 8_000;
+
+    loop {
+        visited += 1;
+        if visited > MAX_VISITED || symbols.len() >= max_symbols {
+            break;
+        }
+
+        let node = cursor.node();
+        let kind = node.kind();
+
+        let extracted = match family_tag {
+            0 => extract_ts_js_symbol(node, kind, source_code),
+            1 => extract_rust_symbol(node, kind, source_code),
+            _ => extract_python_symbol(node, kind, source_code),
+        };
+        if let Some(sym) = extracted {
+            symbols.push(sym);
+            if symbols.len() >= max_symbols {
                 break;
-            }
-
-            let node = cursor.node();
-            let kind = node.kind();
-
-            let extracted = match family {
-                LangFamily::TsJs => extract_ts_js_symbol(node, kind, source_code),
-                LangFamily::Rust => extract_rust_symbol(node, kind, source_code),
-                LangFamily::Python => extract_python_symbol(node, kind, source_code),
-            };
-            if let Some(sym) = extracted {
-                symbols.push(sym);
-                if symbols.len() >= max_symbols {
-                    break;
-                }
-            }
-
-            if depth < MAX_DEPTH && cursor.goto_first_child() {
-                depth += 1;
-                continue;
-            }
-            while !cursor.goto_next_sibling() {
-                if !cursor.goto_parent() || depth == 0 {
-                    return Ok((symbols, has_syntax_errors));
-                }
-                depth -= 1;
             }
         }
 
-        Ok((symbols, has_syntax_errors))
+        if depth < MAX_DEPTH && cursor.goto_first_child() {
+            depth += 1;
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() || depth == 0 {
+                return symbols;
+            }
+            depth -= 1;
+        }
     }
+    symbols
 }
 
 fn safe_node_text<'a>(node: Node, source: &'a str) -> Option<&'a str> {

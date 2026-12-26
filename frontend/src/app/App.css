@@ -3370,7 +3370,9 @@ body.resizing-panes {
   margin-bottom: 4px;
 }
 
-.relation-item-btn {
+.relation-item-btn,
+.symbol-item-btn,
+.symbol-item-row {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -3380,18 +3382,25 @@ body.resizing-panes {
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
   color: var(--text-primary);
-  cursor: pointer;
   text-align: left;
   font-family: inherit;
   transition: all var(--transition-fast);
 }
 
-.relation-item-btn:hover {
+.relation-item-btn,
+.symbol-item-btn {
+  cursor: pointer;
+}
+
+.relation-item-btn:hover,
+.symbol-item-btn:hover {
   background: var(--bg-hover);
   border-color: var(--accent-teal);
 }
 
-.relation-item-btn .rel-path {
+.relation-item-btn .rel-path,
+.symbol-item-btn .rel-path,
+.symbol-item-row .rel-path {
   flex: 1;
   font-size: 11px;
   white-space: nowrap;

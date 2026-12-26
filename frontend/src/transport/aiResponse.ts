@@ -1,8 +1,10 @@
-import { AiApiError, AiRequestResult } from '../types/ai';
+import { AiApiError, AiRequestResult, AiTaskOutput } from '../types/ai';
 
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const strings = (value: unknown): value is string[] => Array.isArray(value) && value.every((entry) => typeof entry === 'string');
 const nonempty = (value: unknown) => typeof value === 'string' && value.trim().length > 0;
+const CLAIM_TYPES = new Set(['documented_intent', 'observed_implementation', 'inferred', 'limitation']);
+const CHAT_BLOCK_KINDS = new Set(['paragraph', 'bullets', 'steps', 'code_note']);
 
 /** Validate the server/provider boundary before any structured renderer receives data. */
 export function validateAiResult(value: unknown): AiRequestResult {
@@ -24,11 +26,13 @@ export function validateAiResult(value: unknown): AiRequestResult {
   }
   const citations = (entry: unknown) => strings(entry) && entry.every((id) => evidenceIds.has(id));
   const claim = (entry: unknown): boolean => record(entry) && nonempty(entry.claim) &&
-    ['documented_intent', 'observed_implementation', 'inferred', 'limitation'].includes(String(entry.claim_type)) && citations(entry.evidence_ids);
+    CLAIM_TYPES.has(String(entry.claim_type)) && citations(entry.evidence_ids);
   const list = (field: unknown, valid: (entry: unknown) => boolean) => Array.isArray(field) && field.every(valid);
   const start = (entry: unknown) => record(entry) && nonempty(entry.target) && nonempty(entry.reason) && citations(entry.evidence_ids);
+
+  const taskKind = output.task_kind as AiTaskOutput['task_kind'];
   let valid = false;
-  switch (output.task_kind) {
+  switch (taskKind) {
     case 'diagnostic':
       valid = ['synthetic_ok', 'sufficient_evidence', 'insufficient_evidence'].includes(String(output.status)) &&
         nonempty(output.brief_observation) && citations(output.evidence_ids); break;
@@ -40,7 +44,8 @@ export function validateAiResult(value: unknown): AiRequestResult {
       valid = nonempty(output.summary) && nonempty(output.contribution) && list(output.responsibilities, claim) &&
         list(output.starting_points, start) && list(output.connections, (item) => record(item) && nonempty(item.target) &&
           nonempty(item.description) && ['incoming', 'outgoing'].includes(String(item.direction)) && citations(item.evidence_ids)); break;
-    case 'branch_comparison_summary': case 'commit_comparison_summary':
+    case 'branch_comparison_summary':
+    case 'commit_comparison_summary':
       valid = nonempty(output.headline) && list(output.notable_changes, claim) && list(output.functional_significance, claim) && list(output.inspect_next, start); break;
     case 'file_overview':
       valid = claim(output.purpose) && claim(output.product_contribution) && list(output.responsibilities, claim) &&
@@ -57,11 +62,16 @@ export function validateAiResult(value: unknown): AiRequestResult {
         list(output.cross_branch_overlaps, claim) && list(output.inspect_next, start); break;
     case 'repository_chat':
       valid = nonempty(output.summary) &&
+        Array.isArray(output.blocks) && output.blocks.length > 0 &&
         list(output.blocks, (item) =>
           record(item) &&
-          nonempty(item.claim_type) &&
-          strings(item.evidence_ids) &&
-          (Array.isArray(item.items) ? strings(item.items) : true)
+          CHAT_BLOCK_KINDS.has(String(item.kind)) &&
+          CLAIM_TYPES.has(String(item.claim_type)) &&
+          citations(item.evidence_ids) &&
+          (item.heading == null || typeof item.heading === 'string') &&
+          (item.text == null || typeof item.text === 'string') &&
+          strings(item.items) &&
+          (nonempty(item.text) || (item.items as string[]).length > 0)
         ) &&
         list(output.suggested_paths, start); break;
     case 'commit_grouping':
@@ -82,6 +92,26 @@ export function validateAiResult(value: unknown): AiRequestResult {
           citations(group.evidence_ids) &&
           strings(group.limitations)
       ) && strings(output.ungrouped); break;
+    case 'analysis_issue_advice':
+      valid = nonempty(output.likely_cause) &&
+        typeof output.insufficient_evidence === 'boolean' &&
+        strings(output.how_to_verify) &&
+        list(
+          output.suggestions,
+          (s) =>
+            record(s) &&
+            nonempty(s.title) &&
+            nonempty(s.rationale) &&
+            (s.suggested_change == null || typeof s.suggested_change === 'string') &&
+            citations(s.evidence_ids)
+        ) &&
+        (output.insufficient_evidence === true || (output.suggestions as unknown[]).length > 0);
+      break;
+    default: {
+      const _exhaustive: never = taskKind;
+      void _exhaustive;
+      valid = false;
+    }
   }
   if (!valid) return bad();
   return value as unknown as AiRequestResult;

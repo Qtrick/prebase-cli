@@ -1497,7 +1497,6 @@ impl AiService {
             let (effective_selection, strict_explicit) =
                 match (&normalized_chat_selection, task_kind) {
                     (Some((sel, strict)), AiTaskKind::RepositoryChat) => (sel.clone(), *strict),
-                    (_, AiTaskKind::RepositoryChat) => (ModelSelection::Automatic, false),
                     _ => (inner.prefs.model_selection.clone(), false),
                 };
             let (selected_model_meta, selection_mode, selection_reason) =

@@ -257,6 +257,9 @@ jobs:
       - name: Run Campaign 34 Canonical Graph Semantics and Edge Interaction Verification
         run: python3 scripts/verify_campaign34_canonical_graph_browser.py
 
+      - name: Run Campaign 35 Symbol Intelligence and AI Advice Verification
+        run: python3 scripts/verify_campaign35_symbol_and_ai_browser.py
+
       - name: Run Performance Benchmarks
         run: ./scripts/benchmark.sh
 
@@ -409,6 +412,8 @@ jobs:
           python scripts/verify_campaign33_area_rearrangement_and_motion_browser.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/verify_campaign34_canonical_graph_browser.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/verify_campaign35_symbol_and_ai_browser.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload browser failure artifacts on failure

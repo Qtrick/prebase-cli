@@ -30,6 +30,48 @@ const outputs = [
     ],
     ungrouped: [],
   },
+  {
+    ...base,
+    schema_version: 'prebase.multi_branch_overview.v1',
+    task_kind: 'multi_branch_overview',
+    summary: claim,
+    branch_highlights: [{ branch_id: 'feature/a', ...claim }],
+    cross_branch_overlaps: [],
+    inspect_next: [],
+  },
+  {
+    ...base,
+    schema_version: 'prebase.repository_chat.v1',
+    task_kind: 'repository_chat',
+    summary: 'Repository chat fixture.',
+    blocks: [
+      {
+        kind: 'paragraph',
+        heading: 'Summary',
+        text: 'Grounded answer.',
+        items: [],
+        claim_type: 'observed_implementation',
+        evidence_ids: ['e1'],
+      },
+    ],
+    suggested_paths: [],
+  },
+  {
+    ...base,
+    schema_version: 'prebase.analysis_issue_advice.v1',
+    task_kind: 'analysis_issue_advice',
+    likely_cause: 'Crate root re-export was not tracked by module-path resolver.',
+    suggestions: [
+      {
+        title: 'Inspect crate root pub use',
+        rationale: 'Verify whether the symbol is re-exported from lib.rs.',
+        suggested_change: null,
+        evidence_ids: ['e1'],
+      },
+    ],
+    how_to_verify: ['Run cargo check --workspace'],
+    insufficient_evidence: false,
+  },
 ];
 describe('structured AI response boundary', () => {
   it.each(outputs)('accepts the supported $task_kind envelope before rendering', output => {
@@ -63,6 +105,38 @@ describe('structured AI response boundary', () => {
               limitations: [],
             },
           ],
+        })
+      )
+    ).toThrow();
+    // Valid insufficient_evidence analysis_issue_advice with empty suggestions passes
+    expect(
+      validateAiResult(
+        envelope({
+          ...outputs[10],
+          suggestions: [],
+          insufficient_evidence: true,
+          limitations: ['Source excerpt withheld.'],
+        })
+      ).output.task_kind
+    ).toBe('analysis_issue_advice');
+    // Invalid: insufficient_evidence=false with empty suggestions is rejected
+    expect(() =>
+      validateAiResult(envelope({ ...outputs[10], suggestions: [], insufficient_evidence: false }))
+    ).toThrow();
+    // Invalid: repository_chat block with unknown kind or missing cited id is rejected
+    expect(() =>
+      validateAiResult(
+        envelope({
+          ...outputs[9],
+          blocks: [{ kind: 'invalid_kind', text: 'x', items: [], claim_type: 'inferred', evidence_ids: [] }],
+        })
+      )
+    ).toThrow();
+    expect(() =>
+      validateAiResult(
+        envelope({
+          ...outputs[9],
+          blocks: [{ kind: 'paragraph', text: 'x', items: [], claim_type: 'inferred', evidence_ids: ['missing'] }],
         })
       )
     ).toThrow();

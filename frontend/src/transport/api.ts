@@ -684,10 +684,12 @@ export const api = {
       const ev = JSON.parse(rawJson) as import('../types/ai').AiOperationEvent;
       if (typeof ev.seq === 'number' && ev.seq <= lastSeq) return;
       if (typeof ev.seq === 'number') lastSeq = ev.seq;
-      onEvent(ev);
       if (ev.kind === 'answer_ready' && ev.result) {
         finalResult = validateAiResult(ev.result);
-      } else if (ev.kind === 'failed' || ev.kind === 'canceled') {
+        ev.result = finalResult;
+      }
+      onEvent(ev);
+      if (ev.kind === 'failed' || ev.kind === 'canceled') {
         throw new AiApiError({
           code: ev.error?.code ?? (ev.kind === 'canceled' ? 'canceled' : 'internal_error'),
           message: ev.error?.message ?? ev.message,

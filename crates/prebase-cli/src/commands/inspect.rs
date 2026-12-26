@@ -12,6 +12,8 @@ pub struct InspectJsonOutput {
     pub dependencies: Vec<DependencyDetail>,
     pub dependents: Vec<DependentDetail>,
     pub is_in_cycle: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol_facts: Option<prebase_core::model::FileSymbolFacts>,
 }
 
 #[derive(Serialize)]
@@ -120,6 +122,7 @@ pub fn run_inspect(
         .unwrap_or(false);
 
     if json {
+        let symbol_facts = result.index.get_symbol_facts(&node.id).cloned();
         let output = InspectJsonOutput {
             file: FileDetail {
                 path: node.relative_path.clone(),
@@ -132,6 +135,7 @@ pub fn run_inspect(
             dependencies,
             dependents,
             is_in_cycle,
+            symbol_facts,
         };
         println!("{}", serde_json::to_string_pretty(&output)?);
         return Ok(());

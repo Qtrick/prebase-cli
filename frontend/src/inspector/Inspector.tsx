@@ -36,6 +36,7 @@ import {
   X,
   ArrowRight,
   FileCode,
+  Code2,
   Layers,
   MessageSquare,
   ExternalLink,
@@ -1754,6 +1755,70 @@ export const Inspector: React.FC<InspectorProps> = ({
                 </>
               )}
             </div>
+
+            {/* Symbol Intelligence: Definitions, Bindings & Cross-File References */}
+            {inspection?.symbol_facts && (inspection.symbol_facts.definitions.length > 0 || inspection.symbol_facts.outgoing_occurrences.length > 0 || inspection.symbol_facts.incoming_occurrences.length > 0) && (
+              <div className="relations-section" data-testid="file-symbol-facts">
+                <div className="section-title">
+                  <Code2 size={14} aria-hidden="true" />
+                  <h4>Symbols &amp; References ({inspection.symbol_facts.definitions.length} defs · {inspection.symbol_facts.outgoing_occurrences.length} out · {inspection.symbol_facts.incoming_occurrences.length} in)</h4>
+                </div>
+                {inspection.symbol_facts.definitions.length > 0 && (
+                  <ul className="relation-list" aria-label="Symbol definitions" style={{ marginBottom: '6px' }}>
+                    {inspection.symbol_facts.definitions.slice(0, 12).map((def) => (
+                      <li key={def.id} className="relation-item-wrap">
+                        <div className="symbol-item-row" style={{ justifyContent: 'space-between' }}>
+                          <span className="rel-path mono" title={`${def.kind} ${def.name} (lines ${def.start_line}-${def.end_line})`}>
+                            {def.name}
+                          </span>
+                          <span className="type-badge small">{def.kind} · L{def.start_line}</span>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {inspection.symbol_facts.outgoing_occurrences.length > 0 && (
+                  <ul className="relation-list" aria-label="Outgoing symbol references" style={{ marginBottom: '6px' }}>
+                    {inspection.symbol_facts.outgoing_occurrences.slice(0, 10).map((occ, idx) => (
+                      <li key={`out-${idx}`} className="relation-item-wrap">
+                        <button
+                          type="button"
+                          className="symbol-item-btn"
+                          onClick={() => {
+                            const tgt = snapshot?.nodes.find((n) => n.id === occ.target_file_id);
+                            if (tgt) onSelectNode(tgt);
+                          }}
+                          title={occ.binding_chain && occ.binding_chain.length > 1 ? `Chain: ${occ.binding_chain.join(' → ')}` : `${occ.target_file_id}:${occ.target_line}`}
+                        >
+                          <span className="rel-path mono">L{occ.line} {occ.symbol_name} → {occ.target_file_id.split('/').pop()}:{occ.target_line}</span>
+                          <span className="type-badge small">{occ.role}</span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {inspection.symbol_facts.incoming_occurrences.length > 0 && (
+                  <ul className="relation-list" aria-label="Incoming symbol references">
+                    {inspection.symbol_facts.incoming_occurrences.slice(0, 10).map((occ, idx) => (
+                      <li key={`in-${idx}`} className="relation-item-wrap">
+                        <button
+                          type="button"
+                          className="symbol-item-btn"
+                          onClick={() => {
+                            const src = snapshot?.nodes.find((n) => n.id === occ.source_file_id);
+                            if (src) onSelectNode(src);
+                          }}
+                          title={`${occ.source_file_id}:${occ.line}`}
+                        >
+                          <span className="rel-path mono">{occ.source_file_id.split('/').pop()}:L{occ.line} → {occ.symbol_name}</span>
+                          <span className="type-badge small">{occ.role}</span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
 
             {/* Downstream Transitive Impact Analysis */}
             {impactLoading ? (
