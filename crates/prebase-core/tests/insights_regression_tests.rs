@@ -44,6 +44,8 @@ fn make_snapshot(nodes: Vec<FileNode>, edges: Vec<DependencyEdge>) -> GraphSnaps
         revision: 1,
         nodes,
         edges,
+        declared_edges: vec![],
+        workspace_memberships: vec![],
         coverage: AnalysisCoverage::default(),
         issues: vec![],
         insights: None,

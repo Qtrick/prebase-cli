@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::model::{
-    AnalysisCoverage, AnalysisIssue, DependencyEdge, DependencyEvidence, FileNode, GraphSnapshot,
-    RelationshipKind, ResolutionStatus, CURRENT_SCHEMA_VERSION,
+    AnalysisCoverage, AnalysisIssue, DeclaredEdge, DeclaredEvidence, DeclaredRelationCategory,
+    DependencyEdge, DependencyEvidence, FileNode, GraphSnapshot, RelationshipKind,
+    ResolutionStatus, WorkspaceMembership, CURRENT_SCHEMA_VERSION,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -10,6 +11,8 @@ pub struct CanonicalGraph {
     nodes: BTreeMap<String, FileNode>,
     // Collision-free ordered pair key (source_file_id, target_file_id)
     edges: BTreeMap<(String, String), DependencyEdge>,
+    declared_edges: BTreeMap<(String, String), DeclaredEdge>,
+    workspace_memberships: Vec<WorkspaceMembership>,
     issues: Vec<AnalysisIssue>,
 }
 
@@ -115,6 +118,87 @@ impl CanonicalGraph {
         self.issues.push(issue);
     }
 
+    pub fn declared_edge_count(&self) -> usize {
+        self.declared_edges.len()
+    }
+
+    pub fn add_workspace_membership(&mut self, membership: WorkspaceMembership) {
+        if !self.has_node(&membership.root_file_id) || !self.has_node(&membership.member_file_id) {
+            return;
+        }
+        if !self.workspace_memberships.iter().any(|m| {
+            m.root_file_id == membership.root_file_id
+                && m.member_file_id == membership.member_file_id
+                && m.ecosystem == membership.ecosystem
+        }) {
+            self.workspace_memberships.push(membership);
+        }
+    }
+
+    pub fn add_declared_edge(&mut self, mut edge: DeclaredEdge) {
+        if edge.resolution_status == ResolutionStatus::ResolvedInternal
+            && (!self.has_node(&edge.source_file_id) || !self.has_node(&edge.target_file_id))
+        {
+            return;
+        }
+        let sort_dedup = |evs: &mut Vec<DeclaredEvidence>| {
+            evs.sort_by(|a, b| {
+                a.origin_file_id
+                    .cmp(&b.origin_file_id)
+                    .then_with(|| a.mechanism.cmp(&b.mechanism))
+                    .then_with(|| a.key_or_specifier.cmp(&b.key_or_specifier))
+                    .then_with(|| a.target_literal.cmp(&b.target_literal))
+                    .then_with(|| a.line.cmp(&b.line))
+                    .then_with(|| a.column.cmp(&b.column))
+                    .then_with(|| a.scope_qualifier.cmp(&b.scope_qualifier))
+            });
+            evs.dedup_by(|a, b| {
+                a.origin_file_id == b.origin_file_id
+                    && a.mechanism == b.mechanism
+                    && a.key_or_specifier == b.key_or_specifier
+                    && a.target_literal == b.target_literal
+                    && a.line == b.line
+                    && a.column == b.column
+                    && a.scope_qualifier == b.scope_qualifier
+            });
+        };
+
+        let pair_key = (edge.source_file_id.clone(), edge.target_file_id.clone());
+        let edge_id = DeclaredEdge::make_edge_id(&edge.source_file_id, &edge.target_file_id);
+        if let Some(existing) = self.declared_edges.get_mut(&pair_key) {
+            existing.evidence.extend(edge.evidence);
+            sort_dedup(&mut existing.evidence);
+            if edge.category.priority() > existing.category.priority() {
+                existing.category = edge.category;
+            }
+            existing.category =
+                DeclaredEdge::derive_summary_category(&existing.evidence, existing.category);
+        } else {
+            sort_dedup(&mut edge.evidence);
+            edge.id = edge_id;
+            edge.category = DeclaredEdge::derive_summary_category(&edge.evidence, edge.category);
+            self.declared_edges.insert(pair_key, edge);
+        }
+    }
+
+    pub fn add_declared_evidence_or_edge(
+        &mut self,
+        source_id: &str,
+        target_id: &str,
+        evidence: DeclaredEvidence,
+        category: DeclaredRelationCategory,
+        resolution_status: ResolutionStatus,
+    ) {
+        self.add_declared_edge(DeclaredEdge {
+            id: DeclaredEdge::make_edge_id(source_id, target_id),
+            source_file_id: source_id.to_string(),
+            target_file_id: target_id.to_string(),
+            category,
+            resolution_status,
+            evidence: vec![evidence],
+        });
+    }
+
     pub fn build_snapshot(
         &self,
         repository_id: &str,
@@ -151,6 +235,17 @@ impl CanonicalGraph {
         let mut edges: Vec<DependencyEdge> = self.edges.values().cloned().collect();
         edges.sort_by(|a, b| a.id.cmp(&b.id));
 
+        let mut declared_edges: Vec<DeclaredEdge> = self.declared_edges.values().cloned().collect();
+        declared_edges.sort_by(|a, b| a.id.cmp(&b.id));
+
+        let mut workspace_memberships = self.workspace_memberships.clone();
+        workspace_memberships.sort_by(|a, b| {
+            a.root_file_id
+                .cmp(&b.root_file_id)
+                .then_with(|| a.member_file_id.cmp(&b.member_file_id))
+                .then_with(|| a.ecosystem.cmp(&b.ecosystem))
+        });
+
         let insights = crate::insights::compute_architectural_insights(
             &nodes,
             &edges,
@@ -164,6 +259,8 @@ impl CanonicalGraph {
             revision,
             nodes,
             edges,
+            declared_edges,
+            workspace_memberships,
             coverage,
             issues: self.issues.clone(),
             insights: Some(insights),

@@ -260,6 +260,9 @@ jobs:
       - name: Run Campaign 35 Symbol Intelligence and AI Advice Verification
         run: python3 scripts/verify_campaign35_symbol_and_ai_browser.py
 
+      - name: Run Campaign 36 Declared Relationships and Agent Handoff Verification
+        run: python3 scripts/verify_campaign36_declared_relationships_and_agent_handoff_browser.py
+
       - name: Run Performance Benchmarks
         run: ./scripts/benchmark.sh
 
@@ -414,6 +417,8 @@ jobs:
           python scripts/verify_campaign34_canonical_graph_browser.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/verify_campaign35_symbol_and_ai_browser.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/verify_campaign36_declared_relationships_and_agent_handoff_browser.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload browser failure artifacts on failure

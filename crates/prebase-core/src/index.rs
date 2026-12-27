@@ -2,8 +2,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 use crate::model::{
-    ArchitecturalInsights, DependencyEdge, DependencyPath, DependencyPathResult,
-    FileImpactAnalysis, FileNode, FileSymbolFacts, GraphSnapshot, PathDirection, ResolutionStatus,
+    ArchitecturalInsights, DeclaredEdge, DependencyEdge, DependencyPath, DependencyPathResult,
+    FileImpactAnalysis, FileNode, FileSymbolFacts, GraphSnapshot, PathDirection, RelationshipScope,
+    ResolutionStatus, ScopedDependencyPath, ScopedDependencyPathResult, ScopedHopLayer,
+    ScopedPathHop, WorkspaceMembership,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -13,6 +15,12 @@ pub struct FileInspection {
     pub dependents: Vec<FileNode>,
     pub outgoing_edges: Vec<DependencyEdge>,
     pub incoming_edges: Vec<DependencyEdge>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declared_outgoing_edges: Vec<DeclaredEdge>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declared_incoming_edges: Vec<DeclaredEdge>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_memberships: Vec<WorkspaceMembership>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub symbol_facts: Option<FileSymbolFacts>,
 }
@@ -24,6 +32,10 @@ pub struct GraphIndex {
     edges_by_id: HashMap<String, DependencyEdge>,
     outgoing_by_source: HashMap<String, Vec<String>>, // source_id -> [edge_id]
     incoming_by_target: HashMap<String, Vec<String>>, // target_id -> [edge_id]
+    declared_edges_by_id: HashMap<String, DeclaredEdge>,
+    declared_outgoing_by_source: HashMap<String, Vec<String>>,
+    declared_incoming_by_target: HashMap<String, Vec<String>>,
+    workspace_memberships: Vec<WorkspaceMembership>,
     all_node_ids: Vec<String>,
     insights: ArchitecturalInsights,
     symbol_facts_by_file: HashMap<String, FileSymbolFacts>,
@@ -58,6 +70,24 @@ impl GraphIndex {
             }
         }
 
+        let mut declared_edges_by_id = HashMap::with_capacity(snapshot.declared_edges.len());
+        let mut declared_outgoing_by_source: HashMap<String, Vec<String>> = HashMap::new();
+        let mut declared_incoming_by_target: HashMap<String, Vec<String>> = HashMap::new();
+
+        for dedge in &snapshot.declared_edges {
+            if dedge.resolution_status == ResolutionStatus::ResolvedInternal {
+                declared_edges_by_id.insert(dedge.id.clone(), dedge.clone());
+                declared_outgoing_by_source
+                    .entry(dedge.source_file_id.clone())
+                    .or_default()
+                    .push(dedge.id.clone());
+                declared_incoming_by_target
+                    .entry(dedge.target_file_id.clone())
+                    .or_default()
+                    .push(dedge.id.clone());
+            }
+        }
+
         let insights = match &snapshot.insights {
             Some(i) => i.clone(),
             None => crate::insights::compute_architectural_insights(
@@ -74,6 +104,10 @@ impl GraphIndex {
             edges_by_id,
             outgoing_by_source,
             incoming_by_target,
+            declared_edges_by_id,
+            declared_outgoing_by_source,
+            declared_incoming_by_target,
+            workspace_memberships: snapshot.workspace_memberships.clone(),
             all_node_ids,
             insights,
             symbol_facts_by_file: HashMap::new(),
@@ -140,12 +174,52 @@ impl GraphIndex {
             .collect()
     }
 
+    pub fn get_declared_outgoing_edges(&self, source_id: &str) -> Vec<&DeclaredEdge> {
+        self.declared_outgoing_by_source
+            .get(source_id)
+            .map(|edge_ids| {
+                edge_ids
+                    .iter()
+                    .filter_map(|eid| self.declared_edges_by_id.get(eid))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn get_declared_incoming_edges(&self, target_id: &str) -> Vec<&DeclaredEdge> {
+        self.declared_incoming_by_target
+            .get(target_id)
+            .map(|edge_ids| {
+                edge_ids
+                    .iter()
+                    .filter_map(|eid| self.declared_edges_by_id.get(eid))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub fn inspect_file(&self, id: &str) -> Option<FileInspection> {
         let file = self.get_file(id)?.clone();
         let dependencies = self.get_dependencies(id);
         let dependents = self.get_dependents(id);
         let outgoing_edges = self.get_outgoing_edges(id).into_iter().cloned().collect();
         let incoming_edges = self.get_incoming_edges(id).into_iter().cloned().collect();
+        let declared_outgoing_edges = self
+            .get_declared_outgoing_edges(id)
+            .into_iter()
+            .cloned()
+            .collect();
+        let declared_incoming_edges = self
+            .get_declared_incoming_edges(id)
+            .into_iter()
+            .cloned()
+            .collect();
+        let workspace_memberships = self
+            .workspace_memberships
+            .iter()
+            .filter(|m| m.root_file_id == id || m.member_file_id == id)
+            .cloned()
+            .collect();
         let symbol_facts = self.symbol_facts_by_file.get(id).cloned();
 
         Some(FileInspection {
@@ -154,6 +228,9 @@ impl GraphIndex {
             dependents,
             outgoing_edges,
             incoming_edges,
+            declared_outgoing_edges,
+            declared_incoming_edges,
+            workspace_memberships,
             symbol_facts,
         })
     }
@@ -352,5 +429,185 @@ impl GraphIndex {
         }
 
         DependencyPathResult::NotFound
+    }
+
+    pub fn find_path_with_scope(
+        &self,
+        from_id: &str,
+        to_id: &str,
+        direction: PathDirection,
+        include_types: bool,
+        scope: RelationshipScope,
+    ) -> ScopedDependencyPathResult {
+        if scope == RelationshipScope::Source {
+            return match self.find_path(from_id, to_id, direction, include_types) {
+                DependencyPathResult::Found(p) => {
+                    let hops_detail = p
+                        .edges
+                        .iter()
+                        .map(|e| ScopedPathHop {
+                            source_file_id: e.source_file_id.clone(),
+                            target_file_id: e.target_file_id.clone(),
+                            layer: ScopedHopLayer::Source,
+                            label: format!("{:?}", e.relationship_kind),
+                        })
+                        .collect();
+                    ScopedDependencyPathResult::Found {
+                        path: ScopedDependencyPath {
+                            scope,
+                            nodes: p.nodes,
+                            hops_detail,
+                            hops: p.hops,
+                            is_type_only: p.is_type_only,
+                            includes_declared: false,
+                        },
+                    }
+                }
+                DependencyPathResult::SameFile { file_id, hops } => {
+                    ScopedDependencyPathResult::SameFile { file_id, hops }
+                }
+                DependencyPathResult::MissingEndpoint(missing_file_id) => {
+                    ScopedDependencyPathResult::MissingEndpoint { missing_file_id }
+                }
+                DependencyPathResult::NotFound => ScopedDependencyPathResult::NotFound,
+            };
+        }
+
+        let from_resolved = self
+            .nodes_by_id
+            .get(from_id)
+            .map(|n| n.id.as_str())
+            .or_else(|| self.nodes_by_path.get(from_id).map(|s| s.as_str()));
+        let to_resolved = self
+            .nodes_by_id
+            .get(to_id)
+            .map(|n| n.id.as_str())
+            .or_else(|| self.nodes_by_path.get(to_id).map(|s| s.as_str()));
+
+        let from_id = match from_resolved {
+            Some(id) => id,
+            None => {
+                return ScopedDependencyPathResult::MissingEndpoint {
+                    missing_file_id: from_id.to_string(),
+                }
+            }
+        };
+        let to_id = match to_resolved {
+            Some(id) => id,
+            None => {
+                return ScopedDependencyPathResult::MissingEndpoint {
+                    missing_file_id: to_id.to_string(),
+                }
+            }
+        };
+        if from_id == to_id {
+            return ScopedDependencyPathResult::SameFile {
+                file_id: from_id.to_string(),
+                hops: 0,
+            };
+        }
+
+        let mut queue = std::collections::VecDeque::new();
+        let mut visited = std::collections::HashSet::new();
+        visited.insert(from_id.to_string());
+        queue.push_back((from_id.to_string(), vec![from_id.to_string()], Vec::new()));
+
+        while let Some((curr, path_nodes, path_hops)) = queue.pop_front() {
+            if path_hops.len() >= 100 || visited.len() >= 10_000 {
+                continue;
+            }
+            let mut candidates: Vec<(String, ScopedPathHop)> = Vec::new();
+            if scope == RelationshipScope::All {
+                let src_ids = match direction {
+                    PathDirection::Outgoing => self.outgoing_by_source.get(&curr),
+                    PathDirection::Incoming => self.incoming_by_target.get(&curr),
+                };
+                if let Some(eids) = src_ids {
+                    for eid in eids {
+                        if let Some(edge) = self.edges_by_id.get(eid) {
+                            if edge.resolution_status == ResolutionStatus::ResolvedInternal
+                                && (include_types || !edge.is_type_only())
+                            {
+                                let next = match direction {
+                                    PathDirection::Outgoing => &edge.target_file_id,
+                                    PathDirection::Incoming => &edge.source_file_id,
+                                };
+                                candidates.push((
+                                    next.clone(),
+                                    ScopedPathHop {
+                                        source_file_id: edge.source_file_id.clone(),
+                                        target_file_id: edge.target_file_id.clone(),
+                                        layer: ScopedHopLayer::Source,
+                                        label: format!("{:?}", edge.relationship_kind),
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let dec_ids = match direction {
+                PathDirection::Outgoing => self.declared_outgoing_by_source.get(&curr),
+                PathDirection::Incoming => self.declared_incoming_by_target.get(&curr),
+            };
+            if let Some(dids) = dec_ids {
+                for did in dids {
+                    if let Some(dedge) = self.declared_edges_by_id.get(did) {
+                        if dedge.resolution_status == ResolutionStatus::ResolvedInternal {
+                            let next = match direction {
+                                PathDirection::Outgoing => &dedge.target_file_id,
+                                PathDirection::Incoming => &dedge.source_file_id,
+                            };
+                            candidates.push((
+                                next.clone(),
+                                ScopedPathHop {
+                                    source_file_id: dedge.source_file_id.clone(),
+                                    target_file_id: dedge.target_file_id.clone(),
+                                    layer: ScopedHopLayer::Declared,
+                                    label: format!("{:?}", dedge.category),
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+
+            for (next_id, hop) in candidates {
+                if next_id == to_id {
+                    let mut final_nodes = path_nodes.clone();
+                    final_nodes.push(next_id.clone());
+                    let mut final_hops = path_hops.clone();
+                    final_hops.push(hop);
+                    if direction == PathDirection::Incoming {
+                        final_nodes.reverse();
+                        final_hops.reverse();
+                    }
+                    let includes_declared = final_hops
+                        .iter()
+                        .any(|h| h.layer == ScopedHopLayer::Declared);
+                    let hops = final_hops.len();
+                    return ScopedDependencyPathResult::Found {
+                        path: ScopedDependencyPath {
+                            scope,
+                            nodes: final_nodes,
+                            hops_detail: final_hops,
+                            hops,
+                            is_type_only: false,
+                            includes_declared,
+                        },
+                    };
+                }
+                if visited.insert(next_id.clone()) {
+                    let mut next_nodes = path_nodes.clone();
+                    next_nodes.push(next_id.clone());
+                    let mut next_hops = path_hops.clone();
+                    next_hops.push(hop);
+                    queue.push_back((next_id, next_nodes, next_hops));
+                }
+            }
+        }
+
+        ScopedDependencyPathResult::NotFound
     }
 }

@@ -11,6 +11,12 @@ pub struct InspectJsonOutput {
     pub area_id: String,
     pub dependencies: Vec<DependencyDetail>,
     pub dependents: Vec<DependentDetail>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declared_dependencies: Vec<prebase_core::model::DeclaredEdge>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declared_dependents: Vec<prebase_core::model::DeclaredEdge>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_memberships: Vec<prebase_core::model::WorkspaceMembership>,
     pub is_in_cycle: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub symbol_facts: Option<prebase_core::model::FileSymbolFacts>,
@@ -41,6 +47,7 @@ pub fn run_inspect(
     canonical_root: &Path,
     target_arg: &str,
     json: bool,
+    scope: prebase_core::model::RelationshipScope,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let clean_target = target_arg.trim().replace('\\', "/");
     let trimmed = clean_target.trim_start_matches("./");
@@ -123,6 +130,20 @@ pub fn run_inspect(
 
     if json {
         let symbol_facts = result.index.get_symbol_facts(&node.id).cloned();
+        let (declared_dependencies, declared_dependents, workspace_memberships) =
+            if scope != prebase_core::model::RelationshipScope::Source {
+                if let Some(insp) = result.index.inspect_file(&node.id) {
+                    (
+                        insp.declared_outgoing_edges,
+                        insp.declared_incoming_edges,
+                        insp.workspace_memberships,
+                    )
+                } else {
+                    (Vec::new(), Vec::new(), Vec::new())
+                }
+            } else {
+                (Vec::new(), Vec::new(), Vec::new())
+            };
         let output = InspectJsonOutput {
             file: FileDetail {
                 path: node.relative_path.clone(),
@@ -134,6 +155,9 @@ pub fn run_inspect(
             area_id,
             dependencies,
             dependents,
+            declared_dependencies,
+            declared_dependents,
+            workspace_memberships,
             is_in_cycle,
             symbol_facts,
         };

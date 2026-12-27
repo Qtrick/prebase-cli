@@ -1,5 +1,6 @@
 pub mod analyzer;
 pub mod ast;
+pub mod declared;
 pub mod resolver;
 pub mod tsconfig;
 

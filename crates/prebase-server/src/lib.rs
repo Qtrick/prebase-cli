@@ -368,6 +368,7 @@ mod tests {
             coverage: AnalysisCoverage::default(),
             issues: vec![],
             insights: None,
+            ..Default::default()
         };
         let index = GraphIndex::build(&snap);
         state.publish_network(snap, index, vec![], None).unwrap();
@@ -473,6 +474,7 @@ mod tests {
             },
             issues: vec![],
             insights: None,
+            ..Default::default()
         };
         let index1 = GraphIndex::build(&snap1);
 
@@ -975,6 +977,7 @@ mod tests {
             coverage: AnalysisCoverage::default(),
             issues: vec![],
             insights: None,
+            ..Default::default()
         };
         let dummy_index = GraphIndex::build(&dummy_snapshot);
 
@@ -1086,6 +1089,7 @@ mod tests {
             coverage: AnalysisCoverage::default(),
             issues: vec![],
             insights: None,
+            ..Default::default()
         };
         let index = GraphIndex::build(&snap);
         state.publish_network(snap, index, vec![], None).unwrap();
@@ -1330,6 +1334,7 @@ mod tests {
             coverage: AnalysisCoverage::default(),
             issues: vec![],
             insights: None,
+            ..Default::default()
         };
 
         let index = GraphIndex::build(&snap);
@@ -1486,6 +1491,7 @@ mod tests {
             coverage: AnalysisCoverage::default(),
             issues: vec![],
             insights: None,
+            ..Default::default()
         };
 
         let index = GraphIndex::build(&snap);

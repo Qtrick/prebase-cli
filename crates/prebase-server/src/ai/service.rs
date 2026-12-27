@@ -3135,6 +3135,9 @@ fn collect_cited_ids(output: &AiTaskOutput) -> HashSet<String> {
             for s in &a.suggestions {
                 ids.extend(s.evidence_ids.iter().cloned());
             }
+            if let Some(ref h) = a.agent_handoff {
+                ids.extend(h.evidence_ids.iter().cloned());
+            }
         }
     }
     ids

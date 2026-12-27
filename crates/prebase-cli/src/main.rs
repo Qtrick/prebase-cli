@@ -53,6 +53,27 @@ pub struct CliArgs {
     pub command: Option<Commands>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum CliRelationshipScope {
+    #[default]
+    #[value(name = "source")]
+    Source,
+    #[value(name = "declared")]
+    Declared,
+    #[value(name = "all")]
+    All,
+}
+
+impl From<CliRelationshipScope> for prebase_core::model::RelationshipScope {
+    fn from(s: CliRelationshipScope) -> Self {
+        match s {
+            CliRelationshipScope::Source => Self::Source,
+            CliRelationshipScope::Declared => Self::Declared,
+            CliRelationshipScope::All => Self::All,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum MapViewMode {
     /// 3D Network Graph dependency orb (default)
@@ -135,6 +156,10 @@ pub enum Commands {
 
         #[arg(value_name = "PATH")]
         path: Option<PathBuf>,
+
+        /// Relationship layer scope (source, declared, or all)
+        #[arg(long, value_enum, default_value = "source")]
+        relationship_scope: CliRelationshipScope,
     },
     /// List outgoing dependencies (files imported by the target module)
     Deps {
@@ -182,6 +207,10 @@ pub enum Commands {
 
         #[arg(value_name = "PATH")]
         path: Option<PathBuf>,
+
+        /// Relationship layer scope (source, declared, or all)
+        #[arg(long, value_enum, default_value = "source")]
+        relationship_scope: CliRelationshipScope,
     },
     /// Check the status of a background PreBase web server
     Status {
@@ -271,8 +300,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Some(Commands::Search { query, .. }) => {
             run_search(&canonical_root, &query, args.json)?;
         }
-        Some(Commands::Inspect { file, .. }) => {
-            run_inspect(&canonical_root, &file, args.json)?;
+        Some(Commands::Inspect {
+            file,
+            relationship_scope,
+            ..
+        }) => {
+            run_inspect(&canonical_root, &file, args.json, relationship_scope.into())?;
         }
         Some(Commands::Deps {
             file,
@@ -290,8 +323,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }) => {
             run_dependents(&canonical_root, &file, transitive, depth, args.json)?;
         }
-        Some(Commands::Path { from, to, .. }) => {
-            run_path(&canonical_root, &from, &to, args.json)?;
+        Some(Commands::Path {
+            from,
+            to,
+            relationship_scope,
+            ..
+        }) => {
+            run_path(
+                &canonical_root,
+                &from,
+                &to,
+                args.json,
+                relationship_scope.into(),
+            )?;
         }
         Some(Commands::History { text, limit, .. }) => {
             if text || args.json {

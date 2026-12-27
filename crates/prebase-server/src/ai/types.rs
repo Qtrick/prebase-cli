@@ -916,6 +916,34 @@ pub struct IssueFixSuggestion {
     pub evidence_ids: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentHandoffMode {
+    InvestigateFirst,
+    FixIfConfirmed,
+    NoChangeExpected,
+    InsufficientEvidence,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AgentHandoffPlan {
+    pub mode: AgentHandoffMode,
+    pub objective: String,
+    #[serde(default)]
+    pub investigation_steps: Vec<String>,
+    #[serde(default)]
+    pub conditional_fix_steps: Vec<String>,
+    #[serde(default)]
+    pub verification_steps: Vec<String>,
+    #[serde(default)]
+    pub acceptance_criteria: Vec<String>,
+    #[serde(default)]
+    pub uncertainties: Vec<String>,
+    #[serde(default)]
+    pub evidence_ids: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AnalysisIssueAdviceResponse {
@@ -929,6 +957,10 @@ pub struct AnalysisIssueAdviceResponse {
     pub limitations: Vec<String>,
     #[serde(default)]
     pub insufficient_evidence: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_handoff: Option<AgentHandoffPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_handoff_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

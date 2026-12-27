@@ -7,6 +7,7 @@ import {
   FileInspection,
   FileNode,
   GraphSnapshot,
+  RelationshipScope,
 } from '../types/graph';
 import { api } from '../transport/api';
 import { getFileTypeColor, getAreaColor, ENTRY_NODE_COLOR } from '../graphs/network/fileTypeColors';
@@ -103,6 +104,7 @@ interface InspectorProps {
   relationshipArrangement?: 'network' | 'dense';
   relationshipNetworkPreset?: 'balanced' | 'directional' | 'spread';
   onSelectRelationshipNetworkPreset?: (preset: 'balanced' | 'directional' | 'spread') => void;
+  relationshipScope?: RelationshipScope;
   onResetRelationshipNetworkLayout?: () => void;
 }
 
@@ -189,6 +191,7 @@ export const Inspector: React.FC<InspectorProps> = ({
   relationshipArrangement = 'network',
   relationshipNetworkPreset = 'balanced',
   onSelectRelationshipNetworkPreset,
+  relationshipScope = 'source',
   onResetRelationshipNetworkLayout,
 }) => {
   const [areaFileQuery, setAreaFileQuery] = useState('');
@@ -360,6 +363,7 @@ export const Inspector: React.FC<InspectorProps> = ({
         <PathExplorer
           initialSourceNode={pathExplorerSourceNode || selectedNode}
           snapshot={snapshot}
+          relationshipScope={relationshipScope}
           onSelectNode={onSelectNode}
           onClose={() => onTogglePathExplorer?.(false)}
           onActivePathChange={onActivePathChange}
@@ -1634,18 +1638,21 @@ export const Inspector: React.FC<InspectorProps> = ({
 
         {loading ? (
           <div className="loading-state">Analyzing relationships...</div>
-        ) : isUnsupported ? (
-          <div className="limitations-box" style={{ marginTop: '12px' }}>
-            <div className="limitations-title">
-              <Info size={14} color="#94a3b8" />
-              <span>Non-analyzed File Format</span>
-            </div>
-            <p className="limitations-desc">
-              PreBase tracks this file in the repository index. Internal dependency extraction is supported for TypeScript/JavaScript, Rust, and Python source files.
-            </p>
-          </div>
         ) : (
           <>
+            {isUnsupported && (
+              <div className="limitations-box" style={{ marginTop: '12px' }}>
+                <div className="limitations-title">
+                  <Info size={14} color="#94a3b8" />
+                  <span>Non-analyzed File Format</span>
+                </div>
+                <p className="limitations-desc">
+                  PreBase tracks this file in the repository index. Static source import extraction is supported for TypeScript/JavaScript, Rust, and Python source files; declared manifest, config, and resource links (when present) appear below.
+                </p>
+              </div>
+            )}
+            {!isUnsupported && (
+              <>
             {/* Dependencies */}
             <div className="relations-section">
               <div className="section-title">
@@ -1813,6 +1820,82 @@ export const Inspector: React.FC<InspectorProps> = ({
                           <span className="rel-path mono">{occ.source_file_id.split('/').pop()}:L{occ.line} → {occ.symbol_name}</span>
                           <span className="type-badge small">{occ.role}</span>
                         </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+
+            </>
+            )}
+
+            {/* Declared Build, Config & Resource Connections */}
+            {inspection && ((inspection.declared_outgoing_edges?.length ?? 0) > 0 || (inspection.declared_incoming_edges?.length ?? 0) > 0 || (inspection.workspace_memberships?.length ?? 0) > 0) && (
+              <div className="relations-section" data-testid="file-declared-facts">
+                <div className="section-title">
+                  <Layers size={14} aria-hidden="true" />
+                  <h4>
+                    Declared Connections ({inspection.declared_outgoing_edges?.length ?? 0} out · {inspection.declared_incoming_edges?.length ?? 0} in
+                    {(inspection.workspace_memberships?.length ?? 0) > 0 ? ` · ${inspection.workspace_memberships!.length} members` : ''})
+                  </h4>
+                </div>
+                {(inspection.declared_outgoing_edges?.length ?? 0) > 0 && (
+                  <ul className="relation-list" aria-label="Declared outgoing connections" style={{ marginBottom: '6px' }}>
+                    {inspection.declared_outgoing_edges!.slice(0, 12).map((dedge) => {
+                      const firstEv = dedge.evidence[0];
+                      return (
+                        <li key={dedge.id} className="relation-item-wrap">
+                          <button
+                            type="button"
+                            className="symbol-item-btn"
+                            onClick={() => {
+                              const tgt = snapshot?.nodes.find((n) => n.id === dedge.target_file_id);
+                              if (tgt) onSelectNode(tgt);
+                            }}
+                            title={firstEv ? `${firstEv.mechanism}: ${firstEv.key_or_specifier}${firstEv.supporting_witnesses?.length ? ` (${firstEv.supporting_witnesses.join('; ')})` : ''}` : dedge.target_file_id}
+                          >
+                            <span className="rel-path mono">→ {dedge.target_file_id.split('/').pop()}{firstEv ? ` (${firstEv.key_or_specifier})` : ''}</span>
+                            <span className="type-badge small">{dedge.category.replace('_', ' ')}</span>
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+                {(inspection.declared_incoming_edges?.length ?? 0) > 0 && (
+                  <ul className="relation-list" aria-label="Declared incoming connections" style={{ marginBottom: '6px' }}>
+                    {inspection.declared_incoming_edges!.slice(0, 12).map((dedge) => {
+                      const firstEv = dedge.evidence[0];
+                      return (
+                        <li key={`in-${dedge.id}`} className="relation-item-wrap">
+                          <button
+                            type="button"
+                            className="symbol-item-btn"
+                            onClick={() => {
+                              const src = snapshot?.nodes.find((n) => n.id === dedge.source_file_id);
+                              if (src) onSelectNode(src);
+                            }}
+                            title={firstEv ? `${firstEv.mechanism}: ${firstEv.key_or_specifier}` : dedge.source_file_id}
+                          >
+                            <span className="rel-path mono">{dedge.source_file_id.split('/').pop()} →</span>
+                            <span className="type-badge small">{dedge.category.replace('_', ' ')}</span>
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+                {(inspection.workspace_memberships?.length ?? 0) > 0 && (
+                  <ul className="relation-list" aria-label="Workspace memberships">
+                    {inspection.workspace_memberships!.slice(0, 10).map((wm, idx) => (
+                      <li key={`wm-${idx}`} className="relation-item-wrap">
+                        <div className="symbol-item-row" style={{ justifyContent: 'space-between' }}>
+                          <span className="rel-path mono" title={`${wm.root_file_id} → ${wm.member_file_id}`}>
+                            {wm.member_file_id}
+                          </span>
+                          <span className="type-badge small">{wm.ecosystem} member</span>
+                        </div>
                       </li>
                     ))}
                   </ul>

@@ -36,6 +36,55 @@ export interface DependencyEdge {
   evidence: DependencyEvidence[];
 }
 
+export type RelationshipScope = 'source' | 'declared' | 'all';
+export type DeclaredRelationCategory =
+  | 'package_dependency'
+  | 'config_reference'
+  | 'build_input'
+  | 'resource_reference'
+  | 'artifact_bridge';
+
+export interface DeclaredEvidence {
+  origin_file_id: string;
+  mechanism: string;
+  key_or_specifier: string;
+  target_literal: string;
+  line?: number | null;
+  column?: number | null;
+  scope_qualifier?: string | null;
+  status_label: string;
+  supporting_witnesses?: string[];
+}
+
+export interface DeclaredEdge {
+  id: string;
+  source_file_id: string;
+  target_file_id: string;
+  category: DeclaredRelationCategory;
+  resolution_status: ResolutionStatus;
+  evidence: DeclaredEvidence[];
+}
+
+export interface WorkspaceMembership {
+  root_file_id: string;
+  member_file_id: string;
+  ecosystem: string;
+  label: string;
+}
+
+export interface DeclaredCoverageSummary {
+  manifests_examined: number;
+  configs_examined: number;
+  resource_files_examined: number;
+  declared_pairs: number;
+  declared_occurrences: number;
+  external_declarations: number;
+  unresolved_declarations: number;
+  ambiguous_declarations: number;
+  unsupported_declarations: number;
+  workspace_memberships: number;
+}
+
 export interface AnalysisCoverage {
   total_discovered: number;
   total_analyzed: number;
@@ -45,6 +94,7 @@ export interface AnalysisCoverage {
   total_external_references?: number;
   total_unresolved_references?: number;
   total_unsupported_files?: number;
+  declared_coverage?: DeclaredCoverageSummary | null;
 }
 
 export interface AnalysisIssue {
@@ -140,12 +190,38 @@ export interface FileImpactAnalysis {
   impacted_files: ImpactItem[];
 }
 
+export type ScopedHopLayer = 'source' | 'declared';
+
+export interface ScopedPathHop {
+  source_file_id: string;
+  target_file_id: string;
+  layer: ScopedHopLayer;
+  label: string;
+}
+
+export interface ScopedDependencyPath {
+  scope: RelationshipScope;
+  nodes: string[];
+  hops_detail: ScopedPathHop[];
+  hops: number;
+  is_type_only: boolean;
+  includes_declared: boolean;
+}
+
+export type ScopedDependencyPathResult =
+  | { status: 'found'; path: ScopedDependencyPath }
+  | { status: 'not_found' }
+  | { status: 'same_file'; file_id: string; hops: 0 }
+  | { status: 'missing_endpoint'; missing_file_id: string };
+
 export interface GraphSnapshot {
   schema_version: string;
   repository_id: string;
   revision: number;
   nodes: FileNode[];
   edges: DependencyEdge[];
+  declared_edges?: DeclaredEdge[];
+  workspace_memberships?: WorkspaceMembership[];
   coverage: AnalysisCoverage;
   issues: AnalysisIssue[];
   insights?: ArchitecturalInsights;
@@ -213,6 +289,9 @@ export interface FileInspection {
   dependents: FileNode[];
   outgoing_edges: DependencyEdge[];
   incoming_edges: DependencyEdge[];
+  declared_outgoing_edges?: DeclaredEdge[];
+  declared_incoming_edges?: DeclaredEdge[];
+  workspace_memberships?: WorkspaceMembership[];
   symbol_facts?: FileSymbolFacts | null;
 }
 

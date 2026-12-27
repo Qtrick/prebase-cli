@@ -23,6 +23,14 @@
       "type": "array",
       "items": { "$ref": "#/definitions/DependencyEdge" }
     },
+    "declared_edges": {
+      "type": "array",
+      "items": { "$ref": "#/definitions/DeclaredEdge" }
+    },
+    "workspace_memberships": {
+      "type": "array",
+      "items": { "$ref": "#/definitions/WorkspaceMembership" }
+    },
     "coverage": { "$ref": "#/definitions/AnalysisCoverage" },
     "issues": {
       "type": "array",
@@ -100,7 +108,8 @@
         "is_complete": { "type": "boolean" },
         "total_external_references": { "type": "integer" },
         "total_unresolved_references": { "type": "integer" },
-        "total_unsupported_files": { "type": "integer" }
+        "total_unsupported_files": { "type": "integer" },
+        "declared_coverage": { "$ref": "#/definitions/DeclaredCoverageSummary" }
       }
     },
     "AnalysisIssue": {
@@ -207,6 +216,67 @@
         "highly_depended_files": { "type": "array", "items": { "$ref": "#/definitions/HighlyDependedFile" } },
         "area_couplings": { "type": "array", "items": { "$ref": "#/definitions/AreaCoupling" } },
         "diagnostics_summary": { "$ref": "#/definitions/DiagnosticsSummary" }
+      }
+    },
+    "DeclaredEdge": {
+      "type": "object",
+      "required": ["id", "source_file_id", "target_file_id", "category", "resolution_status", "evidence"],
+      "properties": {
+        "id": { "type": "string" },
+        "source_file_id": { "type": "string" },
+        "target_file_id": { "type": "string" },
+        "category": {
+          "type": "string",
+          "enum": ["package_dependency", "config_reference", "build_input", "resource_reference", "artifact_bridge"]
+        },
+        "resolution_status": {
+          "type": "string",
+          "enum": ["ResolvedInternal", "ExternalPackage", "Unresolved", "Unsupported"]
+        },
+        "evidence": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/DeclaredEvidence" }
+        }
+      }
+    },
+    "DeclaredEvidence": {
+      "type": "object",
+      "required": ["origin_file_id", "mechanism", "key_or_specifier", "target_literal", "status_label"],
+      "properties": {
+        "origin_file_id": { "type": "string" },
+        "mechanism": { "type": "string" },
+        "key_or_specifier": { "type": "string" },
+        "target_literal": { "type": "string" },
+        "line": { "type": ["integer", "null"] },
+        "column": { "type": ["integer", "null"] },
+        "scope_qualifier": { "type": ["string", "null"] },
+        "status_label": { "type": "string" },
+        "supporting_witnesses": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "WorkspaceMembership": {
+      "type": "object",
+      "required": ["root_file_id", "member_file_id", "ecosystem", "label"],
+      "properties": {
+        "root_file_id": { "type": "string" },
+        "member_file_id": { "type": "string" },
+        "ecosystem": { "type": "string" },
+        "label": { "type": "string" }
+      }
+    },
+    "DeclaredCoverageSummary": {
+      "type": "object",
+      "properties": {
+        "manifests_examined": { "type": "integer" },
+        "configs_examined": { "type": "integer" },
+        "resource_files_examined": { "type": "integer" },
+        "declared_pairs": { "type": "integer" },
+        "declared_occurrences": { "type": "integer" },
+        "external_declarations": { "type": "integer" },
+        "unresolved_declarations": { "type": "integer" },
+        "ambiguous_declarations": { "type": "integer" },
+        "unsupported_declarations": { "type": "integer" },
+        "workspace_memberships": { "type": "integer" }
       }
     }
   }

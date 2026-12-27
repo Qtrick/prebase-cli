@@ -1,4 +1,11 @@
-import type { DependencyEdge, RelationshipKind, ResolutionBasis } from '../types/graph';
+import type {
+  DeclaredEdge,
+  DependencyEdge,
+  GraphSnapshot,
+  RelationshipKind,
+  RelationshipScope,
+  ResolutionBasis,
+} from '../types/graph';
 
 export type EdgeSemanticCategory = 'import' | 'export' | 'dynamic' | 'type_only' | 'mixed' | 'unknown';
 
@@ -199,3 +206,92 @@ export interface PresentationFrame {
   ledger: LinkLedger;
 }
 declare global { interface Window { __prebaseGraphPresentation?: PresentationFrame } }
+
+const DECLARED_CATEGORY_LABELS: Record<DeclaredEdge['category'], string> = {
+  package_dependency: 'Package dependency',
+  config_reference: 'Config reference',
+  build_input: 'Build input',
+  resource_reference: 'Resource reference',
+  artifact_bridge: 'Artifact bridge',
+};
+
+export function formatDeclaredCategory(category: DeclaredEdge['category']): string {
+  return DECLARED_CATEGORY_LABELS[category] ?? category;
+}
+
+function declaredEdgeToDependencyEdge(dedge: DeclaredEdge): DependencyEdge {
+  return {
+    id: dedge.id,
+    source_file_id: dedge.source_file_id,
+    target_file_id: dedge.target_file_id,
+    relationship_kind: 'Import',
+    resolution_status: dedge.resolution_status,
+    evidence: dedge.evidence.map((ev) => ({
+      source_file_id: ev.origin_file_id,
+      import_specifier: `[${formatDeclaredCategory(dedge.category)}] ${ev.key_or_specifier} -> ${ev.target_literal}`,
+      line: ev.line ?? 0,
+      column: ev.column ?? 0,
+      relationship_kind: 'Import',
+      is_type_only: false,
+      resolution_basis: 'ExactFile',
+    })),
+  };
+}
+
+/**
+ * Single authoritative frontend projection for RelationshipScope (`source` | `declared` | `all`).
+ * When `scope === 'source'`, returns `snapshot` unchanged.
+ */
+export function projectSnapshotForScope(
+  snapshot: GraphSnapshot | null,
+  scope: RelationshipScope
+): GraphSnapshot | null {
+  if (!snapshot || scope === 'source') {
+    return snapshot;
+  }
+
+  const declared = snapshot.declared_edges ?? [];
+  const edgeByPair = new Map<string, DependencyEdge>();
+
+  if (scope === 'all') {
+    for (const edge of snapshot.edges) {
+      edgeByPair.set(`${edge.source_file_id}\0${edge.target_file_id}`, {
+        ...edge,
+        evidence: [...edge.evidence],
+      });
+    }
+  }
+
+  for (const dedge of declared) {
+    const key = `${dedge.source_file_id}\0${dedge.target_file_id}`;
+    const projected = declaredEdgeToDependencyEdge(dedge);
+    const existing = edgeByPair.get(key);
+    if (existing) {
+      existing.evidence = [...existing.evidence, ...projected.evidence];
+    } else {
+      edgeByPair.set(key, projected);
+    }
+  }
+
+  const edges = Array.from(edgeByPair.values()).sort((a, b) => a.id.localeCompare(b.id));
+  const outCounts = new Map<string, number>();
+  const inCounts = new Map<string, number>();
+  for (const e of edges) {
+    if (e.resolution_status === 'ResolvedInternal') {
+      outCounts.set(e.source_file_id, (outCounts.get(e.source_file_id) ?? 0) + 1);
+      inCounts.set(e.target_file_id, (inCounts.get(e.target_file_id) ?? 0) + 1);
+    }
+  }
+
+  const nodes = snapshot.nodes.map((n) => ({
+    ...n,
+    direct_dependency_count: outCounts.get(n.id) ?? 0,
+    direct_dependent_count: inCounts.get(n.id) ?? 0,
+  }));
+
+  return {
+    ...snapshot,
+    nodes,
+    edges,
+  };
+}

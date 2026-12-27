@@ -406,12 +406,13 @@ fn test_schema_v1_1_0_and_legacy_v1_0_0_deserialization() {
             total_external_references: 3,
             total_unresolved_references: 1,
             total_unsupported_files: 2,
+            declared_coverage: None,
         },
     );
     assert_eq!(current_snap.schema_version, CURRENT_SCHEMA_VERSION);
-    let json = serde_json::to_string(&current_snap).expect("serialize 1.1.0");
-    let decoded: GraphSnapshot = serde_json::from_str(&json).expect("deserialize 1.1.0");
-    assert_eq!(decoded.schema_version, "1.1.0");
+    let json = serde_json::to_string(&current_snap).expect("serialize current schema");
+    let decoded: GraphSnapshot = serde_json::from_str(&json).expect("deserialize current schema");
+    assert_eq!(decoded.schema_version, CURRENT_SCHEMA_VERSION);
     assert_eq!(
         decoded.edges[0].evidence[0].resolution_basis,
         ResolutionBasis::ExactFile

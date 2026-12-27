@@ -3,12 +3,15 @@ import {
   DependencyEdge,
   FileNode,
   GraphSnapshot,
+  RelationshipScope,
   RepositoryInfo,
   WatcherHealth,
   ViewportInsets,
   CycleGroup,
   DependencyPathResult,
 } from '../types/graph';
+import { projectSnapshotForScope } from '../utils/graphPresentation';
+import { ProductSelect } from '../components/ProductSelect';
 import { CommitMembershipStatus, CommitSummary, ComparisonMembershipResult, GitStatus, ServerEvent } from '../types/temporal';
 import { api, initSession, defaultNetworkCoordinator } from '../transport/api';
 import { registerWorkspaceNavigateHandler } from '../transport/workspaceNavigation';
@@ -433,6 +436,7 @@ export const App: React.FC = () => {
   const [comparisonSide, setComparisonSide] = useState<'base' | 'target'>('target');
   const [settingsKeyResetToken, setSettingsKeyResetToken] = useState(0);
   const [settingsCategory, setSettingsCategory] = useState<SettingsCategory>('ai');
+  const [relationshipScope, setRelationshipScope] = useState<RelationshipScope>('source');
   const [workspacePreferences, setWorkspacePreferences] = useState(readWorkspacePreferences);
   const [network2DView, setNetwork2DView] = useState<Network2DView>(() => {
     if (initialParams.network2dView) return initialParams.network2dView;
@@ -1505,9 +1509,9 @@ export const App: React.FC = () => {
   const activeSnapshot = useMemo(() => {
     if (architecturePresentation) return architecturePresentation.snapshot;
     if (comparisonModel) return comparisonModel.snapshot;
-    if (viewContext.kind === 'committed') return committedSnapshot;
-    return snapshot;
-  }, [architecturePresentation, comparisonModel, viewContext, committedSnapshot, snapshot]);
+    const base = viewContext.kind === 'committed' ? committedSnapshot : snapshot;
+    return projectSnapshotForScope(base, relationshipScope);
+  }, [architecturePresentation, comparisonModel, viewContext, committedSnapshot, snapshot, relationshipScope]);
 
   const handleRefocusNode2D = useCallback(
     (newNodeId: string) => {
@@ -3805,6 +3809,7 @@ export const App: React.FC = () => {
                         />
                       ) : (
                         <Inspector
+                          relationshipScope={relationshipScope}
                           selectedNode={selectedNode}
                           selectedEdge={selectedEdge}
                           selectedAreaId={selectedAreaId}
@@ -4153,6 +4158,21 @@ export const App: React.FC = () => {
                             <span className="mode-full-label">2D Graph</span>
                             <span className="mode-short-label">2D</span>
                           </button>
+                        </div>
+
+                        <div className="toolbar-scope-anchor" data-testid="relationship-scope-select">
+                          <ProductSelect
+                            id="relationship-scope-select"
+                            ariaLabel="Relationship scope"
+                            prefixLabel="Scope"
+                            value={relationshipScope}
+                            options={[
+                              { value: 'source', label: 'Source' },
+                              { value: 'declared', label: 'Declared' },
+                              { value: 'all', label: 'All indexed' },
+                            ]}
+                            onChange={(v) => setRelationshipScope(v as RelationshipScope)}
+                          />
                         </div>
 
                         <div className="toolbar-menu-anchor" ref={filterMenuRef}>

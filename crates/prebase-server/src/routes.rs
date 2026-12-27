@@ -17,8 +17,8 @@ use tracing::warn;
 
 use prebase_core::index::GraphIndex;
 use prebase_core::model::{
-    ArchitecturalInsights, DependencyEdge, DependencyPathResult, FileImpactAnalysis, FileNode,
-    GraphSnapshot, IndexingStatus, PathDirection, RepositoryInfo, WatcherHealth,
+    ArchitecturalInsights, DependencyEdge, FileImpactAnalysis, FileNode, GraphSnapshot,
+    IndexingStatus, PathDirection, RepositoryInfo, WatcherHealth,
 };
 use prebase_core::scanner::RepositoryScanner;
 use prebase_git::{
@@ -106,6 +106,7 @@ pub struct DependencyPathQuery {
     pub direction: Option<String>,
     pub depth: Option<usize>,
     pub include_types: Option<bool>,
+    pub scope: Option<String>,
     pub rev: Option<String>,
 }
 
@@ -277,7 +278,7 @@ pub async fn handle_file_impact(
 pub async fn handle_dependency_path(
     State(state): State<Arc<AppState>>,
     Query(query): Query<DependencyPathQuery>,
-) -> Result<Json<DependencyPathResult>, (StatusCode, String)> {
+) -> Result<impl IntoResponse, (StatusCode, String)> {
     let source = query.source.or(query.from).filter(|s| !s.trim().is_empty());
     let target = query.target.or(query.to).filter(|s| !s.trim().is_empty());
 
@@ -298,6 +299,18 @@ pub async fn handle_dependency_path(
         ));
     }
 
+    let scope = match query.scope.as_deref() {
+        None | Some("source") => prebase_core::model::RelationshipScope::Source,
+        Some("declared") => prebase_core::model::RelationshipScope::Declared,
+        Some("all") => prebase_core::model::RelationshipScope::All,
+        Some(other) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("Invalid relationship scope '{other}'; expected source, declared, or all"),
+            ))
+        }
+    };
+
     let (_, index, _) = resolve_graph_context(&state, query.rev.as_deref()).await?;
 
     let direction = match query.direction.as_deref() {
@@ -306,8 +319,13 @@ pub async fn handle_dependency_path(
     };
 
     let include_types = query.include_types.unwrap_or(true);
-    let result = index.find_path(&source, &target, direction, include_types);
-    Ok(Json(result))
+    if scope == prebase_core::model::RelationshipScope::Source {
+        let result = index.find_path(&source, &target, direction, include_types);
+        Ok(Json(serde_json::to_value(result).unwrap()))
+    } else {
+        let result = index.find_path_with_scope(&source, &target, direction, include_types, scope);
+        Ok(Json(serde_json::to_value(result).unwrap()))
+    }
 }
 
 pub async fn handle_search_files(

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-pub const CURRENT_SCHEMA_VERSION: &str = "1.1.0";
+pub const CURRENT_SCHEMA_VERSION: &str = "1.2.0";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IndexingStatus {
@@ -190,6 +190,20 @@ impl DependencyEdge {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeclaredCoverageSummary {
+    pub manifests_examined: usize,
+    pub configs_examined: usize,
+    pub resource_files_examined: usize,
+    pub declared_pairs: usize,
+    pub declared_occurrences: usize,
+    pub external_declarations: usize,
+    pub unresolved_declarations: usize,
+    pub ambiguous_declarations: usize,
+    pub unsupported_declarations: usize,
+    pub workspace_memberships: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnalysisCoverage {
     pub total_discovered: usize,
     pub total_analyzed: usize,
@@ -202,6 +216,8 @@ pub struct AnalysisCoverage {
     pub total_unresolved_references: usize,
     #[serde(default)]
     pub total_unsupported_files: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_coverage: Option<DeclaredCoverageSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -274,13 +290,135 @@ pub struct FileSymbolFacts {
     pub incoming_occurrences: Vec<SymbolOccurrence>,
 }
 
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RelationshipScope {
+    #[default]
+    Source,
+    Declared,
+    All,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeclaredRelationCategory {
+    PackageDependency,
+    ConfigReference,
+    BuildInput,
+    ResourceReference,
+    ArtifactBridge,
+}
+
+impl DeclaredRelationCategory {
+    pub fn priority(self) -> u8 {
+        match self {
+            Self::ArtifactBridge => 5,
+            Self::PackageDependency => 4,
+            Self::ConfigReference => 3,
+            Self::BuildInput => 2,
+            Self::ResourceReference => 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DeclaredEvidence {
+    pub origin_file_id: String,
+    pub mechanism: String,
+    pub key_or_specifier: String,
+    pub target_literal: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_qualifier: Option<String>,
+    pub status_label: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supporting_witnesses: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeclaredEdge {
+    pub id: String,
+    pub source_file_id: String,
+    pub target_file_id: String,
+    pub category: DeclaredRelationCategory,
+    pub resolution_status: ResolutionStatus,
+    pub evidence: Vec<DeclaredEvidence>,
+}
+
+impl DeclaredEdge {
+    pub fn make_edge_id(source: &str, target: &str) -> String {
+        format!("declared:{}", DependencyEdge::make_edge_id(source, target))
+    }
+
+    pub fn derive_summary_category(
+        evidence: &[DeclaredEvidence],
+        fallback: DeclaredRelationCategory,
+    ) -> DeclaredRelationCategory {
+        if evidence.iter().any(|e| e.mechanism.contains("bridge")) {
+            return DeclaredRelationCategory::ArtifactBridge;
+        }
+        fallback
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceMembership {
+    pub root_file_id: String,
+    pub member_file_id: String,
+    pub ecosystem: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScopedHopLayer {
+    Source,
+    Declared,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopedPathHop {
+    pub source_file_id: String,
+    pub target_file_id: String,
+    pub layer: ScopedHopLayer,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopedDependencyPath {
+    pub scope: RelationshipScope,
+    pub nodes: Vec<String>,
+    pub hops_detail: Vec<ScopedPathHop>,
+    pub hops: usize,
+    pub is_type_only: bool,
+    pub includes_declared: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ScopedDependencyPathResult {
+    Found { path: ScopedDependencyPath },
+    SameFile { file_id: String, hops: usize },
+    MissingEndpoint { missing_file_id: String },
+    NotFound,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GraphSnapshot {
     pub schema_version: String,
     pub repository_id: String,
     pub revision: u64,
     pub nodes: Vec<FileNode>,
     pub edges: Vec<DependencyEdge>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declared_edges: Vec<DeclaredEdge>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_memberships: Vec<WorkspaceMembership>,
     pub coverage: AnalysisCoverage,
     pub issues: Vec<AnalysisIssue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -127,6 +127,23 @@ export interface IssueFixSuggestion {
   evidence_ids: string[];
 }
 
+export type AgentHandoffMode =
+  | 'investigate_first'
+  | 'fix_if_confirmed'
+  | 'no_change_expected'
+  | 'insufficient_evidence';
+
+export interface AgentHandoffPlan {
+  mode: AgentHandoffMode;
+  objective: string;
+  investigation_steps: string[];
+  conditional_fix_steps: string[];
+  verification_steps: string[];
+  acceptance_criteria: string[];
+  uncertainties: string[];
+  evidence_ids: string[];
+}
+
 export interface AnalysisIssueAdviceResponse {
   schema_version: string;
   likely_cause: string;
@@ -134,6 +151,8 @@ export interface AnalysisIssueAdviceResponse {
   how_to_verify: string[];
   limitations: string[];
   insufficient_evidence: boolean;
+  agent_handoff?: AgentHandoffPlan | null;
+  agent_handoff_warning?: string | null;
 }
 
 export interface AreaScopeInput {

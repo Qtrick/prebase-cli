@@ -808,40 +808,73 @@ pub async fn prepare_file_overview_bundle(
                 working_tree_file_digests.push((canonical_path.clone(), file_digest.clone()));
             }
 
-            let ext = std::path::Path::new(&canonical_path)
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| format!(".{}", e.to_ascii_lowercase()))
-                .unwrap_or_default();
+            if let Some(indexed_facts) = resolved.index.get_symbol_facts(&canonical_path) {
+                extracted_symbols = indexed_facts
+                    .definitions
+                    .iter()
+                    .take(12)
+                    .map(|d| ExtractedSymbol {
+                        name: d.name.clone(),
+                        kind: match d.kind.as_str() {
+                            "fn" => "fn",
+                            "struct" => "struct",
+                            "enum" => "enum",
+                            "trait" => "trait",
+                            "type" => "type",
+                            "mod" => "mod",
+                            "impl" => "impl",
+                            "class" => "class",
+                            "interface" => "interface",
+                            "const" => "const",
+                            "method" => "method",
+                            _ => "function",
+                        },
+                        start_line: d.start_line,
+                        end_line: d.end_line,
+                        is_exported: d.is_exported,
+                    })
+                    .collect();
+                symbol_parse_note = if extracted_symbols.is_empty() {
+                    "none_detected".to_string()
+                } else {
+                    format!("{} indexed symbols", extracted_symbols.len())
+                };
+            } else {
+                let ext = std::path::Path::new(&canonical_path)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| format!(".{}", e.to_ascii_lowercase()))
+                    .unwrap_or_default();
 
-            let text_for_parse = full_text.clone();
-            let ext_for_parse = ext.clone();
-            let sym_res = tokio::task::spawn_blocking(move || {
-                let mut parser = SourceParser::new();
-                parser.extract_file_symbols(&ext_for_parse, &text_for_parse, 12)
-            })
-            .await;
+                let text_for_parse = full_text.clone();
+                let ext_for_parse = ext.clone();
+                let sym_res = tokio::task::spawn_blocking(move || {
+                    let mut parser = SourceParser::new();
+                    parser.extract_file_symbols(&ext_for_parse, &text_for_parse, 12)
+                })
+                .await;
 
-            match sym_res {
-                Ok(Ok((syms, has_errors))) => {
-                    extracted_symbols = syms;
-                    symbol_parse_note = if extracted_symbols.is_empty() {
-                        if has_errors {
-                            "partial_syntax_no_symbols".to_string()
+                match sym_res {
+                    Ok(Ok((syms, has_errors))) => {
+                        extracted_symbols = syms;
+                        symbol_parse_note = if extracted_symbols.is_empty() {
+                            if has_errors {
+                                "partial_syntax_no_symbols".to_string()
+                            } else {
+                                "none_detected".to_string()
+                            }
+                        } else if has_errors {
+                            format!(
+                                "{} symbols (partial syntax errors)",
+                                extracted_symbols.len()
+                            )
                         } else {
-                            "none_detected".to_string()
-                        }
-                    } else if has_errors {
-                        format!(
-                            "{} symbols (partial syntax errors)",
-                            extracted_symbols.len()
-                        )
-                    } else {
-                        format!("{} symbols", extracted_symbols.len())
-                    };
-                }
-                Ok(Err(_)) | Err(_) => {
-                    symbol_parse_note = "parse_timeout_or_error".to_string();
+                            format!("{} symbols", extracted_symbols.len())
+                        };
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        symbol_parse_note = "parse_timeout_or_error".to_string();
+                    }
                 }
             }
 
@@ -1291,6 +1324,48 @@ pub async fn prepare_analysis_issue_advice_bundle(
                     reason: "Local source could not be read safely (binary, oversized, symlink, or missing).".to_string(),
                 });
             }
+        }
+    }
+
+    // Add bounded indexed symbol & declared relationship facts for the issue file (no re-parse).
+    if let Some(insp) = resolved.index.inspect_file(trimmed_path) {
+        let mut fact_lines: Vec<String> = Vec::new();
+        if let Some(sf) = insp.symbol_facts {
+            for def in sf.definitions.iter().take(8) {
+                fact_lines.push(format!(
+                    "def {} {} (L{}-{})",
+                    def.kind, def.name, def.start_line, def.end_line
+                ));
+            }
+            for occ in sf.outgoing_occurrences.iter().take(8) {
+                fact_lines.push(format!(
+                    "ref L{}: {} -> {}:{} ({:?})",
+                    occ.line, occ.symbol_name, occ.target_file_id, occ.target_line, occ.role
+                ));
+            }
+        }
+        for dedge in insp.declared_outgoing_edges.iter().take(6) {
+            if let Some(ev) = dedge.evidence.first() {
+                fact_lines.push(format!(
+                    "declared {:?} -> {} ({}: {})",
+                    dedge.category, dedge.target_file_id, ev.mechanism, ev.key_or_specifier
+                ));
+            }
+        }
+        if !fact_lines.is_empty() {
+            push_screened_text_item(
+                &mut items,
+                &mut omissions,
+                &mut total_bytes,
+                active_key_canary,
+                EvidenceItemKind::DependencyRecord,
+                Some(trimmed_path.to_string()),
+                None,
+                None,
+                None,
+                fact_lines.join("\n"),
+                &format!("Indexed symbol & declared context for {trimmed_path}"),
+            );
         }
     }
 

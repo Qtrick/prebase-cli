@@ -43,6 +43,11 @@ pub fn estimate_revision_bytes(
         bytes += 176 + edge.id.len() + edge.source_file_id.len() + edge.target_file_id.len();
         bytes += edge.evidence.len() * 96;
     }
+    for dedge in &snapshot.declared_edges {
+        bytes += 176 + dedge.id.len() + dedge.source_file_id.len() + dedge.target_file_id.len();
+        bytes += dedge.evidence.len() * 128;
+    }
+    bytes += snapshot.workspace_memberships.len() * 96;
     for issue in &snapshot.issues {
         bytes += 96 + issue.file_path.len() + issue.message.len();
     }

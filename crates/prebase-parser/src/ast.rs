@@ -42,6 +42,29 @@ pub struct ParsedReference {
     pub is_type: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedResourceLiteral {
+    pub mechanism: String,
+    pub literal: String,
+    pub line: usize,
+    pub column: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParsedArtifactSignalKind {
+    RustEmbedFolder,
+    ViteOutDir,
+    UnsupportedMacro,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedArtifactSignal {
+    pub kind: ParsedArtifactSignalKind,
+    pub literal: String,
+    pub line: usize,
+    pub column: usize,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ParsedFileFacts {
     pub imports: Vec<ParsedImport>,
@@ -49,6 +72,8 @@ pub struct ParsedFileFacts {
     pub definitions: Vec<ExtractedSymbol>,
     pub bindings: Vec<ParsedNamedBinding>,
     pub references: Vec<ParsedReference>,
+    pub resource_literals: Vec<ParsedResourceLiteral>,
+    pub artifact_signals: Vec<ParsedArtifactSignal>,
 }
 
 /// First parser recovery span, using one-based source coordinates.
@@ -201,6 +226,8 @@ impl SourceParser {
         let mut imports = Vec::new();
         let mut bindings = Vec::new();
         let mut references = Vec::new();
+        let mut resource_literals = Vec::new();
+        let mut artifact_signals = Vec::new();
         let mut shadows = std::collections::HashSet::new();
         let src_bytes = source_code.as_bytes();
         if family_tag == 1 {
@@ -211,6 +238,13 @@ impl SourceParser {
                 &mut bindings,
                 &mut references,
                 &mut shadows,
+                0,
+            );
+            self.collect_rust_resource_facts(
+                tree.root_node(),
+                src_bytes,
+                &mut resource_literals,
+                &mut artifact_signals,
                 0,
             );
         } else if family_tag == 2 {
@@ -234,17 +268,28 @@ impl SourceParser {
                 &mut shadows,
                 0,
             );
+            self.collect_ts_js_resource_facts(
+                tree.root_node(),
+                src_bytes,
+                &mut resource_literals,
+                &mut artifact_signals,
+                0,
+            );
         }
         let definitions = extract_symbols_from_tree(&tree, family_tag, source_code, 256);
         // Unqualified shadow filtering is applied lexically during AST traversal.
         bindings.truncate(512);
         references.truncate(512);
+        resource_literals.truncate(256);
+        artifact_signals.truncate(64);
         Ok(ParsedFileFacts {
             imports,
             parse_location: location,
             definitions,
             bindings,
             references,
+            resource_literals,
+            artifact_signals,
         })
     }
 
@@ -1641,6 +1686,264 @@ impl SourceParser {
                     depth + 1,
                 );
             }
+        }
+    }
+
+    fn extract_single_rust_string_literal(
+        &self,
+        token_tree: Node,
+        source: &[u8],
+    ) -> Option<String> {
+        let mut cursor = token_tree.walk();
+        let mut string_val: Option<String> = None;
+        for child in token_tree.children(&mut cursor) {
+            match child.kind() {
+                "(" | ")" | "[" | "]" | "{" | "}" => {}
+                "string_literal" => {
+                    if string_val.is_some() {
+                        return None;
+                    }
+                    let txt = child.utf8_text(source).ok()?;
+                    string_val = Some(self.strip_quotes(txt));
+                }
+                _ => return None,
+            }
+        }
+        string_val.filter(|s| !s.is_empty() && s.len() <= 512)
+    }
+
+    fn collect_rust_resource_facts(
+        &self,
+        node: Node,
+        source: &[u8],
+        resources: &mut Vec<ParsedResourceLiteral>,
+        signals: &mut Vec<ParsedArtifactSignal>,
+        depth: usize,
+    ) {
+        if depth > 64 || (resources.len() >= 256 && signals.len() >= 64) {
+            return;
+        }
+        match node.kind() {
+            "macro_invocation" if resources.len() < 256 => {
+                if let (Some(macro_n), Some(tt)) = (
+                    node.child_by_field_name("macro"),
+                    node.child_by_field_name("token_tree").or_else(|| {
+                        let mut w = node.walk();
+                        let found = node.children(&mut w).find(|c| c.kind() == "token_tree");
+                        found
+                    }),
+                ) {
+                    if let Ok(mname) = macro_n.utf8_text(source) {
+                        let pos = node.start_position();
+                        if matches!(mname, "include" | "include_str" | "include_bytes") {
+                            let mechanism = match mname {
+                                "include" => "rust_include",
+                                "include_str" => "rust_include_str",
+                                _ => "rust_include_bytes",
+                            };
+                            if let Some(lit) = self.extract_single_rust_string_literal(tt, source) {
+                                resources.push(ParsedResourceLiteral {
+                                    mechanism: mechanism.to_string(),
+                                    literal: lit,
+                                    line: pos.row + 1,
+                                    column: pos.column + 1,
+                                });
+                            } else if signals.len() < 64 {
+                                let raw_tt = tt.utf8_text(source).unwrap_or("");
+                                signals.push(ParsedArtifactSignal {
+                                    kind: ParsedArtifactSignalKind::UnsupportedMacro,
+                                    literal: format!(
+                                        "{mname}!{}",
+                                        raw_tt.chars().take(120).collect::<String>()
+                                    ),
+                                    line: pos.row + 1,
+                                    column: pos.column + 1,
+                                });
+                            }
+                        } else if mname == "println" {
+                            if let Some(lit) = self.extract_single_rust_string_literal(tt, source) {
+                                if let Some(path_lit) = lit
+                                    .strip_prefix("cargo:rerun-if-changed=")
+                                    .or_else(|| lit.strip_prefix("cargo::rerun-if-changed="))
+                                {
+                                    let trimmed = path_lit.trim();
+                                    if !trimmed.is_empty() {
+                                        resources.push(ParsedResourceLiteral {
+                                            mechanism: "cargo_rerun_if_changed".to_string(),
+                                            literal: trimmed.to_string(),
+                                            line: pos.row + 1,
+                                            column: pos.column + 1,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "source_file" | "mod_item" | "declaration_list" => {
+                // Check adjacent attribute_items before struct_item for #[derive(RustEmbed)] + #[folder = "..."]
+                let mut cursor = node.walk();
+                let children: Vec<Node> = node.children(&mut cursor).collect();
+                for (i, ch) in children.iter().enumerate() {
+                    if ch.kind() == "struct_item" && signals.len() < 64 {
+                        let mut has_rust_embed = false;
+                        let mut folder_lit: Option<(String, usize, usize)> = None;
+                        let mut back = i;
+                        while back > 0 {
+                            back -= 1;
+                            let prev = children[back];
+                            if prev.kind() != "attribute_item" {
+                                break;
+                            }
+                            if let Ok(attr_txt) = prev.utf8_text(source) {
+                                if attr_txt.contains("RustEmbed") {
+                                    has_rust_embed = true;
+                                }
+                                if let Some(rest) = attr_txt.split("folder").nth(1) {
+                                    if let Some(after_eq) = rest.trim_start().strip_prefix('=') {
+                                        let trimmed = after_eq.trim();
+                                        if let Some(q_start) = trimmed.find('"') {
+                                            if let Some(q_end) = trimmed[q_start + 1..].find('"') {
+                                                let val =
+                                                    &trimmed[q_start + 1..q_start + 1 + q_end];
+                                                let pos = prev.start_position();
+                                                folder_lit = Some((
+                                                    val.to_string(),
+                                                    pos.row + 1,
+                                                    pos.column + 1,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if has_rust_embed {
+                            if let Some((lit, line, column)) = folder_lit {
+                                signals.push(ParsedArtifactSignal {
+                                    kind: ParsedArtifactSignalKind::RustEmbedFolder,
+                                    literal: lit,
+                                    line,
+                                    column,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        let mut c2 = node.walk();
+        for child in node.children(&mut c2) {
+            self.collect_rust_resource_facts(child, source, resources, signals, depth + 1);
+        }
+    }
+
+    fn collect_ts_js_resource_facts(
+        &self,
+        node: Node,
+        source: &[u8],
+        resources: &mut Vec<ParsedResourceLiteral>,
+        signals: &mut Vec<ParsedArtifactSignal>,
+        depth: usize,
+    ) {
+        if depth > 64 || (resources.len() >= 256 && signals.len() >= 64) {
+            return;
+        }
+        match node.kind() {
+            "new_expression" if resources.len() < 256 => {
+                if let (Some(ctor), Some(args)) = (
+                    node.child_by_field_name("constructor"),
+                    node.child_by_field_name("arguments"),
+                ) {
+                    if ctor.utf8_text(source).ok() == Some("URL") {
+                        let mut c = args.walk();
+                        let arg_nodes: Vec<Node> = args
+                            .children(&mut c)
+                            .filter(|n| !matches!(n.kind(), "(" | ")" | ","))
+                            .collect();
+                        if arg_nodes.len() == 2
+                            && arg_nodes[0].kind() == "string"
+                            && arg_nodes[1].utf8_text(source).ok() == Some("import.meta.url")
+                        {
+                            if let Ok(raw) = arg_nodes[0].utf8_text(source) {
+                                let lit = self.strip_quotes(raw);
+                                if !lit.is_empty() && lit.len() <= 512 {
+                                    let pos = node.start_position();
+                                    resources.push(ParsedResourceLiteral {
+                                        mechanism: "new_url_import_meta".to_string(),
+                                        literal: lit,
+                                        line: pos.row + 1,
+                                        column: pos.column + 1,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "pair" if signals.len() < 64 => {
+                if let (Some(key_n), Some(val_n)) = (
+                    node.child_by_field_name("key"),
+                    node.child_by_field_name("value"),
+                ) {
+                    let key_txt = key_n
+                        .utf8_text(source)
+                        .ok()
+                        .map(|s| self.strip_quotes(s.trim()));
+                    if key_txt.as_deref() == Some("outDir") {
+                        let pos = node.start_position();
+                        if val_n.kind() == "string" {
+                            if let Ok(raw) = val_n.utf8_text(source) {
+                                let lit = self.strip_quotes(raw);
+                                if !lit.is_empty() && lit.len() <= 512 {
+                                    signals.push(ParsedArtifactSignal {
+                                        kind: ParsedArtifactSignalKind::ViteOutDir,
+                                        literal: lit,
+                                        line: pos.row + 1,
+                                        column: pos.column + 1,
+                                    });
+                                }
+                            }
+                        } else if val_n.kind() == "call_expression" {
+                            if let (Some(fn_n), Some(args_n)) = (
+                                val_n.child_by_field_name("function"),
+                                val_n.child_by_field_name("arguments"),
+                            ) {
+                                if fn_n.utf8_text(source).ok() == Some("path.resolve") {
+                                    let mut c = args_n.walk();
+                                    let arg_nodes: Vec<Node> = args_n
+                                        .children(&mut c)
+                                        .filter(|n| !matches!(n.kind(), "(" | ")" | ","))
+                                        .collect();
+                                    if arg_nodes.len() == 2
+                                        && arg_nodes[0].utf8_text(source).ok() == Some("__dirname")
+                                        && arg_nodes[1].kind() == "string"
+                                    {
+                                        if let Ok(raw) = arg_nodes[1].utf8_text(source) {
+                                            let lit = self.strip_quotes(raw);
+                                            if !lit.is_empty() && lit.len() <= 512 {
+                                                signals.push(ParsedArtifactSignal {
+                                                    kind: ParsedArtifactSignalKind::ViteOutDir,
+                                                    literal: lit,
+                                                    line: pos.row + 1,
+                                                    column: pos.column + 1,
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        let mut c2 = node.walk();
+        for child in node.children(&mut c2) {
+            self.collect_ts_js_resource_facts(child, source, resources, signals, depth + 1);
         }
     }
 }

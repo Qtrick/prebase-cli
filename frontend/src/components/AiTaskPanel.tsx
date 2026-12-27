@@ -17,8 +17,11 @@ import { buildDefaultQuestionForRef } from '../utils/graphContextRefs';
 import { ComparisonMode } from '../types/temporal';
 import {
   AlertTriangle,
+  Check,
   ChevronDown,
   ChevronRight,
+  Copy,
+  Eye,
   Loader2,
   MessageSquare,
   RefreshCw,
@@ -27,6 +30,8 @@ import {
   X,
 } from 'lucide-react';
 import { formatCitationLabel } from '../utils/aiCitations';
+import { useCopyFeedback } from '../utils/clipboard';
+import { countApprovedExcerpts, formatAgentHandoffMarkdown } from '../utils/agentHandoff';
 
 export interface AiTaskPrepareArgs {
   task_kind: Exclude<AiTaskKind, 'diagnostic'>;
@@ -264,6 +269,10 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
       evidenceById.set(item.id, item);
     }
   }
+  const [showHandoffPreview, setShowHandoffPreview] = useState(false);
+  const [includeHandoffExcerpts, setIncludeHandoffExcerpts] = useState(false);
+  const [handoffCopyStatus, setHandoffCopyStatus] = useState<'idle' | 'unavailable' | 'rejected'>('idle');
+  const { copied: handoffCopied, copy: copyHandoffText } = useCopyFeedback();
 
   const renderCitations = (ids: string[]) => {
     const uniqueIds = Array.from(new Set(ids));
@@ -827,12 +836,129 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
                     </div>
                   )}
                   {result.output.limitations.length > 0 && (
-                    <ul className="ai-result-limits">
-                      {result.output.limitations.map((l, i) => (
-                        <li key={i}>{l}</li>
-                      ))}
-                    </ul>
+                    <div className="ai-subblock">
+                      <div className="ai-subblock-title">Caveats &amp; scope</div>
+                      <ul className="ai-result-limits">
+                        {result.output.limitations.map((l, i) => (
+                          <li key={i}>{l}</li>
+                        ))}
+                      </ul>
+                    </div>
                   )}
+
+                  {(() => {
+                    const handoff = result.output.agent_handoff;
+                    const warning = result.output.agent_handoff_warning;
+                    const excerptCount = countApprovedExcerpts(result.cited_items ?? []);
+                    const handoffMarkdown = handoff
+                      ? formatAgentHandoffMarkdown({
+                          result,
+                          includeExcerpts: includeHandoffExcerpts,
+                        })
+                      : null;
+
+                    return (
+                      <section
+                        className="ai-agent-handoff"
+                        aria-label="Agent handoff"
+                        data-testid="agent-handoff-section"
+                      >
+                        <div className="ai-handoff-header">
+                          <div className="ai-subblock-title" style={{ marginBottom: 0 }}>
+                            Agent handoff
+                          </div>
+                          {handoff && (
+                            <span className="ai-handoff-meta">
+                              {handoff.mode.replace(/_/g, ' ')} · {result.cited_items.length} evidence ref
+                              {result.cited_items.length === 1 ? '' : 's'}
+                            </span>
+                          )}
+                        </div>
+
+                        {handoff && handoffMarkdown ? (
+                          <>
+                            <p className="ai-micro-note" style={{ margin: '4px 0 8px' }}>
+                              Portable Markdown task for external coding agents (read-only; no code modified).
+                            </p>
+                            <div className="ai-handoff-actions">
+                              <button
+                                type="button"
+                                className="ai-action-btn primary"
+                                data-testid="copy-agent-prompt-btn"
+                                onClick={async () => {
+                                  setHandoffCopyStatus('idle');
+                                  const res = await copyHandoffText(handoffMarkdown);
+                                  if (res !== 'copied') {
+                                    setHandoffCopyStatus(res);
+                                    setShowHandoffPreview(true);
+                                  }
+                                }}
+                              >
+                                {handoffCopied ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
+                                <span>{handoffCopied ? 'Copied' : 'Copy agent prompt'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="ai-action-btn"
+                                data-testid="preview-agent-prompt-btn"
+                                aria-expanded={showHandoffPreview}
+                                onClick={() => setShowHandoffPreview((prev) => !prev)}
+                              >
+                                <Eye size={13} aria-hidden="true" />
+                                <span>{showHandoffPreview ? 'Hide preview' : 'Preview prompt'}</span>
+                              </button>
+                            </div>
+
+                            <div role="status" aria-live="polite" className="ai-handoff-status">
+                              {handoffCopied && (
+                                <span className="ai-copy-ok">Copied agent prompt to clipboard.</span>
+                              )}
+                              {handoffCopyStatus !== 'idle' && (
+                                <span className="ai-warn-note">
+                                  Clipboard access {handoffCopyStatus}. Select and copy the preview below manually.
+                                </span>
+                              )}
+                            </div>
+
+                            {excerptCount > 0 ? (
+                              <label className="ai-handoff-excerpt-toggle">
+                                <input
+                                  type="checkbox"
+                                  checked={includeHandoffExcerpts}
+                                  onChange={(e) => setIncludeHandoffExcerpts(e.target.checked)}
+                                />
+                                <span>
+                                  Include approved source excerpts ({excerptCount}) — shares excerpt text with pasted agent
+                                </span>
+                              </label>
+                            ) : (
+                              <p className="ai-micro-note" style={{ marginTop: '6px' }}>
+                                No source excerpts attached to this artifact.
+                              </p>
+                            )}
+
+                            {showHandoffPreview && (
+                              <pre
+                                className="ai-handoff-preview mono"
+                                data-testid="agent-handoff-preview"
+                                tabIndex={0}
+                              >
+                                {handoffMarkdown}
+                              </pre>
+                            )}
+                          </>
+                        ) : warning ? (
+                          <p className="ai-warn-note" role="status" style={{ marginTop: '4px' }}>
+                            {warning} Refresh with AI to regenerate.
+                          </p>
+                        ) : (
+                          <p className="ai-micro-note" role="status" style={{ marginTop: '4px' }}>
+                            Agent handoff unavailable for this cached response. Refresh with AI to generate one.
+                          </p>
+                        )}
+                      </section>
+                    );
+                  })()}
                 </div>
               )}
 

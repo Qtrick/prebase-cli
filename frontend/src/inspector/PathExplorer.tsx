@@ -4,6 +4,8 @@ import {
   FileNode,
   GraphSnapshot,
   PathDirection,
+  RelationshipScope,
+  ScopedDependencyPathResult,
 } from '../types/graph';
 import { api } from '../transport/api';
 import { AiTaskPanel } from '../components/AiTaskPanel';
@@ -36,6 +38,7 @@ interface PathExplorerProps {
   onSelectNode: (node: FileNode) => void;
   onClose: () => void;
   onActivePathChange?: (result: DependencyPathResult | null) => void;
+  relationshipScope?: RelationshipScope;
   onSwitchTo3D?: () => void;
   onExplore2D?: (node: FileNode) => void;
   pathOutOfScopeIn2D?: boolean;
@@ -66,6 +69,7 @@ export const PathExplorer: React.FC<PathExplorerProps> = ({
   onSelectNode,
   onClose,
   onActivePathChange,
+  relationshipScope: initialRelationshipScope = 'source',
   onSwitchTo3D,
   onExplore2D,
   pathOutOfScopeIn2D = false,
@@ -81,6 +85,7 @@ export const PathExplorer: React.FC<PathExplorerProps> = ({
   const [targetQuery, setTargetQuery] = useState<string>(initialTargetNode?.relative_path || '');
   const [direction, setDirection] = useState<PathDirection>(initialDirection);
   const [includeTypes, setIncludeTypes] = useState<boolean>(initialIncludeTypes);
+  const [pathScope, setPathScope] = useState<RelationshipScope>(initialRelationshipScope);
   const [loading, setLoading] = useState<boolean>(initialLoading);
   const [result, setResult] = useState<DependencyPathResult | null>(initialResult);
   const [error, setError] = useState<string | null>(initialError);
@@ -140,7 +145,8 @@ export const PathExplorer: React.FC<PathExplorerProps> = ({
     src: string,
     tgt: string,
     dir: PathDirection,
-    types: boolean
+    types: boolean,
+    scope: RelationshipScope = pathScope
   ) => {
     if (!src || !tgt) return;
     if (abortControllerRef.current) {
@@ -153,8 +159,39 @@ export const PathExplorer: React.FC<PathExplorerProps> = ({
     setError(null);
 
     try {
-      const res = await api.getDependencyPath(src, tgt, dir, types, controller.signal, activeRev);
+      const raw = await api.getDependencyPath(src, tgt, dir, types, controller.signal, activeRev, scope);
       if (controller.signal.aborted || abortControllerRef.current !== controller) return;
+      let res: DependencyPathResult;
+      if (scope !== 'source' && raw.status === 'found') {
+        const scoped = raw as unknown as Extract<ScopedDependencyPathResult, { status: 'found' }>;
+        res = {
+          status: 'found',
+          path: {
+            nodes: scoped.path.nodes,
+            hops: scoped.path.hops,
+            is_type_only: scoped.path.is_type_only,
+            edges: scoped.path.hops_detail.map((h, idx) => ({
+              id: `scoped-${idx}-${h.source_file_id}->${h.target_file_id}`,
+              source_file_id: h.source_file_id,
+              target_file_id: h.target_file_id,
+              relationship_kind: 'Import',
+              resolution_status: 'ResolvedInternal',
+              evidence: [
+                {
+                  source_file_id: h.source_file_id,
+                  import_specifier: `[${h.layer}] ${h.label}`,
+                  line: 0,
+                  column: 0,
+                  relationship_kind: 'Import',
+                  is_type_only: false,
+                },
+              ],
+            })),
+          },
+        };
+      } else {
+        res = raw;
+      }
       setResult(res);
       onActivePathChange?.(res);
     } catch (err: unknown) {
@@ -173,7 +210,7 @@ export const PathExplorer: React.FC<PathExplorerProps> = ({
     setLoading(false);
     setError(null);
     if (sourceId && targetId && sourceId !== targetId) {
-      void executeSearch(sourceId, targetId, direction, includeTypes);
+      void executeSearch(sourceId, targetId, direction, includeTypes, pathScope);
     } else if (sourceId && targetId && sourceId === targetId) {
       const res: DependencyPathResult = {
         status: 'same_file',
@@ -187,7 +224,7 @@ export const PathExplorer: React.FC<PathExplorerProps> = ({
       onActivePathChange?.(null);
     }
     return () => abortControllerRef.current?.abort();
-  }, [sourceId, targetId, direction, includeTypes, activeRev, snapshot?.revision]);
+  }, [sourceId, targetId, direction, includeTypes, pathScope, activeRev, snapshot?.revision]);
 
   const handleClear = () => {
     setTargetId('');
@@ -226,6 +263,24 @@ export const PathExplorer: React.FC<PathExplorerProps> = ({
       </div>
 
       <div className="path-explorer-controls">
+        <div className="path-field-group" style={{ marginBottom: '4px' }}>
+          <span className="path-field-label">Relationship Scope</span>
+          <div className="network-mode-switcher" role="radiogroup" aria-label="Path relationship scope" style={{ width: '100%' }}>
+            {(['source', 'declared', 'all'] as const).map((s) => (
+              <button
+                key={s}
+                type="button"
+                className={`mode-btn ${pathScope === s ? 'active' : ''}`}
+                role="radio"
+                aria-checked={pathScope === s}
+                onClick={() => setPathScope(s)}
+                style={{ flex: 1, justifyContent: 'center' }}
+              >
+                {s === 'source' ? 'Source' : s === 'declared' ? 'Declared' : 'All'}
+              </button>
+            ))}
+          </div>
+        </div>
         {/* Source File Input */}
         <div className="path-field-group">
           <label htmlFor="source-file-input" className="path-field-label">

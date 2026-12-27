@@ -106,6 +106,28 @@ export function validateAiResult(value: unknown): AiRequestResult {
             citations(s.evidence_ids)
         ) &&
         (output.insufficient_evidence === true || (output.suggestions as unknown[]).length > 0);
+      if (valid && output.agent_handoff != null) {
+        const h = output.agent_handoff;
+        const handoffOk =
+          record(h) &&
+          (h.mode === 'investigate_first' ||
+            h.mode === 'fix_if_confirmed' ||
+            h.mode === 'no_change_expected' ||
+            h.mode === 'insufficient_evidence') &&
+          nonempty(h.objective) &&
+          strings(h.investigation_steps) &&
+          strings(h.conditional_fix_steps) &&
+          strings(h.verification_steps) &&
+          strings(h.acceptance_criteria) &&
+          strings(h.uncertainties) &&
+          Array.isArray(h.evidence_ids) &&
+          citations(h.evidence_ids);
+        if (!handoffOk) {
+          (output as Record<string, unknown>).agent_handoff = null;
+          (output as Record<string, unknown>).agent_handoff_warning =
+            'Agent handoff unavailable: handoff payload failed validation.';
+        }
+      }
       break;
     default: {
       const _exhaustive: never = taskKind;

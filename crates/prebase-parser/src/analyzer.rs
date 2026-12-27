@@ -20,7 +20,7 @@ use crate::ast::{ParsedFileFacts, SourceParser};
 use crate::resolver::{ImportResolver, ResolvedTarget, RustCrateInfo, UnresolvedReasonKind};
 use crate::tsconfig::TsConfig;
 
-const EXTRACTION_CACHE_VERSION: u32 = 2;
+const EXTRACTION_CACHE_VERSION: u32 = 3;
 pub const MAX_EXTRACTION_CACHE_ENTRIES: usize = 8192;
 pub const MAX_EXTRACTION_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -348,11 +348,49 @@ impl RepositoryAnalyzer {
 
         // Discover workspace package.json manifests and index package names to entry files
         let mut workspace_packages = std::collections::HashMap::new();
+        let mut package_manifests: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+        let mut cargo_manifests: BTreeMap<String, toml::Value> = BTreeMap::new();
+        let mut tsconfig_files: BTreeMap<String, String> = BTreeMap::new();
+        let mut pyproject_manifests: BTreeMap<String, toml::Value> = BTreeMap::new();
+        let mut requirements_files: BTreeMap<String, String> = BTreeMap::new();
+        let mut html_css_files: BTreeMap<String, (String, String)> = BTreeMap::new();
+
+        for file in &discovered_files {
+            if file.filename == "tsconfig.json"
+                || file.filename == "jsconfig.json"
+                || (file.filename.starts_with("tsconfig.") && file.filename.ends_with(".json"))
+            {
+                if let Ok(content) = source.read_file_to_string(&file.relative_path, 256 * 1024) {
+                    tsconfig_files.insert(file.relative_path.clone(), content);
+                }
+            } else if file.filename == "pyproject.toml" {
+                if let Ok(content) = source.read_file_to_string(&file.relative_path, 256 * 1024) {
+                    if let Ok(toml_val) = toml::from_str::<toml::Value>(&content) {
+                        pyproject_manifests.insert(file.relative_path.clone(), toml_val);
+                    }
+                }
+            } else if file.filename == "requirements.txt"
+                || (file.filename.starts_with("requirements-") && file.filename.ends_with(".txt"))
+                || (file.filename.starts_with("requirements_") && file.filename.ends_with(".txt"))
+            {
+                if let Ok(content) = source.read_file_to_string(&file.relative_path, 256 * 1024) {
+                    requirements_files.insert(file.relative_path.clone(), content);
+                }
+            } else if matches!(file.extension.as_str(), ".html" | ".htm" | ".css") {
+                if let Ok(content) = source.read_file_to_string(&file.relative_path, 256 * 1024) {
+                    html_css_files.insert(
+                        file.relative_path.clone(),
+                        (file.extension.clone(), content),
+                    );
+                }
+            }
+        }
 
         for file in &discovered_files {
             if file.filename == "package.json" {
                 if let Ok(content) = source.read_file_to_string(&file.relative_path, 256 * 1024) {
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&content) {
+                        package_manifests.insert(file.relative_path.clone(), v.clone());
                         if let Some(pkg_name) = v.get("name").and_then(|n| n.as_str()) {
                             let pkg_dir = Path::new(&file.relative_path)
                                 .parent()
@@ -406,6 +444,7 @@ impl RepositoryAnalyzer {
             if file.filename == "Cargo.toml" {
                 if let Ok(content) = source.read_file_to_string(&file.relative_path, 256 * 1024) {
                     if let Ok(toml_val) = toml::from_str::<toml::Value>(&content) {
+                        cargo_manifests.insert(file.relative_path.clone(), toml_val.clone());
                         let crate_dir = Path::new(&file.relative_path)
                             .parent()
                             .unwrap_or_else(|| Path::new(""))
@@ -835,6 +874,23 @@ impl RepositoryAnalyzer {
             entry.outgoing_occurrences = outgoing_occurrences;
         }
 
+        let declared_inputs = crate::declared::DeclaredInputs {
+            known_files: resolver.known_files(),
+            cargo_manifests: &cargo_manifests,
+            package_manifests: &package_manifests,
+            tsconfig_files: &tsconfig_files,
+            pyproject_manifests: &pyproject_manifests,
+            requirements_files: &requirements_files,
+            html_css_files: &html_css_files,
+            all_file_facts: &all_file_facts,
+            resolver: &resolver,
+        };
+        let declared_cov = crate::declared::extract_declared_relationships(
+            &declared_inputs,
+            &mut graph,
+            &mut issues,
+        );
+
         for issue in &issues {
             graph.add_issue(issue.clone());
         }
@@ -854,6 +910,7 @@ impl RepositoryAnalyzer {
             total_external_references: external_ref_count,
             total_unresolved_references: unresolved_ref_count,
             total_unsupported_files: unsupported_file_count,
+            declared_coverage: Some(declared_cov),
         };
 
         let snapshot = graph.build_snapshot(repository_id, revision, coverage);

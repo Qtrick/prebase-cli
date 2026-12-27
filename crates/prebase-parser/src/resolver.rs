@@ -693,6 +693,10 @@ impl ImportResolver {
         ResolvedTarget::External(first_seg.to_string())
     }
 
+    pub fn known_files(&self) -> &HashSet<String> {
+        &self.known_files
+    }
+
     pub(crate) fn find_enclosing_crate(&self, from_file: &str) -> Option<&RustCrateInfo> {
         let from_path = Path::new(from_file);
         let mut best: Option<&RustCrateInfo> = None;

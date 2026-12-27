@@ -228,7 +228,8 @@ export const api = {
     direction: PathDirection = 'outgoing',
     includeTypes = true,
     signal?: AbortSignal,
-    rev?: string | null
+    rev?: string | null,
+    scope: 'source' | 'declared' | 'all' = 'source'
   ) => {
     const params = new URLSearchParams({
       source,
@@ -237,6 +238,7 @@ export const api = {
       include_types: String(includeTypes),
     });
     if (rev) params.set('rev', rev);
+    if (scope !== 'source') params.set('scope', scope);
     return request<DependencyPathResult>(`/api/v1/dependency-path?${params.toString()}`, signal);
   },
   searchFiles: (query: string, limit = 50, signal?: AbortSignal, rev?: string | null) => {

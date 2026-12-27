@@ -1,7 +1,9 @@
 use std::io::IsTerminal;
 use std::path::Path;
 
-use prebase_core::model::{DependencyPathResult, PathDirection};
+use prebase_core::model::{
+    DependencyPathResult, PathDirection, RelationshipScope, ScopedDependencyPathResult,
+};
 use prebase_core::{find_dependency_path, is_safe_relative_path};
 use prebase_parser::RepositoryAnalyzer;
 
@@ -10,6 +12,7 @@ pub fn run_path(
     from_arg: &str,
     to_arg: &str,
     json: bool,
+    scope: RelationshipScope,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let clean_from = from_arg.trim().replace('\\', "/");
     let from_trimmed = clean_from.trim_start_matches("./");
@@ -63,6 +66,49 @@ pub fn run_path(
     if !is_safe_relative_path(&from_id) || !is_safe_relative_path(&to_id) {
         eprintln!("Error: Path traversal outside repository boundaries is forbidden.");
         std::process::exit(1);
+    }
+
+    if scope != RelationshipScope::Source {
+        let scoped = result.index.find_path_with_scope(
+            &from_id,
+            &to_id,
+            PathDirection::Outgoing,
+            true,
+            scope,
+        );
+        if json {
+            println!("{}", serde_json::to_string_pretty(&scoped)?);
+            return Ok(());
+        }
+        match &scoped {
+            ScopedDependencyPathResult::Found { path } => {
+                println!(
+                    "Declared/Scoped Path Found ({} hop(s), scope={:?}):",
+                    path.hops, path.scope
+                );
+                for (idx, nid) in path.nodes.iter().enumerate() {
+                    if idx == 0 {
+                        println!("  ● {nid} (start)");
+                    } else {
+                        let hop = &path.hops_detail[idx - 1];
+                        println!("  │ [{:?}: {}]", hop.layer, hop.label);
+                        println!("  ▼ {nid}");
+                    }
+                }
+            }
+            ScopedDependencyPathResult::SameFile { file_id, .. } => {
+                println!("Start and target are the same file: {file_id}");
+            }
+            ScopedDependencyPathResult::NotFound => {
+                println!("No {scope:?} path exists from '{from_id}' to '{to_id}'.");
+                std::process::exit(1);
+            }
+            ScopedDependencyPathResult::MissingEndpoint { missing_file_id } => {
+                eprintln!("Error: Endpoint not indexed in graph: '{missing_file_id}'.");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
     }
 
     let path_result = find_dependency_path(

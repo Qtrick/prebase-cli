@@ -656,6 +656,8 @@ impl GeminiTransport for FakeGeminiTransport {
                         how_to_verify: vec!["Run the project typechecker or build.".to_string()],
                         limitations: vec!["Synthetic test transport.".to_string()],
                         insufficient_evidence: false,
+                        agent_handoff: None,
+                        agent_handoff_warning: None,
                     })
                 }
             };
@@ -1514,6 +1516,7 @@ async fn test_working_tree_file_edit_between_prepare_and_execute_returns_context
         coverage: AnalysisCoverage::default(),
         issues: vec![],
         insights: None,
+        ..Default::default()
     };
     let index = GraphIndex::build(&snap);
 
@@ -1599,6 +1602,7 @@ async fn test_secret_screening_omits_env_pem_and_token_patterns() {
         coverage: AnalysisCoverage::default(),
         issues: vec![],
         insights: None,
+        ..Default::default()
     };
     let index = GraphIndex::build(&snap);
 
@@ -3562,6 +3566,7 @@ async fn test_campaign05_file_overview_rejections_canary_and_staleness() {
         coverage: AnalysisCoverage::default(),
         issues: vec![],
         insights: None,
+        ..Default::default()
     };
     let index = GraphIndex::build(&snap);
 
@@ -4411,6 +4416,8 @@ async fn test_campaign06_relationship_overview_paths_cycles_schema_and_staleness
             make_edge("src/cycle1.ts", "src/cycle2.ts", "./cycle2"),
             make_edge("src/cycle2.ts", "src/cycle1.ts", "./cycle1"),
         ],
+        declared_edges: vec![],
+        workspace_memberships: vec![],
         coverage: AnalysisCoverage {
             total_discovered: 8,
             total_analyzed: 8,
@@ -4888,6 +4895,7 @@ async fn campaign07_ai_browser_fixture_server() {
         },
         issues: vec![],
         insights: None,
+        ..Default::default()
     };
     state
         .publish_network(snapshot.clone(), GraphIndex::build(&snapshot), vec![], None)
@@ -4989,6 +4997,7 @@ async fn campaign20_ai_grouping_browser_fixture_server() {
         },
         issues: vec![],
         insights: None,
+        ..Default::default()
     };
     state
         .publish_network(snapshot.clone(), GraphIndex::build(&snapshot), vec![], None)
@@ -5361,6 +5370,7 @@ async fn test_campaign08_schema_max_items_and_bounded_overflow_condensation() {
         },
         issues: vec![],
         insights: None,
+        ..Default::default()
     };
     state
         .publish_network(snapshot.clone(), GraphIndex::build(&snapshot), vec![], None)
@@ -6140,6 +6150,7 @@ async fn test_campaign09_repository_chat_retrieval_tool_loop_and_red_team() {
         coverage: AnalysisCoverage::default(),
         issues: vec![],
         insights: None,
+        ..Default::default()
     };
     let index = GraphIndex::build(&snap);
     state.publish_network(snap, index, vec![], None).unwrap();
@@ -6567,6 +6578,7 @@ async fn test_campaign11_policy_migration_effort_isolation_and_cross_daemon_race
         coverage: AnalysisCoverage::default(),
         issues: vec![],
         insights: None,
+        ..Default::default()
     };
     let idx = GraphIndex::build(&snap);
     state_a.publish_network(snap, idx, vec![], None).unwrap();
@@ -6849,6 +6861,7 @@ async fn test_campaign14_graph_context_references_validation_digest_and_gemini_p
         coverage: AnalysisCoverage::default(),
         issues: vec![],
         insights: None,
+        ..Default::default()
     };
     let idx = GraphIndex::build(&snap);
     state.publish_network(snap, idx, vec![], None).unwrap();
