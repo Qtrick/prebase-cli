@@ -21,6 +21,7 @@ import type {
   FocusedNetworkLayoutPreset,
 } from '../graphs/relationship/focusedNetworkPhysics';
 import {
+  resolveFreshnessAlertState,
   resolveWatcherStatusInfo,
   reconcileSelectedNodeOnSnapshot,
   reconcileSelectedEdgeOnSnapshot,
@@ -97,6 +98,7 @@ import {
   Layers,
   X,
   Radio,
+  RefreshCw,
   Sun,
   Moon,
   ArrowDown,
@@ -563,6 +565,9 @@ export const App: React.FC = () => {
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const coordinator = defaultNetworkCoordinator;
+  const [isFreshnessBubbleOpen, setIsFreshnessBubbleOpen] = useState(false);
+  const [dismissedFreshnessEpisode, setDismissedFreshnessEpisode] = useState<string | null>(null);
+  const lastFreshnessEpisodeRef = useRef<string | null>(null);
 
   // View triggers (true bounding box fit view & reset view & zoom)
   const [fitViewCounter, setFitViewCounter] = useState(0);
@@ -584,6 +589,55 @@ export const App: React.FC = () => {
   const [isPathExplorerOpen, setIsPathExplorerOpen] = useState(false);
   const [pathExplorerSourceNode, setPathExplorerSourceNode] = useState<FileNode | null>(null);
   const [isUpdating, setIsUpdating] = useState(false);
+
+  const freshnessAlert = useMemo(
+    () =>
+      resolveFreshnessAlertState({
+        watcherHealth,
+        sseState,
+        liveRevision,
+        appliedRevision: snapshot?.revision ?? 0,
+        isDelayedReconnecting,
+        reconciliationFailed,
+        isUpdating: isUpdating || coordinator.hasPendingNewerRevision(),
+        isHistoricalOrCompare: isCompareOpen || viewContext.kind === 'committed',
+      }),
+    [
+      watcherHealth,
+      sseState,
+      liveRevision,
+      snapshot?.revision,
+      isDelayedReconnecting,
+      reconciliationFailed,
+      isUpdating,
+      coordinator,
+      isCompareOpen,
+      viewContext.kind,
+    ]
+  );
+
+  useEffect(() => {
+    const ep = freshnessAlert.episodeKey;
+    if (!ep || !freshnessAlert.shouldAutoOpen) {
+      if (freshnessAlert.kind === 'live' || freshnessAlert.kind === 'updating') {
+        setIsFreshnessBubbleOpen(false);
+      }
+      if (freshnessAlert.kind === 'live') {
+        setDismissedFreshnessEpisode(null);
+      }
+      lastFreshnessEpisodeRef.current = ep;
+      return;
+    }
+    if (ep !== lastFreshnessEpisodeRef.current && ep !== dismissedFreshnessEpisode) {
+      setIsFreshnessBubbleOpen(true);
+    }
+    lastFreshnessEpisodeRef.current = ep;
+  }, [
+    freshnessAlert.episodeKey,
+    freshnessAlert.shouldAutoOpen,
+    freshnessAlert.kind,
+    dismissedFreshnessEpisode,
+  ]);
 
   // Toolbar menus state
   const [isFilterMenuOpen, setIsFilterMenuOpen] = useState(false);
@@ -3954,30 +4008,67 @@ export const App: React.FC = () => {
                         : statusInfo.text;
 
                     return (
-                      <div
-                        className={`live-watcher-badge ${reconciliationFailed ? 'interactive-retry' : ''}`}
-                        title={reconciliationFailed ? 'Click to retry synchronization' : displayWatcherText}
-                        role={reconciliationFailed ? 'button' : 'status'}
-                        tabIndex={reconciliationFailed ? 0 : undefined}
-                        onClick={reconciliationFailed ? handleManualReconcile : undefined}
-                        onKeyDown={
-                          reconciliationFailed
-                            ? (e) => {
-                              if (e.key === 'Enter' || e.key === ' ') {
-                                e.preventDefault();
-                                handleManualReconcile();
-                              }
-                            }
-                            : undefined
-                        }
-                        aria-label={displayWatcherText}
-                      >
-                        <Radio
-                          size={12}
-                          className={statusInfo.pulse ? 'pulse-icon' : ''}
-                          color={statusInfo.color}
-                        />
-                        <span>{displayWatcherText}</span>
+                      <div className="live-watcher-anchor">
+                        {isFreshnessBubbleOpen && (
+                          <div
+                            id="live-freshness-bubble"
+                            className={`live-freshness-bubble kind-${freshnessAlert.kind}`}
+                            role="region"
+                            aria-label="Live graph freshness status"
+                            aria-live="polite"
+                            data-testid="live-freshness-bubble"
+                          >
+                            <div className="freshness-bubble-header">
+                              <span className="freshness-bubble-title">{freshnessAlert.title}</span>
+                              <button
+                                type="button"
+                                className="freshness-bubble-close"
+                                aria-label="Dismiss freshness alert"
+                                data-testid="freshness-bubble-close"
+                                onClick={() => {
+                                  if (freshnessAlert.episodeKey) {
+                                    setDismissedFreshnessEpisode(freshnessAlert.episodeKey);
+                                  }
+                                  setIsFreshnessBubbleOpen(false);
+                                }}
+                              >
+                                <X size={12} />
+                              </button>
+                            </div>
+                            <p className="freshness-bubble-detail">{freshnessAlert.detail}</p>
+                            {freshnessAlert.canRetry && (
+                              <div className="freshness-bubble-actions">
+                                <button
+                                  type="button"
+                                  className="freshness-bubble-retry"
+                                  data-testid="freshness-bubble-retry"
+                                  onClick={() => handleManualReconcile()}
+                                >
+                                  <RefreshCw size={11} />
+                                  <span>Refresh graph</span>
+                                </button>
+                              </div>
+                            )}
+                            <span className="freshness-bubble-divet" aria-hidden="true" />
+                          </div>
+                        )}
+                        <button
+                          type="button"
+                          className={`live-watcher-badge ${reconciliationFailed || freshnessAlert.shouldAutoOpen ? 'interactive-retry' : ''}`}
+                          title={freshnessAlert.title}
+                          aria-expanded={isFreshnessBubbleOpen}
+                          aria-controls="live-freshness-bubble"
+                          data-testid="live-watcher-badge"
+                          onClick={() => setIsFreshnessBubbleOpen((prev) => !prev)}
+                          aria-label={displayWatcherText}
+                        >
+                          <Radio
+                            size={12}
+                            className={statusInfo.pulse ? 'pulse-icon' : ''}
+                            color={statusInfo.color}
+                          />
+                          <span>{displayWatcherText}</span>
+                        </button>
                       </div>
                     );
                   })()}
@@ -4169,6 +4260,7 @@ export const App: React.FC = () => {
                             options={[
                               { value: 'source', label: 'Source' },
                               { value: 'declared', label: 'Declared' },
+                              { value: 'api', label: 'API & contracts' },
                               { value: 'all', label: 'All indexed' },
                             ]}
                             onChange={(v) => setRelationshipScope(v as RelationshipScope)}
@@ -4177,7 +4269,7 @@ export const App: React.FC = () => {
 
                         <div className="toolbar-menu-anchor" ref={filterMenuRef}>
                           <button
-                            className={`toolbar-btn ${selectedLanguageFilter !== 'all' || sourceOnlyFilter ? 'active' : ''}`}
+                            className={`toolbar-btn ${selectedLanguageFilter !== 'all' || sourceOnlyFilter || relationshipScope !== 'source' ? 'active' : ''}`}
                             onClick={() => setIsFilterMenuOpen((prev) => !prev)}
                             title="Filter repository files by scope or language"
                             aria-haspopup="menu"
@@ -4185,11 +4277,33 @@ export const App: React.FC = () => {
                           >
                             <Filter size={13} />
                             <span className="btn-label">Filters</span>
-                            {(selectedLanguageFilter !== 'all' || sourceOnlyFilter) && <span className="active-filter-dot" />}
+                            {(selectedLanguageFilter !== 'all' || sourceOnlyFilter || relationshipScope !== 'source') && <span className="active-filter-dot" />}
                             <ChevronDown size={11} className={`dropdown-chevron ${isFilterMenuOpen ? 'open' : ''}`} />
                           </button>
                           {isFilterMenuOpen && (
                             <div className="toolbar-dropdown-menu" role="menu" aria-label="Filter graph files">
+                              <div className="menu-group-header">Relationship Scope</div>
+                              {([
+                                { value: 'source', label: 'Source' },
+                                { value: 'declared', label: 'Declared' },
+                                { value: 'api', label: 'API & contracts' },
+                                { value: 'all', label: 'All indexed' },
+                              ] as const).map((opt) => (
+                                <button
+                                  key={opt.value}
+                                  className={`menu-item ${relationshipScope === opt.value ? 'selected' : ''}`}
+                                  role="menuitemradio"
+                                  aria-checked={relationshipScope === opt.value}
+                                  onClick={() => {
+                                    setRelationshipScope(opt.value);
+                                    setIsFilterMenuOpen(false);
+                                  }}
+                                >
+                                  <span>{opt.label}</span>
+                                  {relationshipScope === opt.value && <Check size={13} />}
+                                </button>
+                              ))}
+                              <div className="menu-divider" />
                               <div className="menu-group-header">File Visibility</div>
                               <button
                                 className={`menu-item ${!sourceOnlyFilter ? 'selected' : ''}`}

@@ -65,6 +65,42 @@ pub struct ParsedArtifactSignal {
     pub column: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedApiEndpoint {
+    pub framework: String,
+    pub router_var: Option<String>,
+    pub function_name: Option<String>,
+    pub http_method: String,
+    pub raw_path: String,
+    pub handler_symbol: Option<String>,
+    pub line: usize,
+    pub column: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedApiMount {
+    pub framework: String,
+    pub parent_router: Option<String>,
+    pub parent_function: Option<String>,
+    pub prefix: String,
+    pub child_target: String,
+    pub mount_kind: String,
+    pub line: usize,
+    pub column: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedApiCall {
+    pub framework: String,
+    pub http_method: String,
+    pub raw_url: String,
+    pub is_dynamic_only: bool,
+    pub is_external_url: bool,
+    pub wrapper_name: Option<String>,
+    pub line: usize,
+    pub column: usize,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ParsedFileFacts {
     pub imports: Vec<ParsedImport>,
@@ -74,6 +110,9 @@ pub struct ParsedFileFacts {
     pub references: Vec<ParsedReference>,
     pub resource_literals: Vec<ParsedResourceLiteral>,
     pub artifact_signals: Vec<ParsedArtifactSignal>,
+    pub api_endpoints: Vec<ParsedApiEndpoint>,
+    pub api_mounts: Vec<ParsedApiMount>,
+    pub api_calls: Vec<ParsedApiCall>,
 }
 
 /// First parser recovery span, using one-based source coordinates.
@@ -228,6 +267,9 @@ impl SourceParser {
         let mut references = Vec::new();
         let mut resource_literals = Vec::new();
         let mut artifact_signals = Vec::new();
+        let mut api_endpoints = Vec::new();
+        let mut api_mounts = Vec::new();
+        let mut api_calls = Vec::new();
         let mut shadows = std::collections::HashSet::new();
         let src_bytes = source_code.as_bytes();
         if family_tag == 1 {
@@ -247,6 +289,15 @@ impl SourceParser {
                 &mut artifact_signals,
                 0,
             );
+            self.collect_rust_api_facts(
+                tree.root_node(),
+                src_bytes,
+                &mut api_endpoints,
+                &mut api_mounts,
+                None,
+                None,
+                0,
+            );
         } else if family_tag == 2 {
             self.traverse_python_node(tree.root_node(), src_bytes, false, &mut imports);
             self.collect_python_bindings_and_refs(
@@ -256,6 +307,15 @@ impl SourceParser {
                 &mut bindings,
                 &mut references,
                 &mut shadows,
+                0,
+            );
+            self.collect_python_api_facts(
+                tree.root_node(),
+                src_bytes,
+                &mut api_endpoints,
+                &mut api_mounts,
+                &mut api_calls,
+                &mut std::collections::HashMap::new(),
                 0,
             );
         } else {
@@ -275,6 +335,14 @@ impl SourceParser {
                 &mut artifact_signals,
                 0,
             );
+            let mut api_shadows = std::collections::HashSet::new();
+            self.collect_ts_js_api_facts(
+                tree.root_node(),
+                src_bytes,
+                &mut api_calls,
+                &mut api_shadows,
+                0,
+            );
         }
         let definitions = extract_symbols_from_tree(&tree, family_tag, source_code, 256);
         // Unqualified shadow filtering is applied lexically during AST traversal.
@@ -282,6 +350,9 @@ impl SourceParser {
         references.truncate(512);
         resource_literals.truncate(256);
         artifact_signals.truncate(64);
+        api_endpoints.truncate(256);
+        api_mounts.truncate(128);
+        api_calls.truncate(256);
         Ok(ParsedFileFacts {
             imports,
             parse_location: location,
@@ -290,6 +361,9 @@ impl SourceParser {
             references,
             resource_literals,
             artifact_signals,
+            api_endpoints,
+            api_mounts,
+            api_calls,
         })
     }
 
@@ -1945,6 +2019,694 @@ impl SourceParser {
         for child in node.children(&mut c2) {
             self.collect_ts_js_resource_facts(child, source, resources, signals, depth + 1);
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_rust_api_facts(
+        &self,
+        node: Node,
+        source: &[u8],
+        endpoints: &mut Vec<ParsedApiEndpoint>,
+        mounts: &mut Vec<ParsedApiMount>,
+        current_fn: Option<&str>,
+        current_router_var: Option<&str>,
+        depth: usize,
+    ) {
+        if depth > 128 || (endpoints.len() >= 256 && mounts.len() >= 128) {
+            return;
+        }
+        match node.kind() {
+            "function_item" => {
+                let fn_name = node
+                    .child_by_field_name("name")
+                    .and_then(|n| n.utf8_text(source).ok())
+                    .map(str::to_string);
+                let mut c = node.walk();
+                for child in node.children(&mut c) {
+                    self.collect_rust_api_facts(
+                        child,
+                        source,
+                        endpoints,
+                        mounts,
+                        fn_name.as_deref(),
+                        None,
+                        depth + 1,
+                    );
+                }
+                return;
+            }
+            "let_declaration" => {
+                let var_name = node
+                    .child_by_field_name("pattern")
+                    .and_then(|n| n.utf8_text(source).ok())
+                    .map(|s| s.trim().trim_start_matches("mut ").trim().to_string())
+                    .filter(|s| s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+                let mut c = node.walk();
+                for child in node.children(&mut c) {
+                    self.collect_rust_api_facts(
+                        child,
+                        source,
+                        endpoints,
+                        mounts,
+                        current_fn,
+                        var_name.as_deref().or(current_router_var),
+                        depth + 1,
+                    );
+                }
+                return;
+            }
+            "call_expression" => {
+                if let (Some(fn_n), Some(args_n)) = (
+                    node.child_by_field_name("function"),
+                    node.child_by_field_name("arguments"),
+                ) {
+                    if fn_n.kind() == "field_expression" {
+                        let method_name = fn_n
+                            .child_by_field_name("field")
+                            .and_then(|n| n.utf8_text(source).ok())
+                            .unwrap_or("");
+                        let mut ac = args_n.walk();
+                        let arg_nodes: Vec<Node> = args_n
+                            .children(&mut ac)
+                            .filter(|n| !matches!(n.kind(), "(" | ")" | ","))
+                            .collect();
+                        let pos = node.start_position();
+                        if method_name == "route" && arg_nodes.len() >= 2 {
+                            if let Some(path_lit) =
+                                self.extract_rust_string_literal(arg_nodes[0], source)
+                            {
+                                let mut method_handlers = Vec::new();
+                                self.extract_axum_method_chain(
+                                    arg_nodes[1],
+                                    source,
+                                    &mut method_handlers,
+                                );
+                                for (http_method, handler_symbol) in method_handlers {
+                                    endpoints.push(ParsedApiEndpoint {
+                                        framework: "axum".to_string(),
+                                        router_var: current_router_var.map(str::to_string),
+                                        function_name: current_fn.map(str::to_string),
+                                        http_method,
+                                        raw_path: path_lit.clone(),
+                                        handler_symbol,
+                                        line: pos.row + 1,
+                                        column: pos.column + 1,
+                                    });
+                                }
+                            }
+                        } else if matches!(method_name, "nest" | "nest_service")
+                            && arg_nodes.len() >= 2
+                        {
+                            if let Some(prefix) =
+                                self.extract_rust_string_literal(arg_nodes[0], source)
+                            {
+                                let child_target =
+                                    self.extract_rust_router_target(arg_nodes[1], source);
+                                if !child_target.is_empty() {
+                                    mounts.push(ParsedApiMount {
+                                        framework: "axum".to_string(),
+                                        parent_router: current_router_var.map(str::to_string),
+                                        parent_function: current_fn.map(str::to_string),
+                                        prefix,
+                                        child_target,
+                                        mount_kind: method_name.to_string(),
+                                        line: pos.row + 1,
+                                        column: pos.column + 1,
+                                    });
+                                }
+                            }
+                        } else if method_name == "merge" && !arg_nodes.is_empty() {
+                            let child_target =
+                                self.extract_rust_router_target(arg_nodes[0], source);
+                            if !child_target.is_empty() {
+                                mounts.push(ParsedApiMount {
+                                    framework: "axum".to_string(),
+                                    parent_router: current_router_var.map(str::to_string),
+                                    parent_function: current_fn.map(str::to_string),
+                                    prefix: String::new(),
+                                    child_target,
+                                    mount_kind: "merge".to_string(),
+                                    line: pos.row + 1,
+                                    column: pos.column + 1,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        let mut c = node.walk();
+        for child in node.children(&mut c) {
+            self.collect_rust_api_facts(
+                child,
+                source,
+                endpoints,
+                mounts,
+                current_fn,
+                current_router_var,
+                depth + 1,
+            );
+        }
+    }
+
+    fn extract_rust_string_literal(&self, node: Node, source: &[u8]) -> Option<String> {
+        if node.kind() == "string_literal" {
+            if let Ok(raw) = node.utf8_text(source) {
+                let s = self.strip_quotes(raw);
+                if !s.is_empty() && s.len() <= 512 {
+                    return Some(s);
+                }
+            }
+        }
+        None
+    }
+
+    fn extract_rust_router_target(&self, node: Node, source: &[u8]) -> String {
+        match node.kind() {
+            "identifier" | "scoped_identifier" => node
+                .utf8_text(source)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default(),
+            "call_expression" => node
+                .child_by_field_name("function")
+                .and_then(|f| f.utf8_text(source).ok())
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default(),
+            _ => String::new(),
+        }
+    }
+
+    fn extract_axum_method_chain(
+        &self,
+        node: Node,
+        source: &[u8],
+        out: &mut Vec<(String, Option<String>)>,
+    ) {
+        if node.kind() != "call_expression" {
+            return;
+        }
+        let Some(fn_n) = node.child_by_field_name("function") else {
+            return;
+        };
+        let args_n = node.child_by_field_name("arguments");
+        let handler_sym = args_n.and_then(|a| {
+            let mut ac = a.walk();
+            let found = a
+                .children(&mut ac)
+                .find(|n| !matches!(n.kind(), "(" | ")" | ","))
+                .and_then(|n| match n.kind() {
+                    "identifier" | "scoped_identifier" => {
+                        n.utf8_text(source).ok().map(str::to_string)
+                    }
+                    _ => None,
+                });
+            found
+        });
+        if fn_n.kind() == "field_expression" {
+            if let Some(recv) = fn_n.child_by_field_name("value") {
+                self.extract_axum_method_chain(recv, source, out);
+            }
+            if let Some(field) = fn_n
+                .child_by_field_name("field")
+                .and_then(|n| n.utf8_text(source).ok())
+            {
+                if let Some(http_m) = Self::axum_method_to_http(field) {
+                    out.push((http_m.to_string(), handler_sym));
+                }
+            }
+        } else {
+            let raw_fn = fn_n.utf8_text(source).unwrap_or("");
+            let last = raw_fn.rsplit("::").next().unwrap_or(raw_fn);
+            if let Some(http_m) = Self::axum_method_to_http(last) {
+                out.push((http_m.to_string(), handler_sym));
+            }
+        }
+    }
+
+    fn axum_method_to_http(name: &str) -> Option<&'static str> {
+        match name {
+            "get" => Some("GET"),
+            "post" => Some("POST"),
+            "put" => Some("PUT"),
+            "patch" => Some("PATCH"),
+            "delete" => Some("DELETE"),
+            "head" => Some("HEAD"),
+            "options" => Some("OPTIONS"),
+            "any" => Some("ANY"),
+            _ => None,
+        }
+    }
+
+    fn collect_ts_js_api_facts(
+        &self,
+        node: Node,
+        source: &[u8],
+        calls: &mut Vec<ParsedApiCall>,
+        shadows: &mut std::collections::HashSet<String>,
+        depth: usize,
+    ) {
+        if depth > 128 || calls.len() >= 256 {
+            return;
+        }
+        match node.kind() {
+            "variable_declarator" => {
+                if let Some(name_n) = node.child_by_field_name("name") {
+                    if let Ok(name) = name_n.utf8_text(source) {
+                        if matches!(name, "fetch" | "EventSource") {
+                            shadows.insert(name.to_string());
+                        }
+                    }
+                }
+            }
+            "function_declaration" => {
+                if let Some(name_n) = node.child_by_field_name("name") {
+                    if let Ok(name) = name_n.utf8_text(source) {
+                        if matches!(name, "fetch" | "EventSource") {
+                            shadows.insert(name.to_string());
+                        }
+                    }
+                }
+            }
+            "formal_parameters" | "required_parameter" | "optional_parameter" => {
+                if let Some(pat) = node.child_by_field_name("pattern") {
+                    if let Ok(name) = pat.utf8_text(source) {
+                        if matches!(name, "fetch" | "EventSource") {
+                            shadows.insert(name.to_string());
+                        }
+                    }
+                }
+            }
+            "new_expression" => {
+                if let (Some(ctor), Some(args_n)) = (
+                    node.child_by_field_name("constructor"),
+                    node.child_by_field_name("arguments"),
+                ) {
+                    let ctor_text = ctor.utf8_text(source).unwrap_or("");
+                    if (ctor_text == "EventSource" && !shadows.contains("EventSource"))
+                        || ctor_text == "window.EventSource"
+                        || ctor_text == "globalThis.EventSource"
+                    {
+                        if let Some(first_arg) = Self::first_call_arg(args_n) {
+                            if let Some((raw_url, is_dyn, is_ext)) =
+                                self.extract_ts_api_url(first_arg, source)
+                            {
+                                let pos = node.start_position();
+                                calls.push(ParsedApiCall {
+                                    framework: "eventsource".to_string(),
+                                    http_method: "GET".to_string(),
+                                    raw_url,
+                                    is_dynamic_only: is_dyn,
+                                    is_external_url: is_ext,
+                                    wrapper_name: None,
+                                    line: pos.row + 1,
+                                    column: pos.column + 1,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            "call_expression" => {
+                if let (Some(fn_n), Some(args_n)) = (
+                    node.child_by_field_name("function"),
+                    node.child_by_field_name("arguments"),
+                ) {
+                    let raw_fn = fn_n.utf8_text(source).unwrap_or("");
+                    let fn_base = raw_fn.split('<').next().unwrap_or(raw_fn).trim();
+                    let is_fetch = (fn_base == "fetch" && !shadows.contains("fetch"))
+                        || fn_base == "window.fetch"
+                        || fn_base == "globalThis.fetch";
+                    let is_wrapper = matches!(fn_base, "request" | "aiRequest");
+                    if is_fetch || is_wrapper {
+                        let mut ac = args_n.walk();
+                        let arg_nodes: Vec<Node> = args_n
+                            .children(&mut ac)
+                            .filter(|n| !matches!(n.kind(), "(" | ")" | ","))
+                            .collect();
+                        if let Some(&first_arg) = arg_nodes.first() {
+                            if let Some((raw_url, is_dyn, is_ext)) =
+                                self.extract_ts_api_url(first_arg, source)
+                            {
+                                let mut method = "GET".to_string();
+                                if let Some(&second_arg) = arg_nodes.get(1) {
+                                    if let Some(m) =
+                                        self.extract_ts_options_method(second_arg, source)
+                                    {
+                                        method = m;
+                                    }
+                                }
+                                let pos = node.start_position();
+                                calls.push(ParsedApiCall {
+                                    framework: if is_fetch {
+                                        "fetch".to_string()
+                                    } else {
+                                        "ts_wrapper".to_string()
+                                    },
+                                    http_method: method,
+                                    raw_url,
+                                    is_dynamic_only: is_dyn,
+                                    is_external_url: is_ext,
+                                    wrapper_name: if is_wrapper {
+                                        Some(fn_base.to_string())
+                                    } else {
+                                        None
+                                    },
+                                    line: pos.row + 1,
+                                    column: pos.column + 1,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        let saved_shadows = if matches!(
+            node.kind(),
+            "function_declaration" | "arrow_function" | "function_expression" | "method_definition"
+        ) {
+            Some(shadows.clone())
+        } else {
+            None
+        };
+        let mut c = node.walk();
+        for child in node.children(&mut c) {
+            self.collect_ts_js_api_facts(child, source, calls, shadows, depth + 1);
+        }
+        if let Some(prev) = saved_shadows {
+            *shadows = prev;
+        }
+    }
+
+    fn first_call_arg<'a>(args_n: Node<'a>) -> Option<Node<'a>> {
+        let mut ac = args_n.walk();
+        let found = args_n
+            .children(&mut ac)
+            .find(|n| !matches!(n.kind(), "(" | ")" | ","));
+        found
+    }
+
+    fn extract_ts_api_url(&self, node: Node, source: &[u8]) -> Option<(String, bool, bool)> {
+        match node.kind() {
+            "string" => {
+                let lit = self.strip_quotes(node.utf8_text(source).ok()?);
+                Some(Self::classify_extracted_url(&lit))
+            }
+            "template_string" => {
+                let mut out = String::new();
+                let mut c = node.walk();
+                let mut first_was_sub = false;
+                let mut saw_part = false;
+                for child in node.children(&mut c) {
+                    match child.kind() {
+                        "string_fragment" => {
+                            if let Ok(t) = child.utf8_text(source) {
+                                out.push_str(t);
+                                saw_part = true;
+                            }
+                        }
+                        "template_substitution" => {
+                            if !saw_part {
+                                first_was_sub = true;
+                            }
+                            out.push_str("{param}");
+                            saw_part = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if first_was_sub
+                    && !out.starts_with("{param}/api/")
+                    && !out.starts_with("{param}/ai/")
+                {
+                    return Some((out, true, false));
+                }
+                let cleaned = if let Some(rest) = out.strip_prefix("{param}") {
+                    if rest.starts_with('/') {
+                        rest.to_string()
+                    } else {
+                        out
+                    }
+                } else {
+                    out
+                };
+                Some(Self::classify_extracted_url(&cleaned))
+            }
+            _ => Some((String::new(), true, false)),
+        }
+    }
+
+    fn classify_extracted_url(raw: &str) -> (String, bool, bool) {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            return (trimmed.to_string(), false, true);
+        }
+        if !trimmed.starts_with('/') {
+            return (trimmed.to_string(), true, false);
+        }
+        (trimmed.to_string(), false, false)
+    }
+
+    fn extract_ts_options_method(&self, node: Node, source: &[u8]) -> Option<String> {
+        if node.kind() != "object" {
+            return None;
+        }
+        let mut c = node.walk();
+        for child in node.children(&mut c) {
+            if child.kind() == "pair" {
+                let k = child
+                    .child_by_field_name("key")
+                    .and_then(|n| n.utf8_text(source).ok())
+                    .map(|s| self.strip_quotes(s));
+                if k.as_deref() == Some("method") {
+                    if let Some(val_n) = child.child_by_field_name("value") {
+                        if val_n.kind() == "string" {
+                            if let Ok(raw) = val_n.utf8_text(source) {
+                                let m = self.strip_quotes(raw).to_ascii_uppercase();
+                                if !m.is_empty() {
+                                    return Some(m);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_python_api_facts(
+        &self,
+        node: Node,
+        source: &[u8],
+        endpoints: &mut Vec<ParsedApiEndpoint>,
+        mounts: &mut Vec<ParsedApiMount>,
+        calls: &mut Vec<ParsedApiCall>,
+        router_prefixes: &mut std::collections::HashMap<String, String>,
+        depth: usize,
+    ) {
+        if depth > 128 || (endpoints.len() >= 256 && calls.len() >= 256) {
+            return;
+        }
+        match node.kind() {
+            "assignment" => {
+                if let (Some(left), Some(right)) = (
+                    node.child_by_field_name("left"),
+                    node.child_by_field_name("right"),
+                ) {
+                    if right.kind() == "call" {
+                        let fn_txt = right
+                            .child_by_field_name("function")
+                            .and_then(|n| n.utf8_text(source).ok())
+                            .unwrap_or("");
+                        if fn_txt == "APIRouter" || fn_txt.ends_with(".APIRouter") {
+                            if let Some(args_n) = right.child_by_field_name("arguments") {
+                                if let Some(prefix) =
+                                    self.extract_python_kwarg_str(args_n, "prefix", source)
+                                {
+                                    if let Ok(var_name) = left.utf8_text(source) {
+                                        router_prefixes.insert(var_name.trim().to_string(), prefix);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "decorated_definition" => {
+                let mut fn_name: Option<String> = None;
+                let mut decs: Vec<Node> = Vec::new();
+                let mut c = node.walk();
+                for child in node.children(&mut c) {
+                    if child.kind() == "decorator" {
+                        decs.push(child);
+                    } else if child.kind() == "function_definition" {
+                        fn_name = child
+                            .child_by_field_name("name")
+                            .and_then(|n| n.utf8_text(source).ok())
+                            .map(str::to_string);
+                    }
+                }
+                for dec in decs {
+                    let mut dc = dec.walk();
+                    for inner in dec.children(&mut dc) {
+                        if inner.kind() == "call" {
+                            if let (Some(fn_n), Some(args_n)) = (
+                                inner.child_by_field_name("function"),
+                                inner.child_by_field_name("arguments"),
+                            ) {
+                                if fn_n.kind() == "attribute" {
+                                    let obj = fn_n
+                                        .child_by_field_name("object")
+                                        .and_then(|n| n.utf8_text(source).ok())
+                                        .unwrap_or("");
+                                    let attr = fn_n
+                                        .child_by_field_name("attribute")
+                                        .and_then(|n| n.utf8_text(source).ok())
+                                        .unwrap_or("");
+                                    if let Some(http_m) = Self::axum_method_to_http(attr) {
+                                        if let Some(path_str) =
+                                            self.extract_python_first_str_arg(args_n, source)
+                                        {
+                                            let prefix = router_prefixes
+                                                .get(obj)
+                                                .map(String::as_str)
+                                                .unwrap_or("");
+                                            let full_path = if !prefix.is_empty()
+                                                && path_str.starts_with('/')
+                                            {
+                                                format!(
+                                                    "{}{}",
+                                                    prefix.trim_end_matches('/'),
+                                                    path_str
+                                                )
+                                            } else {
+                                                path_str
+                                            };
+                                            let pos = dec.start_position();
+                                            endpoints.push(ParsedApiEndpoint {
+                                                framework: "fastapi".to_string(),
+                                                router_var: Some(obj.to_string()),
+                                                function_name: fn_name.clone(),
+                                                http_method: http_m.to_string(),
+                                                raw_path: full_path,
+                                                handler_symbol: fn_name.clone(),
+                                                line: pos.row + 1,
+                                                column: pos.column + 1,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "call" => {
+                if let (Some(fn_n), Some(args_n)) = (
+                    node.child_by_field_name("function"),
+                    node.child_by_field_name("arguments"),
+                ) {
+                    if fn_n.kind() == "attribute" {
+                        let obj = fn_n
+                            .child_by_field_name("object")
+                            .and_then(|n| n.utf8_text(source).ok())
+                            .unwrap_or("");
+                        let attr = fn_n
+                            .child_by_field_name("attribute")
+                            .and_then(|n| n.utf8_text(source).ok())
+                            .unwrap_or("");
+                        let pos = node.start_position();
+                        if attr == "include_router" {
+                            if let Some(child_target) =
+                                Self::first_call_arg(args_n).and_then(|n| n.utf8_text(source).ok())
+                            {
+                                let prefix = self
+                                    .extract_python_kwarg_str(args_n, "prefix", source)
+                                    .unwrap_or_default();
+                                mounts.push(ParsedApiMount {
+                                    framework: "fastapi".to_string(),
+                                    parent_router: Some(obj.to_string()),
+                                    parent_function: None,
+                                    prefix,
+                                    child_target: child_target.trim().to_string(),
+                                    mount_kind: "include_router".to_string(),
+                                    line: pos.row + 1,
+                                    column: pos.column + 1,
+                                });
+                            }
+                        } else if matches!(obj, "requests" | "httpx") {
+                            if let Some(http_m) = Self::axum_method_to_http(attr) {
+                                if let Some(url) = self.extract_python_first_str_arg(args_n, source)
+                                {
+                                    let (raw_url, is_dyn, is_ext) =
+                                        Self::classify_extracted_url(&url);
+                                    calls.push(ParsedApiCall {
+                                        framework: obj.to_string(),
+                                        http_method: http_m.to_string(),
+                                        raw_url,
+                                        is_dynamic_only: is_dyn,
+                                        is_external_url: is_ext,
+                                        wrapper_name: None,
+                                        line: pos.row + 1,
+                                        column: pos.column + 1,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        let mut c = node.walk();
+        for child in node.children(&mut c) {
+            self.collect_python_api_facts(
+                child,
+                source,
+                endpoints,
+                mounts,
+                calls,
+                router_prefixes,
+                depth + 1,
+            );
+        }
+    }
+
+    fn extract_python_first_str_arg(&self, args_n: Node, source: &[u8]) -> Option<String> {
+        let arg = Self::first_call_arg(args_n)?;
+        if arg.kind() == "string" {
+            let raw = arg.utf8_text(source).ok()?;
+            let s = self.strip_quotes(raw);
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+        None
+    }
+
+    fn extract_python_kwarg_str(&self, args_n: Node, key: &str, source: &[u8]) -> Option<String> {
+        let mut c = args_n.walk();
+        for child in args_n.children(&mut c) {
+            if child.kind() == "keyword_argument" {
+                let name = child
+                    .child_by_field_name("name")
+                    .and_then(|n| n.utf8_text(source).ok());
+                if name == Some(key) {
+                    if let Some(val) = child.child_by_field_name("value") {
+                        if val.kind() == "string" {
+                            if let Ok(raw) = val.utf8_text(source) {
+                                return Some(self.strip_quotes(raw));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
     }
 }
 

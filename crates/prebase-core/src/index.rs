@@ -3,9 +3,9 @@ use std::collections::HashMap;
 
 use crate::model::{
     ArchitecturalInsights, DeclaredEdge, DependencyEdge, DependencyPath, DependencyPathResult,
-    FileImpactAnalysis, FileNode, FileSymbolFacts, GraphSnapshot, PathDirection, RelationshipScope,
-    ResolutionStatus, ScopedDependencyPath, ScopedDependencyPathResult, ScopedHopLayer,
-    ScopedPathHop, WorkspaceMembership,
+    FileImpactAnalysis, FileNode, FileSymbolFacts, GraphSnapshot, InterfaceEdge, PathDirection,
+    RelationshipScope, ResolutionStatus, ScopedDependencyPath, ScopedDependencyPathResult,
+    ScopedHopLayer, ScopedPathHop, WorkspaceMembership,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -19,6 +19,10 @@ pub struct FileInspection {
     pub declared_outgoing_edges: Vec<DeclaredEdge>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub declared_incoming_edges: Vec<DeclaredEdge>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interface_outgoing_edges: Vec<InterfaceEdge>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interface_incoming_edges: Vec<InterfaceEdge>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workspace_memberships: Vec<WorkspaceMembership>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -35,6 +39,9 @@ pub struct GraphIndex {
     declared_edges_by_id: HashMap<String, DeclaredEdge>,
     declared_outgoing_by_source: HashMap<String, Vec<String>>,
     declared_incoming_by_target: HashMap<String, Vec<String>>,
+    interface_edges_by_id: HashMap<String, InterfaceEdge>,
+    interface_outgoing_by_source: HashMap<String, Vec<String>>,
+    interface_incoming_by_target: HashMap<String, Vec<String>>,
     workspace_memberships: Vec<WorkspaceMembership>,
     all_node_ids: Vec<String>,
     insights: ArchitecturalInsights,
@@ -88,6 +95,24 @@ impl GraphIndex {
             }
         }
 
+        let mut interface_edges_by_id = HashMap::with_capacity(snapshot.interface_edges.len());
+        let mut interface_outgoing_by_source: HashMap<String, Vec<String>> = HashMap::new();
+        let mut interface_incoming_by_target: HashMap<String, Vec<String>> = HashMap::new();
+
+        for iedge in &snapshot.interface_edges {
+            if iedge.resolution_status == ResolutionStatus::ResolvedInternal {
+                interface_edges_by_id.insert(iedge.id.clone(), iedge.clone());
+                interface_outgoing_by_source
+                    .entry(iedge.source_file_id.clone())
+                    .or_default()
+                    .push(iedge.id.clone());
+                interface_incoming_by_target
+                    .entry(iedge.target_file_id.clone())
+                    .or_default()
+                    .push(iedge.id.clone());
+            }
+        }
+
         let insights = match &snapshot.insights {
             Some(i) => i.clone(),
             None => crate::insights::compute_architectural_insights(
@@ -107,6 +132,9 @@ impl GraphIndex {
             declared_edges_by_id,
             declared_outgoing_by_source,
             declared_incoming_by_target,
+            interface_edges_by_id,
+            interface_outgoing_by_source,
+            interface_incoming_by_target,
             workspace_memberships: snapshot.workspace_memberships.clone(),
             all_node_ids,
             insights,
@@ -198,6 +226,38 @@ impl GraphIndex {
             .unwrap_or_default()
     }
 
+    pub fn get_declared_edge(&self, edge_id: &str) -> Option<&DeclaredEdge> {
+        self.declared_edges_by_id.get(edge_id)
+    }
+
+    pub fn get_interface_edge(&self, edge_id: &str) -> Option<&InterfaceEdge> {
+        self.interface_edges_by_id.get(edge_id)
+    }
+
+    pub fn get_interface_outgoing_edges(&self, source_id: &str) -> Vec<&InterfaceEdge> {
+        self.interface_outgoing_by_source
+            .get(source_id)
+            .map(|edge_ids| {
+                edge_ids
+                    .iter()
+                    .filter_map(|eid| self.interface_edges_by_id.get(eid))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn get_interface_incoming_edges(&self, target_id: &str) -> Vec<&InterfaceEdge> {
+        self.interface_incoming_by_target
+            .get(target_id)
+            .map(|edge_ids| {
+                edge_ids
+                    .iter()
+                    .filter_map(|eid| self.interface_edges_by_id.get(eid))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub fn inspect_file(&self, id: &str) -> Option<FileInspection> {
         let file = self.get_file(id)?.clone();
         let dependencies = self.get_dependencies(id);
@@ -211,6 +271,16 @@ impl GraphIndex {
             .collect();
         let declared_incoming_edges = self
             .get_declared_incoming_edges(id)
+            .into_iter()
+            .cloned()
+            .collect();
+        let interface_outgoing_edges = self
+            .get_interface_outgoing_edges(id)
+            .into_iter()
+            .cloned()
+            .collect();
+        let interface_incoming_edges = self
+            .get_interface_incoming_edges(id)
             .into_iter()
             .cloned()
             .collect();
@@ -230,6 +300,8 @@ impl GraphIndex {
             incoming_edges,
             declared_outgoing_edges,
             declared_incoming_edges,
+            interface_outgoing_edges,
+            interface_incoming_edges,
             workspace_memberships,
             symbol_facts,
         })
@@ -460,6 +532,7 @@ impl GraphIndex {
                             hops: p.hops,
                             is_type_only: p.is_type_only,
                             includes_declared: false,
+                            includes_api: false,
                         },
                     }
                 }
@@ -547,27 +620,57 @@ impl GraphIndex {
                 }
             }
 
-            let dec_ids = match direction {
-                PathDirection::Outgoing => self.declared_outgoing_by_source.get(&curr),
-                PathDirection::Incoming => self.declared_incoming_by_target.get(&curr),
-            };
-            if let Some(dids) = dec_ids {
-                for did in dids {
-                    if let Some(dedge) = self.declared_edges_by_id.get(did) {
-                        if dedge.resolution_status == ResolutionStatus::ResolvedInternal {
-                            let next = match direction {
-                                PathDirection::Outgoing => &dedge.target_file_id,
-                                PathDirection::Incoming => &dedge.source_file_id,
-                            };
-                            candidates.push((
-                                next.clone(),
-                                ScopedPathHop {
-                                    source_file_id: dedge.source_file_id.clone(),
-                                    target_file_id: dedge.target_file_id.clone(),
-                                    layer: ScopedHopLayer::Declared,
-                                    label: format!("{:?}", dedge.category),
-                                },
-                            ));
+            if scope == RelationshipScope::Declared || scope == RelationshipScope::All {
+                let dec_ids = match direction {
+                    PathDirection::Outgoing => self.declared_outgoing_by_source.get(&curr),
+                    PathDirection::Incoming => self.declared_incoming_by_target.get(&curr),
+                };
+                if let Some(dids) = dec_ids {
+                    for did in dids {
+                        if let Some(dedge) = self.declared_edges_by_id.get(did) {
+                            if dedge.resolution_status == ResolutionStatus::ResolvedInternal {
+                                let next = match direction {
+                                    PathDirection::Outgoing => &dedge.target_file_id,
+                                    PathDirection::Incoming => &dedge.source_file_id,
+                                };
+                                candidates.push((
+                                    next.clone(),
+                                    ScopedPathHop {
+                                        source_file_id: dedge.source_file_id.clone(),
+                                        target_file_id: dedge.target_file_id.clone(),
+                                        layer: ScopedHopLayer::Declared,
+                                        label: format!("{:?}", dedge.category),
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if scope == RelationshipScope::Api || scope == RelationshipScope::All {
+                let iface_ids = match direction {
+                    PathDirection::Outgoing => self.interface_outgoing_by_source.get(&curr),
+                    PathDirection::Incoming => self.interface_incoming_by_target.get(&curr),
+                };
+                if let Some(iids) = iface_ids {
+                    for iid in iids {
+                        if let Some(iedge) = self.interface_edges_by_id.get(iid) {
+                            if iedge.resolution_status == ResolutionStatus::ResolvedInternal {
+                                let next = match direction {
+                                    PathDirection::Outgoing => &iedge.target_file_id,
+                                    PathDirection::Incoming => &iedge.source_file_id,
+                                };
+                                candidates.push((
+                                    next.clone(),
+                                    ScopedPathHop {
+                                        source_file_id: iedge.source_file_id.clone(),
+                                        target_file_id: iedge.target_file_id.clone(),
+                                        layer: ScopedHopLayer::Api,
+                                        label: format!("{:?}", iedge.category),
+                                    },
+                                ));
+                            }
                         }
                     }
                 }
@@ -586,6 +689,7 @@ impl GraphIndex {
                     let includes_declared = final_hops
                         .iter()
                         .any(|h| h.layer == ScopedHopLayer::Declared);
+                    let includes_api = final_hops.iter().any(|h| h.layer == ScopedHopLayer::Api);
                     let hops = final_hops.len();
                     return ScopedDependencyPathResult::Found {
                         path: ScopedDependencyPath {
@@ -595,6 +699,7 @@ impl GraphIndex {
                             hops,
                             is_type_only: false,
                             includes_declared,
+                            includes_api,
                         },
                     };
                 }

@@ -27,6 +27,10 @@
       "type": "array",
       "items": { "$ref": "#/definitions/DeclaredEdge" }
     },
+    "interface_edges": {
+      "type": "array",
+      "items": { "$ref": "#/definitions/InterfaceEdge" }
+    },
     "workspace_memberships": {
       "type": "array",
       "items": { "$ref": "#/definitions/WorkspaceMembership" }
@@ -277,6 +281,61 @@
         "ambiguous_declarations": { "type": "integer" },
         "unsupported_declarations": { "type": "integer" },
         "workspace_memberships": { "type": "integer" }
+      }
+    },
+    "InterfaceEdge": {
+      "type": "object",
+      "required": ["id", "source_file_id", "target_file_id", "category", "resolution_status", "evidence"],
+      "properties": {
+        "id": { "type": "string" },
+        "source_file_id": { "type": "string" },
+        "target_file_id": { "type": "string" },
+        "category": {
+          "type": "string",
+          "enum": ["api_call", "endpoint_declaration", "contract_reference", "service_bridge"]
+        },
+        "resolution_status": {
+          "type": "string",
+          "enum": ["ResolvedInternal", "ExternalPackage", "Unresolved", "Unsupported"]
+        },
+        "evidence": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/InterfaceEvidence" }
+        }
+      }
+    },
+    "InterfaceEvidence": {
+      "type": "object",
+      "required": ["origin_file_id", "mechanism", "route_or_contract", "status_label"],
+      "properties": {
+        "origin_file_id": { "type": "string" },
+        "mechanism": { "type": "string" },
+        "http_method": { "type": ["string", "null"] },
+        "route_or_contract": { "type": "string" },
+        "normalized_path": { "type": ["string", "null"] },
+        "handler_symbol": { "type": ["string", "null"] },
+        "schema_ref": { "type": ["string", "null"] },
+        "service_association": { "type": ["string", "null"] },
+        "line": { "type": ["integer", "null"] },
+        "column": { "type": ["integer", "null"] },
+        "status_label": { "type": "string" },
+        "supporting_witnesses": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "InterfaceCoverageSummary": {
+      "type": "object",
+      "properties": {
+        "api_files_examined": { "type": "integer" },
+        "contract_files_examined": { "type": "integer" },
+        "interface_pairs": { "type": "integer" },
+        "interface_occurrences": { "type": "integer" },
+        "api_call_links": { "type": "integer" },
+        "endpoint_declaration_links": { "type": "integer" },
+        "contract_reference_links": { "type": "integer" },
+        "service_bridge_links": { "type": "integer" },
+        "unresolved_interface_links": { "type": "integer" },
+        "ambiguous_interface_links": { "type": "integer" },
+        "external_interface_links": { "type": "integer" }
       }
     }
   }

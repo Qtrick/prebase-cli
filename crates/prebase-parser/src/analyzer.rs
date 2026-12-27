@@ -20,7 +20,7 @@ use crate::ast::{ParsedFileFacts, SourceParser};
 use crate::resolver::{ImportResolver, ResolvedTarget, RustCrateInfo, UnresolvedReasonKind};
 use crate::tsconfig::TsConfig;
 
-const EXTRACTION_CACHE_VERSION: u32 = 3;
+const EXTRACTION_CACHE_VERSION: u32 = 4;
 pub const MAX_EXTRACTION_CACHE_ENTRIES: usize = 8192;
 pub const MAX_EXTRACTION_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -891,6 +891,18 @@ impl RepositoryAnalyzer {
             &mut issues,
         );
 
+        let interface_inputs = crate::api_contracts::InterfaceInputs {
+            source,
+            known_files: resolver.known_files(),
+            all_file_facts: &all_file_facts,
+            resolver: &resolver,
+        };
+        let interface_cov = crate::api_contracts::extract_interface_relationships(
+            &interface_inputs,
+            &mut graph,
+            &mut issues,
+        );
+
         for issue in &issues {
             graph.add_issue(issue.clone());
         }
@@ -911,6 +923,7 @@ impl RepositoryAnalyzer {
             total_unresolved_references: unresolved_ref_count,
             total_unsupported_files: unsupported_file_count,
             declared_coverage: Some(declared_cov),
+            interface_coverage: Some(interface_cov),
         };
 
         let snapshot = graph.build_snapshot(repository_id, revision, coverage);

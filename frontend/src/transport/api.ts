@@ -6,6 +6,7 @@ import {
   FileNode,
   GraphSnapshot,
   PathDirection,
+  RelationshipScope,
   RepositoryInfo,
   DependencyEdge,
   WatcherHealth,
@@ -229,7 +230,7 @@ export const api = {
     includeTypes = true,
     signal?: AbortSignal,
     rev?: string | null,
-    scope: 'source' | 'declared' | 'all' = 'source'
+    scope: RelationshipScope = 'source'
   ) => {
     const params = new URLSearchParams({
       source,

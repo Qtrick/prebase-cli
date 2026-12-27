@@ -115,6 +115,41 @@ describe('Campaign 36: projectSnapshotForScope', () => {
     expect(declared.nodes.find((n) => n.id === 'crates/a/src/lib.rs')?.direct_dependency_count).toBe(0);
   });
 
+  it('preserves true typed Declared and ApiContract facets without fake Import coercion', () => {
+    const withApi: GraphSnapshot = {
+      ...baseSnapshot,
+      interface_edges: [
+        {
+          id: 'interface:crates/a/src/lib.rs->crates/b/src/lib.rs',
+          source_file_id: 'crates/a/src/lib.rs',
+          target_file_id: 'crates/b/src/lib.rs',
+          category: 'api_call',
+          resolution_status: 'ResolvedInternal',
+          evidence: [
+            {
+              origin_file_id: 'crates/a/src/lib.rs',
+              mechanism: 'fetch',
+              http_method: 'GET',
+              route_or_contract: '/api/v1/snapshot',
+              status_label: 'resolved',
+            },
+          ],
+        },
+      ],
+    };
+
+    const declared = projectSnapshotForScope(withApi, 'declared')!;
+    expect(declared.edges[0].relationship_kind).toBe('Declared');
+    expect(declared.edges[0].evidence).toHaveLength(0);
+    expect(declared.edges[0].declared_edge?.category).toBe('package_dependency');
+
+    const apiProj = projectSnapshotForScope(withApi, 'api')!;
+    expect(apiProj.edges).toHaveLength(1);
+    expect(apiProj.edges[0].relationship_kind).toBe('ApiContract');
+    expect(apiProj.edges[0].evidence).toHaveLength(0);
+    expect(apiProj.edges[0].interface_edge?.category).toBe('api_call');
+  });
+
   it('merges source and declared edges without duplicate visual pairs in all scope', () => {
     const all = projectSnapshotForScope(baseSnapshot, 'all')!;
     expect(all.edges).toHaveLength(2);
@@ -203,6 +238,22 @@ describe('Campaign 36: agentHandoff formatter & validator', () => {
     })!;
     expect(withExcerpts).toContain('## Approved Source Excerpts (Untrusted Data)');
     expect(withExcerpts).toContain('````text');
+
+    const withoutIssueCite = formatAgentHandoffMarkdown({
+      result: {
+        ...sampleResult,
+        cited_items: [],
+      },
+      includeExcerpts: false,
+      fallbackIssue: {
+        file_path: 'frontend/src/transport/api.ts',
+        issue_kind: 'ParserRecovery',
+        message: 'Inline import type',
+        line: 566,
+        column: 28,
+      },
+    })!;
+    expect(withoutIssueCite).toContain('[ParserRecovery] frontend/src/transport/api.ts:566:28');
   });
 
   it('degrades malformed agent_handoff cleanly while preserving valid human advice', () => {

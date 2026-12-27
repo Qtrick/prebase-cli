@@ -14,6 +14,8 @@ export interface FileNode {
 }
 
 export type RelationshipKind = 'Import' | 'Export' | 'DynamicImport' | 'TypeOnly';
+export type EdgeLayer = 'source' | 'declared' | 'api';
+export type ProjectedRelationshipKind = RelationshipKind | 'Declared' | 'ApiContract';
 export type ResolutionStatus = 'ResolvedInternal' | 'ExternalPackage' | 'Unresolved' | 'Unsupported';
 export type ResolutionBasis = 'ExactFile' | 'ModuleConvention' | 'CrateFallback' | 'LegacyUnknown';
 
@@ -31,18 +33,51 @@ export interface DependencyEdge {
   id: string;
   source_file_id: string;
   target_file_id: string;
-  relationship_kind: RelationshipKind;
+  relationship_kind: ProjectedRelationshipKind;
   resolution_status: ResolutionStatus;
   evidence: DependencyEvidence[];
+  edge_layer?: EdgeLayer;
+  declared_edge?: DeclaredEdge;
+  interface_edge?: InterfaceEdge;
 }
 
-export type RelationshipScope = 'source' | 'declared' | 'all';
+export type RelationshipScope = 'source' | 'declared' | 'api' | 'all';
 export type DeclaredRelationCategory =
   | 'package_dependency'
   | 'config_reference'
   | 'build_input'
   | 'resource_reference'
   | 'artifact_bridge';
+
+export type InterfaceRelationCategory =
+  | 'api_call'
+  | 'endpoint_declaration'
+  | 'contract_reference'
+  | 'service_bridge';
+
+export interface InterfaceEvidence {
+  origin_file_id: string;
+  mechanism: string;
+  http_method?: string | null;
+  route_or_contract: string;
+  normalized_path?: string | null;
+  handler_symbol?: string | null;
+  schema_ref?: string | null;
+  service_association?: string | null;
+  line?: number | null;
+  column?: number | null;
+  status_label: string;
+  supporting_witnesses?: string[];
+}
+
+export interface InterfaceEdge {
+  id: string;
+  source_file_id: string;
+  target_file_id: string;
+  category: InterfaceRelationCategory;
+  resolution_status: ResolutionStatus;
+  evidence: InterfaceEvidence[];
+}
 
 export interface DeclaredEvidence {
   origin_file_id: string;
@@ -85,6 +120,20 @@ export interface DeclaredCoverageSummary {
   workspace_memberships: number;
 }
 
+export interface InterfaceCoverageSummary {
+  api_files_examined: number;
+  contract_files_examined: number;
+  interface_pairs: number;
+  interface_occurrences: number;
+  api_call_links: number;
+  endpoint_declaration_links: number;
+  contract_reference_links: number;
+  service_bridge_links: number;
+  unresolved_interface_links: number;
+  ambiguous_interface_links: number;
+  external_interface_links: number;
+}
+
 export interface AnalysisCoverage {
   total_discovered: number;
   total_analyzed: number;
@@ -95,6 +144,7 @@ export interface AnalysisCoverage {
   total_unresolved_references?: number;
   total_unsupported_files?: number;
   declared_coverage?: DeclaredCoverageSummary | null;
+  interface_coverage?: InterfaceCoverageSummary | null;
 }
 
 export interface AnalysisIssue {
@@ -190,7 +240,7 @@ export interface FileImpactAnalysis {
   impacted_files: ImpactItem[];
 }
 
-export type ScopedHopLayer = 'source' | 'declared';
+export type ScopedHopLayer = 'source' | 'declared' | 'api';
 
 export interface ScopedPathHop {
   source_file_id: string;
@@ -206,6 +256,7 @@ export interface ScopedDependencyPath {
   hops: number;
   is_type_only: boolean;
   includes_declared: boolean;
+  includes_api?: boolean;
 }
 
 export type ScopedDependencyPathResult =
@@ -221,6 +272,7 @@ export interface GraphSnapshot {
   nodes: FileNode[];
   edges: DependencyEdge[];
   declared_edges?: DeclaredEdge[];
+  interface_edges?: InterfaceEdge[];
   workspace_memberships?: WorkspaceMembership[];
   coverage: AnalysisCoverage;
   issues: AnalysisIssue[];
@@ -291,6 +343,8 @@ export interface FileInspection {
   incoming_edges: DependencyEdge[];
   declared_outgoing_edges?: DeclaredEdge[];
   declared_incoming_edges?: DeclaredEdge[];
+  interface_outgoing_edges?: InterfaceEdge[];
+  interface_incoming_edges?: InterfaceEdge[];
   workspace_memberships?: WorkspaceMembership[];
   symbol_facts?: FileSymbolFacts | null;
 }

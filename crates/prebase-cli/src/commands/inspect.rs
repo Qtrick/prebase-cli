@@ -16,6 +16,10 @@ pub struct InspectJsonOutput {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub declared_dependents: Vec<prebase_core::model::DeclaredEdge>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interface_dependencies: Vec<prebase_core::model::InterfaceEdge>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interface_dependents: Vec<prebase_core::model::InterfaceEdge>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workspace_memberships: Vec<prebase_core::model::WorkspaceMembership>,
     pub is_in_cycle: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -130,20 +134,53 @@ pub fn run_inspect(
 
     if json {
         let symbol_facts = result.index.get_symbol_facts(&node.id).cloned();
-        let (declared_dependencies, declared_dependents, workspace_memberships) =
-            if scope != prebase_core::model::RelationshipScope::Source {
-                if let Some(insp) = result.index.inspect_file(&node.id) {
-                    (
-                        insp.declared_outgoing_edges,
-                        insp.declared_incoming_edges,
-                        insp.workspace_memberships,
-                    )
-                } else {
-                    (Vec::new(), Vec::new(), Vec::new())
-                }
+        let (
+            declared_dependencies,
+            declared_dependents,
+            interface_dependencies,
+            interface_dependents,
+            workspace_memberships,
+        ) = if scope != prebase_core::model::RelationshipScope::Source {
+            if let Some(insp) = result.index.inspect_file(&node.id) {
+                let inc_dec = matches!(
+                    scope,
+                    prebase_core::model::RelationshipScope::Declared
+                        | prebase_core::model::RelationshipScope::All
+                );
+                let inc_api = matches!(
+                    scope,
+                    prebase_core::model::RelationshipScope::Api
+                        | prebase_core::model::RelationshipScope::All
+                );
+                (
+                    if inc_dec {
+                        insp.declared_outgoing_edges
+                    } else {
+                        Vec::new()
+                    },
+                    if inc_dec {
+                        insp.declared_incoming_edges
+                    } else {
+                        Vec::new()
+                    },
+                    if inc_api {
+                        insp.interface_outgoing_edges
+                    } else {
+                        Vec::new()
+                    },
+                    if inc_api {
+                        insp.interface_incoming_edges
+                    } else {
+                        Vec::new()
+                    },
+                    insp.workspace_memberships,
+                )
             } else {
-                (Vec::new(), Vec::new(), Vec::new())
-            };
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
+            }
+        } else {
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        };
         let output = InspectJsonOutput {
             file: FileDetail {
                 path: node.relative_path.clone(),
@@ -157,6 +194,8 @@ pub fn run_inspect(
             dependents,
             declared_dependencies,
             declared_dependents,
+            interface_dependencies,
+            interface_dependents,
             workspace_memberships,
             is_in_cycle,
             symbol_facts,

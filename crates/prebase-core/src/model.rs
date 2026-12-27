@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-pub const CURRENT_SCHEMA_VERSION: &str = "1.2.0";
+pub const CURRENT_SCHEMA_VERSION: &str = "1.3.0";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IndexingStatus {
@@ -204,6 +204,21 @@ pub struct DeclaredCoverageSummary {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterfaceCoverageSummary {
+    pub api_files_examined: usize,
+    pub contract_files_examined: usize,
+    pub interface_pairs: usize,
+    pub interface_occurrences: usize,
+    pub api_call_links: usize,
+    pub endpoint_declaration_links: usize,
+    pub contract_reference_links: usize,
+    pub service_bridge_links: usize,
+    pub unresolved_interface_links: usize,
+    pub ambiguous_interface_links: usize,
+    pub external_interface_links: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnalysisCoverage {
     pub total_discovered: usize,
     pub total_analyzed: usize,
@@ -218,6 +233,8 @@ pub struct AnalysisCoverage {
     pub total_unsupported_files: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declared_coverage: Option<DeclaredCoverageSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface_coverage: Option<InterfaceCoverageSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -298,7 +315,81 @@ pub enum RelationshipScope {
     #[default]
     Source,
     Declared,
+    Api,
     All,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InterfaceRelationCategory {
+    ApiCall,
+    EndpointDeclaration,
+    ContractReference,
+    ServiceBridge,
+}
+
+impl InterfaceRelationCategory {
+    pub fn priority(self) -> u8 {
+        match self {
+            Self::ServiceBridge => 4,
+            Self::ApiCall => 3,
+            Self::ContractReference => 2,
+            Self::EndpointDeclaration => 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
+pub struct InterfaceEvidence {
+    pub origin_file_id: String,
+    pub mechanism: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_method: Option<String>,
+    pub route_or_contract: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normalized_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handler_symbol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_association: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<usize>,
+    pub status_label: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supporting_witnesses: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterfaceEdge {
+    pub id: String,
+    pub source_file_id: String,
+    pub target_file_id: String,
+    pub category: InterfaceRelationCategory,
+    pub resolution_status: ResolutionStatus,
+    pub evidence: Vec<InterfaceEvidence>,
+}
+
+impl InterfaceEdge {
+    pub fn make_edge_id(source: &str, target: &str) -> String {
+        format!("interface:{}", DependencyEdge::make_edge_id(source, target))
+    }
+
+    pub fn derive_summary_category(
+        evidence: &[InterfaceEvidence],
+        fallback: InterfaceRelationCategory,
+    ) -> InterfaceRelationCategory {
+        if evidence
+            .iter()
+            .any(|e| e.mechanism.contains("proxy") || e.mechanism.contains("bridge"))
+        {
+            return InterfaceRelationCategory::ServiceBridge;
+        }
+        fallback
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -379,6 +470,7 @@ pub struct WorkspaceMembership {
 pub enum ScopedHopLayer {
     Source,
     Declared,
+    Api,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -397,6 +489,8 @@ pub struct ScopedDependencyPath {
     pub hops: usize,
     pub is_type_only: bool,
     pub includes_declared: bool,
+    #[serde(default)]
+    pub includes_api: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -417,6 +511,8 @@ pub struct GraphSnapshot {
     pub edges: Vec<DependencyEdge>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub declared_edges: Vec<DeclaredEdge>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interface_edges: Vec<InterfaceEdge>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workspace_memberships: Vec<WorkspaceMembership>,
     pub coverage: AnalysisCoverage,

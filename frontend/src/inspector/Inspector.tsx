@@ -18,7 +18,12 @@ import {
   AreaEdgeContributingFilePair,
 } from '../utils/repositoryAreas';
 import { computeAreaMonograms } from '../utils/monogramDisambiguation';
-import { isTypeOnlyEdge, summarizeEdgesSemantics } from '../utils/graphPresentation';
+import {
+  formatDeclaredCategory,
+  formatInterfaceCategory,
+  isTypeOnlyEdge,
+  summarizeEdgesSemantics,
+} from '../utils/graphPresentation';
 import { useCopyFeedback } from '../utils/clipboard';
 import { PathExplorer } from './PathExplorer';
 import { CycleGroupInspector } from './CycleGroupInspector';
@@ -979,7 +984,7 @@ export const Inspector: React.FC<InspectorProps> = ({
               {unsupportedCount > 0 ? ` ${unsupportedCount} unsupported files represented without dependency analysis.` : ''}
               {unresolvedRefs > 0 ? ` ${unresolvedRefs} unresolved or unsupported references.` : ''}
               {externalRefs > 0 ? ` ${externalRefs} external package references excluded from internal graph.` : ''}
-              {' '}Build, API/contract, test, and co-change links are not indexed yet.
+              {' '}Test and co-change links are not indexed yet.
             </p>
           </div>
 
@@ -1317,9 +1322,13 @@ export const Inspector: React.FC<InspectorProps> = ({
             <div className="rel-arrow">
               <ArrowRight size={16} color="#2dd4bf" />
               <span className="rel-kind">
-                {summarizeEdgesSemantics([selectedEdge]).category === 'mixed'
-                  ? 'Mixed'
-                  : selectedEdge.relationship_kind}
+                {selectedEdge.relationship_kind === 'ApiContract' && selectedEdge.interface_edge
+                  ? formatInterfaceCategory(selectedEdge.interface_edge.category)
+                  : selectedEdge.relationship_kind === 'Declared' && selectedEdge.declared_edge
+                    ? formatDeclaredCategory(selectedEdge.declared_edge.category)
+                    : summarizeEdgesSemantics([selectedEdge]).category === 'mixed'
+                      ? 'Mixed'
+                      : selectedEdge.relationship_kind}
               </span>
             </div>
             <button
@@ -1336,29 +1345,89 @@ export const Inspector: React.FC<InspectorProps> = ({
             </button>
           </div>
 
-          <div className="evidence-section">
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '6px', marginBottom: '8px' }}>
-              <h4 style={{ margin: 0, whiteSpace: 'nowrap' }}>Import Evidence ({selectedEdge.evidence.length})</h4>
-              <span className="type-badge" title="Resolution status" style={{ padding: '2px 7px', borderRadius: '4px', border: '1px solid var(--border-subtle, rgba(148,163,184,0.28))' }}>{selectedEdge.resolution_status}</span>
-            </div>
-            {selectedEdge.evidence.map((ev, idx) => (
-              <div key={idx} className="evidence-card">
-                <div className="evidence-header">
-                  <span className="specifier mono">"{ev.import_specifier}"</span>
-                  <span className="location">
-                    line {ev.line}:{ev.column}
-                  </span>
-                </div>
-                <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginTop: '4px' }}>
-                  <span className="type-badge">{ev.relationship_kind}</span>
-                  {ev.is_type_only && <span className="type-badge">type-only</span>}
-                  {ev.resolution_basis && ev.resolution_basis !== 'LegacyUnknown' && (
-                    <span className="type-badge">{ev.resolution_basis}</span>
-                  )}
-                </div>
+          {selectedEdge.evidence.length > 0 && (
+            <div className="evidence-section">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '6px', marginBottom: '8px' }}>
+                <h4 style={{ margin: 0, whiteSpace: 'nowrap' }}>Import Evidence ({selectedEdge.evidence.length})</h4>
+                <span className="type-badge" title="Resolution status" style={{ padding: '2px 7px', borderRadius: '4px', border: '1px solid var(--border-subtle, rgba(148,163,184,0.28))' }}>{selectedEdge.resolution_status}</span>
               </div>
-            ))}
-          </div>
+              {selectedEdge.evidence.map((ev, idx) => (
+                <div key={idx} className="evidence-card">
+                  <div className="evidence-header">
+                    <span className="specifier mono">"{ev.import_specifier}"</span>
+                    <span className="location">
+                      line {ev.line}:{ev.column}
+                    </span>
+                  </div>
+                  <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginTop: '4px' }}>
+                    <span className="type-badge">{ev.relationship_kind}</span>
+                    {ev.is_type_only && <span className="type-badge">type-only</span>}
+                    {ev.resolution_basis && ev.resolution_basis !== 'LegacyUnknown' && (
+                      <span className="type-badge">{ev.resolution_basis}</span>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {selectedEdge.declared_edge && (
+            <div className="evidence-section" data-testid="declared-edge-evidence">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '6px', marginBottom: '8px' }}>
+                <h4 style={{ margin: 0, whiteSpace: 'nowrap' }}>
+                  {formatDeclaredCategory(selectedEdge.declared_edge.category)} ({selectedEdge.declared_edge.evidence.length})
+                </h4>
+                <span className="type-badge">{selectedEdge.declared_edge.resolution_status}</span>
+              </div>
+              {selectedEdge.declared_edge.evidence.map((ev, idx) => (
+                <div key={idx} className="evidence-card">
+                  <div className="evidence-header">
+                    <span className="specifier mono">{ev.key_or_specifier} → {ev.target_literal}</span>
+                    {ev.line != null && (
+                      <span className="location">
+                        line {ev.line}{ev.column != null ? `:${ev.column}` : ''}
+                      </span>
+                    )}
+                  </div>
+                  <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginTop: '4px' }}>
+                    <span className="type-badge">{ev.mechanism}</span>
+                    <span className="type-badge">{ev.status_label}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {selectedEdge.interface_edge && (
+            <div className="evidence-section" data-testid="interface-edge-evidence">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '6px', marginBottom: '8px' }}>
+                <h4 style={{ margin: 0, whiteSpace: 'nowrap' }}>
+                  {formatInterfaceCategory(selectedEdge.interface_edge.category)} ({selectedEdge.interface_edge.evidence.length})
+                </h4>
+                <span className="type-badge">{selectedEdge.interface_edge.resolution_status}</span>
+              </div>
+              {selectedEdge.interface_edge.evidence.map((ev, idx) => (
+                <div key={idx} className="evidence-card">
+                  <div className="evidence-header">
+                    <span className="specifier mono">
+                      {ev.http_method ? `${ev.http_method} ` : ''}{ev.route_or_contract}
+                    </span>
+                    {ev.line != null && (
+                      <span className="location">
+                        line {ev.line}{ev.column != null ? `:${ev.column}` : ''}
+                      </span>
+                    )}
+                  </div>
+                  <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginTop: '4px' }}>
+                    <span className="type-badge">{ev.mechanism}</span>
+                    {ev.handler_symbol && <span className="type-badge mono">{ev.handler_symbol}</span>}
+                    {ev.service_association && <span className="type-badge">{ev.service_association}</span>}
+                    {ev.schema_ref && <span className="type-badge mono">{ev.schema_ref}</span>}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
 
           {(() => {
             const reverseEdge = snapshot?.edges.find(
@@ -1898,6 +1967,69 @@ export const Inspector: React.FC<InspectorProps> = ({
                         </div>
                       </li>
                     ))}
+                  </ul>
+                )}
+              </div>
+            )}
+
+            {inspection && ((inspection.interface_outgoing_edges?.length ?? 0) > 0 || (inspection.interface_incoming_edges?.length ?? 0) > 0) && (
+              <div className="relations-section" data-testid="inspector-interface-connections">
+                <div className="section-title">
+                  <Layers size={14} />
+                  <h4>
+                    API &amp; Contract Connections ({inspection.interface_outgoing_edges?.length ?? 0} out · {inspection.interface_incoming_edges?.length ?? 0} in)
+                  </h4>
+                </div>
+                {(inspection.interface_outgoing_edges?.length ?? 0) > 0 && (
+                  <ul className="relation-list" aria-label="API outgoing connections" style={{ marginBottom: '6px' }}>
+                    {inspection.interface_outgoing_edges!.slice(0, 12).map((iedge) => {
+                      const firstEv = iedge.evidence[0];
+                      return (
+                        <li key={`iface-out-${iedge.id}`} className="relation-item-wrap">
+                          <button
+                            type="button"
+                            className="symbol-item-btn"
+                            onClick={() => {
+                              const tgt = snapshot?.nodes.find((n) => n.id === iedge.target_file_id);
+                              if (tgt) onSelectNode(tgt);
+                            }}
+                            title={firstEv ? `${firstEv.mechanism}: ${firstEv.http_method ?? ''} ${firstEv.route_or_contract}` : iedge.target_file_id}
+                          >
+                            <span className="rel-path mono">
+                              → {iedge.target_file_id.split('/').pop()}
+                              {firstEv ? ` (${firstEv.http_method ? `${firstEv.http_method} ` : ''}${firstEv.route_or_contract})` : ''}
+                            </span>
+                            <span className="type-badge small">{formatInterfaceCategory(iedge.category)}</span>
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+                {(inspection.interface_incoming_edges?.length ?? 0) > 0 && (
+                  <ul className="relation-list" aria-label="API incoming connections" style={{ marginBottom: '6px' }}>
+                    {inspection.interface_incoming_edges!.slice(0, 12).map((iedge) => {
+                      const firstEv = iedge.evidence[0];
+                      return (
+                        <li key={`iface-in-${iedge.id}`} className="relation-item-wrap">
+                          <button
+                            type="button"
+                            className="symbol-item-btn"
+                            onClick={() => {
+                              const src = snapshot?.nodes.find((n) => n.id === iedge.source_file_id);
+                              if (src) onSelectNode(src);
+                            }}
+                            title={firstEv ? `${firstEv.mechanism}: ${firstEv.http_method ?? ''} ${firstEv.route_or_contract}` : iedge.source_file_id}
+                          >
+                            <span className="rel-path mono">
+                              {iedge.source_file_id.split('/').pop()} →
+                              {firstEv ? ` (${firstEv.http_method ? `${firstEv.http_method} ` : ''}${firstEv.route_or_contract})` : ''}
+                            </span>
+                            <span className="type-badge small">{formatInterfaceCategory(iedge.category)}</span>
+                          </button>
+                        </li>
+                      );
+                    })}
                   </ul>
                 )}
               </div>

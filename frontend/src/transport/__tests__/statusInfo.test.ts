@@ -3,6 +3,7 @@ import {
   reconcileSelectedEdgeOnSnapshot,
   reconcileSelectedAreaOnSnapshot,
   reconcileSelectedNodeOnSnapshot,
+  resolveFreshnessAlertState,
   resolveWatcherStatusInfo,
 } from '../statusInfo';
 import { DependencyEdge, FileNode } from '../../types/graph';
@@ -340,6 +341,92 @@ describe('Live Snapshot Reconciliation Helpers (statusInfo)', () => {
       expect(pausedInfo.text).toBe('Sync paused — click to update (rev 4)');
       expect(pausedInfo.color).toBe('#f59e0b');
       expect(pausedInfo.pulse).toBe(false);
+    });
+  });
+
+  describe('resolveFreshnessAlertState', () => {
+    it('stays quiet when live and up to date', () => {
+      const alert = resolveFreshnessAlertState({
+        watcherHealth: 'active',
+        sseState: 'connected',
+        liveRevision: 3,
+        appliedRevision: 3,
+        isDelayedReconnecting: false,
+      });
+      expect(alert.kind).toBe('live');
+      expect(alert.shouldAutoOpen).toBe(false);
+      expect(alert.episodeKey).toBeNull();
+    });
+
+    it('auto-opens confirmed_stale when revision lags or reconciliation failed', () => {
+      const lag = resolveFreshnessAlertState({
+        watcherHealth: 'active',
+        sseState: 'connected',
+        liveRevision: 5,
+        appliedRevision: 3,
+        isDelayedReconnecting: false,
+      });
+      expect(lag.kind).toBe('confirmed_stale');
+      expect(lag.shouldAutoOpen).toBe(true);
+      expect(lag.canRetry).toBe(true);
+      expect(lag.episodeKey).toBe('stale:lag:3->5');
+
+      const failed = resolveFreshnessAlertState({
+        watcherHealth: 'active',
+        sseState: 'connected',
+        liveRevision: 3,
+        appliedRevision: 3,
+        isDelayedReconnecting: false,
+        reconciliationFailed: true,
+      });
+      expect(failed.kind).toBe('confirmed_stale');
+      expect(failed.shouldAutoOpen).toBe(true);
+      expect(failed.canRetry).toBe(true);
+    });
+
+    it('handles freshness_unknown, watcher_disabled, updating, and historical states', () => {
+      const offline = resolveFreshnessAlertState({
+        watcherHealth: 'active',
+        sseState: 'error',
+        liveRevision: 2,
+        appliedRevision: 2,
+        isDelayedReconnecting: false,
+      });
+      expect(offline.kind).toBe('freshness_unknown');
+      expect(offline.shouldAutoOpen).toBe(true);
+
+      const disabled = resolveFreshnessAlertState({
+        watcherHealth: 'disabled',
+        sseState: 'connected',
+        liveRevision: 2,
+        appliedRevision: 2,
+        isDelayedReconnecting: false,
+      });
+      expect(disabled.kind).toBe('watcher_disabled');
+      expect(disabled.shouldAutoOpen).toBe(false);
+      expect(disabled.canRetry).toBe(true);
+
+      const updating = resolveFreshnessAlertState({
+        watcherHealth: 'active',
+        sseState: 'connected',
+        liveRevision: 4,
+        appliedRevision: 3,
+        isDelayedReconnecting: false,
+        isUpdating: true,
+      });
+      expect(updating.kind).toBe('updating');
+      expect(updating.shouldAutoOpen).toBe(false);
+
+      const historical = resolveFreshnessAlertState({
+        watcherHealth: 'active',
+        sseState: 'error',
+        liveRevision: 4,
+        appliedRevision: 1,
+        isDelayedReconnecting: false,
+        isHistoricalOrCompare: true,
+      });
+      expect(historical.kind).toBe('historical');
+      expect(historical.shouldAutoOpen).toBe(false);
     });
   });
 });

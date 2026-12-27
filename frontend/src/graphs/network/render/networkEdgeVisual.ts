@@ -30,6 +30,18 @@ export function resolveSemanticEdgeStyle(
       return { color: tokens.edgeDynamic, dash: [6, 3], label: 'Dynamic import' };
     case 'type_only':
       return { color: tokens.edgeTypeOnly, dash: [4, 4], label: 'Type-only' };
+    case 'declared':
+      return {
+        color: theme === 'light' ? '#b45309' : '#fbbf24',
+        dash: [3, 3],
+        label: 'Declared build/config',
+      };
+    case 'api_contract':
+      return {
+        color: theme === 'light' ? '#0284c7' : '#38bdf8',
+        dash: [6, 3],
+        label: 'API & contract',
+      };
     case 'mixed':
       return { color: tokens.edgeMixed, dash: [], label: 'Mixed sources' };
     default:
@@ -110,17 +122,29 @@ export function resolveNetworkEdgeVisual(
 
     // Outgoing dependencies: Electric Cyan / Teal
     // Incoming dependencies: Soft Violet / Purple
-    const highlightColor = isOutgoing
-      ? (isLight ? '#0d9488' : '#2dd4bf')
-      : isIncoming
-        ? (isLight ? '#7c3aed' : '#a78bfa')
-        : (isLight ? '#0d9488' : '#2dd4bf');
+    const highlightColor =
+      edge.relationship_kind === 'ApiContract'
+        ? (isLight ? '#0284c7' : '#38bdf8')
+        : edge.relationship_kind === 'Declared'
+          ? (isLight ? '#b45309' : '#fbbf24')
+          : isOutgoing
+            ? (isLight ? '#0d9488' : '#2dd4bf')
+            : isIncoming
+              ? (isLight ? '#7c3aed' : '#a78bfa')
+              : (isLight ? '#0d9488' : '#2dd4bf');
 
     return {
       color: highlightColor,
       width: Math.max(2.0, 2.4 / zoom),
       alpha: 1.0,
-      dash: edge.relationship_kind === 'DynamicImport' ? [4, 4] : [],
+      dash:
+        edge.relationship_kind === 'DynamicImport'
+          ? [4, 4]
+          : edge.relationship_kind === 'ApiContract'
+            ? [6, 3]
+            : edge.relationship_kind === 'Declared'
+              ? [3, 3]
+              : [],
       priority: 100,
       showArrow: zoom >= 0.4,
     };

@@ -1,4 +1,5 @@
 pub mod analyzer;
+pub mod api_contracts;
 pub mod ast;
 pub mod declared;
 pub mod resolver;

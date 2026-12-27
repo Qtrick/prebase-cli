@@ -17,8 +17,8 @@ use tracing::warn;
 
 use prebase_core::index::GraphIndex;
 use prebase_core::model::{
-    ArchitecturalInsights, DependencyEdge, FileImpactAnalysis, FileNode, GraphSnapshot,
-    IndexingStatus, PathDirection, RepositoryInfo, WatcherHealth,
+    ArchitecturalInsights, FileImpactAnalysis, FileNode, GraphSnapshot, IndexingStatus,
+    PathDirection, RepositoryInfo, WatcherHealth,
 };
 use prebase_core::scanner::RepositoryScanner;
 use prebase_git::{
@@ -302,11 +302,14 @@ pub async fn handle_dependency_path(
     let scope = match query.scope.as_deref() {
         None | Some("source") => prebase_core::model::RelationshipScope::Source,
         Some("declared") => prebase_core::model::RelationshipScope::Declared,
+        Some("api") => prebase_core::model::RelationshipScope::Api,
         Some("all") => prebase_core::model::RelationshipScope::All,
         Some(other) => {
             return Err((
                 StatusCode::BAD_REQUEST,
-                format!("Invalid relationship scope '{other}'; expected source, declared, or all"),
+                format!(
+                    "Invalid relationship scope '{other}'; expected source, declared, api, or all"
+                ),
             ))
         }
     };
@@ -354,12 +357,18 @@ pub async fn handle_inspect_edge(
     State(state): State<Arc<AppState>>,
     Path(edge_id): Path<String>,
     Query(query): Query<RevQuery>,
-) -> Result<Json<DependencyEdge>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let (_, index, _) = resolve_graph_context(&state, query.rev.as_deref()).await?;
-    match index.get_edge(&edge_id) {
-        Some(edge) => Ok(Json(edge.clone())),
-        None => Err((StatusCode::NOT_FOUND, "Edge not found".to_string())),
+    if let Some(edge) = index.get_edge(&edge_id) {
+        return Ok(Json(serde_json::to_value(edge).unwrap()));
     }
+    if let Some(dedge) = index.get_declared_edge(&edge_id) {
+        return Ok(Json(serde_json::to_value(dedge).unwrap()));
+    }
+    if let Some(iedge) = index.get_interface_edge(&edge_id) {
+        return Ok(Json(serde_json::to_value(iedge).unwrap()));
+    }
+    Err((StatusCode::NOT_FOUND, "Edge not found".to_string()))
 }
 
 pub use prebase_core::is_safe_relative_path;

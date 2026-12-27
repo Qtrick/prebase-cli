@@ -2,12 +2,21 @@ import type {
   DeclaredEdge,
   DependencyEdge,
   GraphSnapshot,
+  InterfaceEdge,
   RelationshipKind,
   RelationshipScope,
   ResolutionBasis,
 } from '../types/graph';
 
-export type EdgeSemanticCategory = 'import' | 'export' | 'dynamic' | 'type_only' | 'mixed' | 'unknown';
+export type EdgeSemanticCategory =
+  | 'import'
+  | 'export'
+  | 'dynamic'
+  | 'type_only'
+  | 'declared'
+  | 'api_contract'
+  | 'mixed'
+  | 'unknown';
 
 /** Canonical type-only predicate matching Rust `DependencyEdge::is_type_only()`. */
 export function isTypeOnlyEdge(edge: DependencyEdge): boolean {
@@ -18,6 +27,9 @@ export function isTypeOnlyEdge(edge: DependencyEdge): boolean {
 }
 
 export function getEdgeDistinctKinds(edge: DependencyEdge): RelationshipKind[] {
+  if (edge.relationship_kind === 'Declared' || edge.relationship_kind === 'ApiContract') {
+    return [];
+  }
   if (edge.evidence.length === 0) {
     return [edge.relationship_kind];
   }
@@ -29,6 +41,9 @@ export function getEdgeDistinctKinds(edge: DependencyEdge): RelationshipKind[] {
 }
 
 export function getEdgeSemanticCategory(edge: DependencyEdge): EdgeSemanticCategory {
+  if (edge.relationship_kind === 'Declared') return 'declared';
+  if (edge.relationship_kind === 'ApiContract') return 'api_contract';
+  if (edge.declared_edge || edge.interface_edge) return 'mixed';
   if (isTypeOnlyEdge(edge)) return 'type_only';
   const kinds = getEdgeDistinctKinds(edge);
   const hasMixedUsage =
@@ -73,6 +88,11 @@ export function summarizeEdgesSemantics(edges: readonly DependencyEdge[]): EdgeS
   for (const edge of edges) {
     if (isTypeOnlyEdge(edge)) typeOnlyPairs++;
     categories.add(getEdgeSemanticCategory(edge));
+    if (edge.relationship_kind === 'Declared' || edge.relationship_kind === 'ApiContract') {
+      totalOccurrences +=
+        edge.declared_edge?.evidence.length ?? edge.interface_edge?.evidence.length ?? 1;
+      continue;
+    }
     if (edge.evidence.length === 0) {
       kindCounts[edge.relationship_kind] = (kindCounts[edge.relationship_kind] ?? 0) + 1;
       totalOccurrences += 1;
@@ -83,6 +103,8 @@ export function summarizeEdgesSemantics(edges: readonly DependencyEdge[]): EdgeS
         totalOccurrences += 1;
         bases.add(ev.resolution_basis ?? 'LegacyUnknown');
       }
+      totalOccurrences +=
+        (edge.declared_edge?.evidence.length ?? 0) + (edge.interface_edge?.evidence.length ?? 0);
     }
   }
 
@@ -219,28 +241,48 @@ export function formatDeclaredCategory(category: DeclaredEdge['category']): stri
   return DECLARED_CATEGORY_LABELS[category] ?? category;
 }
 
-function declaredEdgeToDependencyEdge(dedge: DeclaredEdge): DependencyEdge {
+export function formatInterfaceCategory(category: InterfaceEdge['category']): string {
+  switch (category) {
+    case 'api_call':
+      return 'API call';
+    case 'endpoint_declaration':
+      return 'Endpoint declaration';
+    case 'contract_reference':
+      return 'Contract reference';
+    case 'service_bridge':
+      return 'Service bridge';
+  }
+}
+
+export function projectDeclaredEdge(dedge: DeclaredEdge): DependencyEdge {
   return {
     id: dedge.id,
     source_file_id: dedge.source_file_id,
     target_file_id: dedge.target_file_id,
-    relationship_kind: 'Import',
+    relationship_kind: 'Declared',
     resolution_status: dedge.resolution_status,
-    evidence: dedge.evidence.map((ev) => ({
-      source_file_id: ev.origin_file_id,
-      import_specifier: `[${formatDeclaredCategory(dedge.category)}] ${ev.key_or_specifier} -> ${ev.target_literal}`,
-      line: ev.line ?? 0,
-      column: ev.column ?? 0,
-      relationship_kind: 'Import',
-      is_type_only: false,
-      resolution_basis: 'ExactFile',
-    })),
+    evidence: [],
+    edge_layer: 'declared',
+    declared_edge: dedge,
+  };
+}
+
+export function projectInterfaceEdge(iedge: InterfaceEdge): DependencyEdge {
+  return {
+    id: iedge.id,
+    source_file_id: iedge.source_file_id,
+    target_file_id: iedge.target_file_id,
+    relationship_kind: 'ApiContract',
+    resolution_status: iedge.resolution_status,
+    evidence: [],
+    edge_layer: 'api',
+    interface_edge: iedge,
   };
 }
 
 /**
- * Single authoritative frontend projection for RelationshipScope (`source` | `declared` | `all`).
- * When `scope === 'source'`, returns `snapshot` unchanged.
+ * Single authoritative frontend projection for RelationshipScope (`source` | `declared` | `api` | `all`).
+ * Preserves true typed facets for DeclaredEdge and InterfaceEdge without coercing them into source Imports.
  */
 export function projectSnapshotForScope(
   snapshot: GraphSnapshot | null,
@@ -251,6 +293,7 @@ export function projectSnapshotForScope(
   }
 
   const declared = snapshot.declared_edges ?? [];
+  const interfaces = snapshot.interface_edges ?? [];
   const edgeByPair = new Map<string, DependencyEdge>();
 
   if (scope === 'all') {
@@ -258,18 +301,32 @@ export function projectSnapshotForScope(
       edgeByPair.set(`${edge.source_file_id}\0${edge.target_file_id}`, {
         ...edge,
         evidence: [...edge.evidence],
+        edge_layer: 'source',
       });
     }
   }
 
-  for (const dedge of declared) {
-    const key = `${dedge.source_file_id}\0${dedge.target_file_id}`;
-    const projected = declaredEdgeToDependencyEdge(dedge);
-    const existing = edgeByPair.get(key);
-    if (existing) {
-      existing.evidence = [...existing.evidence, ...projected.evidence];
-    } else {
-      edgeByPair.set(key, projected);
+  if (scope === 'declared' || scope === 'all') {
+    for (const dedge of declared) {
+      const key = `${dedge.source_file_id}\0${dedge.target_file_id}`;
+      const existing = edgeByPair.get(key);
+      if (existing) {
+        existing.declared_edge = dedge;
+      } else {
+        edgeByPair.set(key, projectDeclaredEdge(dedge));
+      }
+    }
+  }
+
+  if (scope === 'api' || scope === 'all') {
+    for (const iedge of interfaces) {
+      const key = `${iedge.source_file_id}\0${iedge.target_file_id}`;
+      const existing = edgeByPair.get(key);
+      if (existing) {
+        existing.interface_edge = iedge;
+      } else {
+        edgeByPair.set(key, projectInterfaceEdge(iedge));
+      }
     }
   }
 

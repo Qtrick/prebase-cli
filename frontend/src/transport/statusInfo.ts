@@ -7,6 +7,148 @@ export interface WatcherStatusBadgeInfo {
   pulse: boolean;
 }
 
+export type FreshnessAlertKind =
+  | 'live'
+  | 'updating'
+  | 'confirmed_stale'
+  | 'freshness_unknown'
+  | 'watcher_disabled'
+  | 'historical';
+
+export interface FreshnessAlertState {
+  kind: FreshnessAlertKind;
+  episodeKey: string | null;
+  shouldAutoOpen: boolean;
+  title: string;
+  detail: string;
+  canRetry: boolean;
+}
+
+export function resolveFreshnessAlertState(params: {
+  watcherHealth: WatcherHealth;
+  sseState: 'connected' | 'reconnecting' | 'error';
+  liveRevision: number;
+  appliedRevision: number;
+  isDelayedReconnecting: boolean;
+  reconciliationFailed?: boolean;
+  isUpdating?: boolean;
+  isHistoricalOrCompare?: boolean;
+}): FreshnessAlertState {
+  const {
+    watcherHealth,
+    sseState,
+    liveRevision,
+    appliedRevision,
+    isDelayedReconnecting,
+    reconciliationFailed = false,
+    isUpdating = false,
+    isHistoricalOrCompare = false,
+  } = params;
+
+  if (isHistoricalOrCompare) {
+    return {
+      kind: 'historical',
+      episodeKey: null,
+      shouldAutoOpen: false,
+      title: 'Viewing historical snapshot',
+      detail:
+        liveRevision > 0
+          ? `Working tree is at revision ${liveRevision}.`
+          : 'Live updates apply to the working tree view.',
+      canRetry: false,
+    };
+  }
+
+  if (reconciliationFailed) {
+    const rev = Math.max(liveRevision, appliedRevision);
+    return {
+      kind: 'confirmed_stale',
+      episodeKey: `stale:reconcile:${rev}`,
+      shouldAutoOpen: true,
+      title: 'Graph may be out of date',
+      detail:
+        appliedRevision > 0
+          ? `Sync paused at revision ${appliedRevision}. Retry to fetch the latest graph.`
+          : 'Sync paused after a refresh error. Retry to fetch the latest graph.',
+      canRetry: true,
+    };
+  }
+
+  if (
+    !isUpdating &&
+    appliedRevision > 0 &&
+    liveRevision > appliedRevision
+  ) {
+    return {
+      kind: 'confirmed_stale',
+      episodeKey: `stale:lag:${appliedRevision}->${liveRevision}`,
+      shouldAutoOpen: true,
+      title: 'Newer graph revision available',
+      detail: `Showing revision ${appliedRevision}; revision ${liveRevision} is ready.`,
+      canRetry: true,
+    };
+  }
+
+  if (isUpdating) {
+    return {
+      kind: 'updating',
+      episodeKey: null,
+      shouldAutoOpen: false,
+      title: 'Updating graph',
+      detail:
+        liveRevision > 0
+          ? `Refreshing to revision ${liveRevision}…`
+          : 'Refreshing repository graph…',
+      canRetry: false,
+    };
+  }
+
+  if (watcherHealth === 'disabled') {
+    return {
+      kind: 'watcher_disabled',
+      episodeKey: 'disabled',
+      shouldAutoOpen: false,
+      title: 'File watcher disabled',
+      detail: 'Started with --no-watch. Refresh manually after editing files.',
+      canRetry: true,
+    };
+  }
+
+  if (sseState === 'error' || isDelayedReconnecting || watcherHealth === 'degraded') {
+    const reason =
+      watcherHealth === 'degraded'
+        ? 'degraded'
+        : sseState === 'error'
+          ? 'error'
+          : 'delayed';
+    return {
+      kind: 'freshness_unknown',
+      episodeKey: `unknown:${reason}:${appliedRevision}`,
+      shouldAutoOpen: true,
+      title: 'Live freshness unconfirmed',
+      detail:
+        watcherHealth === 'degraded'
+          ? 'File watcher is degraded; recent edits may not appear automatically.'
+          : sseState === 'error'
+            ? 'Live event stream disconnected. Retry to check for updates.'
+            : 'Reconnecting to live event stream…',
+      canRetry: true,
+    };
+  }
+
+  return {
+    kind: 'live',
+    episodeKey: null,
+    shouldAutoOpen: false,
+    title: 'Graph is up to date',
+    detail:
+      liveRevision > 0
+        ? `Live watcher connected at revision ${liveRevision}.`
+        : 'Live watcher connected.',
+    canRetry: false,
+  };
+}
+
 /**
  * Resolves the display text, indicator color, and pulse animation for the live watcher badge.
  * Implements decoupled watcher health checks and a 2.0s SSE reconnection grace period.

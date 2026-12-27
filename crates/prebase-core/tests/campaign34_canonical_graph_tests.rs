@@ -407,6 +407,7 @@ fn test_schema_v1_1_0_and_legacy_v1_0_0_deserialization() {
             total_unresolved_references: 1,
             total_unsupported_files: 2,
             declared_coverage: None,
+            interface_coverage: None,
         },
     );
     assert_eq!(current_snap.schema_version, CURRENT_SCHEMA_VERSION);

@@ -1,4 +1,4 @@
-import { DependencyEdge, FileNode, RelationshipKind } from '../types/graph';
+import { DependencyEdge, FileNode, ProjectedRelationshipKind } from '../types/graph';
 import {
   findEntryPointCandidates,
   EntryPointCandidate,
@@ -7,7 +7,7 @@ import {
 export interface AreaEdgeContributingFilePair {
   sourceFileId: string;
   targetFileId: string;
-  relationshipKind: RelationshipKind;
+  relationshipKind: ProjectedRelationshipKind;
   evidenceSpecifier: string;
   line?: number;
 }
@@ -124,7 +124,7 @@ export function formatAreaEdgeSummarySentence(
   targetFilesCount: number,
   tgtName: string,
   edgeCount: number,
-  relationshipKinds: RelationshipKind[]
+  relationshipKinds: ProjectedRelationshipKind[]
 ): string {
   const kinds = new Set(relationshipKinds);
   let verb = 'have confirmed source relationships with';
@@ -138,6 +138,10 @@ export function formatAreaEdgeSummarySentence(
       verb = 'dynamically import';
     } else if (singleKind === 'TypeOnly') {
       verb = 'import type definitions from';
+    } else if (singleKind === 'Declared') {
+      verb = 'declare build or package links to';
+    } else if (singleKind === 'ApiContract') {
+      verb = 'have API or contract links to';
     }
   }
 

@@ -854,6 +854,7 @@ export const AiTaskPanel: React.FC<AiTaskPanelProps> = ({
                       ? formatAgentHandoffMarkdown({
                           result,
                           includeExcerpts: includeHandoffExcerpts,
+                          fallbackIssue: prepareArgs.issue,
                         })
                       : null;
 

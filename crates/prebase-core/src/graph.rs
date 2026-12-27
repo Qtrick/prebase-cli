@@ -2,8 +2,9 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::model::{
     AnalysisCoverage, AnalysisIssue, DeclaredEdge, DeclaredEvidence, DeclaredRelationCategory,
-    DependencyEdge, DependencyEvidence, FileNode, GraphSnapshot, RelationshipKind,
-    ResolutionStatus, WorkspaceMembership, CURRENT_SCHEMA_VERSION,
+    DependencyEdge, DependencyEvidence, FileNode, GraphSnapshot, InterfaceEdge, InterfaceEvidence,
+    InterfaceRelationCategory, RelationshipKind, ResolutionStatus, WorkspaceMembership,
+    CURRENT_SCHEMA_VERSION,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -12,6 +13,7 @@ pub struct CanonicalGraph {
     // Collision-free ordered pair key (source_file_id, target_file_id)
     edges: BTreeMap<(String, String), DependencyEdge>,
     declared_edges: BTreeMap<(String, String), DeclaredEdge>,
+    interface_edges: BTreeMap<(String, String), InterfaceEdge>,
     workspace_memberships: Vec<WorkspaceMembership>,
     issues: Vec<AnalysisIssue>,
 }
@@ -122,6 +124,10 @@ impl CanonicalGraph {
         self.declared_edges.len()
     }
 
+    pub fn interface_edge_count(&self) -> usize {
+        self.interface_edges.len()
+    }
+
     pub fn add_workspace_membership(&mut self, membership: WorkspaceMembership) {
         if !self.has_node(&membership.root_file_id) || !self.has_node(&membership.member_file_id) {
             return;
@@ -199,6 +205,54 @@ impl CanonicalGraph {
         });
     }
 
+    pub fn add_interface_edge(&mut self, mut edge: InterfaceEdge) {
+        if !self.nodes.contains_key(&edge.source_file_id)
+            || !self.nodes.contains_key(&edge.target_file_id)
+        {
+            return;
+        }
+        if edge.source_file_id == edge.target_file_id {
+            return;
+        }
+
+        let pair_key = (edge.source_file_id.clone(), edge.target_file_id.clone());
+        let edge_id = InterfaceEdge::make_edge_id(&edge.source_file_id, &edge.target_file_id);
+        if let Some(existing) = self.interface_edges.get_mut(&pair_key) {
+            existing.evidence.extend(edge.evidence);
+            existing.evidence.sort();
+            existing.evidence.dedup();
+            if edge.category.priority() > existing.category.priority() {
+                existing.category = edge.category;
+            }
+            existing.category =
+                InterfaceEdge::derive_summary_category(&existing.evidence, existing.category);
+        } else {
+            edge.evidence.sort();
+            edge.evidence.dedup();
+            edge.id = edge_id;
+            edge.category = InterfaceEdge::derive_summary_category(&edge.evidence, edge.category);
+            self.interface_edges.insert(pair_key, edge);
+        }
+    }
+
+    pub fn add_interface_evidence_or_edge(
+        &mut self,
+        source_id: &str,
+        target_id: &str,
+        evidence: InterfaceEvidence,
+        category: InterfaceRelationCategory,
+        resolution_status: ResolutionStatus,
+    ) {
+        self.add_interface_edge(InterfaceEdge {
+            id: InterfaceEdge::make_edge_id(source_id, target_id),
+            source_file_id: source_id.to_string(),
+            target_file_id: target_id.to_string(),
+            category,
+            resolution_status,
+            evidence: vec![evidence],
+        });
+    }
+
     pub fn build_snapshot(
         &self,
         repository_id: &str,
@@ -238,6 +292,10 @@ impl CanonicalGraph {
         let mut declared_edges: Vec<DeclaredEdge> = self.declared_edges.values().cloned().collect();
         declared_edges.sort_by(|a, b| a.id.cmp(&b.id));
 
+        let mut interface_edges: Vec<InterfaceEdge> =
+            self.interface_edges.values().cloned().collect();
+        interface_edges.sort_by(|a, b| a.id.cmp(&b.id));
+
         let mut workspace_memberships = self.workspace_memberships.clone();
         workspace_memberships.sort_by(|a, b| {
             a.root_file_id
@@ -260,6 +318,7 @@ impl CanonicalGraph {
             nodes,
             edges,
             declared_edges,
+            interface_edges,
             workspace_memberships,
             coverage,
             issues: self.issues.clone(),

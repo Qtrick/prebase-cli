@@ -4417,6 +4417,7 @@ async fn test_campaign06_relationship_overview_paths_cycles_schema_and_staleness
             make_edge("src/cycle2.ts", "src/cycle1.ts", "./cycle1"),
         ],
         declared_edges: vec![],
+        interface_edges: vec![],
         workspace_memberships: vec![],
         coverage: AnalysisCoverage {
             total_discovered: 8,

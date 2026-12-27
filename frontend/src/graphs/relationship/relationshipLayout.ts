@@ -1,5 +1,5 @@
 import { orderLaneSlots } from './laneOrdering';
-import { DependencyEdge, FileNode, RelationshipKind } from '../../types/graph';
+import { DependencyEdge, FileNode, ProjectedRelationshipKind } from '../../types/graph';
 import {
   DENSE_CARD_FOCUS_H,
   DENSE_CARD_FOCUS_W,
@@ -50,7 +50,7 @@ export interface LayoutEdge {
   arrowAngle: number;
   isMutual: boolean;
   isSelfLoop: boolean;
-  relationshipKind: RelationshipKind;
+  relationshipKind: ProjectedRelationshipKind;
 }
 
 export interface LayoutBounds {

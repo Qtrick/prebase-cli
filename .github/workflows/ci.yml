@@ -263,6 +263,9 @@ jobs:
       - name: Run Campaign 36 Declared Relationships and Agent Handoff Verification
         run: python3 scripts/verify_campaign36_declared_relationships_and_agent_handoff_browser.py
 
+      - name: Run Campaign 37 Cross-Language API Contracts and Freshness Verification
+        run: python3 scripts/verify_campaign37_api_contracts_and_freshness_browser.py
+
       - name: Run Performance Benchmarks
         run: ./scripts/benchmark.sh
 
@@ -356,6 +359,10 @@ jobs:
         env:
           PREBASE_BIN: target/release/prebase.exe
         run: |
+          python scripts/verify_watcher_feedback_loop.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/verify_behavioral_regression_browser.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/verify_ai_infrastructure_browser.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/verify_architecture_comparison_browser.py
@@ -419,6 +426,8 @@ jobs:
           python scripts/verify_campaign35_symbol_and_ai_browser.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/verify_campaign36_declared_relationships_and_agent_handoff_browser.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/verify_campaign37_api_contracts_and_freshness_browser.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload browser failure artifacts on failure

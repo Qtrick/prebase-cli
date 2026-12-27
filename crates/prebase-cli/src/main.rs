@@ -60,6 +60,8 @@ pub enum CliRelationshipScope {
     Source,
     #[value(name = "declared")]
     Declared,
+    #[value(name = "api")]
+    Api,
     #[value(name = "all")]
     All,
 }
@@ -69,6 +71,7 @@ impl From<CliRelationshipScope> for prebase_core::model::RelationshipScope {
         match s {
             CliRelationshipScope::Source => Self::Source,
             CliRelationshipScope::Declared => Self::Declared,
+            CliRelationshipScope::Api => Self::Api,
             CliRelationshipScope::All => Self::All,
         }
     }

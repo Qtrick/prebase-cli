@@ -3,6 +3,13 @@ import type { AiRequestResult, AgentHandoffPlan, EvidenceItem } from '../types/a
 export interface FormatAgentHandoffOptions {
   result: AiRequestResult;
   includeExcerpts: boolean;
+  fallbackIssue?: {
+    file_path: string;
+    issue_kind: string;
+    message?: string | null;
+    line?: number | null;
+    column?: number | null;
+  };
 }
 
 const MODE_LABELS: Record<AgentHandoffPlan['mode'], string> = {
@@ -66,6 +73,7 @@ export function countApprovedExcerpts(items: readonly EvidenceItem[]): number {
 export function formatAgentHandoffMarkdown({
   result,
   includeExcerpts,
+  fallbackIssue,
 }: FormatAgentHandoffOptions): string | null {
   if (result.output.task_kind !== 'analysis_issue_advice' || !result.output.agent_handoff) {
     return null;
@@ -95,6 +103,14 @@ export function formatAgentHandoffMarkdown({
   if (issueItem) {
     const fence = makeSafeFence(issueItem.text);
     lines.push(`${fence}text`, issueItem.text.trim(), fence);
+  } else if (fallbackIssue) {
+    const loc =
+      fallbackIssue.line != null
+        ? `${fallbackIssue.file_path}:${fallbackIssue.line}${fallbackIssue.column != null ? `:${fallbackIssue.column}` : ''}`
+        : fallbackIssue.file_path;
+    const recordText = `[${fallbackIssue.issue_kind}] ${loc}${fallbackIssue.message ? ` — ${fallbackIssue.message}` : ''}`;
+    const fence = makeSafeFence(recordText);
+    lines.push(`${fence}text`, recordText, fence);
   } else {
     const targetPath = result.provenance.context.kind;
     lines.push(`- Reported context: ${targetPath}`);

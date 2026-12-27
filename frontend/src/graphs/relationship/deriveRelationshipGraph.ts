@@ -148,7 +148,12 @@ export function deriveRelationshipGraph(
 
   // Pre-filter snapshot edges by relationship kind if requested
   const relevantEdges = filterKinds
-    ? snapshot.edges.filter((e) => filterKinds.includes(e.relationship_kind))
+    ? snapshot.edges.filter(
+        (e) =>
+          e.relationship_kind === 'Declared' ||
+          e.relationship_kind === 'ApiContract' ||
+          filterKinds.includes(e.relationship_kind)
+      )
     : snapshot.edges;
 
   // 1. Discover Direct Dependents (incoming: source -> focus) and Direct Dependencies (outgoing: focus -> target)
@@ -463,7 +468,12 @@ export function deriveAreaRelationshipGraph(
   }
 
   const relevantEdges = filterKinds
-    ? snapshot.edges.filter((e) => filterKinds.includes(e.relationship_kind))
+    ? snapshot.edges.filter(
+        (e) =>
+          e.relationship_kind === 'Declared' ||
+          e.relationship_kind === 'ApiContract' ||
+          filterKinds.includes(e.relationship_kind)
+      )
     : snapshot.edges;
 
   const includeDependents = direction === 'both' || direction === 'dependents';
