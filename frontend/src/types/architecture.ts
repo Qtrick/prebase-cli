@@ -1,7 +1,8 @@
-import { AnalysisCoverage, AreaCoupling, CycleGroup, DiagnosticsSummary } from './graph';
+import { AnalysisCoverage, AreaCoupling, CycleGroup, DiagnosticsSummary, RelationshipScope } from './graph';
 
 export type ArchitectureStatus = 'added' | 'removed' | 'changed' | 'unchanged';
 export type ArchitectureLens = 'files' | 'relationships' | 'areas' | 'cycles';
+export type ArchitectureLayer = 'source' | 'declared' | 'api' | 'operational';
 export interface FileCorrespondence {
   id: number;
   base_path: string | null;
@@ -10,6 +11,7 @@ export interface FileCorrespondence {
 }
 export interface RelationshipDelta {
   id: number;
+  layer?: ArchitectureLayer;
   source: number;
   target: number;
   status: ArchitectureStatus;
@@ -52,6 +54,8 @@ export interface ArchitectureComparison {
   computation_ms: number;
   delta: {
     analysis_policy: string;
+    scope?: RelationshipScope;
+    limitations?: string[];
     base_coverage: AnalysisCoverage;
     target_coverage: AnalysisCoverage;
     base_diagnostics: DiagnosticsSummary;

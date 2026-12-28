@@ -1,0 +1,850 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Component;
+
+use serde::{Deserialize, Serialize};
+
+use crate::engine::{is_valid_commit_hash, GitEngine};
+use crate::error::GitError;
+
+pub const COCHANGE_SCHEMA_VERSION: &str = "1.0.0";
+pub const COCHANGE_POLICY_VERSION: &str = "first-parent-v1";
+pub const DEFAULT_COMMIT_WINDOW: usize = 200;
+pub const MAX_COMMIT_WINDOW: usize = 1000;
+pub const DEFAULT_MAX_CHANGED_PATHS: usize = 50;
+pub const MAX_CHANGED_PATHS_CAP: usize = 500;
+pub const DEFAULT_MIN_SUPPORT: usize = 2;
+pub const DEFAULT_COCHANGE_LIMIT: usize = 25;
+pub const MAX_COCHANGE_LIMIT: usize = 100;
+pub const MAX_EVIDENCE_PER_PAIR: usize = 20;
+pub const MAX_OVERVIEW_AREA_PAIRS: usize = 50;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CochangeEntityKind {
+    File,
+    Area,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CochangeStatus {
+    Available,
+    InsufficientHistory,
+    NotCommitted,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResultCompleteness {
+    CompleteWindow,
+    PartialShallow,
+    PartialUnresolvedLineage,
+    PartialTruncated,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CochangeQuery {
+    pub entity_kind: CochangeEntityKind,
+    pub canonical_entity_id: Option<String>,
+    pub requested_commits: usize,
+    pub min_support: usize,
+    pub limit: usize,
+    pub max_changed_paths: usize,
+}
+
+impl Default for CochangeQuery {
+    fn default() -> Self {
+        Self {
+            entity_kind: CochangeEntityKind::File,
+            canonical_entity_id: None,
+            requested_commits: DEFAULT_COMMIT_WINDOW,
+            min_support: DEFAULT_MIN_SUPPORT,
+            limit: DEFAULT_COCHANGE_LIMIT,
+            max_changed_paths: DEFAULT_MAX_CHANGED_PATHS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CochangeQueryInfo {
+    pub entity_kind: CochangeEntityKind,
+    pub canonical_entity_id: Option<String>,
+    pub requested_commits: usize,
+    pub min_support: usize,
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CochangeSampleMetadata {
+    pub anchor_commit: String,
+    pub traversal_policy: String,
+    pub policy_version: String,
+    pub max_changed_paths: usize,
+    pub requested_commits: usize,
+    pub visited_commits: usize,
+    pub included_commits: usize,
+    pub skipped_roots: usize,
+    pub skipped_merges: usize,
+    pub skipped_bulk: usize,
+    pub skipped_empty: usize,
+    pub skipped_unavailable: usize,
+    pub excluded_path_count: usize,
+    pub unresolved_lineage_count: usize,
+    pub shallow: bool,
+    pub scan_truncated: bool,
+    pub result_completeness: ResultCompleteness,
+    pub earliest_included_commit: Option<String>,
+    pub coverage_summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CochangeEvidenceItem {
+    pub commit_sha: String,
+    pub committed_at: String,
+    pub summary: String,
+    pub entity_a_path: String,
+    pub entity_b_path: String,
+    pub mapping_basis_a: String,
+    pub mapping_basis_b: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CochangeAssociation {
+    pub pair_id: String,
+    pub entity_a: String,
+    pub entity_b: String,
+    pub changes_a: usize,
+    pub changes_b: usize,
+    pub shared_changes: usize,
+    pub jaccard: Option<f64>,
+    pub a_conditioned_fraction: Option<f64>,
+    pub b_conditioned_fraction: Option<f64>,
+    pub evidence_count: usize,
+    pub evidence_truncated: bool,
+    pub evidence: Vec<CochangeEvidenceItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HistoricalAssociationResponse {
+    pub schema_version: String,
+    pub repository_id: String,
+    pub query: CochangeQueryInfo,
+    pub sample: CochangeSampleMetadata,
+    pub entity_touch_count: Option<usize>,
+    pub status: CochangeStatus,
+    pub associations: Vec<CochangeAssociation>,
+    pub total_matching: usize,
+    pub returned: usize,
+    pub result_truncated: bool,
+    pub limitations: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TouchRecord {
+    pub anchor_file_id: String,
+    pub historical_path: String,
+    pub mapping_basis: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitObservation {
+    pub commit_sha: String,
+    pub committed_at: String,
+    pub summary: String,
+    pub touches: Vec<TouchRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirstParentHistorySample {
+    pub sample: CochangeSampleMetadata,
+    pub observations: Vec<CommitObservation>,
+}
+
+impl FirstParentHistorySample {
+    pub fn approx_bytes(&self) -> usize {
+        let mut total = std::mem::size_of::<Self>() + self.sample.coverage_summary.len();
+        for obs in &self.observations {
+            total += obs.commit_sha.len() + obs.committed_at.len() + obs.summary.len();
+            for t in &obs.touches {
+                total += t.anchor_file_id.len() + t.historical_path.len() + 16;
+            }
+        }
+        total
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RawDiffOp {
+    Add(String),
+    Modify(String),
+    Delete(String),
+    TypeChange(String),
+    Rename { old: String, new: String },
+    Copy { new: String },
+}
+
+#[derive(Debug, Clone)]
+struct RawCommitMeta {
+    sha: String,
+    parents: Vec<String>,
+    committed_at: String,
+    summary: String,
+}
+
+fn sanitize_commit_summary(raw: &str) -> String {
+    let first_line = raw.lines().next().unwrap_or("");
+    let cleaned: String = first_line
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(120)
+        .collect();
+    cleaned.trim().to_string()
+}
+
+fn is_safe_git_rel_path(path: &str) -> bool {
+    if path.is_empty() || path.starts_with('/') || path.contains('\0') {
+        return false;
+    }
+    if path.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let p = std::path::Path::new(path);
+    for comp in p.components() {
+        match comp {
+            Component::Normal(_) => {}
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    true
+}
+
+fn parse_first_parent_log(bytes: &[u8]) -> Vec<RawCommitMeta> {
+    let mut commits = Vec::new();
+    for record in bytes.split(|&b| b == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(record);
+        let trimmed = text.trim_start_matches('\n');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.splitn(4, '\x1f');
+        let sha = parts.next().unwrap_or("").trim().to_string();
+        if !is_valid_commit_hash(&sha) {
+            continue;
+        }
+        let parents_str = parts.next().unwrap_or("").trim();
+        let parents: Vec<String> = parents_str
+            .split_whitespace()
+            .filter(|p| is_valid_commit_hash(p))
+            .map(|p| p.to_string())
+            .collect();
+        let committed_at = parts.next().unwrap_or("").trim().to_string();
+        let summary = sanitize_commit_summary(parts.next().unwrap_or(""));
+        commits.push(RawCommitMeta {
+            sha,
+            parents,
+            committed_at,
+            summary,
+        });
+    }
+    commits
+}
+
+fn parse_diff_tree_stdin_z(bytes: &[u8]) -> HashMap<String, Vec<RawDiffOp>> {
+    let mut per_commit: HashMap<String, Vec<RawDiffOp>> = HashMap::new();
+    let tokens: Vec<&[u8]> = bytes.split(|&b| b == 0).collect();
+    let mut idx = 0usize;
+    let mut current_commit: Option<String> = None;
+
+    while idx < tokens.len() {
+        let tok = tokens[idx];
+        if tok.is_empty() {
+            idx += 1;
+            continue;
+        }
+        let tok_str = match std::str::from_utf8(tok) {
+            Ok(s) => s.trim(),
+            Err(_) => {
+                idx += 1;
+                continue;
+            }
+        };
+        if is_valid_commit_hash(tok_str) {
+            let sha = tok_str.to_string();
+            per_commit.entry(sha.clone()).or_default();
+            current_commit = Some(sha);
+            idx += 1;
+            continue;
+        }
+        let Some(ref commit_sha) = current_commit else {
+            idx += 1;
+            continue;
+        };
+        let status_char = tok_str.chars().next().unwrap_or(' ');
+        match status_char {
+            'A' | 'M' | 'D' | 'T' => {
+                if let Some(path_bytes) = tokens.get(idx + 1) {
+                    if let Ok(path) = std::str::from_utf8(path_bytes) {
+                        if let Some(ops) = per_commit.get_mut(commit_sha) {
+                            let p = path.to_string();
+                            match status_char {
+                                'A' => ops.push(RawDiffOp::Add(p)),
+                                'M' => ops.push(RawDiffOp::Modify(p)),
+                                'D' => ops.push(RawDiffOp::Delete(p)),
+                                'T' => ops.push(RawDiffOp::TypeChange(p)),
+                                _ => {}
+                            }
+                        }
+                    }
+                    idx += 2;
+                } else {
+                    idx += 1;
+                }
+            }
+            'R' | 'C' => {
+                if let (Some(old_b), Some(new_b)) = (tokens.get(idx + 1), tokens.get(idx + 2)) {
+                    if let (Ok(old_p), Ok(new_p)) =
+                        (std::str::from_utf8(old_b), std::str::from_utf8(new_b))
+                    {
+                        if let Some(ops) = per_commit.get_mut(commit_sha) {
+                            if status_char == 'R' {
+                                ops.push(RawDiffOp::Rename {
+                                    old: old_p.to_string(),
+                                    new: new_p.to_string(),
+                                });
+                            } else {
+                                ops.push(RawDiffOp::Copy {
+                                    new: new_p.to_string(),
+                                });
+                            }
+                        }
+                    }
+                    idx += 3;
+                } else {
+                    idx += 1;
+                }
+            }
+            _ => {
+                idx += 1;
+            }
+        }
+    }
+
+    per_commit
+}
+
+/// Sample first-parent Git history from a pinned commit anchor, tracking reverse
+/// rename-aware file identities back through adjacent first-parent trees.
+pub fn sample_first_parent_history(
+    engine: &GitEngine,
+    anchor_commit: &str,
+    anchor_files: &[String],
+    requested_commits: usize,
+    max_changed_paths: usize,
+    is_excluded: &dyn Fn(&str) -> bool,
+) -> Result<FirstParentHistorySample, GitError> {
+    if !is_valid_commit_hash(anchor_commit) {
+        return Err(GitError::InvalidRevision(format!(
+            "Anchor must be a valid commit hash: {anchor_commit}"
+        )));
+    }
+    let req_commits = requested_commits.clamp(1, MAX_COMMIT_WINDOW);
+    let max_paths = max_changed_paths.clamp(1, MAX_CHANGED_PATHS_CAP);
+    let shallow = engine.shallow_state_marker().is_some();
+
+    let max_count_arg = format!("--max-count={}", req_commits + 1);
+    let log_bytes = engine.run_git_cmd(&[
+        "log",
+        "--first-parent",
+        &max_count_arg,
+        "-z",
+        "--format=%H%x1f%P%x1f%cI%x1f%s",
+        anchor_commit,
+    ])?;
+
+    let mut raw_commits = parse_first_parent_log(&log_bytes);
+    let scan_truncated = raw_commits.len() > req_commits;
+    if scan_truncated {
+        raw_commits.truncate(req_commits);
+    }
+    let visited_commits = raw_commits.len();
+
+    let mut stdin_pairs = String::new();
+    for c in &raw_commits {
+        if let Some(first_parent) = c.parents.first() {
+            stdin_pairs.push_str(&c.sha);
+            stdin_pairs.push(' ');
+            stdin_pairs.push_str(first_parent);
+            stdin_pairs.push('\n');
+        }
+    }
+
+    let diff_map = if stdin_pairs.is_empty() {
+        HashMap::new()
+    } else {
+        let diff_bytes = engine.run_git_cmd_with_stdin(
+            &[
+                "-c",
+                "diff.renameLimit=200",
+                "diff-tree",
+                "--stdin",
+                "-z",
+                "-r",
+                "--name-status",
+                "-M50%",
+            ],
+            stdin_pairs.as_bytes(),
+        )?;
+        parse_diff_tree_stdin_z(&diff_bytes)
+    };
+
+    // Map current historical path -> anchor_file_id.
+    let mut identity_map: HashMap<String, String> = anchor_files
+        .iter()
+        .map(|f| (f.clone(), f.clone()))
+        .collect();
+
+    let mut skipped_roots = 0usize;
+    let mut skipped_merges = 0usize;
+    let mut skipped_bulk = 0usize;
+    let mut skipped_empty = 0usize;
+    let mut skipped_unavailable = 0usize;
+    let mut excluded_path_count = 0usize;
+    let mut unresolved_lineage_count = 0usize;
+    let mut included_commits = 0usize;
+    let mut earliest_included_commit: Option<String> = None;
+    let mut observations = Vec::new();
+
+    for commit in &raw_commits {
+        if commit.parents.is_empty() {
+            if shallow {
+                skipped_unavailable += 1;
+            } else {
+                skipped_roots += 1;
+            }
+            break;
+        }
+
+        let Some(ops) = diff_map.get(&commit.sha) else {
+            skipped_unavailable += 1;
+            continue;
+        };
+
+        let is_merge = commit.parents.len() > 1;
+        let is_bulk = ops.len() > max_paths;
+
+        if is_merge {
+            skipped_merges += 1;
+            apply_lineage_updates(ops, &mut identity_map, &mut unresolved_lineage_count);
+            continue;
+        }
+        if is_bulk {
+            skipped_bulk += 1;
+            apply_lineage_updates(ops, &mut identity_map, &mut unresolved_lineage_count);
+            continue;
+        }
+
+        // Eligible single-parent commit: record observations against pre-update identity_map.
+        let mut touches_by_id: BTreeMap<String, TouchRecord> = BTreeMap::new();
+        for op in ops {
+            match op {
+                RawDiffOp::Modify(p) | RawDiffOp::TypeChange(p) | RawDiffOp::Add(p) => {
+                    if !is_safe_git_rel_path(p) || is_excluded(p) {
+                        excluded_path_count += 1;
+                        continue;
+                    }
+                    if let Some(anchor_id) = identity_map.get(p) {
+                        touches_by_id
+                            .entry(anchor_id.clone())
+                            .or_insert_with(|| TouchRecord {
+                                anchor_file_id: anchor_id.clone(),
+                                historical_path: p.clone(),
+                                mapping_basis: "exact_path",
+                            });
+                    }
+                }
+                RawDiffOp::Copy { new } => {
+                    if !is_safe_git_rel_path(new) || is_excluded(new) {
+                        excluded_path_count += 1;
+                        continue;
+                    }
+                    if let Some(anchor_id) = identity_map.get(new) {
+                        touches_by_id
+                            .entry(anchor_id.clone())
+                            .or_insert_with(|| TouchRecord {
+                                anchor_file_id: anchor_id.clone(),
+                                historical_path: new.clone(),
+                                mapping_basis: "exact_path",
+                            });
+                    }
+                }
+                RawDiffOp::Rename { old: _, new } => {
+                    if !is_safe_git_rel_path(new) || is_excluded(new) {
+                        excluded_path_count += 1;
+                        continue;
+                    }
+                    if let Some(anchor_id) = identity_map.get(new) {
+                        touches_by_id.insert(
+                            anchor_id.clone(),
+                            TouchRecord {
+                                anchor_file_id: anchor_id.clone(),
+                                historical_path: new.clone(),
+                                mapping_basis: "git_rename",
+                            },
+                        );
+                    }
+                }
+                RawDiffOp::Delete(p) => {
+                    if !is_safe_git_rel_path(p) || is_excluded(p) {
+                        excluded_path_count += 1;
+                    }
+                }
+            }
+        }
+
+        apply_lineage_updates(ops, &mut identity_map, &mut unresolved_lineage_count);
+
+        if touches_by_id.is_empty() {
+            skipped_empty += 1;
+        } else {
+            included_commits += 1;
+            earliest_included_commit = Some(commit.sha.clone());
+            observations.push(CommitObservation {
+                commit_sha: commit.sha.clone(),
+                committed_at: commit.committed_at.clone(),
+                summary: commit.summary.clone(),
+                touches: touches_by_id.into_values().collect(),
+            });
+        }
+    }
+
+    let result_completeness = if skipped_unavailable > 0 {
+        if shallow {
+            ResultCompleteness::PartialShallow
+        } else {
+            ResultCompleteness::PartialTruncated
+        }
+    } else if unresolved_lineage_count > 0 {
+        ResultCompleteness::PartialUnresolvedLineage
+    } else if shallow && visited_commits < req_commits {
+        ResultCompleteness::PartialShallow
+    } else {
+        ResultCompleteness::CompleteWindow
+    };
+
+    let short_anchor = &anchor_commit[..anchor_commit.len().min(7)];
+    let mut exclusions = Vec::new();
+    if skipped_merges > 0 {
+        exclusions.push("merges");
+    }
+    if skipped_roots > 0 {
+        exclusions.push("initial root");
+    }
+    if skipped_bulk > 0 {
+        exclusions.push("broad changes");
+    }
+    let excl_clause = if exclusions.is_empty() {
+        String::new()
+    } else {
+        format!("; {} excluded", exclusions.join(", "))
+    };
+    let coverage_summary = format!(
+        "First-parent history through {short_anchor}; {visited_commits} commits visited, {included_commits} usable changes{excl_clause}; uncommitted edits not included."
+    );
+
+    Ok(FirstParentHistorySample {
+        sample: CochangeSampleMetadata {
+            anchor_commit: anchor_commit.to_string(),
+            traversal_policy: "first_parent".to_string(),
+            policy_version: COCHANGE_POLICY_VERSION.to_string(),
+            max_changed_paths: max_paths,
+            requested_commits: req_commits,
+            visited_commits,
+            included_commits,
+            skipped_roots,
+            skipped_merges,
+            skipped_bulk,
+            skipped_empty,
+            skipped_unavailable,
+            excluded_path_count,
+            unresolved_lineage_count,
+            shallow,
+            scan_truncated,
+            result_completeness,
+            earliest_included_commit,
+            coverage_summary,
+        },
+        observations,
+    })
+}
+
+/// Atomically updates `identity_map` from newer commit -> first parent.
+/// Stops lineage on `Add` and `Copy` (preventing path-reuse bleed-through),
+/// transfers identity on unambiguous 1-to-1 `Rename`, and drops colliding targets.
+fn apply_lineage_updates(
+    ops: &[RawDiffOp],
+    identity_map: &mut HashMap<String, String>,
+    unresolved_lineage_count: &mut usize,
+) {
+    let mut to_remove: Vec<String> = Vec::new();
+    let mut rename_targets: HashMap<String, Vec<String>> = HashMap::new();
+    let mut occupied_non_renamed: HashSet<String> = HashSet::new();
+
+    for op in ops {
+        match op {
+            RawDiffOp::Add(p) => {
+                to_remove.push(p.clone());
+            }
+            RawDiffOp::Copy { new } => {
+                to_remove.push(new.clone());
+            }
+            RawDiffOp::Rename { old, new } => {
+                to_remove.push(new.clone());
+                if let Some(anchor_id) = identity_map.get(new) {
+                    rename_targets
+                        .entry(old.clone())
+                        .or_default()
+                        .push(anchor_id.clone());
+                }
+            }
+            RawDiffOp::Modify(p) | RawDiffOp::TypeChange(p) | RawDiffOp::Delete(p) => {
+                occupied_non_renamed.insert(p.clone());
+            }
+        }
+    }
+
+    for k in &to_remove {
+        identity_map.remove(k);
+    }
+
+    for (old_path, anchor_ids) in rename_targets {
+        if anchor_ids.len() > 1
+            || occupied_non_renamed.contains(&old_path)
+            || identity_map.contains_key(&old_path)
+        {
+            *unresolved_lineage_count += 1;
+            identity_map.remove(&old_path);
+        } else if let Some(anchor_id) = anchor_ids.into_iter().next() {
+            identity_map.insert(old_path, anchor_id);
+        }
+    }
+}
+
+fn canonical_pair_id(a: &str, b: &str) -> String {
+    let (first, second) = if a <= b { (a, b) } else { (b, a) };
+    format!("{}:{first}|{}:{second}", first.len(), second.len())
+}
+
+fn round_ratio(num: usize, den: usize) -> Option<f64> {
+    if den == 0 {
+        None
+    } else {
+        Some(((num as f64 / den as f64) * 10_000.0).round() / 10_000.0)
+    }
+}
+
+fn cmp_rational_desc(n1: usize, d1: usize, n2: usize, d2: usize) -> std::cmp::Ordering {
+    match (d1, d2) {
+        (0, 0) => std::cmp::Ordering::Equal,
+        (0, _) => std::cmp::Ordering::Greater,
+        (_, 0) => std::cmp::Ordering::Less,
+        _ => ((n2 as u128) * (d1 as u128)).cmp(&((n1 as u128) * (d2 as u128))),
+    }
+}
+
+/// Aggregate a pinned `FirstParentHistorySample` into deterministic co-change
+/// associations for a file, an area, or repository-wide area pairs.
+pub fn query_cochange(
+    sample: &FirstParentHistorySample,
+    repository_id: &str,
+    query: &CochangeQuery,
+    file_to_area: &dyn Fn(&str) -> String,
+) -> HistoricalAssociationResponse {
+    let min_support = query.min_support.clamp(1, 100);
+    let mut limit = query.limit.clamp(1, MAX_COCHANGE_LIMIT);
+    if query.entity_kind == CochangeEntityKind::Area && query.canonical_entity_id.is_none() {
+        limit = limit.min(MAX_OVERVIEW_AREA_PAIRS);
+    }
+
+    let mut entity_touches: BTreeMap<String, usize> = BTreeMap::new();
+    let mut pair_counts: BTreeMap<(String, String), (usize, Vec<CochangeEvidenceItem>)> =
+        BTreeMap::new();
+
+    for obs in &sample.observations {
+        // Map commit touches to distinct entities for the requested kind.
+        let mut commit_entities: BTreeMap<String, (String, &'static str)> = BTreeMap::new();
+        for t in &obs.touches {
+            let entity_id = match query.entity_kind {
+                CochangeEntityKind::File => t.anchor_file_id.clone(),
+                CochangeEntityKind::Area => file_to_area(&t.anchor_file_id),
+            };
+            commit_entities
+                .entry(entity_id)
+                .or_insert_with(|| (t.historical_path.clone(), t.mapping_basis));
+        }
+
+        for eid in commit_entities.keys() {
+            *entity_touches.entry(eid.clone()).or_insert(0) += 1;
+        }
+
+        if let Some(ref focus) = query.canonical_entity_id {
+            let Some((focus_path, focus_basis)) = commit_entities.get(focus).cloned() else {
+                continue;
+            };
+            for (other, (other_path, other_basis)) in &commit_entities {
+                if other == focus {
+                    continue;
+                }
+                let (ea, eb, pa, pb, ba, bb) = if focus <= other {
+                    (
+                        focus.clone(),
+                        other.clone(),
+                        focus_path.clone(),
+                        other_path.clone(),
+                        focus_basis,
+                        *other_basis,
+                    )
+                } else {
+                    (
+                        other.clone(),
+                        focus.clone(),
+                        other_path.clone(),
+                        focus_path.clone(),
+                        *other_basis,
+                        focus_basis,
+                    )
+                };
+                let entry = pair_counts
+                    .entry((ea, eb))
+                    .or_insert_with(|| (0, Vec::new()));
+                entry.0 += 1;
+                if entry.1.len() < MAX_EVIDENCE_PER_PAIR {
+                    entry.1.push(CochangeEvidenceItem {
+                        commit_sha: obs.commit_sha.clone(),
+                        committed_at: obs.committed_at.clone(),
+                        summary: obs.summary.clone(),
+                        entity_a_path: pa,
+                        entity_b_path: pb,
+                        mapping_basis_a: ba.to_string(),
+                        mapping_basis_b: bb.to_string(),
+                    });
+                }
+            }
+        } else {
+            let keys: Vec<(String, (String, &'static str))> = commit_entities.into_iter().collect();
+            for i in 0..keys.len() {
+                for j in (i + 1)..keys.len() {
+                    let (ea, (pa, ba)) = &keys[i];
+                    let (eb, (pb, bb)) = &keys[j];
+                    let entry = pair_counts
+                        .entry((ea.clone(), eb.clone()))
+                        .or_insert_with(|| (0, Vec::new()));
+                    entry.0 += 1;
+                    if entry.1.len() < MAX_EVIDENCE_PER_PAIR {
+                        entry.1.push(CochangeEvidenceItem {
+                            commit_sha: obs.commit_sha.clone(),
+                            committed_at: obs.committed_at.clone(),
+                            summary: obs.summary.clone(),
+                            entity_a_path: pa.clone(),
+                            entity_b_path: pb.clone(),
+                            mapping_basis_a: ba.to_string(),
+                            mapping_basis_b: bb.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let mut rows: Vec<(usize, usize, CochangeAssociation)> = Vec::new();
+    for ((ea, eb), (shared, evidence)) in pair_counts {
+        if shared < min_support {
+            continue;
+        }
+        let na = *entity_touches.get(&ea).unwrap_or(&0);
+        let nb = *entity_touches.get(&eb).unwrap_or(&0);
+        let union = na + nb - shared;
+        let assoc = CochangeAssociation {
+            pair_id: canonical_pair_id(&ea, &eb),
+            entity_a: ea,
+            entity_b: eb,
+            changes_a: na,
+            changes_b: nb,
+            shared_changes: shared,
+            jaccard: round_ratio(shared, union),
+            a_conditioned_fraction: round_ratio(shared, na),
+            b_conditioned_fraction: round_ratio(shared, nb),
+            evidence_count: shared,
+            evidence_truncated: shared > evidence.len(),
+            evidence,
+        };
+        rows.push((shared, union, assoc));
+    }
+
+    rows.sort_by(|(s1, u1, a1), (s2, u2, a2)| {
+        s2.cmp(s1)
+            .then_with(|| cmp_rational_desc(*s1, *u1, *s2, *u2))
+            .then_with(|| a1.entity_a.cmp(&a2.entity_a))
+            .then_with(|| a1.entity_b.cmp(&a2.entity_b))
+    });
+
+    let total_matching = rows.len();
+    let result_truncated = total_matching > limit;
+    let associations: Vec<CochangeAssociation> =
+        rows.into_iter().take(limit).map(|(_, _, a)| a).collect();
+    let returned = associations.len();
+
+    let entity_touch_count = query
+        .canonical_entity_id
+        .as_ref()
+        .map(|id| *entity_touches.get(id).unwrap_or(&0));
+
+    let status = if sample.sample.included_commits < 2
+        || (sample.sample.shallow && sample.sample.included_commits < min_support)
+    {
+        CochangeStatus::InsufficientHistory
+    } else {
+        CochangeStatus::Available
+    };
+
+    let mut limitations = vec![
+        "Historical co-change is empirical correlation in Git history, not proof of static dependency, runtime execution, or causality.".to_string(),
+        "First-parent traversal excludes side-branch-only commits, merge commits, initial root commits, broad commits, and uncommitted working-tree edits.".to_string(),
+    ];
+    if sample.sample.shallow {
+        limitations.push(
+            "Repository is a shallow clone; history stops at the shallow boundary.".to_string(),
+        );
+    }
+    if sample.sample.unresolved_lineage_count > 0 {
+        limitations.push(format!(
+            "{} rename/collision lineage transition(s) could not be safely bridged and were stopped at the boundary.",
+            sample.sample.unresolved_lineage_count
+        ));
+    }
+
+    HistoricalAssociationResponse {
+        schema_version: COCHANGE_SCHEMA_VERSION.to_string(),
+        repository_id: repository_id.to_string(),
+        query: CochangeQueryInfo {
+            entity_kind: query.entity_kind,
+            canonical_entity_id: query.canonical_entity_id.clone(),
+            requested_commits: sample.sample.requested_commits,
+            min_support,
+            limit,
+        },
+        sample: sample.sample.clone(),
+        entity_touch_count,
+        status,
+        associations,
+        total_matching,
+        returned,
+        result_truncated,
+        limitations,
+    }
+}

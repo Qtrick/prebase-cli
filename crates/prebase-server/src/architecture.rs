@@ -8,7 +8,8 @@ use axum::{
     Json,
 };
 use prebase_core::{
-    architecture::{compare_architecture, ArchitectureDelta, DeltaCounts, DeltaStatus},
+    architecture::{compare_architecture_with_scope, ArchitectureDelta, DeltaCounts, DeltaStatus},
+    model::RelationshipScope,
     scanner::RepositoryScanner,
 };
 use prebase_git::{is_valid_commit_hash, ComparisonFileStatus, ComparisonMode};
@@ -24,6 +25,7 @@ pub struct ArchitectureQuery {
     pub merge_base: Option<String>,
     pub commit: Option<String>,
     pub parent: Option<usize>,
+    pub scope: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,6 +48,19 @@ pub async fn handle_architecture_compare(
             StatusCode::BAD_REQUEST,
             "Use pinned full commit IDs and a valid comparison mode or commit parent.".into(),
         )
+    };
+    let scope = match query.scope.as_deref() {
+        None | Some("source") => RelationshipScope::Source,
+        Some("declared") => RelationshipScope::Declared,
+        Some("api") => RelationshipScope::Api,
+        Some("operational") => RelationshipScope::Operational,
+        Some("all") => RelationshipScope::All,
+        Some(_) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Invalid scope (expected source, declared, api, operational, or all).".into(),
+            ))
+        }
     };
     let (base, target, files, semantics, parent) = if let Some(commit) = query.commit {
         if !is_valid_commit_hash(&commit)
@@ -126,7 +141,7 @@ pub async fn handle_architecture_compare(
             None,
         )
     };
-    compute_architecture_for_pair(&state, base, target, files, semantics, parent)
+    compute_architecture_for_pair_with_scope(&state, base, target, files, semantics, parent, scope)
         .await
         .map(|arc| Json((*arc).clone()))
 }
@@ -139,8 +154,29 @@ pub async fn compute_architecture_for_pair(
     semantics: String,
     selected_parent: Option<usize>,
 ) -> Result<Arc<ArchitectureComparison>, (StatusCode, String)> {
+    compute_architecture_for_pair_with_scope(
+        state,
+        base,
+        target,
+        files,
+        semantics,
+        selected_parent,
+        RelationshipScope::Source,
+    )
+    .await
+}
+
+pub async fn compute_architecture_for_pair_with_scope(
+    state: &Arc<AppState>,
+    base: Option<String>,
+    target: String,
+    files: Vec<prebase_git::model::ComparisonFileEntry>,
+    semantics: String,
+    selected_parent: Option<usize>,
+    scope: RelationshipScope,
+) -> Result<Arc<ArchitectureComparison>, (StatusCode, String)> {
     let cache_key = format!(
-        "architecture-v1:{}:{target}:{semantics}:{selected_parent:?}",
+        "architecture-v2:{}:{target}:{semantics}:{selected_parent:?}:{scope:?}",
         base.as_deref().unwrap_or("empty")
     );
     if let Some(cached) = state.architecture_cache.lock().unwrap().get(&cache_key) {
@@ -157,7 +193,19 @@ pub async fn compute_architecture_for_pair(
         .iter()
         .chain(std::iter::once(&target_analysis))
     {
-        if analysis.snapshot.nodes.len() > 50_000 || analysis.snapshot.edges.len() > 100_000 {
+        let scoped_edges = match scope {
+            RelationshipScope::Source => analysis.snapshot.edges.len(),
+            RelationshipScope::Declared => analysis.snapshot.declared_edges.len(),
+            RelationshipScope::Api => analysis.snapshot.interface_edges.len(),
+            RelationshipScope::Operational => analysis.snapshot.operational_edges.len(),
+            RelationshipScope::All => {
+                analysis.snapshot.edges.len()
+                    + analysis.snapshot.declared_edges.len()
+                    + analysis.snapshot.interface_edges.len()
+                    + analysis.snapshot.operational_edges.len()
+            }
+        };
+        if analysis.snapshot.nodes.len() > 50_000 || scoped_edges > 100_000 {
             return Err((StatusCode::UNPROCESSABLE_ENTITY,"Structural comparison exceeds the local detail limit. Inspect the individual revisions instead.".into()));
         }
     }
@@ -181,10 +229,11 @@ pub async fn compute_architecture_for_pair(
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let started = std::time::Instant::now();
-        let delta = compare_architecture(
+        let delta = compare_architecture_with_scope(
             base_analysis.as_ref().map(|s| s.snapshot.as_ref()),
             &target_analysis.snapshot,
             &renames,
+            scope,
         );
         ArchitectureComparison {
             repository_id: target_analysis.snapshot.repository_id.clone(),

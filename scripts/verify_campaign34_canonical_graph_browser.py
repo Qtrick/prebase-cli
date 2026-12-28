@@ -166,7 +166,7 @@ def main() -> None:
             cov_box.wait_for(state="visible", timeout=10000)
             cov_text = cov_box.inner_text()
             assert "static source references" in cov_text.lower(), f"Unexpected coverage text: {cov_text}"
-            assert "not indexed yet" in cov_text, f"Expected honest roadmap note: {cov_text}"
+            assert "not measured" in cov_text and "sampled on request" in cov_text, f"Expected honest coverage note: {cov_text}"
 
             # 2. Switch to 2D Area map & verify Edge Legend toggle
             page.locator("button.mode-btn:has-text('2D Graph')").click()

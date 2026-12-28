@@ -94,6 +94,14 @@ pub struct RelatedChecksResponse {
     pub limitations: Vec<String>,
 }
 
+fn is_test_ref_evidence(ev: &crate::model::OperationalEvidence) -> bool {
+    ev.mechanism.contains("test")
+        || ev
+            .role_or_suite
+            .as_deref()
+            .is_some_and(|r| r.contains("test"))
+}
+
 pub fn query_related_checks(
     index: &GraphIndex,
     snapshot_kind: &str,
@@ -110,11 +118,23 @@ pub fn query_related_checks(
     let mut direct_test_files: BTreeSet<String> = BTreeSet::new();
 
     for oedge in index.get_operational_incoming_edges(file_id) {
-        if oedge.category == OperationalRelationCategory::TestReference {
+        let matching_ev: Vec<_> = oedge
+            .evidence
+            .iter()
+            .filter(|e| is_test_ref_evidence(e))
+            .collect();
+        if oedge.category == OperationalRelationCategory::TestReference || !matching_ev.is_empty() {
             direct_test_files.insert(oedge.source_file_id.clone());
-            let first_ev = oedge.evidence.first();
-            let all_type_only =
-                !oedge.evidence.is_empty() && oedge.evidence.iter().all(|e| e.is_type_only);
+            let first_ev = matching_ev
+                .first()
+                .copied()
+                .or_else(|| oedge.evidence.first());
+            let ev_pool = if matching_ev.is_empty() {
+                oedge.evidence.iter().collect::<Vec<_>>()
+            } else {
+                matching_ev
+            };
+            let all_type_only = !ev_pool.is_empty() && ev_pool.iter().all(|e| e.is_type_only);
             direct_references.push(DirectTestReference {
                 test_file: oedge.source_file_id.clone(),
                 classification: if all_type_only {
@@ -134,31 +154,46 @@ pub fn query_related_checks(
     }
     direct_references.sort_by(|a, b| a.test_file.cmp(&b.test_file));
 
-    // Bounded reverse BFS over source dependencies to find indirect tests
+    // Bounded reverse BFS over source dependencies to find indirect tests using predecessor map
+    const MAX_BFS_VISITED: usize = 2000;
     let mut possible_impact = Vec::new();
     let mut visited: HashSet<String> = HashSet::new();
+    let mut predecessor: std::collections::HashMap<String, (String, String)> =
+        std::collections::HashMap::new();
+    let mut traversal_cap_reached = false;
     visited.insert(file_id.to_string());
-    let mut queue: VecDeque<(String, Vec<String>, usize)> = VecDeque::new();
-    queue.push_back((file_id.to_string(), vec![file_id.to_string()], 0));
+    let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+    queue.push_back((file_id.to_string(), 0));
 
-    while let Some((curr, path, d)) = queue.pop_front() {
-        if d >= bounded_depth || visited.len() >= 2000 {
+    while let Some((curr, d)) = queue.pop_front() {
+        if d >= bounded_depth {
             continue;
         }
-        // Check incoming test references on intermediate consumer `curr`
         if curr != file_id {
             for oedge in index.get_operational_incoming_edges(&curr) {
-                if oedge.category == OperationalRelationCategory::TestReference
-                    && !direct_test_files.contains(&oedge.source_file_id)
-                {
-                    let mut full_path = path.clone();
-                    full_path.push(oedge.source_file_id.clone());
+                let has_test_ref = oedge.category == OperationalRelationCategory::TestReference
+                    || oedge.evidence.iter().any(is_test_ref_evidence);
+                if has_test_ref && !direct_test_files.contains(&oedge.source_file_id) {
+                    // Reconstruct shortest witness path and collect traversed source edge IDs
+                    let mut chain_nodes = vec![oedge.source_file_id.clone(), curr.clone()];
+                    let mut ev_ids = vec![oedge.id.clone()];
+                    let mut cursor = curr.clone();
+                    while let Some((prev, edge_id)) = predecessor.get(&cursor) {
+                        chain_nodes.push(prev.clone());
+                        ev_ids.push(edge_id.clone());
+                        if prev == file_id {
+                            break;
+                        }
+                        cursor = prev.clone();
+                    }
+                    chain_nodes.reverse();
+                    ev_ids.reverse();
                     possible_impact.push(PossibleTestImpact {
                         test_file: oedge.source_file_id.clone(),
                         classification: "indirect_reference".to_string(),
                         depth: d + 1,
-                        path: full_path,
-                        evidence_ids: vec![oedge.id.clone()],
+                        path: chain_nodes,
+                        evidence_ids: ev_ids,
                     });
                 }
             }
@@ -169,10 +204,17 @@ pub fn query_related_checks(
             RelationshipScope::Source,
             true,
         ) {
+            if visited.len() >= MAX_BFS_VISITED {
+                traversal_cap_reached = true;
+                break;
+            }
             if visited.insert(hop.source_file_id.clone()) {
-                let mut next_path = path.clone();
-                next_path.push(hop.source_file_id.clone());
-                queue.push_back((hop.source_file_id, next_path, d + 1));
+                let edge_id = crate::model::DependencyEdge::make_edge_id(
+                    &hop.source_file_id,
+                    &hop.target_file_id,
+                );
+                predecessor.insert(hop.source_file_id.clone(), (curr.clone(), edge_id));
+                queue.push_back((hop.source_file_id, d + 1));
             }
         }
     }
@@ -311,7 +353,7 @@ pub fn query_related_checks(
         },
         coverage: ChecksCoverageMeta {
             operational_available: index.is_operational_available(),
-            partial: truncated,
+            partial: truncated || traversal_cap_reached,
         },
         inline_tests,
         direct_references,
@@ -324,10 +366,16 @@ pub fn query_related_checks(
             total_possible_impact,
             total_invocations,
         },
-        limitations: vec![
-            "Static test and workflow references are not measured runtime coverage or pass/fail outcomes.".to_string(),
-            "Review any suggested repository command before running manually.".to_string(),
-        ],
+        limitations: {
+            let mut lims = vec![
+                "Static test and workflow references are not measured runtime coverage or pass/fail outcomes.".to_string(),
+                "Review any suggested repository command before running manually.".to_string(),
+            ];
+            if traversal_cap_reached {
+                lims.push("Indirect consumer traversal reached the 2000-file safety cap; possible impact may be partial.".to_string());
+            }
+            lims
+        },
     })
 }
 

@@ -7,9 +7,11 @@ mod commands;
 
 use commands::analyze::run_analyze;
 use commands::checks::run_checks;
+use commands::cochange::{run_cochange, CochangeCliArgs};
 use commands::daemon::{run_status, run_stop};
 use commands::dependents::run_dependents;
 use commands::deps::run_deps;
+use commands::evolution::{run_evolution, EvolutionCliArgs};
 use commands::files::run_files;
 use commands::history::run_history_text;
 use commands::inspect::run_inspect;
@@ -185,6 +187,70 @@ pub enum Commands {
         #[arg(long, default_value = "25")]
         limit: usize,
     },
+    /// Query bounded first-parent Git co-change associations for a file, area, or overview
+    Cochange {
+        /// Target file path (omit when using --area or --overview)
+        #[arg(value_name = "FILE")]
+        file: Option<String>,
+
+        /// Target architectural area ID
+        #[arg(long, value_name = "AREA", conflicts_with = "file")]
+        area: Option<String>,
+
+        /// Query repository-wide area co-change overview
+        #[arg(long, conflicts_with_all = ["file", "area"])]
+        overview: bool,
+
+        /// Repository path
+        #[arg(long = "repo", value_name = "PATH")]
+        path: Option<PathBuf>,
+
+        /// Pinned revision (commit SHA or branch name resolved once)
+        #[arg(long, value_name = "REV")]
+        rev: Option<String>,
+
+        /// Maximum first-parent commits to sample (1-1000)
+        #[arg(long, default_value = "200")]
+        commits: usize,
+
+        /// Minimum shared commit support threshold (1-100)
+        #[arg(long, default_value = "2")]
+        min_support: usize,
+
+        /// Maximum association rows to return (1-100)
+        #[arg(long, default_value = "25")]
+        limit: usize,
+    },
+    /// Compare exact structural architectural evolution between two revisions across static layers
+    Evolution {
+        /// Base revision (commit SHA or branch)
+        #[arg(long, value_name = "REV")]
+        base: Option<String>,
+
+        /// Target revision (commit SHA or branch)
+        #[arg(long, value_name = "REV")]
+        target: Option<String>,
+
+        /// Single commit to compare against its parent
+        #[arg(long, value_name = "REV")]
+        commit: Option<String>,
+
+        /// Zero-based parent index when using --commit
+        #[arg(long, value_name = "INDEX")]
+        parent: Option<usize>,
+
+        /// Comparison mode when using --base/--target (tip, base_divergence, target_divergence)
+        #[arg(long, default_value = "tip")]
+        mode: String,
+
+        /// Relationship layer scope (source, declared, api, operational, or all)
+        #[arg(long, value_enum, default_value = "source")]
+        relationship_scope: CliRelationshipScope,
+
+        /// Repository path
+        #[arg(long = "repo", value_name = "PATH")]
+        path: Option<PathBuf>,
+    },
     /// List outgoing dependencies (files imported by the target module)
     Deps {
         /// Target file path
@@ -268,6 +334,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         | Some(Commands::Search { path: Some(p), .. })
         | Some(Commands::Inspect { path: Some(p), .. })
         | Some(Commands::Checks { path: Some(p), .. })
+        | Some(Commands::Cochange { path: Some(p), .. })
+        | Some(Commands::Evolution { path: Some(p), .. })
         | Some(Commands::Deps { path: Some(p), .. })
         | Some(Commands::Dependents { path: Some(p), .. })
         | Some(Commands::Path { path: Some(p), .. })
@@ -344,6 +412,52 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             file, depth, limit, ..
         }) => {
             run_checks(&canonical_root, &file, depth, limit, args.json)?;
+        }
+        Some(Commands::Cochange {
+            file,
+            area,
+            overview,
+            rev,
+            commits,
+            min_support,
+            limit,
+            ..
+        }) => {
+            run_cochange(
+                &canonical_root,
+                CochangeCliArgs {
+                    file,
+                    area,
+                    overview,
+                    rev,
+                    commits,
+                    min_support,
+                    limit,
+                    json: args.json,
+                },
+            )?;
+        }
+        Some(Commands::Evolution {
+            base,
+            target,
+            commit,
+            parent,
+            mode,
+            relationship_scope,
+            ..
+        }) => {
+            run_evolution(
+                &canonical_root,
+                EvolutionCliArgs {
+                    base,
+                    target,
+                    commit,
+                    parent,
+                    mode,
+                    scope: relationship_scope.into(),
+                    json: args.json,
+                },
+            )?;
         }
         Some(Commands::Deps {
             file,

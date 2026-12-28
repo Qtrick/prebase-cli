@@ -369,9 +369,9 @@ describe('Live Snapshot Reconciliation Helpers (statusInfo)', () => {
       expect(lag.kind).toBe('confirmed_stale');
       expect(lag.shouldAutoOpen).toBe(true);
       expect(lag.canRetry).toBe(true);
-      expect(lag.episodeKey).toBe('stale:active');
+      expect(lag.episodeKey).toBe('nonfresh:active');
 
-      const failed = resolveFreshnessAlertState({
+      const failedWithoutNewer = resolveFreshnessAlertState({
         watcherHealth: 'active',
         sseState: 'connected',
         liveRevision: 3,
@@ -379,9 +379,22 @@ describe('Live Snapshot Reconciliation Helpers (statusInfo)', () => {
         isDelayedReconnecting: false,
         reconciliationFailed: true,
       });
-      expect(failed.kind).toBe('confirmed_stale');
-      expect(failed.shouldAutoOpen).toBe(true);
-      expect(failed.canRetry).toBe(true);
+      expect(failedWithoutNewer.kind).toBe('freshness_unknown');
+      expect(failedWithoutNewer.shouldAutoOpen).toBe(true);
+      expect(failedWithoutNewer.canRetry).toBe(true);
+      expect(failedWithoutNewer.episodeKey).toBe('nonfresh:active');
+
+      const failedWithNewer = resolveFreshnessAlertState({
+        watcherHealth: 'active',
+        sseState: 'connected',
+        liveRevision: 4,
+        appliedRevision: 3,
+        isDelayedReconnecting: false,
+        reconciliationFailed: true,
+      });
+      expect(failedWithNewer.kind).toBe('confirmed_stale');
+      expect(failedWithNewer.shouldAutoOpen).toBe(true);
+      expect(failedWithNewer.canRetry).toBe(true);
     });
 
     it('handles freshness_unknown, watcher_disabled, updating, and historical states', () => {

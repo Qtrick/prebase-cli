@@ -5,6 +5,7 @@ import {
   FileInspection,
   FileNode,
   GraphSnapshot,
+  HistoricalAssociationResponse,
   PathDirection,
   RelatedChecksResponse,
   RelationshipScope,
@@ -267,6 +268,25 @@ export const api = {
       `/api/v1/checks/${encoded}?depth=${depth}&limit=${limit}${revPart}`,
       signal
     );
+  },
+  getCochange: (
+    params: {
+      kind: 'file' | 'area';
+      entity?: string | null;
+      rev?: string | null;
+      commits?: number;
+      minSupport?: number;
+      limit?: number;
+    },
+    signal?: AbortSignal
+  ) => {
+    const q = new URLSearchParams({ kind: params.kind });
+    if (params.entity) q.set('entity', params.entity);
+    if (params.rev) q.set('rev', params.rev);
+    if (params.commits !== undefined) q.set('commits', String(params.commits));
+    if (params.minSupport !== undefined) q.set('min_support', String(params.minSupport));
+    if (params.limit !== undefined) q.set('limit', String(params.limit));
+    return request<HistoricalAssociationResponse>(`/api/v1/cochange?${q.toString()}`, signal);
   },
   inspectEdge: (edgeId: string, signal?: AbortSignal, rev?: string | null) => {
     const revPart = rev ? `?rev=${encodeURIComponent(rev)}` : '';

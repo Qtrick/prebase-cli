@@ -291,6 +291,13 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
   const velocityRef = useRef<{ vx: number; vy: number }>({ vx: 0, vy: 0 });
   const lastPointerTimeRef = useRef<number>(0);
   const lastPointerPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const lastInertiaAttemptRef = useRef<{
+    speed: number;
+    timeSinceLastMove: number;
+    started: boolean;
+    reason: string;
+    timestamp: number;
+  } | null>(null);
   const [hasInteracted, setHasInteracted] = useState(false);
 
   const requestRender = useCallback(() => {
@@ -502,6 +509,7 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
                 ...v,
               })),
               isInertiaActive: inertiaRafRef.current !== null,
+              lastInertiaAttempt: lastInertiaAttemptRef.current,
               isGestureHeld: isGraphGestureHeldRef.current,
               hasPendingRender:
                 isDirtyRef.current || rafIdRef.current !== null || inertiaRafRef.current !== null || cameraAnimRef.current !== null,
@@ -2328,6 +2336,13 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
         const now = performance.now();
         const dt = now - lastPointerTimeRef.current;
         if (dt > 0 && dt < 120) {
+          const svx = (e.clientX - lastPointerPosRef.current.x) / dt;
+          const svy = (e.clientY - lastPointerPosRef.current.y) / dt;
+          velocityRef.current = {
+            vx: velocityRef.current.vx * 0.3 + svx * 0.7,
+            vy: velocityRef.current.vy * 0.3 + svy * 0.7,
+          };
+        } else if (dt >= 120) {
           velocityRef.current = {
             vx: (e.clientX - lastPointerPosRef.current.x) / dt,
             vy: (e.clientY - lastPointerPosRef.current.y) / dt,
@@ -2632,8 +2647,22 @@ export const NetworkCanvas: React.FC<NetworkCanvasProps> = ({
       const now = performance.now();
       const timeSinceLastMove = now - lastPointerTimeRef.current;
       const speed = calculateReleaseSpeed(velocityRef.current.vx, velocityRef.current.vy, timeSinceLastMove);
+      const willStart = shouldInitiateInertia(speed, prefersReducedMotion);
+      lastInertiaAttemptRef.current = {
+        speed,
+        timeSinceLastMove,
+        started: willStart,
+        reason: willStart
+          ? 'started'
+          : prefersReducedMotion
+            ? 'reduced_motion'
+            : timeSinceLastMove > 75
+              ? 'move_timeout'
+              : 'below_min_speed',
+        timestamp: now,
+      };
 
-      if (shouldInitiateInertia(speed, prefersReducedMotion)) {
+      if (willStart) {
         let { vx, vy } = clampLaunchVelocity(velocityRef.current);
         let lastT = performance.now();
 

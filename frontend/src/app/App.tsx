@@ -9,6 +9,7 @@ import {
   ViewportInsets,
   CycleGroup,
   DependencyPathResult,
+  CochangeAssociation,
 } from '../types/graph';
 import { projectSnapshotForScope } from '../utils/graphPresentation';
 import { ProductSelect } from '../components/ProductSelect';
@@ -94,6 +95,9 @@ import {
   CheckCircle2,
   Loader2,
   AlertCircle,
+  AlertTriangle,
+  WifiOff,
+  PauseCircle,
   FolderGit2,
   Layers,
   X,
@@ -439,6 +443,8 @@ export const App: React.FC = () => {
   const [settingsKeyResetToken, setSettingsKeyResetToken] = useState(0);
   const [settingsCategory, setSettingsCategory] = useState<SettingsCategory>('ai');
   const [relationshipScope, setRelationshipScope] = useState<RelationshipScope>('source');
+  const [showCochangeOverlay, setShowCochangeOverlay] = useState(false);
+  const [cochangeOverviewAssociations, setCochangeOverviewAssociations] = useState<CochangeAssociation[]>([]);
   const [workspacePreferences, setWorkspacePreferences] = useState(readWorkspacePreferences);
   const [network2DView, setNetwork2DView] = useState<Network2DView>(() => {
     if (initialParams.network2dView) return initialParams.network2dView;
@@ -644,6 +650,28 @@ export const App: React.FC = () => {
     freshnessAlert.kind,
     dismissedFreshnessEpisode,
   ]);
+
+  useEffect(() => {
+    if (!showCochangeOverlay) {
+      setCochangeOverviewAssociations([]);
+      return;
+    }
+    const controller = new AbortController();
+    const rev = viewContext.kind === 'committed' ? viewContext.commitId : undefined;
+    api
+      .getCochange({ kind: 'area', rev, commits: 200, minSupport: 2, limit: 30 }, controller.signal)
+      .then((res) => {
+        if (!controller.signal.aborted) {
+          setCochangeOverviewAssociations(res.associations);
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setCochangeOverviewAssociations([]);
+        }
+      });
+    return () => controller.abort();
+  }, [showCochangeOverlay, viewContext]);
 
   // Toolbar menus state
   const [isFilterMenuOpen, setIsFilterMenuOpen] = useState(false);
@@ -3922,6 +3950,11 @@ export const App: React.FC = () => {
                           }}
                           onRefocus2D={handleRefocusNode2D}
                           onSwitchTo3D={() => handleSwitchNetworkMode('3d')}
+                          onSwitchTo2D={() => handleSwitchNetworkMode('2d')}
+                          onViewCommitInHistory={(commitSha: string) => {
+                            setActiveTab('temporal');
+                            setAnnouncement(`Switched to History for commit ${commitSha.slice(0, 7)}`);
+                          }}
                           selectedCycleGroup={selectedCycleGroup}
                           onSelectCycleGroup={setSelectedCycleGroup}
                           isPathExplorerOpen={isPathExplorerOpen}
@@ -4028,7 +4061,27 @@ export const App: React.FC = () => {
                             data-testid="live-freshness-bubble"
                           >
                             <div className="freshness-bubble-header">
-                              <span className="freshness-bubble-title">{freshnessAlert.title}</span>
+                              <div className="freshness-bubble-title-group">
+                                {freshnessAlert.kind === 'live' && (
+                                  <CheckCircle2 size={16} className="freshness-bubble-icon" aria-hidden="true" />
+                                )}
+                                {freshnessAlert.kind === 'updating' && (
+                                  <RefreshCw size={16} className="freshness-bubble-icon" aria-hidden="true" />
+                                )}
+                                {freshnessAlert.kind === 'confirmed_stale' && (
+                                  <AlertTriangle size={16} className="freshness-bubble-icon" aria-hidden="true" />
+                                )}
+                                {freshnessAlert.kind === 'freshness_unknown' && (
+                                  <WifiOff size={16} className="freshness-bubble-icon" aria-hidden="true" />
+                                )}
+                                {freshnessAlert.kind === 'watcher_disabled' && (
+                                  <PauseCircle size={16} className="freshness-bubble-icon" aria-hidden="true" />
+                                )}
+                                {freshnessAlert.kind === 'historical' && (
+                                  <Clock size={16} className="freshness-bubble-icon" aria-hidden="true" />
+                                )}
+                                <span className="freshness-bubble-title">{freshnessAlert.title}</span>
+                              </div>
                               <button
                                 type="button"
                                 className="freshness-bubble-close"
@@ -4389,6 +4442,22 @@ export const App: React.FC = () => {
                               >
                                 <span>Python</span>
                                 {selectedLanguageFilter === 'python' && <Check size={13} />}
+                              </button>
+                              <div className="menu-divider" />
+                              <div className="menu-section-title">Historical Overlay</div>
+                              <button
+                                className={`menu-item ${showCochangeOverlay ? 'selected' : ''}`}
+                                role="menuitemcheckbox"
+                                aria-checked={showCochangeOverlay}
+                                data-testid="toggle-cochange-overlay"
+                                title="Files or areas changed together in Git history; not a dependency."
+                                onClick={() => {
+                                  setShowCochangeOverlay((prev) => !prev);
+                                  setIsFilterMenuOpen(false);
+                                }}
+                              >
+                                <span>Co-change (Git history)</span>
+                                {showCochangeOverlay && <Check size={13} />}
                               </button>
                             </div>
                           )}
@@ -5000,6 +5069,7 @@ export const App: React.FC = () => {
                               networkPreset={relationshipNetworkPreset}
                               layoutResetCounter={relationshipLayoutResetCounter}
                               onResetNetworkLayout={() => setRelationshipLayoutResetCounter((c) => c + 1)}
+                              cochangeAssociations={showCochangeOverlay ? cochangeOverviewAssociations : []}
                               onExit2D={handleReturnTo2DOverview}
                               captureFrameRef={relationshipCaptureRef}
                               network2DView={network2DView}

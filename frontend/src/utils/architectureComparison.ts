@@ -1,13 +1,14 @@
-import { DependencyEdge, GraphSnapshot } from '../types/graph';
+import { DependencyEdge, GraphSnapshot, RelationshipScope } from '../types/graph';
 import { ArchitectureComparison, ArchitectureLens, ArchitectureSelection, ArchitectureStatus } from '../types/architecture';
 import { ActiveComparisonState } from './comparisonGraph';
 import { getAreaIdForPath } from './repositoryAreas';
 
-export function architectureQuery(comparison: ActiveComparisonState): string {
+export function architectureQuery(comparison: ActiveComparisonState, scope: RelationshipScope = 'source'): string {
   const q = comparison.selectedCommit
     ? new URLSearchParams({ commit: comparison.selectedCommit.commit_hash, parent: String(comparison.selectedCommit.selected_parent_index ?? 0) })
     : new URLSearchParams({ base: comparison.result.base_commit, target: comparison.result.target_commit, mode: comparison.result.mode });
   if (!comparison.selectedCommit && comparison.result.selected_merge_base) q.set('merge_base', comparison.result.selected_merge_base);
+  if (scope !== 'source') q.set('scope', scope);
   return q.toString();
 }
 
@@ -19,12 +20,13 @@ export function canonicalComparisonSnapshots(comparison: ActiveComparisonState) 
   return {base: comparison.commitBaseSnapshot ?? null, target};
 }
 
-export function architectureMatchesPair(data: ArchitectureComparison, comparison: ActiveComparisonState): boolean {
+export function architectureMatchesPair(data: ArchitectureComparison, comparison: ActiveComparisonState, scope?: RelationshipScope): boolean {
   const base = comparison.selectedCommit ? comparison.selectedCommit.selected_parent_hash ?? null : comparison.result.effective_base_commit;
   const target = comparison.selectedCommit ? comparison.selectedCommit.commit_hash : comparison.result.effective_target_commit;
   const semantics = comparison.selectedCommit ? 'parent_to_commit' : comparison.result.mode;
   const parent = comparison.selectedCommit?.selected_parent_index ?? null;
-  return data.repository_id === comparison.targetSnapshot.repository_id && data.effective_base_commit === base && data.effective_target_commit === target && data.semantics === semantics && data.selected_parent === parent;
+  const scopeOk = scope === undefined || (data.delta.scope ?? 'source') === scope;
+  return scopeOk && data.repository_id === comparison.targetSnapshot.repository_id && data.effective_base_commit === base && data.effective_target_commit === target && data.semantics === semantics && data.selected_parent === parent;
 }
 
 /** Display-only overlay. Never send its edge IDs or snapshot to canonical APIs. */

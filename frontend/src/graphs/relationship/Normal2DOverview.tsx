@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { DependencyEdge, FileNode, GraphSnapshot } from '../../types/graph';
+import { CochangeAssociation, DependencyEdge, FileNode, GraphSnapshot } from '../../types/graph';
 import { deriveRepositoryStructure, DerivedRepositoryStructure, AreaEdge } from '../../utils/repositoryAreas';
 import {
   ABS_MIN_FIT_ZOOM_2D,
@@ -78,6 +78,7 @@ interface Normal2DOverviewProps {
   theme: 'dark' | 'light';
   isVisible: boolean;
   onExit2D?: () => void;
+  cochangeAssociations?: CochangeAssociation[];
 }
 
 // Hub, node, and edge interfaces are imported from ./normal2DOverviewModel.
@@ -138,6 +139,7 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
   theme,
   isVisible,
   onExit2D,
+  cochangeAssociations = [],
 }) => {
   const [internalFocusedAreaId, setInternalFocusedAreaId] = useState<string | null>(null);
   const activeFocusedAreaId =
@@ -763,6 +765,47 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
       ctx.restore();
     }
 
+    // 2b. Opt-in Historical Co-change overlay (undirected dashed-dotted violet; never a static dependency)
+    if (cochangeAssociations.length > 0) {
+      const staticPairKeys = new Set<string>();
+      for (const edge of scene.edges.values()) {
+        if (edge.kind === 'membership') continue;
+        const a = edge.sourceAreaId ?? edge.sourceId;
+        const b = edge.targetAreaId ?? edge.targetId;
+        staticPairKeys.add(a <= b ? `${a}|${b}` : `${b}|${a}`);
+      }
+      ctx.save();
+      ctx.strokeStyle = isLight ? '#6d28d9' : '#a78bfa';
+      ctx.lineWidth = (1.6 / screenScale) * vp.k;
+      ctx.setLineDash([6, 4, 2, 4]);
+      for (const assoc of cochangeAssociations.slice(0, 30)) {
+        const hubA = scene.hubs.get(assoc.entity_a);
+        const hubB = scene.hubs.get(assoc.entity_b);
+        if (!hubA || !hubB || hubA.alpha <= 0.05 || hubB.alpha <= 0.05) continue;
+        const key = assoc.entity_a <= assoc.entity_b
+          ? `${assoc.entity_a}|${assoc.entity_b}`
+          : `${assoc.entity_b}|${assoc.entity_a}`;
+        const hasStatic = staticPairKeys.has(key);
+        const dx = hubB.sx - hubA.sx;
+        const dy = hubB.sy - hubA.sy;
+        const len = Math.hypot(dx, dy) || 1;
+        const offset = hasStatic ? 12 : 0;
+        const cx = (hubA.sx + hubB.sx) / 2 - (dy / len) * offset;
+        const cy = (hubA.sy + hubB.sy) / 2 + (dx / len) * offset;
+        const isIncident =
+          !selectedAreaId ||
+          selectedAreaId === assoc.entity_a ||
+          selectedAreaId === assoc.entity_b;
+        ctx.globalAlpha = (isIncident ? 0.78 : 0.22) * Math.min(hubA.alpha, hubB.alpha);
+        ctx.beginPath();
+        ctx.moveTo(hubA.sx, hubA.sy);
+        ctx.quadraticCurveTo(cx, cy, hubB.sx, hubB.sy);
+        ctx.stroke();
+      }
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+
     // 3. Area Hub Nodes (drawn in CSS coordinates; exiting hubs fade stationary, non-pickable)
     const nodeScreenRects = (nodeAppearance === 'detailed' ? visibleFileMarks : []).map((m) => {
       if (m.shape.kind === 'circle') {
@@ -1238,6 +1281,7 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
     selectedAreaId,
     selectedEdgeId,
     selectedNodeId,
+    cochangeAssociations,
     snapshot.edges.length,
     snapshot.repository_id,
     snapshot.revision,
@@ -1897,6 +1941,22 @@ export const Normal2DOverview: React.FC<Normal2DOverviewProps> = ({
                   </div>
                 );
               })}
+              {cochangeAssociations.length > 0 && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, paddingTop: 3, borderTop: `1px solid ${theme === 'light' ? 'rgba(23,34,56,0.1)' : 'rgba(216,226,248,0.12)'}` }}>
+                  <svg width="24" height="8" aria-hidden="true">
+                    <line
+                      x1="0"
+                      y1="4"
+                      x2="24"
+                      y2="4"
+                      stroke={theme === 'light' ? '#6d28d9' : '#a78bfa'}
+                      strokeWidth="2.2"
+                      strokeDasharray="6 4 2 4"
+                    />
+                  </svg>
+                  <span style={{ color: theme === 'light' ? '#172238' : '#eef1fa' }}>Co-change (Git history; not a dependency)</span>
+                </div>
+              )}
             </div>
           )}
         </div>

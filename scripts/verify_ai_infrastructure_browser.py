@@ -246,7 +246,28 @@ def main() -> None:
                     styles = source.evaluate("el => ({background:getComputedStyle(el).backgroundColor,color:getComputedStyle(el).color,padding:parseFloat(getComputedStyle(el).paddingTop)})")
                     assert styles["background"] != "rgb(255, 255, 255)" if theme == "dark" else styles["color"] != "rgb(255, 255, 255)"
                     assert styles["padding"] >= 7
-                    assert panel.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+                    overflow_info = panel.evaluate("""el => {
+                        const cw = el.clientWidth;
+                        const sw = el.scrollWidth;
+                        if (sw <= cw + 1) return null;
+                        const offenders = [];
+                        for (const child of el.querySelectorAll('*')) {
+                            const r = child.getBoundingClientRect();
+                            const pr = el.getBoundingClientRect();
+                            if (r.right > pr.right + 1 || child.scrollWidth > cw + 1) {
+                                offenders.push({
+                                    tag: child.tagName,
+                                    cls: String(child.className || ''),
+                                    w: Math.round(r.width),
+                                    sw: child.scrollWidth,
+                                    cw: child.clientWidth,
+                                    rightDelta: Math.round(r.right - pr.right),
+                                });
+                            }
+                        }
+                        return { sw, cw, offenders: offenders.slice(0, 8) };
+                    }""")
+                    assert overflow_info is None, f"PathExplorer overflow at {theme} {width}px: {overflow_info}"
                 page.screenshot(path=os.path.join(SCREENSHOT_DIR, f"path-evidence-{theme}.png"))
             panel.get_by_role("button", name="Swap endpoints").click()
             expect(panel).to_contain_text("No directed source dependency path found")

@@ -399,6 +399,32 @@ def test_terminal_checks():
     assert checks_data["query"]["file"] == "crates/prebase-core/src/checks.rs"
     success("prebase --json checks output verified.")
 
+def test_terminal_cochange_and_evolution():
+    log("Testing prebase --json cochange --overview...")
+    res_co = subprocess.run(
+        [BIN, "--json", "cochange", "--overview", "--repo", ROOT_DIR, "--commits", "20", "--min-support", "1"],
+        capture_output=True,
+        text=True,
+    )
+    if res_co.returncode != 0:
+        fail(f"prebase --json cochange --overview failed: {res_co.stderr}")
+    co_data = json.loads(res_co.stdout)
+    assert co_data["schema_version"] == "1.0.0"
+    assert co_data["sample"]["traversal_policy"] == "first_parent"
+    success("prebase --json cochange --overview verified.")
+
+    log("Testing prebase --json evolution --commit HEAD --relationship-scope all...")
+    res_ev = subprocess.run(
+        [BIN, "--json", "evolution", "--commit", "HEAD", "--relationship-scope", "all", "--repo", ROOT_DIR],
+        capture_output=True,
+        text=True,
+    )
+    if res_ev.returncode != 0:
+        fail(f"prebase --json evolution failed: {res_ev.stderr}")
+    ev_data = json.loads(res_ev.stdout)
+    assert ev_data["delta"]["scope"] == "all"
+    success("prebase --json evolution --relationship-scope all verified.")
+
     log("Testing prebase inspect --json...")
     res_json = subprocess.run([BIN, "inspect", "crates/prebase-core/src/lib.rs", ROOT_DIR, "--json"], capture_output=True, text=True)
     if res_json.returncode != 0:
@@ -588,6 +614,7 @@ if __name__ == "__main__":
     test_terminal_search()
     test_terminal_inspect()
     test_terminal_checks()
+    test_terminal_cochange_and_evolution()
     test_terminal_deps_and_dependents()
     test_terminal_path()
     test_terminal_history()

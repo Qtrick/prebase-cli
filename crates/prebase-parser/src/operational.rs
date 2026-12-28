@@ -31,7 +31,12 @@ fn read_bounded_op_text(source: &dyn RepoContentSource, rel_path: &str) -> Optio
 
 fn resolve_repo_path(base_dir: &str, rel: &str, known_files: &HashSet<String>) -> Option<String> {
     let trimmed = rel.trim().trim_matches('"').trim_matches('\'');
+    let bytes = trimmed.as_bytes();
+    let has_drive_prefix = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
     if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || has_drive_prefix
         || trimmed.starts_with("http://")
         || trimmed.starts_with("https://")
         || trimmed.contains('$')
@@ -39,9 +44,7 @@ fn resolve_repo_path(base_dir: &str, rel: &str, known_files: &HashSet<String>) -
     {
         return None;
     }
-    let joined = if let Some(stripped) = trimmed.strip_prefix('/') {
-        PathBuf::from(stripped)
-    } else if base_dir.is_empty() || base_dir == "." {
+    let joined = if base_dir.is_empty() || base_dir == "." {
         PathBuf::from(trimmed)
     } else {
         Path::new(base_dir).join(trimmed)

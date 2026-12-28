@@ -2172,27 +2172,125 @@ body.resizing-panes {
 }
 
 .live-freshness-bubble {
+  --freshness-bg: #112224;
+  --freshness-border: rgba(45, 212, 191, 0.45);
+  --freshness-accent: #2dd4bf;
+  --freshness-icon: #2dd4bf;
+  --freshness-btn-bg: rgba(45, 212, 191, 0.14);
+  --freshness-btn-fg: #5eead4;
   position: absolute;
   bottom: calc(100% + 10px);
   left: 0;
   right: 0;
   z-index: 60;
-  background: var(--bg-elevated, var(--bg-secondary));
-  border: 1px solid var(--border-subtle);
+  background: var(--freshness-bg);
+  border: 1px solid var(--freshness-border);
+  border-left: 3px solid var(--freshness-accent);
   border-radius: var(--radius-md);
-  padding: 10px 11px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.34);
+  padding: 11px 12px;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.44);
   transform-origin: 18px bottom;
-  animation: freshnessBubbleIn 140ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+  animation: freshnessBubbleIn 200ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both;
+}
+
+.live-freshness-bubble.kind-live {
+  --freshness-bg: #102421;
+  --freshness-border: rgba(45, 212, 191, 0.48);
+  --freshness-accent: #2dd4bf;
+  --freshness-icon: #2dd4bf;
+}
+
+.live-freshness-bubble.kind-updating {
+  --freshness-bg: #122038;
+  --freshness-border: rgba(56, 189, 248, 0.5);
+  --freshness-accent: #38bdf8;
+  --freshness-icon: #38bdf8;
+}
+
+.live-freshness-bubble.kind-confirmed_stale {
+  --freshness-bg: #291e0f;
+  --freshness-border: rgba(245, 158, 11, 0.62);
+  --freshness-accent: #f59e0b;
+  --freshness-icon: #fbbf24;
+  --freshness-btn-bg: rgba(245, 158, 11, 0.18);
+  --freshness-btn-fg: #fcd34d;
+}
+
+.live-freshness-bubble.kind-freshness_unknown {
+  --freshness-bg: #251911;
+  --freshness-border: rgba(251, 146, 60, 0.58);
+  --freshness-accent: #fb923c;
+  --freshness-icon: #fdba74;
+  --freshness-btn-bg: rgba(251, 146, 60, 0.18);
+  --freshness-btn-fg: #fed7aa;
+}
+
+.live-freshness-bubble.kind-watcher_disabled {
+  --freshness-bg: #1b2230;
+  --freshness-border: rgba(148, 163, 184, 0.42);
+  --freshness-accent: #94a3b8;
+  --freshness-icon: #cbd5e1;
+  --freshness-btn-bg: rgba(148, 163, 184, 0.16);
+  --freshness-btn-fg: #e2e8f0;
+}
+
+.live-freshness-bubble.kind-historical {
+  --freshness-bg: #1d1a33;
+  --freshness-border: rgba(167, 139, 250, 0.5);
+  --freshness-accent: #a78bfa;
+  --freshness-icon: #c4b5fd;
 }
 
 [data-theme="light"] .live-freshness-bubble {
-  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.14);
+  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.16);
 }
 
-.live-freshness-bubble.kind-confirmed_stale,
-.live-freshness-bubble.kind-freshness_unknown {
-  border-color: rgba(245, 158, 11, 0.45);
+[data-theme="light"] .live-freshness-bubble.kind-live {
+  --freshness-bg: #ecfdf5;
+  --freshness-border: rgba(5, 150, 105, 0.42);
+  --freshness-accent: #059669;
+  --freshness-icon: #047857;
+}
+
+[data-theme="light"] .live-freshness-bubble.kind-updating {
+  --freshness-bg: #eff6ff;
+  --freshness-border: rgba(37, 99, 235, 0.42);
+  --freshness-accent: #2563eb;
+  --freshness-icon: #1d4ed8;
+}
+
+[data-theme="light"] .live-freshness-bubble.kind-confirmed_stale {
+  --freshness-bg: #fffbeb;
+  --freshness-border: rgba(217, 119, 6, 0.55);
+  --freshness-accent: #d97706;
+  --freshness-icon: #b45309;
+  --freshness-btn-bg: rgba(217, 119, 6, 0.14);
+  --freshness-btn-fg: #92400e;
+}
+
+[data-theme="light"] .live-freshness-bubble.kind-freshness_unknown {
+  --freshness-bg: #fff7ed;
+  --freshness-border: rgba(234, 88, 12, 0.5);
+  --freshness-accent: #ea580c;
+  --freshness-icon: #c2410c;
+  --freshness-btn-bg: rgba(234, 88, 12, 0.13);
+  --freshness-btn-fg: #9a3412;
+}
+
+[data-theme="light"] .live-freshness-bubble.kind-watcher_disabled {
+  --freshness-bg: #f8fafc;
+  --freshness-border: rgba(100, 116, 139, 0.42);
+  --freshness-accent: #64748b;
+  --freshness-icon: #475569;
+  --freshness-btn-bg: rgba(100, 116, 139, 0.12);
+  --freshness-btn-fg: #334155;
+}
+
+[data-theme="light"] .live-freshness-bubble.kind-historical {
+  --freshness-bg: #f5f3ff;
+  --freshness-border: rgba(124, 58, 237, 0.45);
+  --freshness-accent: #7c3aed;
+  --freshness-icon: #6d28d9;
 }
 
 .freshness-bubble-header {
@@ -2200,11 +2298,24 @@ body.resizing-panes {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin-bottom: 4px;
+  margin-bottom: 5px;
+}
+
+.freshness-bubble-title-group {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.freshness-bubble-icon {
+  flex-shrink: 0;
+  color: var(--freshness-icon);
 }
 
 .freshness-bubble-title {
-  font-size: 12px;
+  font-size: 13px;
+  line-height: 1.35;
   font-weight: 600;
   color: var(--text-primary);
 }
@@ -2213,13 +2324,16 @@ body.resizing-panes {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 20px;
-  height: 20px;
+  flex-shrink: 0;
+  min-width: 24px;
+  min-height: 24px;
+  width: 24px;
+  height: 24px;
   padding: 0;
   border: none;
   border-radius: var(--radius-sm);
   background: transparent;
-  color: var(--text-muted);
+  color: var(--text-secondary);
   cursor: pointer;
 }
 
@@ -2230,33 +2344,33 @@ body.resizing-panes {
 
 .freshness-bubble-detail {
   margin: 0;
-  font-size: 11px;
-  line-height: 1.45;
+  font-size: 12px;
+  line-height: 1.5;
   color: var(--text-secondary);
 }
 
 .freshness-bubble-actions {
   display: flex;
   justify-content: flex-end;
-  margin-top: 8px;
+  margin-top: 9px;
 }
 
 .freshness-bubble-retry {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 4px 9px;
+  padding: 5px 10px;
   font-size: 11px;
   font-weight: 600;
-  color: var(--accent-amber, #f59e0b);
-  background: rgba(245, 158, 11, 0.12);
-  border: 1px solid rgba(245, 158, 11, 0.4);
+  color: var(--freshness-btn-fg);
+  background: var(--freshness-btn-bg);
+  border: 1px solid var(--freshness-border);
   border-radius: var(--radius-sm);
   cursor: pointer;
 }
 
 .freshness-bubble-retry:hover {
-  background: rgba(245, 158, 11, 0.22);
+  filter: brightness(1.08);
 }
 
 .freshness-bubble-divet {
@@ -2265,22 +2379,16 @@ body.resizing-panes {
   left: 16px;
   width: 10px;
   height: 10px;
-  background: var(--bg-elevated, var(--bg-secondary));
-  border-right: 1px solid var(--border-subtle);
-  border-bottom: 1px solid var(--border-subtle);
+  background: var(--freshness-bg);
+  border-right: 1px solid var(--freshness-border);
+  border-bottom: 1px solid var(--freshness-border);
   transform: rotate(45deg);
-}
-
-.live-freshness-bubble.kind-confirmed_stale .freshness-bubble-divet,
-.live-freshness-bubble.kind-freshness_unknown .freshness-bubble-divet {
-  border-right-color: rgba(245, 158, 11, 0.45);
-  border-bottom-color: rgba(245, 158, 11, 0.45);
 }
 
 @keyframes freshnessBubbleIn {
   from {
-    opacity: 0.4;
-    transform: translateY(4px) scale(0.98);
+    opacity: 0;
+    transform: translateY(6px) scale(0.97);
   }
 
   to {
@@ -2295,7 +2403,8 @@ body.resizing-panes {
   }
 }
 
-[data-motion="reduced"] .live-freshness-bubble {
+[data-motion="reduced"] .live-freshness-bubble,
+[data-motion="disabled"] .live-freshness-bubble {
   animation: none;
 }
 

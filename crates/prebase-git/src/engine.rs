@@ -211,7 +211,7 @@ impl GitEngine {
         (guard.hits, guard.misses)
     }
 
-    pub(crate) fn shallow_state_marker(&self) -> Option<String> {
+    pub fn shallow_state_marker(&self) -> Option<String> {
         let is_shallow = self
             .run_git_str(&["rev-parse", "--is-shallow-repository"])
             .ok()

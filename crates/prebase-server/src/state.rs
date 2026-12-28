@@ -129,6 +129,9 @@ pub struct AppState {
     pub comparison_cache: Mutex<ComparisonCache>,
     pub architecture_cache:
         Mutex<crate::revision::RevisionLruCache<Arc<crate::architecture::ArchitectureComparison>>>,
+    pub cochange_sample_cache: Mutex<
+        crate::revision::RevisionLruCache<Arc<prebase_git::cochange::FirstParentHistorySample>>,
+    >,
     pub revision_in_flight: Mutex<HashMap<String, watch::Sender<bool>>>,
     pub revision_semaphore: Arc<tokio::sync::Semaphore>,
     pub history_search_semaphore: Arc<tokio::sync::Semaphore>,
@@ -197,6 +200,7 @@ impl AppState {
             architecture_cache: Mutex::new(crate::revision::RevisionLruCache::new(
                 MAX_CACHED_COMPARISONS,
             )),
+            cochange_sample_cache: Mutex::new(crate::revision::RevisionLruCache::new(8)),
             revision_in_flight: Mutex::new(HashMap::new()),
             revision_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
             history_search_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
@@ -848,12 +852,8 @@ fn detect_process_output_paths(canonical_root: &Path) -> HashSet<PathBuf> {
     // Check stdout (fd 1) and stderr (fd 2) for redirected process output files
     for fd in [1, 2] {
         if let Some(target) = get_fd_path(fd) {
-            if let Ok(canon_target) = target.canonicalize() {
-                if let Ok(rel) = canon_target.strip_prefix(canonical_root) {
-                    paths.insert(rel.to_path_buf());
-                }
-            } else if let Ok(rel) = target.strip_prefix(canonical_root) {
-                paths.insert(rel.to_path_buf());
+            if let Some(rel) = normalize_detected_output_path(&target, canonical_root) {
+                paths.insert(rel);
             }
         }
     }
@@ -862,17 +862,49 @@ fn detect_process_output_paths(canonical_root: &Path) -> HashSet<PathBuf> {
         std::env::var("PREBASE_PROCESS_LOG_PATH").or_else(|_| std::env::var("PREBASE_LOG_FILE"))
     {
         let p = PathBuf::from(env_path);
-        if let Ok(canon_target) = p.canonicalize() {
-            if let Ok(rel) = canon_target.strip_prefix(canonical_root) {
-                paths.insert(rel.to_path_buf());
-            }
-        } else if let Ok(rel) = p.strip_prefix(canonical_root) {
-            paths.insert(rel.to_path_buf());
-        } else {
+        if let Some(rel) = normalize_detected_output_path(&p, canonical_root) {
+            paths.insert(rel);
+        } else if !p.is_absolute() {
             paths.insert(p);
         }
     }
     paths
+}
+
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn normalize_detected_output_path(target: &Path, canonical_root: &Path) -> Option<PathBuf> {
+    if let Ok(canon_target) = target.canonicalize() {
+        if let Ok(rel) = canon_target.strip_prefix(canonical_root) {
+            return Some(rel.to_path_buf());
+        }
+        let stripped_target = strip_windows_verbatim_prefix(&canon_target);
+        let stripped_root = strip_windows_verbatim_prefix(canonical_root);
+        if let Ok(rel) = stripped_target.strip_prefix(&stripped_root) {
+            return Some(rel.to_path_buf());
+        }
+    }
+    let stripped_target = strip_windows_verbatim_prefix(target);
+    let stripped_root = strip_windows_verbatim_prefix(canonical_root);
+    if let Ok(rel) = stripped_target.strip_prefix(&stripped_root) {
+        return Some(rel.to_path_buf());
+    }
+    target
+        .strip_prefix(canonical_root)
+        .ok()
+        .map(|p| p.to_path_buf())
 }
 
 #[cfg(target_os = "macos")]
@@ -897,7 +929,66 @@ fn get_fd_path(fd: i32) -> Option<PathBuf> {
     std::fs::read_link(format!("/proc/self/fd/{fd}")).ok()
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(windows)]
+fn get_fd_path(fd: i32) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, MAX_PATH};
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileType, GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED, FILE_TYPE_DISK,
+    };
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
+
+    let std_id = match fd {
+        1 => STD_OUTPUT_HANDLE,
+        2 => STD_ERROR_HANDLE,
+        _ => return None,
+    };
+    // Borrowed standard handle — never close it.
+    let handle = unsafe { GetStdHandle(std_id) };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    if unsafe { GetFileType(handle) } != FILE_TYPE_DISK {
+        return None;
+    }
+
+    const MAX_FINAL_PATH_UNITS: usize = 32_768;
+    let mut buf = vec![0u16; (MAX_PATH as usize).max(512)];
+    let mut len = unsafe {
+        GetFinalPathNameByHandleW(
+            handle,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            FILE_NAME_NORMALIZED,
+        )
+    };
+    if len == 0 {
+        return None;
+    }
+    if (len as usize) >= buf.len() {
+        let needed = (len as usize).saturating_add(1);
+        if needed > MAX_FINAL_PATH_UNITS {
+            return None;
+        }
+        buf.resize(needed, 0);
+        len = unsafe {
+            GetFinalPathNameByHandleW(
+                handle,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                FILE_NAME_NORMALIZED,
+            )
+        };
+        if len == 0 || (len as usize) >= buf.len() {
+            return None;
+        }
+    }
+    let os = OsString::from_wide(&buf[..len as usize]);
+    Some(strip_windows_verbatim_prefix(Path::new(&os)))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn get_fd_path(_fd: i32) -> Option<PathBuf> {
     None
 }

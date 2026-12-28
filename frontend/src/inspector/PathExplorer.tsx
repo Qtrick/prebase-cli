@@ -265,7 +265,7 @@ export const PathExplorer: React.FC<PathExplorerProps> = ({
       <div className="path-explorer-controls">
         <div className="path-field-group" style={{ marginBottom: '4px' }}>
           <span className="path-field-label">Relationship Scope</span>
-          <div className="network-mode-switcher" role="radiogroup" aria-label="Path relationship scope" style={{ width: '100%' }}>
+          <div className="network-mode-switcher path-scope-switcher" role="radiogroup" aria-label="Path relationship scope" style={{ width: '100%' }}>
             {(['source', 'declared', 'api', 'operational', 'all'] as const).map((s) => (
               <button
                 key={s}

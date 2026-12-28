@@ -78,6 +78,8 @@
 .path-explorer-header-actions { display: flex; gap: 4px; }
 .path-explorer-panel .btn-icon { display: inline-flex; padding: 6px; background: transparent; }
 .path-explorer-controls { padding: 18px 16px; display: flex; flex-direction: column; gap: 16px; border-bottom: 1px solid var(--border-subtle); }
+.path-explorer-panel .path-scope-switcher { display: flex; flex-wrap: wrap; width: 100%; gap: 4px; }
+.path-explorer-panel .path-scope-switcher .mode-btn { flex: 1 1 auto; min-width: 0; padding: 5px 8px; justify-content: center; font-size: 11px; }
 .path-field-label { display: block; font-size: 11px; color: var(--text-secondary); margin-bottom: 7px; }
 .path-input-wrapper { position: relative; }
 .path-search-input { width: 100%; padding: 9px 10px; border: 1px solid var(--border-strong); border-radius: 5px; color: var(--text-primary); background: var(--bg-primary); font: inherit; font-size: 12px; }
@@ -159,7 +161,7 @@
   }
 }
 @media (forced-colors: active) { button, input, select { border: 1px solid ButtonText; } }
-.comparison-side-picker { position: absolute; top: 12px; left: 16px; z-index: 3; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; color: var(--text-secondary); font-size: 11px; }
+.comparison-side-picker { position: static; align-self: flex-start; margin: 8px 12px 0; z-index: 3; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; color: var(--text-secondary); font-size: 11px; }
 .comparison-side-picker button[aria-pressed="true"] { background: var(--bg-selected); border-color: var(--border-active); }
 .ai-preview-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .ai-result-head-actions { display: inline-flex; align-items: center; flex-wrap: nowrap; gap: 2px; flex-shrink: 0; margin-left: auto; }

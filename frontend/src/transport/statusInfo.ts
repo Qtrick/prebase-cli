@@ -60,15 +60,17 @@ export function resolveFreshnessAlertState(params: {
   }
 
   if (reconciliationFailed) {
+    const hasConfirmedNewer = appliedRevision > 0 && liveRevision > appliedRevision;
     return {
-      kind: 'confirmed_stale',
-      episodeKey: 'stale:active',
+      kind: hasConfirmedNewer ? 'confirmed_stale' : 'freshness_unknown',
+      episodeKey: 'nonfresh:active',
       shouldAutoOpen: true,
-      title: 'Graph may be out of date',
-      detail:
-        appliedRevision > 0
-          ? `Sync paused at revision ${appliedRevision}. Retry to fetch the latest graph.`
-          : 'Sync paused after a refresh error. Retry to fetch the latest graph.',
+      title: hasConfirmedNewer ? 'Newer graph revision available' : 'Unable to refresh graph',
+      detail: hasConfirmedNewer
+        ? `Showing revision ${appliedRevision}; revision ${liveRevision} is ready.`
+        : appliedRevision > 0
+          ? `Sync paused at revision ${appliedRevision}. Retry to check for updates.`
+          : 'Sync paused after a refresh error. Retry to check for updates.',
       canRetry: true,
     };
   }
@@ -80,7 +82,7 @@ export function resolveFreshnessAlertState(params: {
   ) {
     return {
       kind: 'confirmed_stale',
-      episodeKey: 'stale:active',
+      episodeKey: 'nonfresh:active',
       shouldAutoOpen: true,
       title: 'Newer graph revision available',
       detail: `Showing revision ${appliedRevision}; revision ${liveRevision} is ready.`,
@@ -107,7 +109,7 @@ export function resolveFreshnessAlertState(params: {
       kind: 'watcher_disabled',
       episodeKey: 'disabled',
       shouldAutoOpen: false,
-      title: 'File watcher disabled',
+      title: 'Automatic updates off',
       detail: 'Started with --no-watch. Refresh manually after editing files.',
       canRetry: true,
     };
@@ -116,7 +118,7 @@ export function resolveFreshnessAlertState(params: {
   if (sseState === 'error' || isDelayedReconnecting || watcherHealth === 'degraded') {
     return {
       kind: 'freshness_unknown',
-      episodeKey: 'unknown:active',
+      episodeKey: 'nonfresh:active',
       shouldAutoOpen: true,
       title: 'Live freshness unconfirmed',
       detail:

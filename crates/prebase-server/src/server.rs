@@ -52,6 +52,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/files", get(handle_search_files))
         .route("/files/*file_id", get(handle_inspect_file))
         .route("/checks/*file_id", get(handle_related_checks))
+        .route("/cochange", get(handle_cochange))
         .route("/edges/*edge_id", get(handle_inspect_edge))
         .route("/source/*file_path", get(handle_get_source))
         .route("/history", get(handle_history))

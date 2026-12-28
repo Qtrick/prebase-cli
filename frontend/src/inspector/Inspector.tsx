@@ -1,5 +1,6 @@
 import React, { useEffect, useState, useRef, useMemo } from 'react';
 import {
+  CochangeAssociation,
   CycleGroup,
   DependencyEdge,
   DependencyPathResult,
@@ -7,6 +8,7 @@ import {
   FileInspection,
   FileNode,
   GraphSnapshot,
+  HistoricalAssociationResponse,
   RelatedChecksResponse,
   RelationshipScope,
 } from '../types/graph';
@@ -113,6 +115,8 @@ interface InspectorProps {
   onSelectRelationshipNetworkPreset?: (preset: 'balanced' | 'directional' | 'spread') => void;
   relationshipScope?: RelationshipScope;
   onResetRelationshipNetworkLayout?: () => void;
+  onViewCommitInHistory?: (commitSha: string) => void;
+  onSwitchTo2D?: () => void;
 }
 
 export function getNodeRelationshipSentence(
@@ -200,6 +204,8 @@ export const Inspector: React.FC<InspectorProps> = ({
   onSelectRelationshipNetworkPreset,
   relationshipScope = 'source',
   onResetRelationshipNetworkLayout,
+  onViewCommitInHistory,
+  onSwitchTo2D,
 }) => {
   const [areaFileQuery, setAreaFileQuery] = useState('');
   const [inspection, setInspection] = useState<FileInspection | null>(null);
@@ -210,6 +216,12 @@ export const Inspector: React.FC<InspectorProps> = ({
   const [relatedChecks, setRelatedChecks] = useState<RelatedChecksResponse | null>(null);
   const [relatedChecksLoading, setRelatedChecksLoading] = useState(false);
   const [copiedCheckCmdIdx, setCopiedCheckCmdIdx] = useState<number | null>(null);
+  const [cochangeData, setCochangeData] = useState<HistoricalAssociationResponse | null>(null);
+  const [cochangeLoading, setCochangeLoading] = useState(false);
+  const [cochangeError, setCochangeError] = useState<string | null>(null);
+  const [selectedCochangePair, setSelectedCochangePair] = useState<CochangeAssociation | null>(null);
+  const [copiedCochangeCli, setCopiedCochangeCli] = useState(false);
+  const cochangeAbortRef = useRef<AbortController | null>(null);
 
   const renderNetworkLayoutPresetSection = () => {
     const hasValidFocus = Boolean(focusNodeId || (selectedAreaIds && selectedAreaIds.length === 1) || selectedAreaId);
@@ -309,6 +321,12 @@ export const Inspector: React.FC<InspectorProps> = ({
       setImpactAnalysis(null);
       setRelatedChecks(null);
       setCopiedCheckCmdIdx(null);
+      cochangeAbortRef.current?.abort();
+      setCochangeData(null);
+      setCochangeLoading(false);
+      setCochangeError(null);
+      setSelectedCochangePair(null);
+      setCopiedCochangeCli(false);
       setShowAllImpact(false);
       setShowAllDeps(false);
       setShowAllDependents(false);
@@ -373,13 +391,19 @@ export const Inspector: React.FC<InspectorProps> = ({
 
       return () => {
         abortController.abort();
+        cochangeAbortRef.current?.abort();
       };
     } else {
       requestTokenRef.current++;
+      cochangeAbortRef.current?.abort();
       setInspection(null);
       setSourcePreview(null);
       setImpactAnalysis(null);
       setRelatedChecks(null);
+      setCochangeData(null);
+      setCochangeLoading(false);
+      setCochangeError(null);
+      setSelectedCochangePair(null);
       setLoading(false);
       setImpactLoading(false);
       setRelatedChecksLoading(false);
@@ -1009,7 +1033,7 @@ export const Inspector: React.FC<InspectorProps> = ({
               {unsupportedCount > 0 ? ` ${unsupportedCount} unsupported files represented without dependency analysis.` : ''}
               {unresolvedRefs > 0 ? ` ${unresolvedRefs} unresolved or unsupported references.` : ''}
               {externalRefs > 0 ? ` ${externalRefs} external package references excluded from internal graph.` : ''}
-              {' '}Static test and workflow references are indexed; runtime coverage and pass/fail outcomes are not measured. Co-change links are not indexed yet.
+              {' '}Static test and workflow references are indexed; runtime coverage and pass/fail outcomes are not measured. Historical co-change is available separately from dependency paths; Git history is sampled on request.
             </p>
           </div>
 
@@ -2326,6 +2350,172 @@ export const Inspector: React.FC<InspectorProps> = ({
                       )}
                   </>
                 ) : null}
+              </div>
+            )}
+
+            {/* Historical Co-Change (On-Demand Git Correlation; Not a Dependency) */}
+            {selectedNode && (
+              <div className="relations-section" data-testid="inspector-cochange">
+                <div className="section-title" style={{ justifyContent: 'space-between' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    <Clock size={14} color="#a78bfa" />
+                    <h4>Changed together</h4>
+                  </div>
+                  {networkViewMode === '3d' && onSwitchTo2D && (
+                    <button
+                      type="button"
+                      className="network-preset-btn"
+                      style={{ padding: '2px 6px', fontSize: '10px' }}
+                      onClick={onSwitchTo2D}
+                      title="Historical co-change overlays are rendered in 2D Graph"
+                    >
+                      View in 2D
+                    </button>
+                  )}
+                </div>
+                {!cochangeData && !cochangeLoading && !cochangeError && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                    <p style={{ margin: 0, fontSize: '11px', color: 'var(--text-secondary)', lineHeight: 1.45 }}>
+                      Files changed together in first-parent Git history; correlation only, not a static dependency.
+                    </p>
+                    <button
+                      type="button"
+                      className="network-preset-btn"
+                      data-testid="analyze-cochange-btn"
+                      style={{ alignSelf: 'flex-start', padding: '5px 10px', fontSize: '11px' }}
+                      onClick={() => {
+                        cochangeAbortRef.current?.abort();
+                        const ctrl = new AbortController();
+                        cochangeAbortRef.current = ctrl;
+                        const tok = requestTokenRef.current;
+                        setCochangeLoading(true);
+                        setCochangeError(null);
+                        setSelectedCochangePair(null);
+                        api
+                          .getCochange(
+                            { kind: 'file', entity: selectedNode.relative_path, rev: activeRev, commits: 200, minSupport: 2, limit: 25 },
+                            ctrl.signal
+                          )
+                          .then((res) => {
+                            if (tok !== requestTokenRef.current || ctrl.signal.aborted) return;
+                            setCochangeData(res);
+                            setCochangeLoading(false);
+                          })
+                          .catch((err) => {
+                            if (err?.name === 'AbortError' || ctrl.signal.aborted) return;
+                            if (tok !== requestTokenRef.current) return;
+                            setCochangeError(err instanceof Error ? err.message : 'Unable to sample Git history');
+                            setCochangeLoading(false);
+                          });
+                      }}
+                    >
+                      Analyze history
+                    </button>
+                  </div>
+                )}
+                {cochangeLoading && (
+                  <div className="loading-state" style={{ fontSize: '11px', padding: '6px 0' }}>
+                    Sampling first-parent Git history...
+                  </div>
+                )}
+                {cochangeError && (
+                  <div className="impact-cycle-alert" style={{ marginBottom: '6px' }}>
+                    <span>{cochangeError}</span>
+                  </div>
+                )}
+                {cochangeData && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                    <div style={{ fontSize: '11px', color: 'var(--text-secondary)', lineHeight: 1.45 }}>
+                      {cochangeData.sample.coverage_summary}
+                    </div>
+                    <details style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>
+                      <summary style={{ cursor: 'pointer' }}>History sample details</summary>
+                      <div style={{ marginTop: '4px', lineHeight: 1.45 }}>
+                        Anchor: <code className="mono">{cochangeData.sample.anchor_commit.slice(0, 7)}</code> ·
+                        Policy: {cochangeData.sample.policy_version} ·
+                        Usable: {cochangeData.sample.included_commits}/{cochangeData.sample.visited_commits} ·
+                        Skipped merges: {cochangeData.sample.skipped_merges}, bulk: {cochangeData.sample.skipped_bulk}
+                      </div>
+                    </details>
+                    {cochangeData.associations.length === 0 ? (
+                      <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+                        {cochangeData.status === 'insufficient_history'
+                          ? 'Insufficient local history to establish repeated co-change patterns.'
+                          : `No co-changed files met min support (${cochangeData.query.min_support}).`}
+                      </div>
+                    ) : (
+                      <ul className="relation-list" aria-label="Co-changed files">
+                        {cochangeData.associations.slice(0, 12).map((assoc) => {
+                          const peer = assoc.entity_a === selectedNode.relative_path ? assoc.entity_b : assoc.entity_a;
+                          const selfCount = assoc.entity_a === selectedNode.relative_path ? assoc.changes_a : assoc.changes_b;
+                          const isSelectedPair = selectedCochangePair?.pair_id === assoc.pair_id;
+                          return (
+                            <li key={assoc.pair_id} className="relation-item-wrap">
+                              <button
+                                type="button"
+                                className="symbol-item-btn"
+                                onClick={() => setSelectedCochangePair(isSelectedPair ? null : assoc)}
+                                title={`${peer} — ${assoc.shared_changes} shared changes (${selfCount} changes to this file)`}
+                              >
+                                <span className="rel-path mono">{peer.split('/').pop()}</span>
+                                <span className="type-badge small">
+                                  {assoc.shared_changes} shared{assoc.jaccard != null ? ` · J=${assoc.jaccard.toFixed(2)}` : ''}
+                                </span>
+                              </button>
+                              {isSelectedPair && (
+                                <div className="area-summary-card" style={{ marginTop: '4px', padding: '7px 8px' }}>
+                                  <div className="mono" style={{ fontSize: '10px', wordBreak: 'break-all', marginBottom: '4px' }}>
+                                    {peer}
+                                  </div>
+                                  <div style={{ fontSize: '11px', color: 'var(--text-secondary)', marginBottom: '6px' }}>
+                                    {assoc.shared_changes} shared changes · {selfCount} changes to this file
+                                  </div>
+                                  <ul style={{ margin: '0 0 6px 0', paddingLeft: '14px', fontSize: '10px', lineHeight: 1.45 }}>
+                                    {assoc.evidence.slice(0, 5).map((ev) => (
+                                      <li key={ev.commit_sha}>
+                                        <code className="mono">{ev.commit_sha.slice(0, 7)}</code> {ev.summary || '(no message)'}
+                                        {onViewCommitInHistory && (
+                                          <button
+                                            type="button"
+                                            className="network-preset-btn"
+                                            style={{ marginLeft: '6px', padding: '1px 5px', fontSize: '9px' }}
+                                            onClick={() => onViewCommitInHistory(ev.commit_sha)}
+                                          >
+                                            View commit
+                                          </button>
+                                        )}
+                                      </li>
+                                    ))}
+                                  </ul>
+                                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
+                                    <code className="mono" style={{ fontSize: '10px', wordBreak: 'break-all' }}>
+                                      prebase --json cochange {JSON.stringify(selectedNode.relative_path)} --rev {cochangeData.sample.anchor_commit.slice(0, 12)}
+                                    </code>
+                                    <button
+                                      type="button"
+                                      className="network-preset-btn"
+                                      style={{ padding: '2px 6px', fontSize: '10px', flexShrink: 0 }}
+                                      onClick={() => {
+                                        const cmd = `prebase --json cochange ${JSON.stringify(selectedNode.relative_path)} --rev ${cochangeData.sample.anchor_commit}`;
+                                        if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+                                          void navigator.clipboard.writeText(cmd);
+                                          setCopiedCochangeCli(true);
+                                          window.setTimeout(() => setCopiedCochangeCli(false), 1500);
+                                        }
+                                      }}
+                                    >
+                                      {copiedCochangeCli ? 'Copied' : 'Copy CLI'}
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    )}
+                  </div>
+                )}
               </div>
             )}
 

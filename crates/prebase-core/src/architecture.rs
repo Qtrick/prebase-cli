@@ -23,9 +23,15 @@ pub enum DeltaStatus {
     Unchanged,
 }
 
+fn default_source_layer() -> ScopedHopLayer {
+    ScopedHopLayer::Source
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RelationshipDelta {
     pub id: usize,
+    #[serde(default = "default_source_layer")]
+    pub layer: ScopedHopLayer,
     pub source: usize,
     pub target: usize,
     pub status: DeltaStatus,
@@ -81,6 +87,8 @@ pub struct CycleDelta {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ArchitectureDelta {
     pub analysis_policy: String,
+    #[serde(default)]
+    pub scope: RelationshipScope,
     pub base_coverage: AnalysisCoverage,
     pub target_coverage: AnalysisCoverage,
     pub base_diagnostics: DiagnosticsSummary,
@@ -88,6 +96,10 @@ pub struct ArchitectureDelta {
     pub files: Vec<FileCorrespondence>,
     pub relationships: Vec<RelationshipDelta>,
     pub relationship_counts: DeltaCounts,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub layer_counts: BTreeMap<String, DeltaCounts>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub limitations: Vec<String>,
     pub areas: Vec<AreaDelta>,
     pub couplings: Vec<CouplingDelta>,
     pub cycles: Vec<CycleDelta>,
@@ -100,6 +112,18 @@ pub fn compare_architecture(
     base: Option<&GraphSnapshot>,
     target: &GraphSnapshot,
     renames: &[(String, String)],
+) -> ArchitectureDelta {
+    compare_architecture_with_scope(base, target, renames, RelationshipScope::Source)
+}
+
+/// Scope-aware exact structural comparison across Source, Declared, API,
+/// Operational, or All indexed static layers. Source cycles remain strictly
+/// source-only; historical co-change is never mixed into structural deltas.
+pub fn compare_architecture_with_scope(
+    base: Option<&GraphSnapshot>,
+    target: &GraphSnapshot,
+    renames: &[(String, String)],
+    scope: RelationshipScope,
 ) -> ArchitectureDelta {
     let base_nodes = base.map_or(&[][..], |s| s.nodes.as_slice());
     let base_edges = base.map_or(&[][..], |s| s.edges.as_slice());
@@ -175,51 +199,68 @@ pub fn compare_architecture(
             target_ids.insert(target_paths[p.as_str()].id.as_str(), f.id);
         }
     }
-    let base_map = edge_map(base_edges, &base_ids);
-    let target_map = edge_map(&target.edges, &target_ids);
+    let base_map = scoped_edge_map(base, &base_ids, scope);
+    let target_map = scoped_edge_map(Some(target), &target_ids, scope);
     let base_incomplete = incomplete_paths(base);
     let target_incomplete = incomplete_paths(Some(target));
-    let keys: BTreeSet<_> = base_map.keys().chain(target_map.keys()).copied().collect();
+    let keys: BTreeSet<_> = base_map.keys().chain(target_map.keys()).cloned().collect();
     let mut counts = DeltaCounts::default();
+    let mut layer_counts: BTreeMap<String, DeltaCounts> = BTreeMap::new();
     let relationships: Vec<_> = keys
         .into_iter()
         .enumerate()
-        .map(|(id, (source, dest))| {
-            let b = base_map.get(&(source, dest)).copied();
-            let t = target_map.get(&(source, dest)).copied();
-            let kind_changed = b
-                .zip(t)
-                .is_some_and(|(b, t)| b.relationship_kind != t.relationship_kind);
+        .map(|(id, key @ (layer, source, dest))| {
+            let b = base_map.get(&key);
+            let t = target_map.get(&key);
+            let kind_changed = b.zip(t).is_some_and(|(b, t)| b.kind_key != t.kind_key);
             let type_semantics_changed = b
                 .zip(t)
-                .is_some_and(|(b, t)| type_signature(b) != type_signature(t));
+                .is_some_and(|(b, t)| b.type_signature != t.type_signature);
             let evidence_changed = b
                 .zip(t)
-                .is_some_and(|(b, t)| semantic_signature(b) != semantic_signature(t));
+                .is_some_and(|(b, t)| b.semantic_signature != t.semantic_signature);
             let status = match (b, t) {
                 (None, Some(_)) => DeltaStatus::Added,
                 (Some(_), None) => DeltaStatus::Removed,
                 (Some(_), Some(_)) if kind_changed || evidence_changed => DeltaStatus::Changed,
                 _ => DeltaStatus::Unchanged,
             };
-            // Absence is uncertain when surviving endpoints were not fully analyzed
-            // or have unresolved imports. Deleted/new files are known tree changes.
+            let layer_unavailable_on_base = match layer {
+                ScopedHopLayer::Source => false,
+                ScopedHopLayer::Declared => {
+                    base.is_some_and(|s| s.coverage.declared_coverage.is_none())
+                }
+                ScopedHopLayer::Api => {
+                    base.is_some_and(|s| s.coverage.interface_coverage.is_none())
+                }
+                ScopedHopLayer::Operational => {
+                    base.is_some_and(|s| s.coverage.operational_coverage.is_none())
+                }
+            };
+            let layer_unavailable_on_target = match layer {
+                ScopedHopLayer::Source => false,
+                ScopedHopLayer::Declared => target.coverage.declared_coverage.is_none(),
+                ScopedHopLayer::Api => target.coverage.interface_coverage.is_none(),
+                ScopedHopLayer::Operational => target.coverage.operational_coverage.is_none(),
+            };
             let uncertain = match status {
                 DeltaStatus::Added => {
-                    files[source]
-                        .base_path
-                        .as_ref()
-                        .is_some_and(|p| base_incomplete.contains(p.as_str()))
+                    layer_unavailable_on_base
+                        || files[source]
+                            .base_path
+                            .as_ref()
+                            .is_some_and(|p| base_incomplete.contains(p.as_str()))
                         || files[dest]
                             .base_path
                             .as_ref()
                             .is_some_and(|p| base_incomplete.contains(p.as_str()))
                 }
                 DeltaStatus::Removed => {
-                    files[source]
-                        .target_path
-                        .as_ref()
-                        .is_some_and(|p| target_incomplete.contains(p.as_str()))
+                    layer_unavailable_on_target
+                        || files[source]
+                            .target_path
+                            .as_ref()
+                            .is_some_and(|p| target_incomplete.contains(p.as_str()))
                         || files[dest]
                             .target_path
                             .as_ref()
@@ -227,24 +268,48 @@ pub fn compare_architecture(
                 }
                 _ => false,
             };
-            match status {
-                DeltaStatus::Added => counts.added += 1,
-                DeltaStatus::Removed => counts.removed += 1,
-                DeltaStatus::Changed => counts.changed += 1,
-                DeltaStatus::Unchanged => counts.unchanged += 1,
+            let layer_name = match layer {
+                ScopedHopLayer::Source => "source",
+                ScopedHopLayer::Declared => "declared",
+                ScopedHopLayer::Api => "api",
+                ScopedHopLayer::Operational => "operational",
             }
-            counts.uncertain += usize::from(uncertain);
+            .to_string();
+            let lc = layer_counts.entry(layer_name).or_default();
+            match status {
+                DeltaStatus::Added => {
+                    counts.added += 1;
+                    lc.added += 1;
+                }
+                DeltaStatus::Removed => {
+                    counts.removed += 1;
+                    lc.removed += 1;
+                }
+                DeltaStatus::Changed => {
+                    counts.changed += 1;
+                    lc.changed += 1;
+                }
+                DeltaStatus::Unchanged => {
+                    counts.unchanged += 1;
+                    lc.unchanged += 1;
+                }
+            }
+            if uncertain {
+                counts.uncertain += 1;
+                lc.uncertain += 1;
+            }
             RelationshipDelta {
                 id,
+                layer,
                 source,
                 target: dest,
                 status,
-                base_edge_id: b.map(|e| e.id.clone()),
-                target_edge_id: t.map(|e| e.id.clone()),
+                base_edge_id: b.map(|e| e.edge_id.clone()),
+                target_edge_id: t.map(|e| e.edge_id.clone()),
                 kind_changed,
                 type_semantics_changed,
                 evidence_changed,
-                location_changed: b.zip(t).is_some_and(|(b, t)| locations(b) != locations(t)),
+                location_changed: b.zip(t).is_some_and(|(b, t)| b.locations != t.locations),
                 endpoint_renamed: files[source].renamed || files[dest].renamed,
                 uncertain,
             }
@@ -359,15 +424,211 @@ pub fn compare_architecture(
             }
         })
         .collect();
-    let cycles = compare_cycles(base, target, &base_ids, &target_ids, &relationships);
+    let cycles = compare_cycles(base, target, &base_ids, &target_ids, &relationships, scope);
+    let mut limitations = Vec::new();
+    if scope != RelationshipScope::Source {
+        limitations.push("Cycle detection remains strictly source-dependency scoped.".to_string());
+    }
+    if matches!(scope, RelationshipScope::Declared | RelationshipScope::All)
+        && (base.is_some_and(|s| s.coverage.declared_coverage.is_none())
+            || target.coverage.declared_coverage.is_none())
+    {
+        limitations.push(
+            "Declared relationship coverage is unavailable on at least one compared side."
+                .to_string(),
+        );
+    }
+    if matches!(scope, RelationshipScope::Api | RelationshipScope::All)
+        && (base.is_some_and(|s| s.coverage.interface_coverage.is_none())
+            || target.coverage.interface_coverage.is_none())
+    {
+        limitations.push(
+            "API & contract coverage is unavailable on at least one compared side.".to_string(),
+        );
+    }
+    if matches!(
+        scope,
+        RelationshipScope::Operational | RelationshipScope::All
+    ) && (base.is_some_and(|s| s.coverage.operational_coverage.is_none())
+        || target.coverage.operational_coverage.is_none())
+    {
+        limitations.push(
+            "Operational test/workflow coverage is unavailable on at least one compared side."
+                .to_string(),
+        );
+    }
     ArchitectureDelta {
         analysis_policy: "canonical-static-v1; exact-path+validated-git-renames; evidence-multiset-without-location".into(),
+        scope,
         base_coverage:base_coverage.clone(), target_coverage:target.coverage.clone(),
         base_diagnostics: crate::compute_diagnostics_summary(base_nodes, base.map_or(&[], |s| &s.issues), base_coverage),
         target_diagnostics: crate::compute_diagnostics_summary(&target.nodes,&target.issues,&target.coverage),
-        files,relationships,relationship_counts:counts,areas,couplings,cycles,
+        files,relationships,relationship_counts:counts,layer_counts,limitations,areas,couplings,cycles,
         rejected_rename_candidates:renames.len()-accepted.len(),
     }
+}
+
+struct ScopedEdgeView {
+    edge_id: String,
+    kind_key: String,
+    semantic_signature: Vec<String>,
+    type_signature: BTreeSet<bool>,
+    locations: Vec<(usize, usize)>,
+}
+
+fn scoped_edge_map(
+    snapshot: Option<&GraphSnapshot>,
+    ids: &HashMap<&str, usize>,
+    scope: RelationshipScope,
+) -> BTreeMap<(ScopedHopLayer, usize, usize), ScopedEdgeView> {
+    let mut map = BTreeMap::new();
+    let Some(snap) = snapshot else {
+        return map;
+    };
+    if matches!(scope, RelationshipScope::Source | RelationshipScope::All) {
+        for e in &snap.edges {
+            if e.resolution_status != ResolutionStatus::ResolvedInternal {
+                continue;
+            }
+            let (Some(&s), Some(&t)) = (
+                ids.get(e.source_file_id.as_str()),
+                ids.get(e.target_file_id.as_str()),
+            ) else {
+                continue;
+            };
+            let mut sem: Vec<String> = e
+                .evidence
+                .iter()
+                .map(|ev| {
+                    format!(
+                        "{}:{}:{}",
+                        ev.import_specifier,
+                        kind_key(ev.relationship_kind),
+                        ev.is_type_only
+                    )
+                })
+                .collect();
+            sem.sort();
+            map.insert(
+                (ScopedHopLayer::Source, s, t),
+                ScopedEdgeView {
+                    edge_id: e.id.clone(),
+                    kind_key: kind_key(e.relationship_kind).to_string(),
+                    semantic_signature: sem,
+                    type_signature: type_signature(e),
+                    locations: locations(e),
+                },
+            );
+        }
+    }
+    if matches!(scope, RelationshipScope::Declared | RelationshipScope::All) {
+        for e in &snap.declared_edges {
+            let (Some(&s), Some(&t)) = (
+                ids.get(e.source_file_id.as_str()),
+                ids.get(e.target_file_id.as_str()),
+            ) else {
+                continue;
+            };
+            let mut sem: Vec<String> = e
+                .evidence
+                .iter()
+                .map(|ev| {
+                    format!(
+                        "{}:{}:{}",
+                        ev.mechanism, ev.key_or_specifier, ev.target_literal
+                    )
+                })
+                .collect();
+            sem.sort();
+            sem.dedup();
+            map.insert(
+                (ScopedHopLayer::Declared, s, t),
+                ScopedEdgeView {
+                    edge_id: e.id.clone(),
+                    kind_key: format!("{:?}", e.category),
+                    semantic_signature: sem,
+                    type_signature: BTreeSet::new(),
+                    locations: Vec::new(),
+                },
+            );
+        }
+    }
+    if matches!(scope, RelationshipScope::Api | RelationshipScope::All) {
+        for e in &snap.interface_edges {
+            let (Some(&s), Some(&t)) = (
+                ids.get(e.source_file_id.as_str()),
+                ids.get(e.target_file_id.as_str()),
+            ) else {
+                continue;
+            };
+            let mut sem: Vec<String> = e
+                .evidence
+                .iter()
+                .map(|ev| {
+                    format!(
+                        "{}:{}:{}:{}",
+                        ev.mechanism,
+                        ev.http_method.as_deref().unwrap_or(""),
+                        ev.route_or_contract,
+                        ev.handler_symbol.as_deref().unwrap_or("")
+                    )
+                })
+                .collect();
+            sem.sort();
+            sem.dedup();
+            map.insert(
+                (ScopedHopLayer::Api, s, t),
+                ScopedEdgeView {
+                    edge_id: e.id.clone(),
+                    kind_key: format!("{:?}", e.category),
+                    semantic_signature: sem,
+                    type_signature: BTreeSet::new(),
+                    locations: Vec::new(),
+                },
+            );
+        }
+    }
+    if matches!(
+        scope,
+        RelationshipScope::Operational | RelationshipScope::All
+    ) {
+        for e in &snap.operational_edges {
+            let (Some(&s), Some(&t)) = (
+                ids.get(e.source_file_id.as_str()),
+                ids.get(e.target_file_id.as_str()),
+            ) else {
+                continue;
+            };
+            let mut sem: Vec<String> = e
+                .evidence
+                .iter()
+                .map(|ev| {
+                    format!(
+                        "{}:{}:{}:{}:{}",
+                        ev.mechanism,
+                        ev.target_literal,
+                        ev.job_id.as_deref().unwrap_or(""),
+                        ev.conditional,
+                        ev.is_type_only
+                    )
+                })
+                .collect();
+            sem.sort();
+            sem.dedup();
+            let type_sig: BTreeSet<bool> = e.evidence.iter().map(|ev| ev.is_type_only).collect();
+            map.insert(
+                (ScopedHopLayer::Operational, s, t),
+                ScopedEdgeView {
+                    edge_id: e.id.clone(),
+                    kind_key: format!("{:?}", e.category),
+                    semantic_signature: sem,
+                    type_signature: type_sig,
+                    locations: Vec::new(),
+                },
+            );
+        }
+    }
+    map
 }
 
 fn incomplete_paths(snapshot: Option<&GraphSnapshot>) -> HashSet<&str> {
@@ -382,25 +643,6 @@ fn incomplete_paths(snapshot: Option<&GraphSnapshot>) -> HashSet<&str> {
         .collect()
 }
 
-fn edge_map<'a>(
-    edges: &'a [DependencyEdge],
-    ids: &HashMap<&str, usize>,
-) -> BTreeMap<(usize, usize), &'a DependencyEdge> {
-    edges
-        .iter()
-        .filter(|e| e.resolution_status == ResolutionStatus::ResolvedInternal)
-        .filter_map(|e| {
-            Some((
-                (
-                    *ids.get(e.source_file_id.as_str())?,
-                    *ids.get(e.target_file_id.as_str())?,
-                ),
-                e,
-            ))
-        })
-        .collect()
-}
-
 fn kind_key(kind: RelationshipKind) -> u8 {
     match kind {
         RelationshipKind::Import => 0,
@@ -408,21 +650,6 @@ fn kind_key(kind: RelationshipKind) -> u8 {
         RelationshipKind::DynamicImport => 2,
         RelationshipKind::TypeOnly => 3,
     }
-}
-fn semantic_signature(e: &DependencyEdge) -> Vec<(&str, u8, bool)> {
-    let mut v: Vec<_> = e
-        .evidence
-        .iter()
-        .map(|e| {
-            (
-                e.import_specifier.as_str(),
-                kind_key(e.relationship_kind),
-                e.is_type_only,
-            )
-        })
-        .collect();
-    v.sort();
-    v
 }
 fn type_signature(e: &DependencyEdge) -> BTreeSet<bool> {
     e.evidence.iter().map(|e| e.is_type_only).collect()
@@ -439,6 +666,7 @@ fn compare_cycles(
     base_ids: &HashMap<&str, usize>,
     target_ids: &HashMap<&str, usize>,
     relationships: &[RelationshipDelta],
+    scope: RelationshipScope,
 ) -> Vec<CycleDelta> {
     let b = base.map_or_else(Vec::new, |s| detect_cycles(&s.nodes, &s.edges).0);
     let t = detect_cycles(&target.nodes, &target.edges).0;
@@ -478,19 +706,40 @@ fn compare_cycles(
     }
     let mut changed_base = HashSet::new();
     let mut changed_target = HashSet::new();
-    for r in relationships.iter().filter(|r| {
-        matches!(r.status, DeltaStatus::Added | DeltaStatus::Removed)
-            || r.kind_changed
-            || r.type_semantics_changed
-    }) {
-        if let (Some(&s), Some(&t)) = (member_base.get(&r.source), member_base.get(&r.target)) {
+    let mut mark_changed_pair = |source: usize, target: usize| {
+        if let (Some(&s), Some(&t)) = (member_base.get(&source), member_base.get(&target)) {
             if s == t {
                 changed_base.insert(s);
             }
         }
-        if let (Some(&s), Some(&t)) = (member_target.get(&r.source), member_target.get(&r.target)) {
+        if let (Some(&s), Some(&t)) = (member_target.get(&source), member_target.get(&target)) {
             if s == t {
                 changed_target.insert(s);
+            }
+        }
+    };
+    if matches!(scope, RelationshipScope::Source | RelationshipScope::All) {
+        for r in relationships.iter().filter(|r| {
+            r.layer == ScopedHopLayer::Source
+                && (matches!(r.status, DeltaStatus::Added | DeltaStatus::Removed)
+                    || r.kind_changed
+                    || r.type_semantics_changed)
+        }) {
+            mark_changed_pair(r.source, r.target);
+        }
+    } else {
+        let b_src = scoped_edge_map(base, base_ids, RelationshipScope::Source);
+        let t_src = scoped_edge_map(Some(target), target_ids, RelationshipScope::Source);
+        let keys: BTreeSet<_> = b_src.keys().chain(t_src.keys()).cloned().collect();
+        for key @ (_, source, dest) in keys {
+            let changed = match (b_src.get(&key), t_src.get(&key)) {
+                (Some(b), Some(t)) => {
+                    b.kind_key != t.kind_key || b.type_signature != t.type_signature
+                }
+                _ => true,
+            };
+            if changed {
+                mark_changed_pair(source, dest);
             }
         }
     }

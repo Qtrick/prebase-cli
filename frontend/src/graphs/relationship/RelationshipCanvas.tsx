@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { DependencyEdge, FileNode, GraphSnapshot } from '../../types/graph';
+import { CochangeAssociation, DependencyEdge, FileNode, GraphSnapshot } from '../../types/graph';
 import { getAreaColor, getFileTypeInfo } from '../network/fileTypeColors';
 import { getAreaIdForPath, type AreaEdge, type DerivedRepositoryStructure } from '../../utils/repositoryAreas';
 import { getLanguageFilterOpacity, matchesLanguageFilter, LanguageFilterType } from '../../utils/languageFilter';
@@ -189,6 +189,7 @@ interface RelationshipCanvasProps {
   onSelectNetwork2DView?: (next: 'areas' | 'relationships') => void;
   areaMapFocusedAreaId?: string | null;
   onAreaMapFocusedAreaChange?: (areaId: string | null) => void;
+  cochangeAssociations?: CochangeAssociation[];
 }
 
 function intersectCardBoundary(
@@ -252,6 +253,7 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
   onSelectNetwork2DView,
   areaMapFocusedAreaId,
   onAreaMapFocusedAreaChange,
+  cochangeAssociations = [],
 }) => {
   const effectiveFocus: RelationshipFocus = useMemo(
     () => focus ?? (focusNodeId ? { kind: 'file', nodeId: focusNodeId } : null),
@@ -2944,6 +2946,7 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
         theme={theme}
         isVisible={isVisible}
         onExit2D={onExit2D}
+        cochangeAssociations={cochangeAssociations}
       />
     );
   }

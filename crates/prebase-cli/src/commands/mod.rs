@@ -1,8 +1,10 @@
 pub mod analyze;
 pub mod checks;
+pub mod cochange;
 pub mod daemon;
 pub mod dependents;
 pub mod deps;
+pub mod evolution;
 pub mod files;
 pub mod history;
 pub mod inspect;

@@ -104,9 +104,11 @@ prebase
 prebase /path/to/repo map --view 2d
 prebase /path/to/repo history
 
-# Query agent-friendly JSON dependency and related check/workflow views
+# Query agent-friendly JSON dependency, check, co-change, and evolution views
 prebase --json checks src/app.ts
 prebase --json inspect src/app.ts --relationship-scope operational
+prebase --json cochange src/app.ts --commits 200 --min-support 2
+prebase --json evolution --base main~5 --target main --relationship-scope all
 
 # Check or stop a detached server
 prebase status

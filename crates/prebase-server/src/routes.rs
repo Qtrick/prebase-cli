@@ -2117,3 +2117,196 @@ pub async fn handle_ai_clear_cache(State(state): State<Arc<AppState>>) -> Respon
     let settings = state.ai.clear_cache();
     ai_no_store_json(StatusCode::OK, &settings)
 }
+
+#[derive(Deserialize)]
+pub struct CochangeHttpQuery {
+    pub kind: Option<String>,
+    pub entity: Option<String>,
+    pub rev: Option<String>,
+    pub commits: Option<usize>,
+    pub min_support: Option<usize>,
+    pub limit: Option<usize>,
+}
+
+pub async fn handle_cochange(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<CochangeHttpQuery>,
+) -> Result<Json<prebase_git::cochange::HistoricalAssociationResponse>, (StatusCode, String)> {
+    use prebase_git::cochange::{
+        query_cochange, sample_first_parent_history, CochangeEntityKind, CochangeQuery,
+        COCHANGE_POLICY_VERSION, DEFAULT_COCHANGE_LIMIT, DEFAULT_COMMIT_WINDOW,
+        DEFAULT_MAX_CHANGED_PATHS, DEFAULT_MIN_SUPPORT, MAX_COCHANGE_LIMIT, MAX_COMMIT_WINDOW,
+    };
+
+    let entity_kind = match query.kind.as_deref() {
+        None | Some("file") => CochangeEntityKind::File,
+        Some("area") => CochangeEntityKind::Area,
+        Some(_) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Invalid kind (expected 'file' or 'area')".to_string(),
+            ))
+        }
+    };
+    let canonical_entity_id = query
+        .entity
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+
+    if entity_kind == CochangeEntityKind::File && canonical_entity_id.is_none() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Query parameter 'entity' is required when kind=file".to_string(),
+        ));
+    }
+
+    let git = state.git_engine.clone();
+    if !git.is_git_repository() {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "Repository has no Git history".to_string(),
+        ));
+    }
+
+    let rev_input = query
+        .rev
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let anchor_commit = tokio::task::spawn_blocking(move || {
+        if let Some(ref r) = rev_input {
+            git.resolve_revision(r).map(|res| res.commit_id)
+        } else {
+            git.get_head_commit().ok_or_else(|| {
+                prebase_git::GitError::InvalidRevision("No committed HEAD found".into())
+            })
+        }
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Git worker failed".to_string(),
+        )
+    })?
+    .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid revision: {e}")))?;
+
+    // Analyze/fetch immutable snapshot at the pinned anchor commit (never working tree!)
+    let analysis = state.get_or_analyze_revision(&anchor_commit).await?;
+    let snapshot = &analysis.snapshot;
+    let anchor_files: Vec<String> = snapshot
+        .nodes
+        .iter()
+        .map(|n| n.relative_path.clone())
+        .collect();
+    let repository_id = snapshot.repository_id.clone();
+
+    if entity_kind == CochangeEntityKind::File {
+        if let Some(ref eid) = canonical_entity_id {
+            if !anchor_files.iter().any(|f| f == eid) {
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    format!("File '{eid}' does not exist in pinned commit {anchor_commit}"),
+                ));
+            }
+        }
+    }
+
+    let requested_commits = query
+        .commits
+        .unwrap_or(DEFAULT_COMMIT_WINDOW)
+        .clamp(1, MAX_COMMIT_WINDOW);
+    let min_support = query
+        .min_support
+        .unwrap_or(DEFAULT_MIN_SUPPORT)
+        .clamp(1, 100);
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_COCHANGE_LIMIT)
+        .clamp(1, MAX_COCHANGE_LIMIT);
+
+    let shallow_key = state
+        .git_engine
+        .shallow_state_marker()
+        .unwrap_or_else(|| "full".to_string());
+    let cache_key = format!(
+        "cochange:{}:{}:{}:{}:{}:{}",
+        state.canonical_root.display(),
+        anchor_commit,
+        COCHANGE_POLICY_VERSION,
+        requested_commits,
+        DEFAULT_MAX_CHANGED_PATHS,
+        shallow_key
+    );
+
+    let cached_sample = state.cochange_sample_cache.lock().unwrap().get(&cache_key);
+
+    let sample = if let Some(s) = cached_sample {
+        s
+    } else {
+        let permit = state
+            .revision_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Co-change sampler busy".to_string(),
+                )
+            })?;
+        let git_clone = state.git_engine.clone();
+        let anchor_clone = anchor_commit.clone();
+        let files_clone = anchor_files;
+        let built = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            sample_first_parent_history(
+                &git_clone,
+                &anchor_clone,
+                &files_clone,
+                requested_commits,
+                DEFAULT_MAX_CHANGED_PATHS,
+                &prebase_core::scanner::RepositoryScanner::is_excluded_relative_path,
+            )
+        })
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Co-change worker failed".to_string(),
+            )
+        })?
+        .map_err(|e| {
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("Co-change sample unavailable: {e}"),
+            )
+        })?;
+        let arc = Arc::new(built);
+        state
+            .cochange_sample_cache
+            .lock()
+            .unwrap()
+            .insert(cache_key, arc.clone());
+        arc
+    };
+
+    let cq = CochangeQuery {
+        entity_kind,
+        canonical_entity_id,
+        requested_commits,
+        min_support,
+        limit,
+        max_changed_paths: DEFAULT_MAX_CHANGED_PATHS,
+    };
+    let response = query_cochange(
+        &sample,
+        &repository_id,
+        &cq,
+        &prebase_core::get_area_id_for_path,
+    );
+    Ok(Json(response))
+}

@@ -633,17 +633,19 @@ def main():
                 )
                 page.mouse.move(cx, cy)
                 page.mouse.down(button="left")
-                for step_i in range(1, 5):
-                    time.sleep(0.012)
-                    page.mouse.move(cx + step_i * 55, cy + step_i * 6)
+                page.mouse.move(cx + 220, cy + 24, steps=6)
                 page.mouse.up(button="left")
-                poll_until(
-                    page,
-                    "() => Boolean(window.__prebaseNetworkDebug?.getFrameSnapshot?.()?.isInertiaActive)",
-                    timeout_s=2.0,
-                    interval_s=0.015,
-                    description="rotational inertia active",
-                )
+                try:
+                    poll_until(
+                        page,
+                        "() => Boolean(window.__prebaseNetworkDebug?.getFrameSnapshot?.()?.isInertiaActive)",
+                        timeout_s=2.0,
+                        interval_s=0.015,
+                        description="rotational inertia active",
+                    )
+                except AssertionError as exc:
+                    diag = page.evaluate("() => window.__prebaseNetworkDebug?.getFrameSnapshot?.()?.lastInertiaAttempt ?? null")
+                    raise AssertionError(f"{exc} (lastInertiaAttempt={diag})") from exc
                 # Install one-shot document bubble listener so it runs right after React's delegated onPointerDown
                 page.evaluate("""() => {
                     window.__c33InterruptionPose = null;

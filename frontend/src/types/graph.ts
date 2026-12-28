@@ -506,6 +506,89 @@ export interface RelatedChecksResponse {
   limitations: string[];
 }
 
+export interface TruncationInfo {
+  truncated: boolean;
+  total_direct: number;
+  total_possible_impact: number;
+  total_invocations: number;
+}
+
+export type CochangeEntityKind = 'file' | 'area';
+export type CochangeStatus = 'available' | 'insufficient_history' | 'not_committed' | 'unavailable';
+export type ResultCompleteness =
+  | 'complete_window'
+  | 'partial_shallow'
+  | 'partial_unresolved_lineage'
+  | 'partial_truncated'
+  | 'unavailable';
+
+export interface CochangeSampleMetadata {
+  anchor_commit: string;
+  traversal_policy: string;
+  policy_version: string;
+  max_changed_paths: number;
+  requested_commits: number;
+  visited_commits: number;
+  included_commits: number;
+  skipped_roots: number;
+  skipped_merges: number;
+  skipped_bulk: number;
+  skipped_empty: number;
+  skipped_unavailable: number;
+  excluded_path_count: number;
+  unresolved_lineage_count: number;
+  shallow: boolean;
+  scan_truncated: boolean;
+  result_completeness: ResultCompleteness;
+  earliest_included_commit?: string | null;
+  coverage_summary: string;
+}
+
+export interface CochangeEvidenceItem {
+  commit_sha: string;
+  committed_at: string;
+  summary: string;
+  entity_a_path: string;
+  entity_b_path: string;
+  mapping_basis_a: string;
+  mapping_basis_b: string;
+}
+
+export interface CochangeAssociation {
+  pair_id: string;
+  entity_a: string;
+  entity_b: string;
+  changes_a: number;
+  changes_b: number;
+  shared_changes: number;
+  jaccard?: number | null;
+  a_conditioned_fraction?: number | null;
+  b_conditioned_fraction?: number | null;
+  evidence_count: number;
+  evidence_truncated: boolean;
+  evidence: CochangeEvidenceItem[];
+}
+
+export interface HistoricalAssociationResponse {
+  schema_version: string;
+  repository_id: string;
+  query: {
+    entity_kind: CochangeEntityKind;
+    canonical_entity_id?: string | null;
+    requested_commits: number;
+    min_support: number;
+    limit: number;
+  };
+  sample: CochangeSampleMetadata;
+  entity_touch_count?: number | null;
+  status: CochangeStatus;
+  associations: CochangeAssociation[];
+  total_matching: number;
+  returned: number;
+  result_truncated: boolean;
+  limitations: string[];
+}
+
 export interface FileInspection {
   file: FileNode;
   dependencies: FileNode[];
