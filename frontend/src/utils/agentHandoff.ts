@@ -160,6 +160,11 @@ export function formatAgentHandoffMarkdown({
     formatBullets(handoff.conditional_fix_steps, 'No source edit prescribed unless independent verification confirms a defect.'),
     '',
     '## Verification & Acceptance Criteria',
+    ...(fallbackIssue
+      ? [
+          `- **PreBase check query (read-only)**: \`prebase --json checks ${fallbackIssue.file_path} .\``,
+        ]
+      : []),
     '### Verification Steps',
     formatBullets(handoff.verification_steps, 'Run the project typechecker, linter, and relevant tests.'),
     '',

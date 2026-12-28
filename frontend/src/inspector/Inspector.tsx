@@ -7,6 +7,7 @@ import {
   FileInspection,
   FileNode,
   GraphSnapshot,
+  RelatedChecksResponse,
   RelationshipScope,
 } from '../types/graph';
 import { api } from '../transport/api';
@@ -21,6 +22,7 @@ import { computeAreaMonograms } from '../utils/monogramDisambiguation';
 import {
   formatDeclaredCategory,
   formatInterfaceCategory,
+  formatOperationalCategory,
   isTypeOnlyEdge,
   summarizeEdgesSemantics,
 } from '../utils/graphPresentation';
@@ -205,6 +207,9 @@ export const Inspector: React.FC<InspectorProps> = ({
   const [loading, setLoading] = useState(false);
   const [sourcePreview, setSourcePreview] = useState<string | null>(null);
   const [impactAnalysis, setImpactAnalysis] = useState<FileImpactAnalysis | null>(null);
+  const [relatedChecks, setRelatedChecks] = useState<RelatedChecksResponse | null>(null);
+  const [relatedChecksLoading, setRelatedChecksLoading] = useState(false);
+  const [copiedCheckCmdIdx, setCopiedCheckCmdIdx] = useState<number | null>(null);
 
   const renderNetworkLayoutPresetSection = () => {
     const hasValidFocus = Boolean(focusNodeId || (selectedAreaIds && selectedAreaIds.length === 1) || selectedAreaId);
@@ -302,11 +307,14 @@ export const Inspector: React.FC<InspectorProps> = ({
       setInspection(null);
       setSourcePreview(null);
       setImpactAnalysis(null);
+      setRelatedChecks(null);
+      setCopiedCheckCmdIdx(null);
       setShowAllImpact(false);
       setShowAllDeps(false);
       setShowAllDependents(false);
       setLoading(true);
       setImpactLoading(true);
+      setRelatedChecksLoading(true);
 
       api
         .inspectFile(selectedNode.id, abortController.signal, activeRev)
@@ -348,6 +356,21 @@ export const Inspector: React.FC<InspectorProps> = ({
           setImpactLoading(false);
         });
 
+      // Fetch related checks (direct tests, transitive possible impact, workflow invocations, suggested commands)
+      api
+        .getRelatedChecks(selectedNode.id, 2, 25, abortController.signal, activeRev)
+        .then((res) => {
+          if (currentToken !== requestTokenRef.current) return;
+          setRelatedChecks(res);
+          setRelatedChecksLoading(false);
+        })
+        .catch((err) => {
+          if (err?.name === 'AbortError') return;
+          if (currentToken !== requestTokenRef.current) return;
+          setRelatedChecks(null);
+          setRelatedChecksLoading(false);
+        });
+
       return () => {
         abortController.abort();
       };
@@ -356,8 +379,10 @@ export const Inspector: React.FC<InspectorProps> = ({
       setInspection(null);
       setSourcePreview(null);
       setImpactAnalysis(null);
+      setRelatedChecks(null);
       setLoading(false);
       setImpactLoading(false);
+      setRelatedChecksLoading(false);
     }
   }, [selectedNode, activeRev]);
 
@@ -984,7 +1009,7 @@ export const Inspector: React.FC<InspectorProps> = ({
               {unsupportedCount > 0 ? ` ${unsupportedCount} unsupported files represented without dependency analysis.` : ''}
               {unresolvedRefs > 0 ? ` ${unresolvedRefs} unresolved or unsupported references.` : ''}
               {externalRefs > 0 ? ` ${externalRefs} external package references excluded from internal graph.` : ''}
-              {' '}Test and co-change links are not indexed yet.
+              {' '}Static test and workflow references are indexed; runtime coverage and pass/fail outcomes are not measured. Co-change links are not indexed yet.
             </p>
           </div>
 
@@ -1322,13 +1347,15 @@ export const Inspector: React.FC<InspectorProps> = ({
             <div className="rel-arrow">
               <ArrowRight size={16} color="#2dd4bf" />
               <span className="rel-kind">
-                {selectedEdge.relationship_kind === 'ApiContract' && selectedEdge.interface_edge
-                  ? formatInterfaceCategory(selectedEdge.interface_edge.category)
-                  : selectedEdge.relationship_kind === 'Declared' && selectedEdge.declared_edge
-                    ? formatDeclaredCategory(selectedEdge.declared_edge.category)
-                    : summarizeEdgesSemantics([selectedEdge]).category === 'mixed'
-                      ? 'Mixed'
-                      : selectedEdge.relationship_kind}
+                {selectedEdge.relationship_kind === 'Operational' && selectedEdge.operational_edge
+                  ? formatOperationalCategory(selectedEdge.operational_edge.category)
+                  : selectedEdge.relationship_kind === 'ApiContract' && selectedEdge.interface_edge
+                    ? formatInterfaceCategory(selectedEdge.interface_edge.category)
+                    : selectedEdge.relationship_kind === 'Declared' && selectedEdge.declared_edge
+                      ? formatDeclaredCategory(selectedEdge.declared_edge.category)
+                      : summarizeEdgesSemantics([selectedEdge]).category === 'mixed'
+                        ? 'Mixed'
+                        : selectedEdge.relationship_kind}
               </span>
             </div>
             <button
@@ -1423,6 +1450,36 @@ export const Inspector: React.FC<InspectorProps> = ({
                     {ev.handler_symbol && <span className="type-badge mono">{ev.handler_symbol}</span>}
                     {ev.service_association && <span className="type-badge">{ev.service_association}</span>}
                     {ev.schema_ref && <span className="type-badge mono">{ev.schema_ref}</span>}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {selectedEdge.operational_edge && (
+            <div className="evidence-section" data-testid="operational-edge-evidence">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '6px', marginBottom: '8px' }}>
+                <h4 style={{ margin: 0, whiteSpace: 'nowrap' }}>
+                  {formatOperationalCategory(selectedEdge.operational_edge.category)} ({selectedEdge.operational_edge.evidence.length})
+                </h4>
+                <span className="type-badge">{selectedEdge.operational_edge.resolution_status}</span>
+              </div>
+              {selectedEdge.operational_edge.evidence.map((ev, idx) => (
+                <div key={idx} className="evidence-card">
+                  <div className="evidence-header">
+                    <span className="specifier mono">{ev.target_literal}</span>
+                    {ev.line != null && (
+                      <span className="location">
+                        line {ev.line}{ev.column != null ? `:${ev.column}` : ''}
+                      </span>
+                    )}
+                  </div>
+                  <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginTop: '4px' }}>
+                    <span className="type-badge">{ev.mechanism}</span>
+                    {ev.job_id && <span className="type-badge">job: {ev.job_id}</span>}
+                    {ev.working_directory && <span className="type-badge mono">cwd: {ev.working_directory}</span>}
+                    {ev.conditional && <span className="type-badge">conditional</span>}
+                    {ev.is_type_only && <span className="type-badge">type-only</span>}
                   </div>
                 </div>
               ))}
@@ -2032,6 +2089,243 @@ export const Inspector: React.FC<InspectorProps> = ({
                     })}
                   </ul>
                 )}
+              </div>
+            )}
+
+            {inspection && ((inspection.operational_outgoing_edges?.length ?? 0) > 0 || (inspection.operational_incoming_edges?.length ?? 0) > 0 || (inspection.workflow_jobs?.length ?? 0) > 0 || (inspection.inline_tests?.length ?? 0) > 0 || (inspection.service_orders?.length ?? 0) > 0) && (
+              <div className="relations-section" data-testid="inspector-operational-connections">
+                <div className="section-title">
+                  <Layers size={14} />
+                  <h4>
+                    Tests &amp; Workflows ({inspection.operational_outgoing_edges?.length ?? 0} out · {inspection.operational_incoming_edges?.length ?? 0} in)
+                  </h4>
+                </div>
+                {(inspection.workflow_jobs?.length ?? 0) > 0 && (
+                  <ul className="relation-list" aria-label="Workflow jobs" style={{ marginBottom: '6px' }}>
+                    {inspection.workflow_jobs!.slice(0, 12).map((job) => (
+                      <li key={`wf-${job.job_id}`} className="relation-item-wrap">
+                        <div className="symbol-item-row" style={{ justifyContent: 'space-between' }}>
+                          <span className="rel-path mono">
+                            job: {job.job_id}
+                            {job.needs && job.needs.length > 0 ? ` (needs: ${job.needs.join(', ')})` : ''}
+                          </span>
+                          <span className="type-badge small">{job.step_count ?? 0} steps</span>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {(inspection.inline_tests?.length ?? 0) > 0 && (
+                  <ul className="relation-list" aria-label="Inline tests" style={{ marginBottom: '6px' }}>
+                    {inspection.inline_tests!.slice(0, 8).map((t, idx) => (
+                      <li key={`it-${idx}`} className="relation-item-wrap">
+                        <div className="symbol-item-row" style={{ justifyContent: 'space-between' }}>
+                          <span className="rel-path mono">{t.name}</span>
+                          <span className="type-badge small">{t.kind} · L{t.line}</span>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {(inspection.operational_outgoing_edges?.length ?? 0) > 0 && (
+                  <ul className="relation-list" aria-label="Operational outgoing connections" style={{ marginBottom: '6px' }}>
+                    {inspection.operational_outgoing_edges!.slice(0, 12).map((oedge) => (
+                      <li key={`op-out-${oedge.id}`} className="relation-item-wrap">
+                        <button
+                          type="button"
+                          className="symbol-item-btn"
+                          onClick={() => {
+                            const tgt = snapshot?.nodes.find((n) => n.id === oedge.target_file_id);
+                            if (tgt) onSelectNode(tgt);
+                          }}
+                          title={oedge.target_file_id}
+                        >
+                          <span className="rel-path mono">→ {oedge.target_file_id.split('/').pop()}</span>
+                          <span className="type-badge small">{formatOperationalCategory(oedge.category)}</span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {(inspection.operational_incoming_edges?.length ?? 0) > 0 && (
+                  <ul className="relation-list" aria-label="Operational incoming connections" style={{ marginBottom: '6px' }}>
+                    {inspection.operational_incoming_edges!.slice(0, 12).map((oedge) => (
+                      <li key={`op-in-${oedge.id}`} className="relation-item-wrap">
+                        <button
+                          type="button"
+                          className="symbol-item-btn"
+                          onClick={() => {
+                            const src = snapshot?.nodes.find((n) => n.id === oedge.source_file_id);
+                            if (src) onSelectNode(src);
+                          }}
+                          title={oedge.source_file_id}
+                        >
+                          <span className="rel-path mono">{oedge.source_file_id.split('/').pop()} →</span>
+                          <span className="type-badge small">{formatOperationalCategory(oedge.category)}</span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {(inspection.service_orders?.length ?? 0) > 0 && (
+                  <ul className="relation-list" aria-label="Compose services">
+                    {inspection.service_orders!.slice(0, 8).map((svc) => (
+                      <li key={`svc-${svc.service_name}`} className="relation-item-wrap">
+                        <div className="symbol-item-row" style={{ justifyContent: 'space-between' }}>
+                          <span className="rel-path mono">
+                            service: {svc.service_name}
+                            {svc.depends_on && svc.depends_on.length > 0 ? ` (depends_on: ${svc.depends_on.join(', ')})` : ''}
+                          </span>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+
+            {/* Related Checks & Verification Commands */}
+            {(relatedChecksLoading || relatedChecks) && (
+              <div className="relations-section" data-testid="inspector-related-checks">
+                <div className="section-title">
+                  <CheckCircle2 size={14} color="#34d399" />
+                  <h4>Related Checks</h4>
+                </div>
+                {relatedChecksLoading ? (
+                  <div className="loading-state" style={{ fontSize: '11px', padding: '6px 0' }}>
+                    Querying related tests &amp; workflows...
+                  </div>
+                ) : relatedChecks ? (
+                  <>
+                    {!relatedChecks.coverage.operational_available && (
+                      <div className="impact-cycle-alert" style={{ marginBottom: '6px' }}>
+                        <span>Operational &amp; test indexing is not available on this snapshot.</span>
+                      </div>
+                    )}
+                    {relatedChecks.direct_references.length > 0 && (
+                      <ul className="relation-list" aria-label="Direct test references" style={{ marginBottom: '6px' }}>
+                        {relatedChecks.direct_references.slice(0, 8).map((dref, idx) => (
+                          <li key={`dref-${idx}`} className="relation-item-wrap">
+                            <button
+                              type="button"
+                              className="symbol-item-btn"
+                              onClick={() => {
+                                const tgt = snapshot?.nodes.find((n) => n.id === dref.test_file);
+                                if (tgt) onSelectNode(tgt);
+                              }}
+                              title={`${dref.test_file} (${dref.mechanism})`}
+                            >
+                              <span className="rel-path mono">{dref.test_file.split('/').pop()}</span>
+                              <span className="type-badge small">{dref.classification}</span>
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    {relatedChecks.possible_impact.length > 0 && (
+                      <ul className="relation-list" aria-label="Possible test impact" style={{ marginBottom: '6px' }}>
+                        {relatedChecks.possible_impact.slice(0, 6).map((pimp, idx) => (
+                          <li key={`pimp-${idx}`} className="relation-item-wrap">
+                            <button
+                              type="button"
+                              className="symbol-item-btn"
+                              onClick={() => {
+                                const tgt = snapshot?.nodes.find((n) => n.id === pimp.test_file);
+                                if (tgt) onSelectNode(tgt);
+                              }}
+                              title={pimp.path.join(' → ')}
+                            >
+                              <span className="rel-path mono">{pimp.test_file.split('/').pop()}</span>
+                              <span className="type-badge small">hop {pimp.depth}</span>
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    {relatedChecks.check_invocations.length > 0 && (
+                      <ul className="relation-list" aria-label="Workflow check invocations" style={{ marginBottom: '6px' }}>
+                        {relatedChecks.check_invocations.slice(0, 6).map((inv, idx) => (
+                          <li key={`inv-${idx}`} className="relation-item-wrap">
+                            <button
+                              type="button"
+                              className="symbol-item-btn"
+                              onClick={() => {
+                                const tgt = snapshot?.nodes.find((n) => n.id === inv.owner_file);
+                                if (tgt) onSelectNode(tgt);
+                              }}
+                              title={`${inv.owner_file}${inv.job_id ? ` [${inv.job_id}]` : ''}`}
+                            >
+                              <span className="rel-path mono">
+                                {inv.owner_file.split('/').pop()}
+                                {inv.job_id ? ` (${inv.job_id})` : ''}
+                              </span>
+                              <span className="type-badge small">
+                                {inv.conditional ? 'conditional' : inv.relationship.replace('_', ' ')}
+                              </span>
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    {relatedChecks.suggested_commands.length > 0 && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '4px' }}>
+                        {relatedChecks.suggested_commands.slice(0, 4).map((cmd, idx) => {
+                          const cmdText = cmd.argv
+                            .map((arg) =>
+                              /^[A-Za-z0-9._:/=-]+$/.test(arg) ? arg : `'${arg.replace(/'/g, `'\\''`)}'`
+                            )
+                            .join(' ');
+                          const isCopied = copiedCheckCmdIdx === idx;
+                          return (
+                            <div
+                              key={`cmd-${idx}`}
+                              className="area-summary-card"
+                              style={{ padding: '6px 8px', margin: 0 }}
+                              data-testid={`suggested-check-cmd-${idx}`}
+                            >
+                              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', marginBottom: '4px' }}>
+                                <span className="type-badge small">
+                                  {cmd.classification} · Not run
+                                </span>
+                                <button
+                                  type="button"
+                                  className="network-preset-btn"
+                                  style={{ padding: '2px 6px', fontSize: '10px', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                                  onClick={() => {
+                                    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+                                      void navigator.clipboard.writeText(cmdText);
+                                      setCopiedCheckCmdIdx(idx);
+                                      window.setTimeout(() => setCopiedCheckCmdIdx((cur) => (cur === idx ? null : cur)), 1500);
+                                    }
+                                  }}
+                                  title="Copy suggested command (review before executing)"
+                                >
+                                  {isCopied ? <Check size={11} /> : <Copy size={11} />}
+                                  <span>{isCopied ? 'Copied' : 'Copy'}</span>
+                                </button>
+                              </div>
+                              <code className="mono" style={{ fontSize: '11px', display: 'block', wordBreak: 'break-all' }}>
+                                {cmdText}
+                              </code>
+                              <div style={{ fontSize: '10px', color: 'var(--text-muted)', marginTop: '3px' }}>
+                                Not run; review before executing ({cmd.reason}).
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                    {relatedChecks.coverage.operational_available &&
+                      relatedChecks.direct_references.length === 0 &&
+                      relatedChecks.possible_impact.length === 0 &&
+                      relatedChecks.check_invocations.length === 0 &&
+                      relatedChecks.suggested_commands.length === 0 && (
+                        <div style={{ fontSize: '11px', color: 'var(--text-muted)', padding: '2px 0' }}>
+                          No related tests or workflow checks detected for this file.
+                        </div>
+                      )}
+                  </>
+                ) : null}
               </div>
             )}
 

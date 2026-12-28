@@ -266,6 +266,9 @@ jobs:
       - name: Run Campaign 37 Cross-Language API Contracts and Freshness Verification
         run: python3 scripts/verify_campaign37_api_contracts_and_freshness_browser.py
 
+      - name: Run Campaign 38 Operational Intelligence and Agent CLI Verification
+        run: python3 scripts/verify_campaign38_operational_intelligence_and_agent_cli_browser.py
+
       - name: Run Performance Benchmarks
         run: ./scripts/benchmark.sh
 
@@ -428,6 +431,8 @@ jobs:
           python scripts/verify_campaign36_declared_relationships_and_agent_handoff_browser.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/verify_campaign37_api_contracts_and_freshness_browser.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/verify_campaign38_operational_intelligence_and_agent_cli_browser.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload browser failure artifacts on failure

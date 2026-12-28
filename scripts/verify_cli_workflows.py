@@ -371,6 +371,34 @@ def test_terminal_inspect():
         fail(f"prebase inspect failed: {res.stderr}")
     success("prebase inspect output verified.")
 
+    log("Testing prebase inspect --relationship-scope operational --json...")
+    res_ops = subprocess.run(
+        [BIN, "inspect", ".github/workflows/ci.yml", ROOT_DIR, "--relationship-scope", "operational", "--json"],
+        capture_output=True,
+        text=True,
+    )
+    if res_ops.returncode != 0:
+        fail(f"prebase inspect --relationship-scope operational failed: {res_ops.stderr}")
+    ops_data = json.loads(res_ops.stdout)
+    assert ops_data["file"]["path"] == ".github/workflows/ci.yml"
+    assert "operational_dependencies" in ops_data and "workflow_jobs" in ops_data
+    success("prebase inspect --relationship-scope operational --json verified.")
+
+def test_terminal_checks():
+    log("Testing prebase --json checks crates/prebase-core/src/checks.rs...")
+    res = subprocess.run(
+        [BIN, "--json", "checks", "crates/prebase-core/src/checks.rs", ROOT_DIR],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        fail(f"prebase --json checks failed: {res.stderr}")
+    checks_data = json.loads(res.stdout)
+    assert checks_data["schema_version"] == "1.0.0"
+    assert checks_data["coverage"]["operational_available"] is True
+    assert checks_data["query"]["file"] == "crates/prebase-core/src/checks.rs"
+    success("prebase --json checks output verified.")
+
     log("Testing prebase inspect --json...")
     res_json = subprocess.run([BIN, "inspect", "crates/prebase-core/src/lib.rs", ROOT_DIR, "--json"], capture_output=True, text=True)
     if res_json.returncode != 0:
@@ -559,6 +587,7 @@ if __name__ == "__main__":
     test_terminal_files()
     test_terminal_search()
     test_terminal_inspect()
+    test_terminal_checks()
     test_terminal_deps_and_dependents()
     test_terminal_path()
     test_terminal_history()

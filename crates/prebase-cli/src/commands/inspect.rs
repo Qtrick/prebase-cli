@@ -20,6 +20,18 @@ pub struct InspectJsonOutput {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub interface_dependents: Vec<prebase_core::model::InterfaceEdge>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operational_dependencies: Vec<prebase_core::model::OperationalEdge>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operational_dependents: Vec<prebase_core::model::OperationalEdge>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workflow_jobs: Vec<prebase_core::model::WorkflowJobFact>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inline_tests: Vec<prebase_core::model::InlineTestFact>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub service_orders: Vec<prebase_core::model::ServiceOrderFact>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub package_scripts: Vec<prebase_core::model::PackageScriptFact>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workspace_memberships: Vec<prebase_core::model::WorkspaceMembership>,
     pub is_in_cycle: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -139,6 +151,12 @@ pub fn run_inspect(
             declared_dependents,
             interface_dependencies,
             interface_dependents,
+            operational_dependencies,
+            operational_dependents,
+            workflow_jobs,
+            inline_tests,
+            service_orders,
+            package_scripts,
             workspace_memberships,
         ) = if scope != prebase_core::model::RelationshipScope::Source {
             if let Some(insp) = result.index.inspect_file(&node.id) {
@@ -150,6 +168,11 @@ pub fn run_inspect(
                 let inc_api = matches!(
                     scope,
                     prebase_core::model::RelationshipScope::Api
+                        | prebase_core::model::RelationshipScope::All
+                );
+                let inc_op = matches!(
+                    scope,
+                    prebase_core::model::RelationshipScope::Operational
                         | prebase_core::model::RelationshipScope::All
                 );
                 (
@@ -173,13 +196,67 @@ pub fn run_inspect(
                     } else {
                         Vec::new()
                     },
+                    if inc_op {
+                        insp.operational_outgoing_edges
+                    } else {
+                        Vec::new()
+                    },
+                    if inc_op {
+                        insp.operational_incoming_edges
+                    } else {
+                        Vec::new()
+                    },
+                    if inc_op {
+                        insp.workflow_jobs
+                    } else {
+                        Vec::new()
+                    },
+                    if inc_op {
+                        insp.inline_tests
+                    } else {
+                        Vec::new()
+                    },
+                    if inc_op {
+                        insp.service_orders
+                    } else {
+                        Vec::new()
+                    },
+                    if inc_op {
+                        insp.package_scripts
+                    } else {
+                        Vec::new()
+                    },
                     insp.workspace_memberships,
                 )
             } else {
-                (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
+                (
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                )
             }
         } else {
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
+            (
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
         };
         let output = InspectJsonOutput {
             file: FileDetail {
@@ -196,6 +273,12 @@ pub fn run_inspect(
             declared_dependents,
             interface_dependencies,
             interface_dependents,
+            operational_dependencies,
+            operational_dependents,
+            workflow_jobs,
+            inline_tests,
+            service_orders,
+            package_scripts,
             workspace_memberships,
             is_in_cycle,
             symbol_facts,

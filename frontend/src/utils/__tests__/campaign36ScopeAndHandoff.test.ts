@@ -148,6 +148,31 @@ describe('Campaign 36: projectSnapshotForScope', () => {
     expect(apiProj.edges[0].relationship_kind).toBe('ApiContract');
     expect(apiProj.edges[0].evidence).toHaveLength(0);
     expect(apiProj.edges[0].interface_edge?.category).toBe('api_call');
+
+    const withOperational: GraphSnapshot = {
+      ...withApi,
+      operational_edges: [
+        {
+          id: 'operational:crates/a/src/lib.rs->crates/b/src/lib.rs',
+          source_file_id: 'crates/a/src/lib.rs',
+          target_file_id: 'crates/b/src/lib.rs',
+          category: 'test_reference',
+          resolution_status: 'ResolvedInternal',
+          evidence: [
+            {
+              origin_file_id: 'crates/a/src/lib.rs',
+              mechanism: 'rust_test_import',
+              target_literal: 'b::ok',
+              status_label: 'resolved',
+            },
+          ],
+        },
+      ],
+    };
+    const opProj = projectSnapshotForScope(withOperational, 'operational')!;
+    expect(opProj.edges).toHaveLength(1);
+    expect(opProj.edges[0].relationship_kind).toBe('Operational');
+    expect(opProj.edges[0].operational_edge?.category).toBe('test_reference');
   });
 
   it('merges source and declared edges without duplicate visual pairs in all scope', () => {

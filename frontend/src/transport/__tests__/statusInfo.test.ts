@@ -369,7 +369,7 @@ describe('Live Snapshot Reconciliation Helpers (statusInfo)', () => {
       expect(lag.kind).toBe('confirmed_stale');
       expect(lag.shouldAutoOpen).toBe(true);
       expect(lag.canRetry).toBe(true);
-      expect(lag.episodeKey).toBe('stale:lag:3->5');
+      expect(lag.episodeKey).toBe('stale:active');
 
       const failed = resolveFreshnessAlertState({
         watcherHealth: 'active',

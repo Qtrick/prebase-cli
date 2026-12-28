@@ -152,6 +152,7 @@ export function deriveRelationshipGraph(
         (e) =>
           e.relationship_kind === 'Declared' ||
           e.relationship_kind === 'ApiContract' ||
+          e.relationship_kind === 'Operational' ||
           filterKinds.includes(e.relationship_kind)
       )
     : snapshot.edges;
@@ -472,6 +473,7 @@ export function deriveAreaRelationshipGraph(
         (e) =>
           e.relationship_kind === 'Declared' ||
           e.relationship_kind === 'ApiContract' ||
+          e.relationship_kind === 'Operational' ||
           filterKinds.includes(e.relationship_kind)
       )
     : snapshot.edges;

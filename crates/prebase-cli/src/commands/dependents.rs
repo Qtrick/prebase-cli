@@ -26,6 +26,7 @@ pub fn run_dependents(
     transitive: bool,
     max_depth: Option<usize>,
     json: bool,
+    scope: prebase_core::model::RelationshipScope,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let clean_target = target_arg.trim().replace('\\', "/");
     let trimmed = clean_target.trim_start_matches("./");
@@ -89,20 +90,21 @@ pub fn run_dependents(
             continue;
         }
 
-        for edge in &result.snapshot.edges {
-            if edge.resolution_status == prebase_core::model::ResolutionStatus::ResolvedInternal
-                && edge.target_file_id == curr_id
-            {
-                let source_id = &edge.source_file_id;
-                let is_new = visited.insert(source_id.clone());
-                if is_new {
-                    dependents.push(DependentItem {
-                        path: source_id.clone(),
-                        depth: curr_depth + 1,
-                        kind: format!("{:?}", edge.relationship_kind),
-                    });
-                    queue.push_back((source_id.clone(), curr_depth + 1));
-                }
+        for hop in result.index.scoped_neighbors(
+            &curr_id,
+            prebase_core::model::PathDirection::Incoming,
+            scope,
+            true,
+        ) {
+            let source_id = &hop.source_file_id;
+            let is_new = visited.insert(source_id.clone());
+            if is_new {
+                dependents.push(DependentItem {
+                    path: source_id.clone(),
+                    depth: curr_depth + 1,
+                    kind: hop.label,
+                });
+                queue.push_back((source_id.clone(), curr_depth + 1));
             }
         }
     }

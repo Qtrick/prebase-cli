@@ -266,7 +266,7 @@ export const PathExplorer: React.FC<PathExplorerProps> = ({
         <div className="path-field-group" style={{ marginBottom: '4px' }}>
           <span className="path-field-label">Relationship Scope</span>
           <div className="network-mode-switcher" role="radiogroup" aria-label="Path relationship scope" style={{ width: '100%' }}>
-            {(['source', 'declared', 'api', 'all'] as const).map((s) => (
+            {(['source', 'declared', 'api', 'operational', 'all'] as const).map((s) => (
               <button
                 key={s}
                 type="button"
@@ -276,7 +276,15 @@ export const PathExplorer: React.FC<PathExplorerProps> = ({
                 onClick={() => setPathScope(s)}
                 style={{ flex: 1, justifyContent: 'center' }}
               >
-                {s === 'source' ? 'Source' : s === 'declared' ? 'Declared' : s === 'api' ? 'API' : 'All'}
+                {s === 'source'
+                  ? 'Source'
+                  : s === 'declared'
+                    ? 'Declared'
+                    : s === 'api'
+                      ? 'API'
+                      : s === 'operational'
+                        ? 'Checks'
+                        : 'All'}
               </button>
             ))}
           </div>

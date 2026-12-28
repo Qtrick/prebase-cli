@@ -14,8 +14,8 @@ export interface FileNode {
 }
 
 export type RelationshipKind = 'Import' | 'Export' | 'DynamicImport' | 'TypeOnly';
-export type EdgeLayer = 'source' | 'declared' | 'api';
-export type ProjectedRelationshipKind = RelationshipKind | 'Declared' | 'ApiContract';
+export type EdgeLayer = 'source' | 'declared' | 'api' | 'operational';
+export type ProjectedRelationshipKind = RelationshipKind | 'Declared' | 'ApiContract' | 'Operational';
 export type ResolutionStatus = 'ResolvedInternal' | 'ExternalPackage' | 'Unresolved' | 'Unsupported';
 export type ResolutionBasis = 'ExactFile' | 'ModuleConvention' | 'CrateFallback' | 'LegacyUnknown';
 
@@ -39,9 +39,10 @@ export interface DependencyEdge {
   edge_layer?: EdgeLayer;
   declared_edge?: DeclaredEdge;
   interface_edge?: InterfaceEdge;
+  operational_edge?: OperationalEdge;
 }
 
-export type RelationshipScope = 'source' | 'declared' | 'api' | 'all';
+export type RelationshipScope = 'source' | 'declared' | 'api' | 'operational' | 'all';
 export type DeclaredRelationCategory =
   | 'package_dependency'
   | 'config_reference'
@@ -68,6 +69,96 @@ export interface InterfaceEvidence {
   column?: number | null;
   status_label: string;
   supporting_witnesses?: string[];
+}
+
+export type OperationalRelationCategory =
+  | 'test_reference'
+  | 'check_invocation'
+  | 'local_workflow_reuse'
+  | 'local_operational_reference';
+
+export interface OperationalEvidence {
+  origin_file_id: string;
+  mechanism: string;
+  role_or_suite?: string | null;
+  job_id?: string | null;
+  step_id?: string | null;
+  target_literal: string;
+  working_directory?: string | null;
+  conditional?: boolean;
+  is_type_only?: boolean;
+  line?: number | null;
+  column?: number | null;
+  status_label: string;
+  supporting_witnesses?: string[];
+}
+
+export interface OperationalEdge {
+  id: string;
+  source_file_id: string;
+  target_file_id: string;
+  category: OperationalRelationCategory;
+  resolution_status: ResolutionStatus;
+  evidence: OperationalEvidence[];
+}
+
+export interface WorkflowJobFact {
+  file_id: string;
+  job_id: string;
+  display_name?: string | null;
+  needs?: string[];
+  runs_on?: string | null;
+  has_matrix?: boolean;
+  is_conditional?: boolean;
+  local_uses?: string | null;
+  external_uses_count?: number;
+  step_count?: number;
+  line?: number | null;
+}
+
+export interface InlineTestFact {
+  file_id: string;
+  name: string;
+  kind: string;
+  line: number;
+  column: number;
+}
+
+export interface ServiceOrderFact {
+  file_id: string;
+  service_name: string;
+  depends_on?: string[];
+  build_context?: string | null;
+  dockerfile?: string | null;
+  line?: number | null;
+}
+
+export interface PackageScriptFact {
+  manifest_file_id: string;
+  script_name: string;
+  command_family: string;
+  invoked_targets?: string[];
+  is_verification?: boolean;
+}
+
+export interface OperationalCoverageSummary {
+  test_files_examined: number;
+  workflow_files_examined: number;
+  operational_configs_examined: number;
+  operational_pairs: number;
+  operational_occurrences: number;
+  test_reference_links: number;
+  check_invocation_links: number;
+  local_workflow_reuse_links: number;
+  local_operational_links: number;
+  inline_test_facts: number;
+  workflow_job_facts: number;
+  service_order_facts: number;
+  package_script_facts: number;
+  external_actions_or_images: number;
+  unresolved_operational_links: number;
+  ambiguous_operational_links: number;
+  truncated?: boolean;
 }
 
 export interface InterfaceEdge {
@@ -145,6 +236,7 @@ export interface AnalysisCoverage {
   total_unsupported_files?: number;
   declared_coverage?: DeclaredCoverageSummary | null;
   interface_coverage?: InterfaceCoverageSummary | null;
+  operational_coverage?: OperationalCoverageSummary | null;
 }
 
 export interface AnalysisIssue {
@@ -240,7 +332,7 @@ export interface FileImpactAnalysis {
   impacted_files: ImpactItem[];
 }
 
-export type ScopedHopLayer = 'source' | 'declared' | 'api';
+export type ScopedHopLayer = 'source' | 'declared' | 'api' | 'operational';
 
 export interface ScopedPathHop {
   source_file_id: string;
@@ -257,6 +349,7 @@ export interface ScopedDependencyPath {
   is_type_only: boolean;
   includes_declared: boolean;
   includes_api?: boolean;
+  includes_operational?: boolean;
 }
 
 export type ScopedDependencyPathResult =
@@ -273,7 +366,12 @@ export interface GraphSnapshot {
   edges: DependencyEdge[];
   declared_edges?: DeclaredEdge[];
   interface_edges?: InterfaceEdge[];
+  operational_edges?: OperationalEdge[];
   workspace_memberships?: WorkspaceMembership[];
+  workflow_jobs?: WorkflowJobFact[];
+  inline_tests?: InlineTestFact[];
+  service_orders?: ServiceOrderFact[];
+  package_scripts?: PackageScriptFact[];
   coverage: AnalysisCoverage;
   issues: AnalysisIssue[];
   insights?: ArchitecturalInsights;
@@ -335,6 +433,79 @@ export interface FileSymbolFacts {
   incoming_occurrences: SymbolOccurrence[];
 }
 
+export interface ChecksQueryMeta {
+  file: string;
+  depth: number;
+  limit: number;
+}
+
+export interface ChecksSnapshotMeta {
+  kind: string;
+  revision: number;
+}
+
+export interface ChecksCoverageMeta {
+  operational_available: boolean;
+  partial: boolean;
+}
+
+export interface DirectTestReference {
+  test_file: string;
+  classification: string;
+  mechanism: string;
+  is_type_only: boolean;
+  evidence_ids: string[];
+  line?: number | null;
+  column?: number | null;
+}
+
+export interface PossibleTestImpact {
+  test_file: string;
+  classification: string;
+  depth: number;
+  path: string[];
+  evidence_ids: string[];
+}
+
+export interface CheckInvocationRecord {
+  owner_file: string;
+  target_file: string;
+  job_id?: string | null;
+  step_id?: string | null;
+  relationship: string;
+  conditional: boolean;
+  evidence_ids: string[];
+}
+
+export interface SuggestedCheckCommand {
+  argv: string[];
+  working_directory: string;
+  classification: string;
+  reason: string;
+  evidence_ids: string[];
+  executed: boolean;
+  review_required: boolean;
+}
+
+export interface RelatedChecksResponse {
+  schema_version: string;
+  query: ChecksQueryMeta;
+  snapshot: ChecksSnapshotMeta;
+  coverage: ChecksCoverageMeta;
+  inline_tests: InlineTestFact[];
+  direct_references: DirectTestReference[];
+  possible_impact: PossibleTestImpact[];
+  check_invocations: CheckInvocationRecord[];
+  suggested_commands: SuggestedCheckCommand[];
+  truncation: {
+    truncated: boolean;
+    total_direct: number;
+    total_possible_impact: number;
+    total_invocations: number;
+  };
+  limitations: string[];
+}
+
 export interface FileInspection {
   file: FileNode;
   dependencies: FileNode[];
@@ -345,7 +516,13 @@ export interface FileInspection {
   declared_incoming_edges?: DeclaredEdge[];
   interface_outgoing_edges?: InterfaceEdge[];
   interface_incoming_edges?: InterfaceEdge[];
+  operational_outgoing_edges?: OperationalEdge[];
+  operational_incoming_edges?: OperationalEdge[];
   workspace_memberships?: WorkspaceMembership[];
+  workflow_jobs?: WorkflowJobFact[];
+  inline_tests?: InlineTestFact[];
+  service_orders?: ServiceOrderFact[];
+  package_scripts?: PackageScriptFact[];
   symbol_facts?: FileSymbolFacts | null;
 }
 

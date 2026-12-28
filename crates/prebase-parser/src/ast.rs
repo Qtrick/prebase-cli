@@ -101,6 +101,14 @@ pub struct ParsedApiCall {
     pub column: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedInlineTest {
+    pub name: String,
+    pub kind: String,
+    pub line: usize,
+    pub column: usize,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ParsedFileFacts {
     pub imports: Vec<ParsedImport>,
@@ -113,6 +121,8 @@ pub struct ParsedFileFacts {
     pub api_endpoints: Vec<ParsedApiEndpoint>,
     pub api_mounts: Vec<ParsedApiMount>,
     pub api_calls: Vec<ParsedApiCall>,
+    pub inline_tests: Vec<ParsedInlineTest>,
+    pub has_test_framework_import: bool,
 }
 
 /// First parser recovery span, using one-based source coordinates.
@@ -270,6 +280,7 @@ impl SourceParser {
         let mut api_endpoints = Vec::new();
         let mut api_mounts = Vec::new();
         let mut api_calls = Vec::new();
+        let mut inline_tests = Vec::new();
         let mut shadows = std::collections::HashSet::new();
         let src_bytes = source_code.as_bytes();
         if family_tag == 1 {
@@ -298,6 +309,7 @@ impl SourceParser {
                 None,
                 0,
             );
+            self.collect_rust_inline_tests(tree.root_node(), src_bytes, &mut inline_tests, 0);
         } else if family_tag == 2 {
             self.traverse_python_node(tree.root_node(), src_bytes, false, &mut imports);
             self.collect_python_bindings_and_refs(
@@ -318,6 +330,7 @@ impl SourceParser {
                 &mut std::collections::HashMap::new(),
                 0,
             );
+            self.collect_python_inline_tests(tree.root_node(), src_bytes, &mut inline_tests, 0);
         } else {
             self.traverse_node(tree.root_node(), src_bytes, &mut imports);
             self.collect_ts_js_bindings_and_refs(
@@ -343,7 +356,15 @@ impl SourceParser {
                 &mut api_shadows,
                 0,
             );
+            self.collect_ts_js_inline_tests(tree.root_node(), src_bytes, &mut inline_tests, 0);
         }
+        let has_test_framework_import = imports.iter().any(|imp| {
+            matches!(
+                imp.specifier.as_str(),
+                "vitest" | "@playwright/test" | "jest" | "pytest" | "unittest"
+            ) || imp.specifier.starts_with("vitest/")
+                || imp.specifier.starts_with("pytest.")
+        });
         let definitions = extract_symbols_from_tree(&tree, family_tag, source_code, 256);
         // Unqualified shadow filtering is applied lexically during AST traversal.
         bindings.truncate(512);
@@ -353,6 +374,7 @@ impl SourceParser {
         api_endpoints.truncate(256);
         api_mounts.truncate(128);
         api_calls.truncate(256);
+        inline_tests.truncate(128);
         Ok(ParsedFileFacts {
             imports,
             parse_location: location,
@@ -364,6 +386,8 @@ impl SourceParser {
             api_endpoints,
             api_mounts,
             api_calls,
+            inline_tests,
+            has_test_framework_import,
         })
     }
 
@@ -2707,6 +2731,137 @@ impl SourceParser {
             }
         }
         None
+    }
+
+    fn collect_rust_inline_tests(
+        &self,
+        node: Node,
+        source: &[u8],
+        out: &mut Vec<ParsedInlineTest>,
+        depth: usize,
+    ) {
+        if depth > 128 || out.len() >= 128 {
+            return;
+        }
+        if node.kind() == "attribute_item" {
+            if let Ok(attr_txt) = node.utf8_text(source) {
+                let compact: String = attr_txt.chars().filter(|c| !c.is_whitespace()).collect();
+                if compact == "#[test]" || compact == "#[tokio::test]" {
+                    if let Some(next) = node.next_named_sibling() {
+                        if next.kind() == "function_item" {
+                            if let Some(name) = next
+                                .child_by_field_name("name")
+                                .and_then(|n| n.utf8_text(source).ok())
+                            {
+                                let pos = next.start_position();
+                                out.push(ParsedInlineTest {
+                                    name: name.to_string(),
+                                    kind: "rust_test_fn".to_string(),
+                                    line: pos.row + 1,
+                                    column: pos.column + 1,
+                                });
+                            }
+                        }
+                    }
+                } else if compact == "#[cfg(test)]" {
+                    if let Some(next) = node.next_named_sibling() {
+                        if next.kind() == "mod_item" {
+                            if let Some(name) = next
+                                .child_by_field_name("name")
+                                .and_then(|n| n.utf8_text(source).ok())
+                            {
+                                let pos = next.start_position();
+                                out.push(ParsedInlineTest {
+                                    name: name.to_string(),
+                                    kind: "rust_cfg_test_mod".to_string(),
+                                    line: pos.row + 1,
+                                    column: pos.column + 1,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut c = node.walk();
+        for child in node.children(&mut c) {
+            self.collect_rust_inline_tests(child, source, out, depth + 1);
+        }
+    }
+
+    fn collect_python_inline_tests(
+        &self,
+        node: Node,
+        source: &[u8],
+        out: &mut Vec<ParsedInlineTest>,
+        depth: usize,
+    ) {
+        if depth > 128 || out.len() >= 128 {
+            return;
+        }
+        if node.kind() == "function_definition" {
+            if let Some(name) = node
+                .child_by_field_name("name")
+                .and_then(|n| n.utf8_text(source).ok())
+            {
+                if name.starts_with("test_") {
+                    let pos = node.start_position();
+                    out.push(ParsedInlineTest {
+                        name: name.to_string(),
+                        kind: "python_test_fn".to_string(),
+                        line: pos.row + 1,
+                        column: pos.column + 1,
+                    });
+                }
+            }
+        }
+        let mut c = node.walk();
+        for child in node.children(&mut c) {
+            self.collect_python_inline_tests(child, source, out, depth + 1);
+        }
+    }
+
+    fn collect_ts_js_inline_tests(
+        &self,
+        node: Node,
+        source: &[u8],
+        out: &mut Vec<ParsedInlineTest>,
+        depth: usize,
+    ) {
+        if depth > 128 || out.len() >= 128 {
+            return;
+        }
+        if node.kind() == "call_expression" {
+            if let (Some(fn_n), Some(args_n)) = (
+                node.child_by_field_name("function"),
+                node.child_by_field_name("arguments"),
+            ) {
+                if let Ok(fn_name) = fn_n.utf8_text(source) {
+                    if matches!(fn_name, "describe" | "it" | "test") {
+                        if let Some(arg) = Self::first_call_arg(args_n) {
+                            if arg.kind() == "string" {
+                                if let Ok(raw) = arg.utf8_text(source) {
+                                    let title = self.strip_quotes(raw);
+                                    if !title.is_empty() && title.len() <= 160 {
+                                        let pos = node.start_position();
+                                        out.push(ParsedInlineTest {
+                                            name: title,
+                                            kind: format!("js_{fn_name}"),
+                                            line: pos.row + 1,
+                                            column: pos.column + 1,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut c = node.walk();
+        for child in node.children(&mut c) {
+            self.collect_ts_js_inline_tests(child, source, out, depth + 1);
+        }
     }
 }
 

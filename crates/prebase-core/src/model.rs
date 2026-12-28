@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-pub const CURRENT_SCHEMA_VERSION: &str = "1.3.0";
+pub const CURRENT_SCHEMA_VERSION: &str = "1.4.0";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IndexingStatus {
@@ -219,6 +219,28 @@ pub struct InterfaceCoverageSummary {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperationalCoverageSummary {
+    pub test_files_examined: usize,
+    pub workflow_files_examined: usize,
+    pub operational_configs_examined: usize,
+    pub operational_pairs: usize,
+    pub operational_occurrences: usize,
+    pub test_reference_links: usize,
+    pub check_invocation_links: usize,
+    pub local_workflow_reuse_links: usize,
+    pub local_operational_links: usize,
+    pub inline_test_facts: usize,
+    pub workflow_job_facts: usize,
+    pub service_order_facts: usize,
+    pub package_script_facts: usize,
+    pub external_actions_or_images: usize,
+    pub unresolved_operational_links: usize,
+    pub ambiguous_operational_links: usize,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnalysisCoverage {
     pub total_discovered: usize,
     pub total_analyzed: usize,
@@ -235,6 +257,8 @@ pub struct AnalysisCoverage {
     pub declared_coverage: Option<DeclaredCoverageSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interface_coverage: Option<InterfaceCoverageSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operational_coverage: Option<OperationalCoverageSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -316,7 +340,147 @@ pub enum RelationshipScope {
     Source,
     Declared,
     Api,
+    Operational,
     All,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperationalRelationCategory {
+    TestReference,
+    CheckInvocation,
+    LocalWorkflowReuse,
+    LocalOperationalReference,
+}
+
+impl OperationalRelationCategory {
+    pub fn priority(self) -> u8 {
+        match self {
+            Self::CheckInvocation => 4,
+            Self::LocalWorkflowReuse => 3,
+            Self::TestReference => 2,
+            Self::LocalOperationalReference => 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
+pub struct OperationalEvidence {
+    pub origin_file_id: String,
+    pub mechanism: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_or_suite: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<String>,
+    pub target_literal: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_directory: Option<String>,
+    #[serde(default)]
+    pub conditional: bool,
+    #[serde(default)]
+    pub is_type_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<usize>,
+    pub status_label: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supporting_witnesses: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperationalEdge {
+    pub id: String,
+    pub source_file_id: String,
+    pub target_file_id: String,
+    pub category: OperationalRelationCategory,
+    pub resolution_status: ResolutionStatus,
+    pub evidence: Vec<OperationalEvidence>,
+}
+
+impl OperationalEdge {
+    pub fn make_edge_id(source: &str, target: &str) -> String {
+        format!(
+            "operational:{}",
+            DependencyEdge::make_edge_id(source, target)
+        )
+    }
+
+    pub fn derive_summary_category(
+        evidence: &[OperationalEvidence],
+        fallback: OperationalRelationCategory,
+    ) -> OperationalRelationCategory {
+        if fallback.priority() < OperationalRelationCategory::LocalWorkflowReuse.priority()
+            && evidence.iter().any(|e| {
+                e.mechanism.contains("reusable")
+                    || e.mechanism.contains("reuse")
+                    || e.mechanism.contains("action")
+            })
+        {
+            return OperationalRelationCategory::LocalWorkflowReuse;
+        }
+        fallback
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct WorkflowJobFact {
+    pub file_id: String,
+    pub job_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs_on: Option<String>,
+    #[serde(default)]
+    pub has_matrix: bool,
+    #[serde(default)]
+    pub is_conditional: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_uses: Option<String>,
+    #[serde(default)]
+    pub external_uses_count: usize,
+    #[serde(default)]
+    pub step_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct InlineTestFact {
+    pub file_id: String,
+    pub name: String,
+    pub kind: String,
+    pub line: usize,
+    pub column: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ServiceOrderFact {
+    pub file_id: String,
+    pub service_name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_context: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dockerfile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PackageScriptFact {
+    pub manifest_file_id: String,
+    pub script_name: String,
+    pub command_family: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invoked_targets: Vec<String>,
+    #[serde(default)]
+    pub is_verification: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -471,6 +635,7 @@ pub enum ScopedHopLayer {
     Source,
     Declared,
     Api,
+    Operational,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -491,6 +656,8 @@ pub struct ScopedDependencyPath {
     pub includes_declared: bool,
     #[serde(default)]
     pub includes_api: bool,
+    #[serde(default)]
+    pub includes_operational: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -514,7 +681,17 @@ pub struct GraphSnapshot {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub interface_edges: Vec<InterfaceEdge>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operational_edges: Vec<OperationalEdge>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workspace_memberships: Vec<WorkspaceMembership>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workflow_jobs: Vec<WorkflowJobFact>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inline_tests: Vec<InlineTestFact>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub service_orders: Vec<ServiceOrderFact>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub package_scripts: Vec<PackageScriptFact>,
     pub coverage: AnalysisCoverage,
     pub issues: Vec<AnalysisIssue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

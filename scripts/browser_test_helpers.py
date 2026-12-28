@@ -8,10 +8,25 @@ Playwright's ``page.wait_for_function(str)`` can trigger ``EvalError`` under
 
 from __future__ import annotations
 
+import os
 import re
 import time
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable
+
+
+def resolve_prebase_binary(root_dir: str | Path) -> Path:
+    """Resolve the PreBase executable consistently across Unix and Windows."""
+    root = Path(root_dir).resolve()
+    env_bin = os.environ.get("PREBASE_BIN", "").strip()
+    if env_bin:
+        candidate = Path(env_bin)
+        if not candidate.is_absolute():
+            cwd_cand = Path.cwd() / candidate
+            candidate = cwd_cand if cwd_cand.exists() else (root / candidate)
+        return candidate
+    exe_name = "prebase.exe" if os.name == "nt" else "prebase"
+    return root / "target" / "release" / exe_name
 
 _WINDOWS_RESERVED_STEMS = frozenset({
     "CON", "PRN", "AUX", "NUL",

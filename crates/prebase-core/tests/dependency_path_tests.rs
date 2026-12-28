@@ -46,6 +46,7 @@ fn make_index(nodes: Vec<FileNode>, edges: Vec<DependencyEdge>) -> GraphIndex {
         coverage: AnalysisCoverage::default(),
         issues: vec![],
         insights: None,
+        ..Default::default()
     };
     GraphIndex::build(&snapshot)
 }

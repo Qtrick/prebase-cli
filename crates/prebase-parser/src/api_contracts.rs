@@ -12,7 +12,46 @@ use crate::ast::{ParsedApiEndpoint, ParsedApiMount, ParsedFileFacts};
 use crate::resolver::{ImportResolver, ResolvedTarget};
 use prebase_core::RepoContentSource;
 
+use crate::yaml_safe::{parse_yaml_safe, YamlLoc, YamlNode, YamlValue};
+
 const MAX_CONTRACT_BYTES: u64 = 512 * 1024;
+
+fn sanitize_route_display(raw: &str) -> String {
+    let without_query = raw.split('?').next().unwrap_or(raw);
+    let without_frag = without_query.split('#').next().unwrap_or(without_query);
+    if let Some(after_scheme) = without_frag
+        .strip_prefix("http://")
+        .or_else(|| without_frag.strip_prefix("https://"))
+    {
+        if let Some(slash_idx) = after_scheme.find('/') {
+            return after_scheme[slash_idx..].trim().to_string();
+        }
+        return "/".to_string();
+    }
+    without_frag.trim().to_string()
+}
+
+fn find_vite_api_proxy_loc(text: &str) -> Option<(usize, usize)> {
+    let mut proxy_line: Option<usize> = None;
+    for (idx, raw_line) in text.lines().enumerate() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*') {
+            continue;
+        }
+        if proxy_line.is_none() && (trimmed.starts_with("proxy:") || trimmed.contains("proxy:")) {
+            proxy_line = Some(idx + 1);
+        }
+        if proxy_line.is_some() {
+            if let Some(col) = raw_line
+                .find("'/api'")
+                .or_else(|| raw_line.find("\"/api\""))
+            {
+                return Some((idx + 1, col + 1));
+            }
+        }
+    }
+    None
+}
 
 pub struct InterfaceInputs<'a> {
     pub source: &'a dyn RepoContentSource,
@@ -403,8 +442,7 @@ pub fn extract_interface_relationships(
             || lower.ends_with("vite.config.mts")
         {
             if let Some(text) = read_bounded_text(inputs.source, file_id) {
-                if text.contains("proxy") && (text.contains("'/api'") || text.contains("\"/api\""))
-                {
+                if let Some((proxy_line, proxy_col)) = find_vite_api_proxy_loc(&text) {
                     // Only bridge when there is an unambiguous single backend server service or explicit server root
                     let server_candidates: Vec<&ResolvedEndpoint> = resolved_endpoints
                         .iter()
@@ -434,8 +472,8 @@ pub fn extract_interface_relationships(
                                 handler_symbol: None,
                                 schema_ref: None,
                                 service_association: Some(format!("{fe_svc} -> {be_svc}")),
-                                line: Some(1),
-                                column: Some(1),
+                                line: Some(proxy_line),
+                                column: Some(proxy_col),
                                 status_label: "resolved".to_string(),
                                 supporting_witnesses: Vec::new(),
                             },
@@ -540,7 +578,7 @@ pub fn extract_interface_relationships(
                         .map(|w| format!("{}:{w}", call.framework))
                         .unwrap_or_else(|| call.framework.clone()),
                     http_method: Some(call.http_method.clone()),
-                    route_or_contract: call.raw_url.clone(),
+                    route_or_contract: sanitize_route_display(&call.raw_url),
                     normalized_path: Some(norm_call),
                     handler_symbol: ep.handler_symbol.clone(),
                     schema_ref: None,
@@ -582,7 +620,15 @@ pub fn extract_interface_relationships(
                 let mut refs = Vec::new();
                 collect_json_refs(&val, &mut refs, 0);
                 for ref_str in refs {
-                    record_contract_ref(file_id, &ref_str, inputs.known_files, graph, &mut summary);
+                    record_contract_ref(
+                        file_id,
+                        &ref_str,
+                        None,
+                        inputs.source,
+                        inputs.known_files,
+                        graph,
+                        &mut summary,
+                    );
                 }
                 if let Some(paths) = val.get("paths").and_then(Value::as_object) {
                     for (raw_path, path_obj) in paths {
@@ -603,6 +649,7 @@ pub fn extract_interface_relationships(
                                         file_id,
                                         &method_upper,
                                         raw_path,
+                                        None,
                                         &ep_index,
                                         graph,
                                         &mut summary,
@@ -613,16 +660,24 @@ pub fn extract_interface_relationships(
                     }
                 }
             }
-        } else if text.contains("openapi:") || text.contains("$ref:") {
-            summary.contract_files_examined += 1;
-            extract_yaml_contract_links(
-                file_id,
-                &text,
-                inputs.known_files,
-                &ep_index,
-                graph,
-                &mut summary,
-            );
+        } else if lower.ends_with(".yaml") || lower.ends_with(".yml") {
+            if let Ok(doc) = parse_yaml_safe(&text) {
+                let is_contract = doc.get("openapi").is_some()
+                    || doc.get("$schema").is_some()
+                    || doc.get("swagger").is_some();
+                if is_contract || text.contains("$ref") {
+                    summary.contract_files_examined += 1;
+                    extract_yaml_contract_links(
+                        file_id,
+                        &doc,
+                        inputs.source,
+                        inputs.known_files,
+                        &ep_index,
+                        graph,
+                        &mut summary,
+                    );
+                }
+            }
         }
     }
 
@@ -652,9 +707,46 @@ fn collect_json_refs(val: &Value, out: &mut Vec<String>, depth: usize) {
     }
 }
 
+fn validate_json_pointer(root: &Value, pointer: &str) -> bool {
+    let Some(rest) = pointer.strip_prefix('#') else {
+        return true;
+    };
+    if rest.is_empty() || rest == "/" {
+        return true;
+    }
+    let Some(path) = rest.strip_prefix('/') else {
+        return false;
+    };
+    let mut curr = root;
+    for raw_seg in path.split('/') {
+        let seg = raw_seg.replace("~1", "/").replace("~0", "~");
+        match curr {
+            Value::Object(map) => {
+                let Some(next) = map.get(&seg) else {
+                    return false;
+                };
+                curr = next;
+            }
+            Value::Array(arr) => {
+                let Ok(idx) = seg.parse::<usize>() else {
+                    return false;
+                };
+                let Some(next) = arr.get(idx) else {
+                    return false;
+                };
+                curr = next;
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 fn record_contract_ref(
     origin_file_id: &str,
     ref_str: &str,
+    loc: Option<&YamlLoc>,
+    source: &dyn RepoContentSource,
     known_files: &HashSet<String>,
     graph: &mut CanonicalGraph,
     summary: &mut InterfaceCoverageSummary,
@@ -668,6 +760,18 @@ fn record_contract_ref(
         return;
     }
     if let Some(target_file) = resolve_safe_relative_file(origin_file_id, trimmed, known_files) {
+        if let Some((_, frag)) = trimmed.split_once('#') {
+            if target_file.ends_with(".json") {
+                if let Some(target_text) = read_bounded_text(source, &target_file) {
+                    if let Ok(target_val) = serde_json::from_str::<Value>(&target_text) {
+                        if !validate_json_pointer(&target_val, &format!("#{frag}")) {
+                            summary.unresolved_interface_links += 1;
+                            return;
+                        }
+                    }
+                }
+            }
+        }
         graph.add_interface_evidence_or_edge(
             origin_file_id,
             &target_file,
@@ -680,8 +784,8 @@ fn record_contract_ref(
                 handler_symbol: None,
                 schema_ref: Some(trimmed.to_string()),
                 service_association: None,
-                line: None,
-                column: None,
+                line: loc.map(|l| l.line),
+                column: loc.map(|l| l.column),
                 status_label: "resolved".to_string(),
                 supporting_witnesses: Vec::new(),
             },
@@ -699,6 +803,7 @@ fn link_openapi_op(
     spec_file_id: &str,
     method_upper: &str,
     raw_path: &str,
+    loc: Option<&YamlLoc>,
     ep_index: &HashMap<(String, String), Vec<&ResolvedEndpoint>>,
     graph: &mut CanonicalGraph,
     summary: &mut InterfaceCoverageSummary,
@@ -731,8 +836,8 @@ fn link_openapi_op(
                     handler_symbol: ep.handler_symbol.clone(),
                     schema_ref: None,
                     service_association: Some(service_root_for_file(target_file)),
-                    line: None,
-                    column: None,
+                    line: loc.map(|l| l.line),
+                    column: loc.map(|l| l.column),
                     status_label: "resolved".to_string(),
                     supporting_witnesses: Vec::new(),
                 },
@@ -747,54 +852,76 @@ fn link_openapi_op(
     }
 }
 
+fn collect_yaml_refs<'a>(node: &'a YamlNode, out: &mut Vec<(&'a YamlLoc, &'a str)>, depth: usize) {
+    if depth > 32 || out.len() >= 256 {
+        return;
+    }
+    match &node.value {
+        YamlValue::Map(entries) => {
+            for (k, kloc, v) in entries {
+                if k == "$ref" {
+                    if let Some(s) = v.as_str() {
+                        out.push((kloc, s));
+                    }
+                } else {
+                    collect_yaml_refs(v, out, depth + 1);
+                }
+            }
+        }
+        YamlValue::Seq(items) => {
+            for item in items {
+                collect_yaml_refs(item, out, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn extract_yaml_contract_links(
     file_id: &str,
-    text: &str,
+    doc: &YamlNode,
+    source: &dyn RepoContentSource,
     known_files: &HashSet<String>,
     ep_index: &HashMap<(String, String), Vec<&ResolvedEndpoint>>,
     graph: &mut CanonicalGraph,
     summary: &mut InterfaceCoverageSummary,
 ) {
-    let mut in_paths = false;
-    let mut paths_indent = 0usize;
-    let mut current_path: Option<(String, usize)> = None;
-    for line in text.lines().take(4096) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let indent = line.len() - line.trim_start().len();
-        if let Some(rest) = trimmed
-            .strip_prefix("$ref:")
-            .or_else(|| trimmed.strip_prefix("- $ref:"))
-        {
-            record_contract_ref(file_id, rest, known_files, graph, summary);
-            continue;
-        }
-        if trimmed == "paths:" {
-            in_paths = true;
-            paths_indent = indent;
-            current_path = None;
-            continue;
-        }
-        if in_paths {
-            if indent <= paths_indent {
-                in_paths = false;
-                current_path = None;
-                continue;
-            }
-            if let Some(key) = trimmed.strip_suffix(':') {
-                let unquoted = key.trim_matches('"').trim_matches('\'');
-                if unquoted.starts_with('/') {
-                    current_path = Some((unquoted.to_string(), indent));
-                } else if let Some((ref p, p_indent)) = current_path {
-                    if indent > p_indent {
-                        let method_upper = unquoted.to_ascii_uppercase();
+    let mut refs = Vec::new();
+    collect_yaml_refs(doc, &mut refs, 0);
+    for (loc, ref_str) in refs {
+        record_contract_ref(
+            file_id,
+            ref_str,
+            Some(loc),
+            source,
+            known_files,
+            graph,
+            summary,
+        );
+    }
+
+    if let Some(paths_node) = doc.get("paths") {
+        if let Some(path_entries) = paths_node.as_map() {
+            for (raw_path, _ploc, path_obj) in path_entries {
+                if !raw_path.starts_with('/') {
+                    continue;
+                }
+                if let Some(ops) = path_obj.as_map() {
+                    for (method_key, mloc, _op_val) in ops {
+                        let method_upper = method_key.to_ascii_uppercase();
                         if matches!(
                             method_upper.as_str(),
                             "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS"
                         ) {
-                            link_openapi_op(file_id, &method_upper, p, ep_index, graph, summary);
+                            link_openapi_op(
+                                file_id,
+                                &method_upper,
+                                raw_path,
+                                Some(mloc),
+                                ep_index,
+                                graph,
+                                summary,
+                            );
                         }
                     }
                 }

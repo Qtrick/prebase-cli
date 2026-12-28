@@ -47,6 +47,18 @@ pub fn estimate_revision_bytes(
         bytes += 176 + dedge.id.len() + dedge.source_file_id.len() + dedge.target_file_id.len();
         bytes += dedge.evidence.len() * 128;
     }
+    for iedge in &snapshot.interface_edges {
+        bytes += 176 + iedge.id.len() + iedge.source_file_id.len() + iedge.target_file_id.len();
+        bytes += iedge.evidence.len() * 160;
+    }
+    for oedge in &snapshot.operational_edges {
+        bytes += 176 + oedge.id.len() + oedge.source_file_id.len() + oedge.target_file_id.len();
+        bytes += oedge.evidence.len() * 160;
+    }
+    bytes += snapshot.workflow_jobs.len() * 128;
+    bytes += snapshot.inline_tests.len() * 64;
+    bytes += snapshot.service_orders.len() * 96;
+    bytes += snapshot.package_scripts.len() * 96;
     bytes += snapshot.workspace_memberships.len() * 96;
     for issue in &snapshot.issues {
         bytes += 96 + issue.file_path.len() + issue.message.len();

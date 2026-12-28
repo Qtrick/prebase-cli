@@ -42,6 +42,12 @@ export function resolveSemanticEdgeStyle(
         dash: [6, 3],
         label: 'API & contract',
       };
+    case 'operational':
+      return {
+        color: theme === 'light' ? '#059669' : '#34d399',
+        dash: [2, 3],
+        label: 'Tests & workflows',
+      };
     case 'mixed':
       return { color: tokens.edgeMixed, dash: [], label: 'Mixed sources' };
     default:
@@ -127,11 +133,13 @@ export function resolveNetworkEdgeVisual(
         ? (isLight ? '#0284c7' : '#38bdf8')
         : edge.relationship_kind === 'Declared'
           ? (isLight ? '#b45309' : '#fbbf24')
-          : isOutgoing
-            ? (isLight ? '#0d9488' : '#2dd4bf')
-            : isIncoming
-              ? (isLight ? '#7c3aed' : '#a78bfa')
-              : (isLight ? '#0d9488' : '#2dd4bf');
+          : edge.relationship_kind === 'Operational'
+            ? (isLight ? '#059669' : '#34d399')
+            : isOutgoing
+              ? (isLight ? '#0d9488' : '#2dd4bf')
+              : isIncoming
+                ? (isLight ? '#7c3aed' : '#a78bfa')
+                : (isLight ? '#0d9488' : '#2dd4bf');
 
     return {
       color: highlightColor,
@@ -144,7 +152,9 @@ export function resolveNetworkEdgeVisual(
             ? [6, 3]
             : edge.relationship_kind === 'Declared'
               ? [3, 3]
-              : [],
+              : edge.relationship_kind === 'Operational'
+                ? [2, 3]
+                : [],
       priority: 100,
       showArrow: zoom >= 0.4,
     };

@@ -3,6 +3,7 @@ import type {
   DependencyEdge,
   GraphSnapshot,
   InterfaceEdge,
+  OperationalEdge,
   RelationshipKind,
   RelationshipScope,
   ResolutionBasis,
@@ -15,19 +16,61 @@ export type EdgeSemanticCategory =
   | 'type_only'
   | 'declared'
   | 'api_contract'
+  | 'operational'
   | 'mixed'
   | 'unknown';
 
 /** Canonical type-only predicate matching Rust `DependencyEdge::is_type_only()`. */
 export function isTypeOnlyEdge(edge: DependencyEdge): boolean {
+  if (
+    edge.relationship_kind === 'Declared' ||
+    edge.relationship_kind === 'ApiContract' ||
+    edge.relationship_kind === 'Operational' ||
+    edge.declared_edge ||
+    edge.interface_edge ||
+    edge.operational_edge
+  ) {
+    return false;
+  }
   if (edge.evidence.length > 0) {
     return edge.evidence.every((e) => e.is_type_only);
   }
   return edge.relationship_kind === 'TypeOnly';
 }
 
+export interface EdgeFacetCounts {
+  sourceCount: number;
+  declaredCount: number;
+  interfaceCount: number;
+  operationalCount: number;
+  totalCount: number;
+}
+
+export function getEdgeFacetCounts(edge: DependencyEdge): EdgeFacetCounts {
+  const sourceCount =
+    edge.relationship_kind === 'Declared' ||
+    edge.relationship_kind === 'ApiContract' ||
+    edge.relationship_kind === 'Operational'
+      ? 0
+      : Math.max(edge.evidence.length, 1);
+  const declaredCount = edge.declared_edge?.evidence.length ?? 0;
+  const interfaceCount = edge.interface_edge?.evidence.length ?? 0;
+  const operationalCount = edge.operational_edge?.evidence.length ?? 0;
+  return {
+    sourceCount,
+    declaredCount,
+    interfaceCount,
+    operationalCount,
+    totalCount: sourceCount + declaredCount + interfaceCount + operationalCount,
+  };
+}
+
 export function getEdgeDistinctKinds(edge: DependencyEdge): RelationshipKind[] {
-  if (edge.relationship_kind === 'Declared' || edge.relationship_kind === 'ApiContract') {
+  if (
+    edge.relationship_kind === 'Declared' ||
+    edge.relationship_kind === 'ApiContract' ||
+    edge.relationship_kind === 'Operational'
+  ) {
     return [];
   }
   if (edge.evidence.length === 0) {
@@ -43,7 +86,8 @@ export function getEdgeDistinctKinds(edge: DependencyEdge): RelationshipKind[] {
 export function getEdgeSemanticCategory(edge: DependencyEdge): EdgeSemanticCategory {
   if (edge.relationship_kind === 'Declared') return 'declared';
   if (edge.relationship_kind === 'ApiContract') return 'api_contract';
-  if (edge.declared_edge || edge.interface_edge) return 'mixed';
+  if (edge.relationship_kind === 'Operational') return 'operational';
+  if (edge.declared_edge || edge.interface_edge || edge.operational_edge) return 'mixed';
   if (isTypeOnlyEdge(edge)) return 'type_only';
   const kinds = getEdgeDistinctKinds(edge);
   const hasMixedUsage =
@@ -88,9 +132,16 @@ export function summarizeEdgesSemantics(edges: readonly DependencyEdge[]): EdgeS
   for (const edge of edges) {
     if (isTypeOnlyEdge(edge)) typeOnlyPairs++;
     categories.add(getEdgeSemanticCategory(edge));
-    if (edge.relationship_kind === 'Declared' || edge.relationship_kind === 'ApiContract') {
+    if (
+      edge.relationship_kind === 'Declared' ||
+      edge.relationship_kind === 'ApiContract' ||
+      edge.relationship_kind === 'Operational'
+    ) {
       totalOccurrences +=
-        edge.declared_edge?.evidence.length ?? edge.interface_edge?.evidence.length ?? 1;
+        edge.declared_edge?.evidence.length ??
+        edge.interface_edge?.evidence.length ??
+        edge.operational_edge?.evidence.length ??
+        1;
       continue;
     }
     if (edge.evidence.length === 0) {
@@ -104,7 +155,9 @@ export function summarizeEdgesSemantics(edges: readonly DependencyEdge[]): EdgeS
         bases.add(ev.resolution_basis ?? 'LegacyUnknown');
       }
       totalOccurrences +=
-        (edge.declared_edge?.evidence.length ?? 0) + (edge.interface_edge?.evidence.length ?? 0);
+        (edge.declared_edge?.evidence.length ?? 0) +
+        (edge.interface_edge?.evidence.length ?? 0) +
+        (edge.operational_edge?.evidence.length ?? 0);
     }
   }
 
@@ -280,9 +333,37 @@ export function projectInterfaceEdge(iedge: InterfaceEdge): DependencyEdge {
   };
 }
 
+export function formatOperationalCategory(category: OperationalEdge['category']): string {
+  switch (category) {
+    case 'test_reference':
+      return 'Test reference';
+    case 'check_invocation':
+      return 'Check invocation';
+    case 'local_workflow_reuse':
+      return 'Local workflow reuse';
+    case 'local_operational_reference':
+      return 'Operational reference';
+  }
+}
+
+export function projectOperationalEdge(oedge: OperationalEdge): DependencyEdge {
+  return {
+    id: oedge.id,
+    source_file_id: oedge.source_file_id,
+    target_file_id: oedge.target_file_id,
+    relationship_kind: 'Operational',
+    resolution_status: oedge.resolution_status,
+    evidence: [],
+    edge_layer: 'operational',
+    operational_edge: oedge,
+  };
+}
+
 /**
- * Single authoritative frontend projection for RelationshipScope (`source` | `declared` | `api` | `all`).
- * Preserves true typed facets for DeclaredEdge and InterfaceEdge without coercing them into source Imports.
+ * Single authoritative frontend projection for RelationshipScope
+ * (`source` | `declared` | `api` | `operational` | `all`).
+ * Preserves true typed facets for DeclaredEdge, InterfaceEdge, and OperationalEdge
+ * without coercing them into source Imports.
  */
 export function projectSnapshotForScope(
   snapshot: GraphSnapshot | null,
@@ -294,6 +375,7 @@ export function projectSnapshotForScope(
 
   const declared = snapshot.declared_edges ?? [];
   const interfaces = snapshot.interface_edges ?? [];
+  const operational = snapshot.operational_edges ?? [];
   const edgeByPair = new Map<string, DependencyEdge>();
 
   if (scope === 'all') {
@@ -326,6 +408,18 @@ export function projectSnapshotForScope(
         existing.interface_edge = iedge;
       } else {
         edgeByPair.set(key, projectInterfaceEdge(iedge));
+      }
+    }
+  }
+
+  if (scope === 'operational' || scope === 'all') {
+    for (const oedge of operational) {
+      const key = `${oedge.source_file_id}\0${oedge.target_file_id}`;
+      const existing = edgeByPair.get(key);
+      if (existing) {
+        existing.operational_edge = oedge;
+      } else {
+        edgeByPair.set(key, projectOperationalEdge(oedge));
       }
     }
   }

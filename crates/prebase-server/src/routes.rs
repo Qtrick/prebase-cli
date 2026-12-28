@@ -303,12 +303,13 @@ pub async fn handle_dependency_path(
         None | Some("source") => prebase_core::model::RelationshipScope::Source,
         Some("declared") => prebase_core::model::RelationshipScope::Declared,
         Some("api") => prebase_core::model::RelationshipScope::Api,
+        Some("operational") => prebase_core::model::RelationshipScope::Operational,
         Some("all") => prebase_core::model::RelationshipScope::All,
         Some(other) => {
             return Err((
                 StatusCode::BAD_REQUEST,
                 format!(
-                    "Invalid relationship scope '{other}'; expected source, declared, api, or all"
+                    "Invalid relationship scope '{other}'; expected source, declared, api, operational, or all"
                 ),
             ))
         }
@@ -368,7 +369,37 @@ pub async fn handle_inspect_edge(
     if let Some(iedge) = index.get_interface_edge(&edge_id) {
         return Ok(Json(serde_json::to_value(iedge).unwrap()));
     }
+    if let Some(oedge) = index.get_operational_edge(&edge_id) {
+        return Ok(Json(serde_json::to_value(oedge).unwrap()));
+    }
     Err((StatusCode::NOT_FOUND, "Edge not found".to_string()))
+}
+
+#[derive(Deserialize)]
+pub struct ChecksQuery {
+    pub depth: Option<usize>,
+    pub limit: Option<usize>,
+    pub rev: Option<String>,
+}
+
+pub async fn handle_related_checks(
+    State(state): State<Arc<AppState>>,
+    Path(file_id): Path<String>,
+    Query(query): Query<ChecksQuery>,
+) -> Result<Json<prebase_core::checks::RelatedChecksResponse>, (StatusCode, String)> {
+    let (_ctx, index, cached_rev) = resolve_graph_context(&state, query.rev.as_deref()).await?;
+    let snapshot_kind = if cached_rev.is_some() {
+        "committed"
+    } else {
+        "working_tree"
+    };
+    let depth = query.depth.unwrap_or(2).clamp(1, 6);
+    let limit = query.limit.unwrap_or(25).clamp(1, 100);
+    match prebase_core::checks::query_related_checks(&index, snapshot_kind, &file_id, depth, limit)
+    {
+        Some(res) => Ok(Json(res)),
+        None => Err((StatusCode::NOT_FOUND, "File node not found".to_string())),
+    }
 }
 
 pub use prebase_core::is_safe_relative_path;

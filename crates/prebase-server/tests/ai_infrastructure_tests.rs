@@ -4451,6 +4451,7 @@ async fn test_campaign06_relationship_overview_paths_cycles_schema_and_staleness
                 total_issues: 0,
             },
         }),
+        ..Default::default()
     };
     let index = GraphIndex::build(&snap);
 

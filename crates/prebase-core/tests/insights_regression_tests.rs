@@ -50,6 +50,7 @@ fn make_snapshot(nodes: Vec<FileNode>, edges: Vec<DependencyEdge>) -> GraphSnaps
         coverage: AnalysisCoverage::default(),
         issues: vec![],
         insights: None,
+        ..Default::default()
     }
 }
 

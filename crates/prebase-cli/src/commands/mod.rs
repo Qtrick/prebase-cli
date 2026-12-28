@@ -1,4 +1,5 @@
 pub mod analyze;
+pub mod checks;
 pub mod daemon;
 pub mod dependents;
 pub mod deps;

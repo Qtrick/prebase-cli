@@ -557,6 +557,7 @@ export const App: React.FC = () => {
   // Live SSE sync & watcher state
   const [sessionInitialized, setSessionInitialized] = useState(false);
   const [liveRevision, setLiveRevision] = useState<number>(0);
+  const [observedRevision, setObservedRevision] = useState<number>(0);
   const [liveNotice, setLiveNotice] = useState<string | null>(null);
   const [watcherHealth, setWatcherHealth] = useState<WatcherHealth>('active');
   const [sseState, setSseState] = useState<'connected' | 'reconnecting' | 'error'>('connected');
@@ -595,7 +596,7 @@ export const App: React.FC = () => {
       resolveFreshnessAlertState({
         watcherHealth,
         sseState,
-        liveRevision,
+        liveRevision: Math.max(observedRevision, liveRevision),
         appliedRevision: snapshot?.revision ?? 0,
         isDelayedReconnecting,
         reconciliationFailed,
@@ -605,6 +606,7 @@ export const App: React.FC = () => {
     [
       watcherHealth,
       sseState,
+      observedRevision,
       liveRevision,
       snapshot?.revision,
       isDelayedReconnecting,
@@ -619,7 +621,11 @@ export const App: React.FC = () => {
   useEffect(() => {
     const ep = freshnessAlert.episodeKey;
     if (!ep || !freshnessAlert.shouldAutoOpen) {
-      if (freshnessAlert.kind === 'live' || freshnessAlert.kind === 'updating') {
+      if (
+        freshnessAlert.kind === 'live' ||
+        freshnessAlert.kind === 'updating' ||
+        freshnessAlert.kind === 'historical'
+      ) {
         setIsFreshnessBubbleOpen(false);
       }
       if (freshnessAlert.kind === 'live') {
@@ -1248,6 +1254,7 @@ export const App: React.FC = () => {
           if (coordinator.shouldProcessSseEvent(revision)) {
             setIsUpdating(true);
             coordinator.recordObservedEventRevision(revision);
+            setObservedRevision((prev) => Math.max(prev, revision));
             api
               .getNetwork()
               .then((newSnap) => applySnapshot(newSnap, changed_files))
@@ -1274,6 +1281,7 @@ export const App: React.FC = () => {
             if (coordinator.shouldApplySnapshot(st.revision)) {
               setIsUpdating(true);
               coordinator.recordObservedEventRevision(st.revision);
+              setObservedRevision((prev) => Math.max(prev, st.revision));
               api
                 .getNetwork()
                 .then((newSnap) => applySnapshot(newSnap, ['*']))
@@ -1300,6 +1308,7 @@ export const App: React.FC = () => {
             if (coordinator.shouldApplySnapshot(st.revision)) {
               setIsUpdating(true);
               coordinator.recordObservedEventRevision(st.revision);
+              setObservedRevision((prev) => Math.max(prev, st.revision));
               api
                 .getNetwork()
                 .then((newSnap) => applySnapshot(newSnap, ['*']))
@@ -4261,6 +4270,7 @@ export const App: React.FC = () => {
                               { value: 'source', label: 'Source' },
                               { value: 'declared', label: 'Declared' },
                               { value: 'api', label: 'API & contracts' },
+                              { value: 'operational', label: 'Tests & workflows' },
                               { value: 'all', label: 'All indexed' },
                             ]}
                             onChange={(v) => setRelationshipScope(v as RelationshipScope)}
@@ -4287,6 +4297,7 @@ export const App: React.FC = () => {
                                 { value: 'source', label: 'Source' },
                                 { value: 'declared', label: 'Declared' },
                                 { value: 'api', label: 'API & contracts' },
+                                { value: 'operational', label: 'Tests & workflows' },
                                 { value: 'all', label: 'All indexed' },
                               ] as const).map((opt) => (
                                 <button

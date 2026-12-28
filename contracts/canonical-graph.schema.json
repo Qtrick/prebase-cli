@@ -31,9 +31,29 @@
       "type": "array",
       "items": { "$ref": "#/definitions/InterfaceEdge" }
     },
+    "operational_edges": {
+      "type": "array",
+      "items": { "$ref": "#/definitions/OperationalEdge" }
+    },
     "workspace_memberships": {
       "type": "array",
       "items": { "$ref": "#/definitions/WorkspaceMembership" }
+    },
+    "workflow_jobs": {
+      "type": "array",
+      "items": { "type": "object" }
+    },
+    "inline_tests": {
+      "type": "array",
+      "items": { "type": "object" }
+    },
+    "service_orders": {
+      "type": "array",
+      "items": { "type": "object" }
+    },
+    "package_scripts": {
+      "type": "array",
+      "items": { "type": "object" }
     },
     "coverage": { "$ref": "#/definitions/AnalysisCoverage" },
     "issues": {
@@ -336,6 +356,46 @@
         "unresolved_interface_links": { "type": "integer" },
         "ambiguous_interface_links": { "type": "integer" },
         "external_interface_links": { "type": "integer" }
+      }
+    },
+    "OperationalEdge": {
+      "type": "object",
+      "required": ["id", "source_file_id", "target_file_id", "category", "resolution_status", "evidence"],
+      "properties": {
+        "id": { "type": "string" },
+        "source_file_id": { "type": "string" },
+        "target_file_id": { "type": "string" },
+        "category": {
+          "type": "string",
+          "enum": ["test_reference", "check_invocation", "local_workflow_reuse", "local_operational_reference"]
+        },
+        "resolution_status": {
+          "type": "string",
+          "enum": ["ResolvedInternal", "ExternalPackage", "Unresolved", "Unsupported"]
+        },
+        "evidence": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/OperationalEvidence" }
+        }
+      }
+    },
+    "OperationalEvidence": {
+      "type": "object",
+      "required": ["origin_file_id", "mechanism", "target_literal", "status_label"],
+      "properties": {
+        "origin_file_id": { "type": "string" },
+        "mechanism": { "type": "string" },
+        "role_or_suite": { "type": ["string", "null"] },
+        "job_id": { "type": ["string", "null"] },
+        "step_id": { "type": ["string", "null"] },
+        "target_literal": { "type": "string" },
+        "working_directory": { "type": ["string", "null"] },
+        "conditional": { "type": "boolean" },
+        "is_type_only": { "type": "boolean" },
+        "line": { "type": ["integer", "null"] },
+        "column": { "type": ["integer", "null"] },
+        "status_label": { "type": "string" },
+        "supporting_witnesses": { "type": "array", "items": { "type": "string" } }
       }
     }
   }

@@ -6,6 +6,7 @@ import {
   FileNode,
   GraphSnapshot,
   PathDirection,
+  RelatedChecksResponse,
   RelationshipScope,
   RepositoryInfo,
   DependencyEdge,
@@ -252,6 +253,20 @@ export const api = {
   inspectFile: (fileId: string, signal?: AbortSignal, rev?: string | null) => {
     const revPart = rev ? `?rev=${encodeURIComponent(rev)}` : '';
     return request<FileInspection>(`/api/v1/files/${encodeURIComponent(fileId)}${revPart}`, signal);
+  },
+  getRelatedChecks: (
+    fileId: string,
+    depth = 2,
+    limit = 25,
+    signal?: AbortSignal,
+    rev?: string | null
+  ) => {
+    const encoded = fileId.split('/').map(encodeURIComponent).join('/');
+    const revPart = rev ? `&rev=${encodeURIComponent(rev)}` : '';
+    return request<RelatedChecksResponse>(
+      `/api/v1/checks/${encoded}?depth=${depth}&limit=${limit}${revPart}`,
+      signal
+    );
   },
   inspectEdge: (edgeId: string, signal?: AbortSignal, rev?: string | null) => {
     const revPart = rev ? `?rev=${encodeURIComponent(rev)}` : '';

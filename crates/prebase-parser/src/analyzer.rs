@@ -20,7 +20,7 @@ use crate::ast::{ParsedFileFacts, SourceParser};
 use crate::resolver::{ImportResolver, ResolvedTarget, RustCrateInfo, UnresolvedReasonKind};
 use crate::tsconfig::TsConfig;
 
-const EXTRACTION_CACHE_VERSION: u32 = 4;
+const EXTRACTION_CACHE_VERSION: u32 = 5;
 pub const MAX_EXTRACTION_CACHE_ENTRIES: usize = 8192;
 pub const MAX_EXTRACTION_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -118,8 +118,15 @@ impl ExtractionCache {
         for imp in &facts.imports {
             approx_bytes += 64 + imp.specifier.len();
         }
-        approx_bytes +=
-            facts.definitions.len() * 64 + facts.bindings.len() * 96 + facts.references.len() * 48;
+        approx_bytes += facts.definitions.len() * 64
+            + facts.bindings.len() * 96
+            + facts.references.len() * 48
+            + facts.resource_literals.len() * 64
+            + facts.artifact_signals.len() * 64
+            + facts.api_endpoints.len() * 96
+            + facts.api_mounts.len() * 80
+            + facts.api_calls.len() * 96
+            + facts.inline_tests.len() * 64;
         let mut inner = self.inner.lock().unwrap();
         if approx_bytes > inner.max_bytes {
             return;
@@ -903,6 +910,21 @@ impl RepositoryAnalyzer {
             &mut issues,
         );
 
+        let source_edges = graph.source_edges();
+        let operational_inputs = crate::operational::OperationalInputs {
+            source,
+            known_files: resolver.known_files(),
+            package_manifests: &package_manifests,
+            cargo_manifests: &cargo_manifests,
+            all_file_facts: &all_file_facts,
+            source_edges: &source_edges,
+        };
+        let operational_cov = crate::operational::extract_operational_relationships(
+            &operational_inputs,
+            &mut graph,
+            &mut issues,
+        );
+
         for issue in &issues {
             graph.add_issue(issue.clone());
         }
@@ -924,6 +946,7 @@ impl RepositoryAnalyzer {
             total_unsupported_files: unsupported_file_count,
             declared_coverage: Some(declared_cov),
             interface_coverage: Some(interface_cov),
+            operational_coverage: Some(operational_cov),
         };
 
         let snapshot = graph.build_snapshot(repository_id, revision, coverage);

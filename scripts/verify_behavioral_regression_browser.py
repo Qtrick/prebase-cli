@@ -33,9 +33,10 @@ import urllib.request
 import urllib.parse
 from playwright.sync_api import sync_playwright, expect
 
+from browser_test_helpers import resolve_prebase_binary
+
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-_exe_name = "prebase.exe" if sys.platform.startswith("win") else "prebase"
-BIN = os.environ.get("PREBASE_BIN") or os.path.join(ROOT_DIR, "target", "release", _exe_name)
+BIN = str(resolve_prebase_binary(ROOT_DIR))
 PORT = 19992
 capture_docs = "--capture-docs" in sys.argv or os.environ.get("PREBASE_CAPTURE_DOCS") == "1"
 default_dest = (

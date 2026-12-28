@@ -6,6 +6,7 @@ use prebase_core::scanner::RepositoryScanner;
 mod commands;
 
 use commands::analyze::run_analyze;
+use commands::checks::run_checks;
 use commands::daemon::{run_status, run_stop};
 use commands::dependents::run_dependents;
 use commands::deps::run_deps;
@@ -62,6 +63,8 @@ pub enum CliRelationshipScope {
     Declared,
     #[value(name = "api")]
     Api,
+    #[value(name = "operational")]
+    Operational,
     #[value(name = "all")]
     All,
 }
@@ -72,6 +75,7 @@ impl From<CliRelationshipScope> for prebase_core::model::RelationshipScope {
             CliRelationshipScope::Source => Self::Source,
             CliRelationshipScope::Declared => Self::Declared,
             CliRelationshipScope::Api => Self::Api,
+            CliRelationshipScope::Operational => Self::Operational,
             CliRelationshipScope::All => Self::All,
         }
     }
@@ -160,9 +164,26 @@ pub enum Commands {
         #[arg(value_name = "PATH")]
         path: Option<PathBuf>,
 
-        /// Relationship layer scope (source, declared, or all)
+        /// Relationship layer scope (source, declared, api, operational, or all)
         #[arg(long, value_enum, default_value = "source")]
         relationship_scope: CliRelationshipScope,
+    },
+    /// Query static test references, workflow invocations, and safe check candidates for a file
+    Checks {
+        /// Target file path
+        #[arg(value_name = "FILE")]
+        file: String,
+
+        #[arg(value_name = "PATH")]
+        path: Option<PathBuf>,
+
+        /// Maximum reverse impact traversal depth (1-6)
+        #[arg(long, default_value = "2")]
+        depth: usize,
+
+        /// Maximum items per result list (1-100)
+        #[arg(long, default_value = "25")]
+        limit: usize,
     },
     /// List outgoing dependencies (files imported by the target module)
     Deps {
@@ -180,6 +201,10 @@ pub enum Commands {
         /// Maximum depth for transitive dependency traversal
         #[arg(long, value_name = "DEPTH")]
         depth: Option<usize>,
+
+        /// Relationship layer scope (source, declared, api, operational, or all)
+        #[arg(long, value_enum, default_value = "source")]
+        relationship_scope: CliRelationshipScope,
     },
     /// List incoming dependents (files that import the target module)
     Dependents {
@@ -197,6 +222,10 @@ pub enum Commands {
         /// Maximum depth for transitive dependent traversal
         #[arg(long, value_name = "DEPTH")]
         depth: Option<usize>,
+
+        /// Relationship layer scope (source, declared, api, operational, or all)
+        #[arg(long, value_enum, default_value = "source")]
+        relationship_scope: CliRelationshipScope,
     },
     /// Find the shortest directed dependency path between two files
     Path {
@@ -211,7 +240,7 @@ pub enum Commands {
         #[arg(value_name = "PATH")]
         path: Option<PathBuf>,
 
-        /// Relationship layer scope (source, declared, or all)
+        /// Relationship layer scope (source, declared, api, operational, or all)
         #[arg(long, value_enum, default_value = "source")]
         relationship_scope: CliRelationshipScope,
     },
@@ -238,6 +267,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         | Some(Commands::Files { path: Some(p), .. })
         | Some(Commands::Search { path: Some(p), .. })
         | Some(Commands::Inspect { path: Some(p), .. })
+        | Some(Commands::Checks { path: Some(p), .. })
         | Some(Commands::Deps { path: Some(p), .. })
         | Some(Commands::Dependents { path: Some(p), .. })
         | Some(Commands::Path { path: Some(p), .. })
@@ -310,21 +340,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }) => {
             run_inspect(&canonical_root, &file, args.json, relationship_scope.into())?;
         }
+        Some(Commands::Checks {
+            file, depth, limit, ..
+        }) => {
+            run_checks(&canonical_root, &file, depth, limit, args.json)?;
+        }
         Some(Commands::Deps {
             file,
             transitive,
             depth,
+            relationship_scope,
             ..
         }) => {
-            run_deps(&canonical_root, &file, transitive, depth, args.json)?;
+            run_deps(
+                &canonical_root,
+                &file,
+                transitive,
+                depth,
+                args.json,
+                relationship_scope.into(),
+            )?;
         }
         Some(Commands::Dependents {
             file,
             transitive,
             depth,
+            relationship_scope,
             ..
         }) => {
-            run_dependents(&canonical_root, &file, transitive, depth, args.json)?;
+            run_dependents(
+                &canonical_root,
+                &file,
+                transitive,
+                depth,
+                args.json,
+                relationship_scope.into(),
+            )?;
         }
         Some(Commands::Path {
             from,

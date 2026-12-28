@@ -142,6 +142,8 @@ export function formatAreaEdgeSummarySentence(
       verb = 'declare build or package links to';
     } else if (singleKind === 'ApiContract') {
       verb = 'have API or contract links to';
+    } else if (singleKind === 'Operational') {
+      verb = 'have test or workflow links to';
     }
   }
 

@@ -60,10 +60,9 @@ export function resolveFreshnessAlertState(params: {
   }
 
   if (reconciliationFailed) {
-    const rev = Math.max(liveRevision, appliedRevision);
     return {
       kind: 'confirmed_stale',
-      episodeKey: `stale:reconcile:${rev}`,
+      episodeKey: 'stale:active',
       shouldAutoOpen: true,
       title: 'Graph may be out of date',
       detail:
@@ -81,7 +80,7 @@ export function resolveFreshnessAlertState(params: {
   ) {
     return {
       kind: 'confirmed_stale',
-      episodeKey: `stale:lag:${appliedRevision}->${liveRevision}`,
+      episodeKey: 'stale:active',
       shouldAutoOpen: true,
       title: 'Newer graph revision available',
       detail: `Showing revision ${appliedRevision}; revision ${liveRevision} is ready.`,
@@ -115,15 +114,9 @@ export function resolveFreshnessAlertState(params: {
   }
 
   if (sseState === 'error' || isDelayedReconnecting || watcherHealth === 'degraded') {
-    const reason =
-      watcherHealth === 'degraded'
-        ? 'degraded'
-        : sseState === 'error'
-          ? 'error'
-          : 'delayed';
     return {
       kind: 'freshness_unknown',
-      episodeKey: `unknown:${reason}:${appliedRevision}`,
+      episodeKey: 'unknown:active',
       shouldAutoOpen: true,
       title: 'Live freshness unconfirmed',
       detail:

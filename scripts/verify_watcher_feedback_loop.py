@@ -17,8 +17,10 @@ import urllib.request
 import json
 import re
 
+from browser_test_helpers import resolve_prebase_binary
+
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-BIN = os.path.join(ROOT_DIR, "target", "release", "prebase")
+BIN = str(resolve_prebase_binary(ROOT_DIR))
 
 def mask_credentials(text: str) -> str:
     if not text:
@@ -184,6 +186,10 @@ def main():
                 proc.wait(timeout=5)
             except Exception:
                 proc.kill()
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
         if log_file:
             log_file.close()
         shutil.rmtree(workspace, ignore_errors=True)

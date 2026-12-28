@@ -2,8 +2,10 @@ pub mod analyzer;
 pub mod api_contracts;
 pub mod ast;
 pub mod declared;
+pub mod operational;
 pub mod resolver;
 pub mod tsconfig;
+pub mod yaml_safe;
 
 pub use analyzer::{AnalysisResult, ExtractionCache, ExtractionStats, RepositoryAnalyzer};
 pub use ast::{ParsedImport, SourceParser};

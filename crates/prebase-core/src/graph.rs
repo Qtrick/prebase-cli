@@ -2,9 +2,10 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::model::{
     AnalysisCoverage, AnalysisIssue, DeclaredEdge, DeclaredEvidence, DeclaredRelationCategory,
-    DependencyEdge, DependencyEvidence, FileNode, GraphSnapshot, InterfaceEdge, InterfaceEvidence,
-    InterfaceRelationCategory, RelationshipKind, ResolutionStatus, WorkspaceMembership,
-    CURRENT_SCHEMA_VERSION,
+    DependencyEdge, DependencyEvidence, FileNode, GraphSnapshot, InlineTestFact, InterfaceEdge,
+    InterfaceEvidence, InterfaceRelationCategory, OperationalEdge, OperationalEvidence,
+    OperationalRelationCategory, PackageScriptFact, RelationshipKind, ResolutionStatus,
+    ServiceOrderFact, WorkflowJobFact, WorkspaceMembership, CURRENT_SCHEMA_VERSION,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -14,7 +15,12 @@ pub struct CanonicalGraph {
     edges: BTreeMap<(String, String), DependencyEdge>,
     declared_edges: BTreeMap<(String, String), DeclaredEdge>,
     interface_edges: BTreeMap<(String, String), InterfaceEdge>,
+    operational_edges: BTreeMap<(String, String), OperationalEdge>,
     workspace_memberships: Vec<WorkspaceMembership>,
+    workflow_jobs: Vec<WorkflowJobFact>,
+    inline_tests: Vec<InlineTestFact>,
+    service_orders: Vec<ServiceOrderFact>,
+    package_scripts: Vec<PackageScriptFact>,
     issues: Vec<AnalysisIssue>,
 }
 
@@ -52,6 +58,10 @@ impl CanonicalGraph {
 
     pub fn edge_count(&self) -> usize {
         self.edges.len()
+    }
+
+    pub fn source_edges(&self) -> Vec<DependencyEdge> {
+        self.edges.values().cloned().collect()
     }
 
     pub fn add_node(&mut self, mut node: FileNode) {
@@ -126,6 +136,26 @@ impl CanonicalGraph {
 
     pub fn interface_edge_count(&self) -> usize {
         self.interface_edges.len()
+    }
+
+    pub fn operational_edge_count(&self) -> usize {
+        self.operational_edges.len()
+    }
+
+    pub fn add_workflow_job(&mut self, job: WorkflowJobFact) {
+        self.workflow_jobs.push(job);
+    }
+
+    pub fn add_inline_test(&mut self, fact: InlineTestFact) {
+        self.inline_tests.push(fact);
+    }
+
+    pub fn add_service_order(&mut self, fact: ServiceOrderFact) {
+        self.service_orders.push(fact);
+    }
+
+    pub fn add_package_script(&mut self, fact: PackageScriptFact) {
+        self.package_scripts.push(fact);
     }
 
     pub fn add_workspace_membership(&mut self, membership: WorkspaceMembership) {
@@ -253,6 +283,54 @@ impl CanonicalGraph {
         });
     }
 
+    pub fn add_operational_edge(&mut self, mut edge: OperationalEdge) {
+        if !self.nodes.contains_key(&edge.source_file_id)
+            || !self.nodes.contains_key(&edge.target_file_id)
+        {
+            return;
+        }
+        if edge.source_file_id == edge.target_file_id {
+            return;
+        }
+
+        let pair_key = (edge.source_file_id.clone(), edge.target_file_id.clone());
+        let edge_id = OperationalEdge::make_edge_id(&edge.source_file_id, &edge.target_file_id);
+        if let Some(existing) = self.operational_edges.get_mut(&pair_key) {
+            existing.evidence.extend(edge.evidence);
+            existing.evidence.sort();
+            existing.evidence.dedup();
+            if edge.category.priority() > existing.category.priority() {
+                existing.category = edge.category;
+            }
+            existing.category =
+                OperationalEdge::derive_summary_category(&existing.evidence, existing.category);
+        } else {
+            edge.evidence.sort();
+            edge.evidence.dedup();
+            edge.id = edge_id;
+            edge.category = OperationalEdge::derive_summary_category(&edge.evidence, edge.category);
+            self.operational_edges.insert(pair_key, edge);
+        }
+    }
+
+    pub fn add_operational_evidence_or_edge(
+        &mut self,
+        source_id: &str,
+        target_id: &str,
+        evidence: OperationalEvidence,
+        category: OperationalRelationCategory,
+        resolution_status: ResolutionStatus,
+    ) {
+        self.add_operational_edge(OperationalEdge {
+            id: OperationalEdge::make_edge_id(source_id, target_id),
+            source_file_id: source_id.to_string(),
+            target_file_id: target_id.to_string(),
+            category,
+            resolution_status,
+            evidence: vec![evidence],
+        });
+    }
+
     pub fn build_snapshot(
         &self,
         repository_id: &str,
@@ -296,6 +374,26 @@ impl CanonicalGraph {
             self.interface_edges.values().cloned().collect();
         interface_edges.sort_by(|a, b| a.id.cmp(&b.id));
 
+        let mut operational_edges: Vec<OperationalEdge> =
+            self.operational_edges.values().cloned().collect();
+        operational_edges.sort_by(|a, b| a.id.cmp(&b.id));
+
+        let mut workflow_jobs = self.workflow_jobs.clone();
+        workflow_jobs.sort();
+        workflow_jobs.dedup();
+
+        let mut inline_tests = self.inline_tests.clone();
+        inline_tests.sort();
+        inline_tests.dedup();
+
+        let mut service_orders = self.service_orders.clone();
+        service_orders.sort();
+        service_orders.dedup();
+
+        let mut package_scripts = self.package_scripts.clone();
+        package_scripts.sort();
+        package_scripts.dedup();
+
         let mut workspace_memberships = self.workspace_memberships.clone();
         workspace_memberships.sort_by(|a, b| {
             a.root_file_id
@@ -319,7 +417,12 @@ impl CanonicalGraph {
             edges,
             declared_edges,
             interface_edges,
+            operational_edges,
             workspace_memberships,
+            workflow_jobs,
+            inline_tests,
+            service_orders,
+            package_scripts,
             coverage,
             issues: self.issues.clone(),
             insights: Some(insights),
