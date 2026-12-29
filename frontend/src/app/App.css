@@ -2442,6 +2442,38 @@ body.resizing-panes {
   outline-offset: 1px;
 }
 
+.live-watcher-anchor.compact {
+  width: auto;
+  min-width: 0;
+  max-width: 100%;
+  flex: 0 1 auto;
+}
+
+.live-watcher-anchor.compact .live-watcher-badge {
+  margin: 0;
+  width: auto;
+  max-width: 100%;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 6px;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.live-watcher-anchor.compact .live-watcher-badge > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.live-watcher-anchor.compact .live-freshness-bubble {
+  right: auto;
+  min-width: 280px;
+  width: max-content;
+  max-width: min(360px, calc(100vw - 24px));
+}
+
 .pulse-icon {
   display: inline-flex;
   align-items: center;
@@ -7689,60 +7721,87 @@ button:focus-visible,
 }
 
 .chat-empty-state {
-  max-width: 640px;
-  margin: 40px auto 0;
+  max-width: 520px;
+  min-height: 100%;
+  margin: 0 auto;
+  padding: 24px 12px 12px;
   text-align: center;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 12px;
+  justify-content: center;
+  gap: 14px;
 }
 
-.chat-empty-icon {
-  width: 44px;
-  height: 44px;
-  border-radius: 12px;
-  display: grid;
-  place-items: center;
-  background: rgba(56, 189, 248, 0.12);
-  color: #38bdf8;
+.chat-empty-hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
 }
 
 .chat-empty-state h2 {
   margin: 0;
-  font-size: 1.15rem;
+  font-size: 1.2rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
   color: var(--text-primary);
 }
 
-.chat-empty-state p {
+.chat-empty-context-note {
   margin: 0;
-  font-size: 0.85rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 0.78rem;
   color: var(--text-secondary);
-  line-height: 1.5;
+  line-height: 1.45;
 }
 
-.chat-example-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
-  width: 100%;
-  margin-top: 8px;
+.chat-empty-context-pill {
+  display: inline-block;
+  max-width: min(260px, 100%);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-subtle);
 }
 
-.chat-example-btn {
-  text-align: left;
-  padding: 10px 12px;
-  border-radius: 9px;
+.chat-starter-chips {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  max-width: 460px;
+}
+
+.chat-starter-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 999px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-surface);
   color: var(--text-primary);
-  font-size: 0.78rem;
-  line-height: 1.4;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
   cursor: pointer;
+  transition: border-color var(--transition-fast), background var(--transition-fast);
 }
 
-.chat-example-btn:hover {
+.chat-starter-chip:hover {
   border-color: var(--accent-brand);
+  background: var(--bg-hover);
 }
 
 .chat-turns-list {
@@ -8694,10 +8753,6 @@ button:focus-visible,
     padding: 14px 12px;
   }
 
-  .chat-example-grid {
-    grid-template-columns: 1fr;
-  }
-
   .chat-composer-dock {
     padding: 8px 10px 10px;
   }
@@ -8826,6 +8881,7 @@ button:focus-visible,
   display: flex;
   align-items: center;
   justify-content: flex-start;
+  gap: 6px;
   min-inline-size: 0;
 }
 
@@ -8844,21 +8900,7 @@ button:focus-visible,
   min-inline-size: 0;
 }
 
-.bottom-status-pill {
-  font-size: 11px;
-  color: var(--text-secondary);
-  padding: 0 6px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: 140px;
-}
-
 @media (max-width: 820px) {
-  .bottom-status-pill {
-    display: none;
-  }
-
   .bottom-agent-toggle span,
   .bottom-utility-btn span {
     display: none;
@@ -8905,12 +8947,6 @@ button:focus-visible,
   background: var(--accent-brand-bg);
   border-color: var(--accent-brand-border);
   color: var(--text-primary);
-}
-
-.bottom-status-pill {
-  font-size: 11px;
-  color: var(--text-secondary);
-  padding: 0 6px;
 }
 
 @media (max-width: 760px) {
@@ -8961,10 +8997,6 @@ button:focus-visible,
 
   .agent-pane-slot .agent-pane {
     width: 100% !important;
-  }
-
-  .bottom-status-pill {
-    display: none;
   }
 }
 

@@ -2242,58 +2242,19 @@ pub async fn handle_cochange(
         shallow_key
     );
 
-    let cached_sample = state.cochange_sample_cache.lock().unwrap().get(&cache_key);
-
-    let sample = if let Some(s) = cached_sample {
-        s
-    } else {
-        let permit = state
-            .revision_semaphore
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| {
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "Co-change sampler busy".to_string(),
-                )
-            })?;
-        let git_clone = state.git_engine.clone();
-        let anchor_clone = anchor_commit.clone();
-        let files_clone = anchor_files;
-        let built = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            sample_first_parent_history(
-                &git_clone,
-                &anchor_clone,
-                &files_clone,
-                requested_commits,
-                DEFAULT_MAX_CHANGED_PATHS,
-                &prebase_core::scanner::RepositoryScanner::is_excluded_relative_path,
-            )
-        })
+    let permit = state
+        .revision_semaphore
+        .clone()
+        .acquire_owned()
         .await
         .map_err(|_| {
             (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Co-change worker failed".to_string(),
-            )
-        })?
-        .map_err(|e| {
-            (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                format!("Co-change sample unavailable: {e}"),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Co-change worker busy".to_string(),
             )
         })?;
-        let arc = Arc::new(built);
-        state
-            .cochange_sample_cache
-            .lock()
-            .unwrap()
-            .insert(cache_key, arc.clone());
-        arc
-    };
 
+    let cached_sample = state.cochange_sample_cache.lock().unwrap().get(&cache_key);
     let cq = CochangeQuery {
         entity_kind,
         canonical_entity_id,
@@ -2302,11 +2263,53 @@ pub async fn handle_cochange(
         limit,
         max_changed_paths: DEFAULT_MAX_CHANGED_PATHS,
     };
-    let response = query_cochange(
-        &sample,
-        &repository_id,
-        &cq,
-        &prebase_core::get_area_id_for_path,
-    );
+
+    let state_clone = state.clone();
+    let anchor_clone = anchor_commit.clone();
+    let files_clone = anchor_files;
+    let response = tokio::task::spawn_blocking(move || -> Result<prebase_git::cochange::HistoricalAssociationResponse, (StatusCode, String)> {
+        let _permit = permit;
+        let sample = if let Some(s) = cached_sample {
+            s
+        } else {
+            let built = sample_first_parent_history(
+                &state_clone.git_engine,
+                &anchor_clone,
+                &files_clone,
+                requested_commits,
+                DEFAULT_MAX_CHANGED_PATHS,
+                &prebase_core::scanner::RepositoryScanner::is_excluded_relative_path,
+            )
+            .map_err(|e| {
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!("Co-change sample unavailable: {e}"),
+                )
+            })?;
+            let arc = Arc::new(built);
+            let approx_bytes = arc.approx_bytes();
+            state_clone
+                .cochange_sample_cache
+                .lock()
+                .unwrap()
+                .insert_with_bytes(cache_key, arc.clone(), approx_bytes);
+            arc
+        };
+
+        Ok(query_cochange(
+            &sample,
+            &repository_id,
+            &cq,
+            &prebase_core::get_area_id_for_path,
+        ))
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Co-change worker failed".to_string(),
+        )
+    })??;
+
     Ok(Json(response))
 }

@@ -9,7 +9,10 @@ Playwright's ``page.wait_for_function(str)`` can trigger ``EvalError`` under
 from __future__ import annotations
 
 import os
+import queue
 import re
+import subprocess
+import threading
 import time
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable
@@ -223,3 +226,107 @@ def wait_for_3d_camera_settled(
             description=f"{description} (re-settle)",
         )
     return second
+
+
+_BOOTSTRAP_TOKEN_RE = re.compile(r"((?:[?&]|\b)bootstrap=)[^&\s\"']+")
+_SESSION_COOKIE_RE = re.compile(r"(prebase_session(?:_\d+)?=)[^\s;\"']+")
+_SESSION_HEADER_RE = re.compile(r"(x-prebase-session:\s*)[^\r\n\"']+", re.IGNORECASE)
+_BEARER_TOKEN_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._-]+", re.IGNORECASE)
+
+
+def redact_bootstrap_url(text: str) -> str:
+    """Redact bootstrap tokens, session cookies, and auth headers from logs."""
+    if not text:
+        return text
+    text = _BOOTSTRAP_TOKEN_RE.sub(r"\1[REDACTED]", text)
+    text = _SESSION_COOKIE_RE.sub(r"\1[REDACTED]", text)
+    text = _SESSION_HEADER_RE.sub(r"\1[REDACTED]", text)
+    text = _BEARER_TOKEN_RE.sub(r"\1[REDACTED]", text)
+    return text
+
+
+def wait_for_bootstrap_url_from_pipe(
+    proc: subprocess.Popen[str],
+    timeout_s: float = 20.0,
+) -> str:
+    """Wait for the PreBase bootstrap URL from a piped stdout without blocking indefinitely."""
+    if proc.stdout is None:
+        raise RuntimeError("Process stdout pipe is unavailable")
+
+    out_q: queue.Queue[str | None] = queue.Queue()
+    lines: list[str] = []
+
+    def _reader() -> None:
+        try:
+            assert proc.stdout is not None
+            for line in iter(proc.stdout.readline, ""):
+                out_q.put(line)
+        except Exception:
+            pass
+        finally:
+            out_q.put(None)
+
+    threading.Thread(target=_reader, daemon=True).start()
+    deadline = time.monotonic() + timeout_s
+    eof = False
+
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            item = out_q.get(timeout=min(0.1, remaining))
+        except queue.Empty:
+            if proc.poll() is not None and eof:
+                break
+            continue
+        if item is None:
+            eof = True
+            if proc.poll() is not None:
+                break
+            continue
+        lines.append(item)
+        m = re.search(r"(http://127\.0\.0\.1:\d+/\?bootstrap=[A-Za-z0-9_-]+[^\s]*)", item)
+        if m:
+            return m.group(1)
+
+    safe_tail = redact_bootstrap_url("".join(lines[-20:]))
+    if proc.poll() is not None:
+        raise RuntimeError(f"Server exited early ({proc.returncode}): {safe_tail}")
+    raise TimeoutError(f"Timed out after {timeout_s:.1f}s waiting for bootstrap URL; output: {safe_tail}")
+
+
+def stop_server_process(
+    proc: subprocess.Popen[Any] | None,
+    *,
+    timeout_s: float = 5.0,
+    log_fp: Any = None,
+) -> None:
+    """Portably terminate an owned server subprocess on Windows and POSIX without clobbering callers."""
+    if proc is None:
+        if log_fp is not None:
+            try:
+                log_fp.close()
+            except Exception:
+                pass
+        return
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=timeout_s)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=timeout_s)
+    finally:
+        for pipe in (getattr(proc, "stdin", None), getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
+        if log_fp is not None:
+            try:
+                log_fp.close()
+            except Exception:
+                pass

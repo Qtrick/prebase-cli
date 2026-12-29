@@ -108,7 +108,9 @@ jobs:
         run: python3 scripts/smoke_test_release_binary.py
 
       - name: Run Offline Apache-2.0 License & Packaging Verification
-        run: python3 scripts/verify_license_compliance.py
+        run: |
+          python3 scripts/verify_license_compliance.py
+          python3 scripts/generate_distribution.py --self-test
 
       - name: Run CLI Workflow & Lifecycle Verification
         run: python3 scripts/verify_cli_workflows.py
@@ -272,6 +274,9 @@ jobs:
       - name: Run Campaign 39 Historical Intelligence, Evolution, and Freshness Verification
         run: python3 scripts/verify_campaign39_historical_intelligence_evolution_and_freshness_browser.py
 
+      - name: Run Campaign 40 Final Release Readiness, Continuity, and Ask PreBase Verification
+        run: python3 scripts/verify_campaign40_release_readiness_and_continuity_browser.py
+
       - name: Run Performance Benchmarks
         run: ./scripts/benchmark.sh
 
@@ -352,7 +357,11 @@ jobs:
         run: python scripts/smoke_test_release_binary.py target/release/prebase.exe
 
       - name: Run Offline Apache-2.0 License & Packaging Verification
-        run: python scripts/verify_license_compliance.py
+        run: |
+          python scripts/verify_license_compliance.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/generate_distribution.py --self-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Install Browser Verification Dependencies
         run: |
@@ -362,83 +371,59 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify Native Windows Workspace and Architecture UI
+        shell: pwsh
         env:
           PREBASE_BIN: target/release/prebase.exe
         run: |
-          python scripts/verify_watcher_feedback_loop.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/verify_behavioral_regression_browser.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/verify_ai_infrastructure_browser.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/verify_architecture_comparison_browser.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/verify_campaign10_workspace_browser.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/verify_campaign11_workspace_browser.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/verify_campaign12_motion_browser.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/verify_campaign13_sidebar_browser.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/verify_campaign14_graph_context_browser.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/verify_campaign15_selection_and_summary_browser.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/verify_campaign16_relationship_layouts_browser.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/verify_campaign17_unified_graph_and_model_picker_browser.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/verify_campaign18_geometry_and_navigation_browser.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/verify_campaign19_product_design_browser.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/verify_campaign20_temporal_comparison_browser.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/verify_campaign21_history_search_and_chat_browser.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/verify_campaign22_resource_efficiency.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/verify_campaign22_performance_temporal_and_auto_summary_browser.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/verify_campaign23_history_comparison_workbench_browser.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/verify_campaign24_floating_comparison_workspace_browser.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/verify_campaign25_comparison_graph_and_design_browser.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/verify_campaign26_area_hubs_analysis_and_compact_ai_browser.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/verify_campaign26b_dual_2d_views_browser.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/verify_campaign27_historical_relationships_browser.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/verify_campaign28_adaptive_graph_readability_browser.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/verify_campaign29_horizontal_relationships_and_ui_browser.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/verify_campaign29_transitions_browser.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/verify_campaign30_explicit_detail_routing_and_ui_browser.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/verify_campaign31_explicit_relationships_and_graph_motion_browser.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/verify_campaign32_graph_identity_interaction_and_navigation_browser.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/verify_campaign33_area_rearrangement_and_motion_browser.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/verify_campaign34_canonical_graph_browser.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/verify_campaign35_symbol_and_ai_browser.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/verify_campaign36_declared_relationships_and_agent_handoff_browser.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/verify_campaign37_api_contracts_and_freshness_browser.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/verify_campaign38_operational_intelligence_and_agent_cli_browser.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/verify_campaign39_historical_intelligence_evolution_and_freshness_browser.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          function Invoke-Suite([string]$Script) {
+            Write-Host "==> Running $Script"
+            python $Script
+            if ($LASTEXITCODE -ne 0) {
+              Write-Error "Suite failed: $Script (exit code $LASTEXITCODE)"
+              exit $LASTEXITCODE
+            }
+          }
+          $suites = @(
+            'scripts/verify_watcher_feedback_loop.py',
+            'scripts/verify_behavioral_regression_browser.py',
+            'scripts/verify_ai_infrastructure_browser.py',
+            'scripts/verify_architecture_comparison_browser.py',
+            'scripts/verify_campaign10_workspace_browser.py',
+            'scripts/verify_campaign11_workspace_browser.py',
+            'scripts/verify_campaign12_motion_browser.py',
+            'scripts/verify_campaign13_sidebar_browser.py',
+            'scripts/verify_campaign14_graph_context_browser.py',
+            'scripts/verify_campaign15_selection_and_summary_browser.py',
+            'scripts/verify_campaign16_relationship_layouts_browser.py',
+            'scripts/verify_campaign17_unified_graph_and_model_picker_browser.py',
+            'scripts/verify_campaign18_geometry_and_navigation_browser.py',
+            'scripts/verify_campaign19_product_design_browser.py',
+            'scripts/verify_campaign20_temporal_comparison_browser.py',
+            'scripts/verify_campaign21_history_search_and_chat_browser.py',
+            'scripts/verify_campaign22_resource_efficiency.py',
+            'scripts/verify_campaign22_performance_temporal_and_auto_summary_browser.py',
+            'scripts/verify_campaign23_history_comparison_workbench_browser.py',
+            'scripts/verify_campaign24_floating_comparison_workspace_browser.py',
+            'scripts/verify_campaign25_comparison_graph_and_design_browser.py',
+            'scripts/verify_campaign26_area_hubs_analysis_and_compact_ai_browser.py',
+            'scripts/verify_campaign26b_dual_2d_views_browser.py',
+            'scripts/verify_campaign27_historical_relationships_browser.py',
+            'scripts/verify_campaign28_adaptive_graph_readability_browser.py',
+            'scripts/verify_campaign29_horizontal_relationships_and_ui_browser.py',
+            'scripts/verify_campaign29_transitions_browser.py',
+            'scripts/verify_campaign30_explicit_detail_routing_and_ui_browser.py',
+            'scripts/verify_campaign31_explicit_relationships_and_graph_motion_browser.py',
+            'scripts/verify_campaign32_graph_identity_interaction_and_navigation_browser.py',
+            'scripts/verify_campaign33_area_rearrangement_and_motion_browser.py',
+            'scripts/verify_campaign34_canonical_graph_browser.py',
+            'scripts/verify_campaign35_symbol_and_ai_browser.py',
+            'scripts/verify_campaign36_declared_relationships_and_agent_handoff_browser.py',
+            'scripts/verify_campaign37_api_contracts_and_freshness_browser.py',
+            'scripts/verify_campaign38_operational_intelligence_and_agent_cli_browser.py',
+            'scripts/verify_campaign39_historical_intelligence_evolution_and_freshness_browser.py',
+            'scripts/verify_campaign40_release_readiness_and_continuity_browser.py'
+          )
+          foreach ($s in $suites) { Invoke-Suite $s }
 
       - name: Upload browser failure artifacts on failure
         if: failure()

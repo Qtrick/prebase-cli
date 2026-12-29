@@ -285,11 +285,12 @@ def main() -> None:
 
     finally:
         if proc is not None and proc.poll() is None:
-            proc.send_signal(signal.SIGINT)
+            proc.terminate()
             try:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc.kill()
+                proc.wait(timeout=5)
         shutil.rmtree(repo, ignore_errors=True)
 
 

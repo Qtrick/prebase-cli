@@ -183,36 +183,39 @@ import { HistoryGroupingPanel } from '../components/HistoryGroupingPanel';
 import { ArchitectureComparison, ArchitectureLens, ArchitectureSelection } from '../types/architecture';
 import { architectureMatchesPair, architectureQuery, buildArchitecturePresentation, canonicalComparisonSnapshots } from '../utils/architectureComparison';
 import { AnalysisPage } from '../components/AnalysisPage';
+import {
+  parseWorkspaceRoute,
+  serializeWorkspaceRoute,
+  WorkspaceDestination,
+} from './workspaceRoute';
 import './App.css';
 import './Workspace.css';
 
 export interface InitialUrlParams {
+  destination: WorkspaceDestination;
+  lastCenter: 'network' | 'history';
   activeTab: 'network' | 'temporal' | 'chat';
   networkViewMode: '2d' | '3d';
   network2dView: Network2DView | null;
+  settingsCategory: SettingsCategory;
   initialFocusPath: string | null;
+  initialFocusArea: string | null;
+  initialRev: string | null;
 }
 
 export function parseInitialUrlParams(search: string): InitialUrlParams {
-  try {
-    const params = new URLSearchParams(search);
-    const view = params.get('view');
-    const layout = params.get('layout');
-    const focus = params.get('focus');
-    return {
-      activeTab: view === 'temporal' ? ('temporal' as const) : ('network' as const),
-      networkViewMode: view === '2d' ? ('2d' as const) : ('3d' as const),
-      network2dView: layout === 'relationships' || layout === 'areas' ? layout : null,
-      initialFocusPath: focus || null,
-    };
-  } catch {
-    return {
-      activeTab: 'network' as const,
-      networkViewMode: '3d' as const,
-      network2dView: null,
-      initialFocusPath: null,
-    };
-  }
+  const route = parseWorkspaceRoute(search);
+  return {
+    destination: route.destination,
+    lastCenter: route.lastCenter,
+    activeTab: route.lastCenter === 'history' ? 'temporal' : 'network',
+    networkViewMode: route.networkViewMode,
+    network2dView: route.network2dView,
+    settingsCategory: route.settingsCategory,
+    initialFocusPath: route.focusPath,
+    initialFocusArea: route.focusArea,
+    initialRev: route.rev,
+  };
 }
 
 /**
@@ -301,17 +304,13 @@ export function hasModifierCombination(e: KeyboardShortcutEventLike): boolean {
 }
 
 export const App: React.FC = () => {
-  // Read initial view and focus from URL (?view=temporal | ?view=2d | ?view=3d, ?focus=<path>)
+  // Read initial route, center view, focus, and committed revision from URL
   const initialParams = useMemo(() => {
     return parseInitialUrlParams(typeof window !== 'undefined' ? window.location.search : '');
   }, []);
 
-  const [mainView, setMainView] = useState<'network' | 'history' | 'analysis' | 'settings'>(
-    initialParams.activeTab === 'temporal' ? 'history' : 'network'
-  );
-  const previousCenterViewRef = useRef<'network' | 'history'>(
-    initialParams.activeTab === 'temporal' ? 'history' : 'network'
-  );
+  const [mainView, setMainView] = useState<WorkspaceDestination>(initialParams.destination);
+  const previousCenterViewRef = useRef<'network' | 'history'>(initialParams.lastCenter);
   const activeTab: 'network' | 'temporal' = mainView === 'history' ? 'temporal' : 'network';
   const isAiSettingsOpen = mainView === 'settings';
   const isAnalysisOpen = mainView === 'analysis';
@@ -441,7 +440,7 @@ export const App: React.FC = () => {
   const [architectureShowUnchanged, setArchitectureShowUnchanged] = useState(false);
   const [comparisonSide, setComparisonSide] = useState<'base' | 'target'>('target');
   const [settingsKeyResetToken, setSettingsKeyResetToken] = useState(0);
-  const [settingsCategory, setSettingsCategory] = useState<SettingsCategory>('ai');
+  const [settingsCategory, setSettingsCategory] = useState<SettingsCategory>(initialParams.settingsCategory);
   const [relationshipScope, setRelationshipScope] = useState<RelationshipScope>('source');
   const [showCochangeOverlay, setShowCochangeOverlay] = useState(false);
   const [cochangeOverviewAssociations, setCochangeOverviewAssociations] = useState<CochangeAssociation[]>([]);
@@ -453,7 +452,9 @@ export const App: React.FC = () => {
     }
     return readWorkspacePreferences().network2dView ?? 'areas';
   });
-  const [areaMapFocusedAreaId, setAreaMapFocusedAreaId] = useState<string | null>(null);
+  const [areaMapFocusedAreaId, setAreaMapFocusedAreaId] = useState<string | null>(initialParams.initialFocusArea);
+  const initialRevRestoredRef = useRef(false);
+  const [pendingInitialRev, setPendingInitialRev] = useState<string | null>(initialParams.initialRev);
   const workspacePreferencesRef = useRef(workspacePreferences);
   workspacePreferencesRef.current = workspacePreferences;
   const [preferencePersistenceError, setPreferencePersistenceError] = useState(false);
@@ -1637,35 +1638,57 @@ export const App: React.FC = () => {
     setFocusHistory([]);
   }, [focusHistory, activeSnapshot]);
 
-  // URL synchronization: updates view and focus parameters using history.replaceState
+  // URL synchronization: waits until session initialization finishes so bootstrap auth
+  // and initial focus resolution are never stripped prematurely, and preserves history.state.
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    if (activeTab === 'temporal') {
-      params.set('view', 'temporal');
-      params.delete('focus');
-    } else {
-      params.set('view', networkViewMode);
-      if (networkViewMode === '2d') {
-        const focused = activeSnapshot?.nodes.find((n) => n.id === focusNodeId);
-        if (focused) {
-          params.set('focus', focused.relative_path);
-        } else if (missingFocusPath) {
-          params.set('focus', missingFocusPath);
-        } else {
-          params.delete('focus');
-        }
-      } else {
-        if (selectedNode) {
-          params.set('focus', selectedNode.relative_path);
-        } else {
-          params.delete('focus');
-        }
+    if (!sessionInitialized || typeof window === 'undefined') return;
+    const focusPath =
+      networkViewMode === '2d'
+        ? activeSnapshot?.nodes.find((n) => n.id === focusNodeId)?.relative_path ?? missingFocusPath ?? null
+        : selectedNode?.relative_path ?? null;
+    const revParam =
+      viewContext.kind === 'committed'
+        ? viewContext.fullRef || viewContext.commitId
+        : pendingInitialRev;
+    const newSearch = serializeWorkspaceRoute(
+      {
+        destination: mainView,
+        lastCenter: previousCenterViewRef.current,
+        networkViewMode,
+        network2dView: networkViewMode === '2d' ? network2DView : null,
+        settingsCategory,
+        focusPath,
+        focusArea: networkViewMode === '2d' && network2DView === 'areas' ? areaMapFocusedAreaId : null,
+        rev: revParam,
+      },
+      window.location.search,
+      {
+        preservePendingFocus: Boolean(
+          !focusResolvedRef.current && (pendingNavFocusRef.current ?? initialParams.initialFocusPath)
+        ),
+        pendingFocusPath: pendingNavFocusRef.current ?? initialParams.initialFocusPath,
       }
-    }
-    const newSearch = params.toString();
+    );
     const cleanUrl = window.location.pathname + (newSearch ? `?${newSearch}` : '') + window.location.hash;
-    window.history.replaceState({}, '', cleanUrl);
-  }, [activeTab, networkViewMode, focusNodeId, selectedNode, activeSnapshot, missingFocusPath]);
+    const currentUrl = window.location.pathname + window.location.search + window.location.hash;
+    if (cleanUrl !== currentUrl) {
+      window.history.replaceState(window.history.state, '', cleanUrl);
+    }
+  }, [
+    sessionInitialized,
+    mainView,
+    networkViewMode,
+    network2DView,
+    settingsCategory,
+    focusNodeId,
+    selectedNode,
+    activeSnapshot,
+    missingFocusPath,
+    areaMapFocusedAreaId,
+    viewContext,
+    pendingInitialRev,
+    initialParams.initialFocusPath,
+  ]);
 
   const repoStructure = useMemo(
     () => (activeSnapshot ? deriveRepositoryStructure(activeSnapshot.nodes, activeSnapshot.edges) : null),
@@ -1727,12 +1750,17 @@ export const App: React.FC = () => {
         const nextSnap = await api.getNetwork(controller.signal, resolved.commit_id);
         if (reqGen !== contextRequestGenRef.current) return;
 
+        const resolvedDisplayRef =
+          /^[0-9a-f]{12,64}$/i.test(displayLabel.trim()) &&
+          resolved.commit_id.toLowerCase().startsWith(displayLabel.trim().toLowerCase())
+            ? resolved.short_commit_id
+            : displayLabel;
         setCommittedSnapshot(nextSnap);
         setViewContext({
           kind: 'committed',
           commitId: resolved.commit_id,
           shortCommitId: resolved.short_commit_id,
-          displayRef: displayLabel,
+          displayRef: resolvedDisplayRef,
           fullRef: fullRef || revOrCommit,
         });
         setPendingBranchLabel(null);
@@ -1767,6 +1795,19 @@ export const App: React.FC = () => {
     },
     [openCommittedRevision]
   );
+
+  // Restore committed revision from `?rev=` once after session initialization completes
+  useEffect(() => {
+    if (!sessionInitialized || !initialParams.initialRev || initialRevRestoredRef.current) return;
+    initialRevRestoredRef.current = true;
+    void openCommittedRevision(
+      initialParams.initialRev,
+      initialParams.initialRev,
+      initialParams.initialRev
+    ).finally(() => {
+      setPendingInitialRev(null);
+    });
+  }, [sessionInitialized, initialParams.initialRev, openCommittedRevision]);
 
   const handleReturnToWorkingTree = useCallback(() => {
     contextAbortRef.current?.abort();
@@ -3094,7 +3135,9 @@ export const App: React.FC = () => {
       return `Commit ${selectedCommit.short_hash}`;
     }
     return viewContext.kind === 'committed'
-      ? `${viewContext.displayRef} (${viewContext.shortCommitId})`
+      ? viewContext.displayRef === viewContext.shortCommitId
+        ? `Commit ${viewContext.shortCommitId}`
+        : `${viewContext.displayRef} (${viewContext.shortCommitId})`
       : `Working tree (r${snapshot?.revision ?? 1})`;
   }, [activeScopedComparison, activeTab, selectedCommit, viewContext, snapshot?.revision]);
 
@@ -3517,13 +3560,112 @@ export const App: React.FC = () => {
       .map((n) => n.relative_path)
       .sort((a, b) => a.localeCompare(b));
   }, [activeSnapshot]);
-  const analysisIssueCount =
-    (comparison
-      ? comparison.selectedCommit
-        ? comparison.commitTargetSnapshot
-        : comparison.targetSnapshot
-      : activeSnapshot
-    )?.issues.length ?? 0;
+  const analysisSnapshot = comparison
+    ? comparison.selectedCommit
+      ? comparison.commitTargetSnapshot
+      : comparison.targetSnapshot
+    : activeSnapshot;
+  const analysisIssueCount = analysisSnapshot ? analysisSnapshot.issues.length : null;
+
+  const renderFreshnessAnchor = (compact = false) => {
+    const statusInfo = resolveWatcherStatusInfo(
+      watcherHealth,
+      sseState,
+      liveRevision,
+      isDelayedReconnecting,
+      reconciliationFailed,
+      isUpdating || coordinator.hasPendingNewerRevision()
+    );
+    const displayWatcherText =
+      isCompareOpen || viewContext.kind === 'committed'
+        ? `Working tree: ${statusInfo.text}`
+        : statusInfo.text;
+
+    return (
+      <div className={`live-watcher-anchor${compact ? ' compact' : ''}`}>
+        {isFreshnessBubbleOpen && (
+          <div
+            id="live-freshness-bubble"
+            className={`live-freshness-bubble kind-${freshnessAlert.kind}`}
+            role="region"
+            aria-label="Live graph freshness status"
+            aria-live="polite"
+            data-testid="live-freshness-bubble"
+          >
+            <div className="freshness-bubble-header">
+              <div className="freshness-bubble-title-group">
+                {freshnessAlert.kind === 'live' && (
+                  <CheckCircle2 size={16} className="freshness-bubble-icon" aria-hidden="true" />
+                )}
+                {freshnessAlert.kind === 'updating' && (
+                  <RefreshCw size={16} className="freshness-bubble-icon" aria-hidden="true" />
+                )}
+                {freshnessAlert.kind === 'confirmed_stale' && (
+                  <AlertTriangle size={16} className="freshness-bubble-icon" aria-hidden="true" />
+                )}
+                {freshnessAlert.kind === 'freshness_unknown' && (
+                  <WifiOff size={16} className="freshness-bubble-icon" aria-hidden="true" />
+                )}
+                {freshnessAlert.kind === 'watcher_disabled' && (
+                  <PauseCircle size={16} className="freshness-bubble-icon" aria-hidden="true" />
+                )}
+                {freshnessAlert.kind === 'historical' && (
+                  <Clock size={16} className="freshness-bubble-icon" aria-hidden="true" />
+                )}
+                <span className="freshness-bubble-title">{freshnessAlert.title}</span>
+              </div>
+              <button
+                type="button"
+                className="freshness-bubble-close"
+                aria-label="Dismiss freshness alert"
+                data-testid="freshness-bubble-close"
+                onClick={() => {
+                  if (freshnessAlert.episodeKey) {
+                    setDismissedFreshnessEpisode(freshnessAlert.episodeKey);
+                  }
+                  setIsFreshnessBubbleOpen(false);
+                }}
+              >
+                <X size={12} />
+              </button>
+            </div>
+            <p className="freshness-bubble-detail">{freshnessAlert.detail}</p>
+            {freshnessAlert.canRetry && (
+              <div className="freshness-bubble-actions">
+                <button
+                  type="button"
+                  className="freshness-bubble-retry"
+                  data-testid="freshness-bubble-retry"
+                  onClick={() => handleManualReconcile()}
+                >
+                  <RefreshCw size={11} />
+                  <span>Refresh graph</span>
+                </button>
+              </div>
+            )}
+            <span className="freshness-bubble-divet" aria-hidden="true" />
+          </div>
+        )}
+        <button
+          type="button"
+          className={`live-watcher-badge ${reconciliationFailed || freshnessAlert.shouldAutoOpen ? 'interactive-retry' : ''}`}
+          title={freshnessAlert.title}
+          aria-expanded={isFreshnessBubbleOpen}
+          aria-controls="live-freshness-bubble"
+          data-testid="live-watcher-badge"
+          onClick={() => setIsFreshnessBubbleOpen((prev) => !prev)}
+          aria-label={displayWatcherText}
+        >
+          <Radio
+            size={12}
+            className={statusInfo.pulse ? 'pulse-icon' : ''}
+            color={statusInfo.color}
+          />
+          <span>{displayWatcherText}</span>
+        </button>
+      </div>
+    );
+  };
 
   const comparisonUncertainEdges = useMemo(
     () =>
@@ -3752,7 +3894,7 @@ export const App: React.FC = () => {
                         }}
                         onOpenRevision={(commitId, label) => {
                           void openCommittedRevision(commitId, label).then(() => {
-                            setMainView('network');
+                            setActiveTab('network');
                           });
                         }}
                         architectureLens={architectureLens}
@@ -4034,106 +4176,8 @@ export const App: React.FC = () => {
                     )}
                   </div>
 
-                  {/* Live Watcher & SSE Stream Status (Decoupled & Grace Period aware) */}
-                  {(() => {
-                    const statusInfo = resolveWatcherStatusInfo(
-                      watcherHealth,
-                      sseState,
-                      liveRevision,
-                      isDelayedReconnecting,
-                      reconciliationFailed,
-                      isUpdating || coordinator.hasPendingNewerRevision()
-                    );
-                    const displayWatcherText =
-                      isCompareOpen || viewContext.kind === 'committed'
-                        ? `Working tree: ${statusInfo.text}`
-                        : statusInfo.text;
-
-                    return (
-                      <div className="live-watcher-anchor">
-                        {isFreshnessBubbleOpen && (
-                          <div
-                            id="live-freshness-bubble"
-                            className={`live-freshness-bubble kind-${freshnessAlert.kind}`}
-                            role="region"
-                            aria-label="Live graph freshness status"
-                            aria-live="polite"
-                            data-testid="live-freshness-bubble"
-                          >
-                            <div className="freshness-bubble-header">
-                              <div className="freshness-bubble-title-group">
-                                {freshnessAlert.kind === 'live' && (
-                                  <CheckCircle2 size={16} className="freshness-bubble-icon" aria-hidden="true" />
-                                )}
-                                {freshnessAlert.kind === 'updating' && (
-                                  <RefreshCw size={16} className="freshness-bubble-icon" aria-hidden="true" />
-                                )}
-                                {freshnessAlert.kind === 'confirmed_stale' && (
-                                  <AlertTriangle size={16} className="freshness-bubble-icon" aria-hidden="true" />
-                                )}
-                                {freshnessAlert.kind === 'freshness_unknown' && (
-                                  <WifiOff size={16} className="freshness-bubble-icon" aria-hidden="true" />
-                                )}
-                                {freshnessAlert.kind === 'watcher_disabled' && (
-                                  <PauseCircle size={16} className="freshness-bubble-icon" aria-hidden="true" />
-                                )}
-                                {freshnessAlert.kind === 'historical' && (
-                                  <Clock size={16} className="freshness-bubble-icon" aria-hidden="true" />
-                                )}
-                                <span className="freshness-bubble-title">{freshnessAlert.title}</span>
-                              </div>
-                              <button
-                                type="button"
-                                className="freshness-bubble-close"
-                                aria-label="Dismiss freshness alert"
-                                data-testid="freshness-bubble-close"
-                                onClick={() => {
-                                  if (freshnessAlert.episodeKey) {
-                                    setDismissedFreshnessEpisode(freshnessAlert.episodeKey);
-                                  }
-                                  setIsFreshnessBubbleOpen(false);
-                                }}
-                              >
-                                <X size={12} />
-                              </button>
-                            </div>
-                            <p className="freshness-bubble-detail">{freshnessAlert.detail}</p>
-                            {freshnessAlert.canRetry && (
-                              <div className="freshness-bubble-actions">
-                                <button
-                                  type="button"
-                                  className="freshness-bubble-retry"
-                                  data-testid="freshness-bubble-retry"
-                                  onClick={() => handleManualReconcile()}
-                                >
-                                  <RefreshCw size={11} />
-                                  <span>Refresh graph</span>
-                                </button>
-                              </div>
-                            )}
-                            <span className="freshness-bubble-divet" aria-hidden="true" />
-                          </div>
-                        )}
-                        <button
-                          type="button"
-                          className={`live-watcher-badge ${reconciliationFailed || freshnessAlert.shouldAutoOpen ? 'interactive-retry' : ''}`}
-                          title={freshnessAlert.title}
-                          aria-expanded={isFreshnessBubbleOpen}
-                          aria-controls="live-freshness-bubble"
-                          data-testid="live-watcher-badge"
-                          onClick={() => setIsFreshnessBubbleOpen((prev) => !prev)}
-                          aria-label={displayWatcherText}
-                        >
-                          <Radio
-                            size={12}
-                            className={statusInfo.pulse ? 'pulse-icon' : ''}
-                            color={statusInfo.color}
-                          />
-                          <span>{displayWatcherText}</span>
-                        </button>
-                      </div>
-                    );
-                  })()}
+                  {/* Live Watcher & SSE Stream Status (single authoritative mount point) */}
+                  {renderFreshnessAnchor(false)}
 
                   {activeSnapshot && (
                     <div className="stats-summary">
@@ -4210,7 +4254,10 @@ export const App: React.FC = () => {
               <Suspense fallback={null}>
                 <SettingsPage
                   visible={true}
-                  onCategoryChange={() => setSettingsKeyResetToken(value => value + 1)}
+                  onCategoryChange={(cat) => {
+                    setSettingsCategory(cat);
+                    setSettingsKeyResetToken((value) => value + 1);
+                  }}
                   initialCategory={settingsCategory}
                   onClose={() => setIsAiSettingsOpen(false)}
                   theme={theme}
@@ -5749,6 +5796,7 @@ export const App: React.FC = () => {
                       draftAttachedPaths={chatController.draftAttachedPaths}
                       attachablePaths={attachablePaths}
                       aiSettings={aiSettings}
+                      showSuggestions={workspacePreferences.showChatSuggestions}
                       paneClosing={isAgentClosing || agentModeSwitching}
                       activeModelSelection={chatController.activeModelSelection}
                       activeReasoningEffort={chatController.activeReasoningEffort}
@@ -5811,16 +5859,19 @@ export const App: React.FC = () => {
         <nav className="bottom-nav" aria-label="Main Navigation">
           <div className="bottom-nav-left">
             {!layoutPrefs.leftPaneOpen && (
-              <button
-                type="button"
-                className="bottom-utility-btn"
-                onClick={() => updateLayoutPrefs((prev) => ({ ...prev, leftPaneOpen: true }))}
-                aria-label="Show repository inspector"
-                title="Show repository inspector"
-              >
-                <PanelLeftOpen size={14} />
-                <span>Inspector</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  className="bottom-utility-btn"
+                  onClick={() => updateLayoutPrefs((prev) => ({ ...prev, leftPaneOpen: true }))}
+                  aria-label="Show repository inspector"
+                  title="Show repository inspector"
+                >
+                  <PanelLeftOpen size={14} />
+                  <span>Inspector</span>
+                </button>
+                {renderFreshnessAnchor(true)}
+              </>
             )}
           </div>
           <div className="bottom-nav-destinations">
@@ -5848,13 +5899,35 @@ export const App: React.FC = () => {
               type="button"
               className={`bottom-nav-item ${mainView === 'analysis' ? 'active' : ''}`}
               aria-current={mainView === 'analysis' ? 'page' : undefined}
+              aria-describedby={workspacePreferences.showAnalysisIndicators ? 'analysis-count-desc' : undefined}
               onClick={() => setMainView(mainView === 'analysis' ? previousCenterViewRef.current : 'analysis')}
               aria-label="Analysis"
             >
               <FileWarning size={15} />
               <span>Analysis</span>
               {workspacePreferences.showAnalysisIndicators && (
-                <span className="nav-count">{activeSnapshot ? analysisIssueCount : '—'}</span>
+                <>
+                  <span
+                    className={`nav-count ${
+                      analysisIssueCount === null
+                        ? 'is-unknown'
+                        : analysisIssueCount > 0
+                          ? 'is-positive'
+                          : 'is-zero'
+                    }`}
+                  >
+                    {analysisIssueCount === null
+                      ? '—'
+                      : analysisIssueCount > 99
+                        ? '99+'
+                        : analysisIssueCount}
+                  </span>
+                  <span id="analysis-count-desc" className="sr-only">
+                    {analysisIssueCount === null
+                      ? 'Diagnostics loading'
+                      : `${analysisIssueCount} diagnostic issue${analysisIssueCount === 1 ? '' : 's'}`}
+                  </span>
+                </>
               )}
             </button>
             <button
@@ -5862,7 +5935,6 @@ export const App: React.FC = () => {
               className={`bottom-nav-item ${mainView === 'settings' ? 'active' : ''}`}
               aria-current={mainView === 'settings' ? 'page' : undefined}
               onClick={() => {
-                setSettingsCategory('ai');
                 setMainView(mainView === 'settings' ? previousCenterViewRef.current : 'settings');
               }}
               aria-label="Settings"
@@ -5873,11 +5945,6 @@ export const App: React.FC = () => {
           </div>
 
           <div className="bottom-nav-utilities">
-            <span className="bottom-status-pill" title={viewContext.kind === 'committed' ? `Committed ${viewContext.commitId}` : `Live revision ${liveRevision}`}>
-              {viewContext.kind === 'committed'
-                ? `Committed ${viewContext.shortCommitId}`
-                : `Live r${liveRevision}`}
-            </span>
             {aiEnabled && (
               <button
                 type="button"

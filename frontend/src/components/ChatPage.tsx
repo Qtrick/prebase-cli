@@ -96,13 +96,46 @@ export interface ChatPageProps {
   onCancelPendingPreview: (threadId: string, turnId: string) => void;
   onStopThread: (threadId: string) => void;
   onInspectFile: (path: string, context?: AiContextSelector) => void;
+  showSuggestions?: boolean;
 }
 
-const EXAMPLE_PROMPTS = [
-  'How are the main modules in this repository organized?',
-  'Trace how requests enter the server and reach the graph engine.',
-  'Which files have the highest dependency fan-in and why?',
-  'What parts of this repository are excluded or partially analyzed?',
+interface ChatStarterOption {
+  label: string;
+  prompt: string;
+}
+
+const GENERAL_STARTERS: readonly ChatStarterOption[] = [
+  {
+    label: 'Explore architecture',
+    prompt: 'How are the main areas and modules organized, and what evidence supports that?',
+  },
+  {
+    label: 'Trace dependencies',
+    prompt: 'Where should I start tracing dependencies and connections between key modules, and what can the index verify?',
+  },
+  {
+    label: 'Find relevant tests',
+    prompt: 'Which tests or workflows are relevant to the current focus, and what does PreBase know versus not know about execution?',
+  },
+  {
+    label: 'Explain analysis gaps',
+    prompt: 'Which parts of this repository are not analyzed or are partially analyzed, and what might that mean for the map?',
+  },
+];
+
+const COMPARISON_STARTERS: readonly ChatStarterOption[] = [
+  {
+    label: 'Summarize changes',
+    prompt: 'What key relationships or modules changed between the pinned base and target revisions?',
+  },
+  {
+    label: 'Explore impact',
+    prompt: 'Which downstream areas or workflows are most affected by this diff, based on indexed evidence?',
+  },
+  {
+    label: 'Check risks',
+    prompt: 'What coverage gaps, uncertain edges, or limitations apply to this comparison?',
+  },
 ];
 
 export const ChatPage: React.FC<ChatPageProps> = ({
@@ -137,6 +170,7 @@ export const ChatPage: React.FC<ChatPageProps> = ({
   onCancelPendingPreview,
   onStopThread,
   onInspectFile,
+  showSuggestions = true,
 }) => {
   const [copiedTurnId, setCopiedTurnId] = useState<string | null>(null);
   const [threadMenuOpen, setThreadMenuOpen] = useState(false);
@@ -477,35 +511,35 @@ export const ChatPage: React.FC<ChatPageProps> = ({
         onScroll={handleScroll}
       >
         {!activeThread || activeThread.turns.length === 0 ? (
-          <div className="chat-empty-state">
-            <h2>Ask about {currentContextLabel}</h2>
-            <p>
-              PreBase retrieves local repository evidence before sending bounded context to Gemini
-              under your own API key. Threads are ephemeral in session memory.
-            </p>
-            <div className="chat-example-grid">
-              {(currentContext.kind === 'branch_comparison' ||
-              currentContext.kind === 'commit_comparison'
-                ? [
-                    'What user-facing features or behavior changed?',
-                    'Which architectural areas are affected?',
-                    'What are the key risks and limitations in this diff?',
-                  ]
-                : EXAMPLE_PROMPTS
-              ).map((prompt) => (
-                <button
-                  key={prompt}
-                  type="button"
-                  className="chat-example-btn"
-                  onClick={() => {
-                    onComposerTextChange(prompt);
-                    textareaRef.current?.focus();
-                  }}
-                >
-                  {prompt}
-                </button>
-              ))}
+          <div className="chat-empty-state" data-testid="chat-empty-state">
+            <div className="chat-empty-hero">
+              <h2>What would you like to understand?</h2>
+              <p className="chat-empty-context-note">
+                <span className="chat-empty-context-pill" title={currentContextLabel}>{currentContextLabel}</span>
+                <span>Uses approved repository context; conversations stay in this session.</span>
+              </p>
             </div>
+            {showSuggestions && composerText.trim().length === 0 && (
+              <div className="chat-starter-chips" role="group" aria-label="Suggested starting questions">
+                {(currentContext.kind === 'branch_comparison' ||
+                currentContext.kind === 'commit_comparison'
+                  ? COMPARISON_STARTERS
+                  : GENERAL_STARTERS
+                ).map((item) => (
+                  <button
+                    key={item.label}
+                    type="button"
+                    className="chat-starter-chip"
+                    onClick={() => {
+                      onComposerTextChange(item.prompt);
+                      textareaRef.current?.focus();
+                    }}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         ) : (
           <div className="chat-turns-list">
@@ -905,7 +939,7 @@ export const ChatPage: React.FC<ChatPageProps> = ({
             className="chat-composer-input"
             aria-label="Ask PreBase about this repository"
             rows={1}
-            placeholder={`Ask about ${activeThread?.contextLabel ?? currentContextLabel}...`}
+            placeholder="Ask about your codebase…"
             value={composerText}
             onChange={(e) => onComposerTextChange(e.target.value)}
             onKeyDown={handleKeyDown}

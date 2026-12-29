@@ -3,8 +3,9 @@ use std::path::Path;
 use std::process::Command;
 
 use prebase_git::cochange::{
-    query_cochange, sample_first_parent_history, CochangeEntityKind, CochangeQuery, CochangeStatus,
-    ResultCompleteness,
+    query_cochange, query_cochange_with_pair_budget, sample_first_parent_history,
+    CochangeEntityKind, CochangeQuery, CochangeSampleMetadata, CochangeStatus, CommitObservation,
+    FirstParentHistorySample, ResultCompleteness, TouchRecord, COCHANGE_POLICY_VERSION,
 };
 use prebase_git::GitEngine;
 use tempfile::tempdir;
@@ -396,4 +397,127 @@ fn fixture3_broad_commit_cap_and_shallow_clone_handling() {
         &area_for,
     );
     assert_eq!(res.status, CochangeStatus::InsufficientHistory);
+}
+
+fn synthetic_sample(observations: Vec<CommitObservation>) -> FirstParentHistorySample {
+    let included = observations.len();
+    FirstParentHistorySample {
+        sample: CochangeSampleMetadata {
+            anchor_commit: "a".repeat(40),
+            traversal_policy: "first-parent".to_string(),
+            policy_version: COCHANGE_POLICY_VERSION.to_string(),
+            max_changed_paths: 50,
+            requested_commits: 200,
+            visited_commits: included,
+            included_commits: included,
+            skipped_roots: 0,
+            skipped_merges: 0,
+            skipped_bulk: 0,
+            skipped_empty: 0,
+            skipped_unavailable: 0,
+            excluded_path_count: 0,
+            unresolved_lineage_count: 0,
+            shallow: false,
+            scan_truncated: false,
+            result_completeness: ResultCompleteness::CompleteWindow,
+            earliest_included_commit: Some("b".repeat(40)),
+            coverage_summary: "synthetic".to_string(),
+        },
+        observations,
+    }
+}
+
+#[test]
+fn query_cochange_respects_pair_budget_and_marks_partial_truncated() {
+    let mut observations = Vec::new();
+    for i in 0..3 {
+        observations.push(CommitObservation {
+            commit_sha: format!("{i:040x}"),
+            committed_at: "2026-01-01T00:00:00Z".to_string(),
+            summary: format!("commit {i}"),
+            touches: vec![
+                TouchRecord {
+                    anchor_file_id: "src/a.rs".to_string(),
+                    historical_path: "src/a.rs".to_string(),
+                    mapping_basis: "exact",
+                },
+                TouchRecord {
+                    anchor_file_id: "src/b.rs".to_string(),
+                    historical_path: "src/b.rs".to_string(),
+                    mapping_basis: "exact",
+                },
+                TouchRecord {
+                    anchor_file_id: "src/c.rs".to_string(),
+                    historical_path: "src/c.rs".to_string(),
+                    mapping_basis: "exact",
+                },
+                TouchRecord {
+                    anchor_file_id: "src/d.rs".to_string(),
+                    historical_path: "src/d.rs".to_string(),
+                    mapping_basis: "exact",
+                },
+            ],
+        });
+    }
+    let sample = synthetic_sample(observations);
+    let q = CochangeQuery {
+        entity_kind: CochangeEntityKind::File,
+        canonical_entity_id: None,
+        requested_commits: 200,
+        min_support: 1,
+        limit: 10,
+        max_changed_paths: 50,
+    };
+    // 4 files have 6 pairs, so budget=2 truncates cleanly and reports PartialTruncated.
+    let res = query_cochange_with_pair_budget(&sample, "repo", &q, &area_for, 2);
+    assert_eq!(res.returned, 2);
+    assert!(res.result_truncated);
+    assert!(res.sample.scan_truncated);
+    assert_eq!(
+        res.sample.result_completeness,
+        ResultCompleteness::PartialTruncated
+    );
+    assert!(res
+        .limitations
+        .iter()
+        .any(|l| l.contains("intermediate budget")));
+}
+
+#[test]
+fn query_cochange_two_pass_limits_evidence_and_preserves_canonical_order() {
+    let mut observations = Vec::new();
+    // 40 files in each of 3 commits -> 780 pairs, but limit=2 returns only top 2 winners with 3 evidence each.
+    for c in 0..3 {
+        let touches = (0..40)
+            .map(|f| TouchRecord {
+                anchor_file_id: format!("src/f{f:02}.rs"),
+                historical_path: format!("src/f{f:02}.rs"),
+                mapping_basis: "exact",
+            })
+            .collect();
+        observations.push(CommitObservation {
+            commit_sha: format!("{c:040x}"),
+            committed_at: format!("2026-01-0{}T00:00:00Z", c + 1),
+            summary: format!("bulk {c}"),
+            touches,
+        });
+    }
+    let sample = synthetic_sample(observations);
+    let q = CochangeQuery {
+        entity_kind: CochangeEntityKind::File,
+        canonical_entity_id: Some("src/f00.rs".to_string()),
+        requested_commits: 200,
+        min_support: 2,
+        limit: 2,
+        max_changed_paths: 50,
+    };
+    let res = query_cochange(&sample, "repo", &q, &area_for);
+    assert_eq!(res.total_matching, 39);
+    assert_eq!(res.returned, 2);
+    assert!(res.result_truncated);
+    assert_eq!(res.associations[0].entity_a, "src/f00.rs");
+    assert_eq!(res.associations[0].entity_b, "src/f01.rs");
+    assert_eq!(res.associations[0].evidence.len(), 3);
+    assert_eq!(res.associations[1].entity_b, "src/f02.rs");
+    assert_eq!(res.associations[1].evidence.len(), 3);
 }

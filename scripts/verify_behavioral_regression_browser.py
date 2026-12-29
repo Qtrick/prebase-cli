@@ -31,7 +31,9 @@ import socket
 import re
 import urllib.request
 import urllib.parse
+from pathlib import Path
 from playwright.sync_api import sync_playwright, expect
+from browser_test_helpers import stop_server_process
 
 from browser_test_helpers import resolve_prebase_binary
 
@@ -570,11 +572,7 @@ def main():
     finally:
         if server_proc:
             log("Terminating test server...")
-            server_proc.send_signal(signal.SIGINT)
-            try:
-                server_proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                server_proc.kill()
+            stop_server_process(server_proc, timeout_s=5.0)
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 if __name__ == "__main__":

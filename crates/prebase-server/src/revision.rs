@@ -15,6 +15,7 @@ use prebase_parser::{ExtractionCache, RepositoryAnalyzer};
 pub const MAX_CACHED_REVISIONS: usize = 8;
 pub const MAX_CACHED_COMPARISONS: usize = 8;
 pub const MAX_CACHED_REVISION_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_COCHANGE_SAMPLE_CACHE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_BLOB_BYTES: u64 = 2 * 1024 * 1024; // 2MB
 const BLOB_BATCH_CHUNK_SIZE: usize = 400;
 const BLOB_BATCH_MAX_BYTES: u64 = 6 * 1024 * 1024; // Keep well under GitEngine's 10MB output cap
@@ -126,10 +127,14 @@ impl<V: Clone> RevisionLruCache<V> {
                 self.order.remove(pos);
             }
         }
+        if self.max_bytes.is_some_and(|limit| approx_bytes > limit) {
+            // Do not retain a single entry that itself exceeds the configured byte budget.
+            return;
+        }
         while self.entries.len() >= self.capacity
-            || (self.max_bytes.is_some_and(|limit| {
-                !self.entries.is_empty() && self.total_bytes + approx_bytes > limit
-            }))
+            || self.max_bytes.is_some_and(|limit| {
+                !self.entries.is_empty() && self.total_bytes.saturating_add(approx_bytes) > limit
+            })
         {
             if let Some(oldest) = self.order.pop_front() {
                 if let Some((_, evicted_bytes)) = self.entries.remove(&oldest) {
@@ -139,7 +144,7 @@ impl<V: Clone> RevisionLruCache<V> {
                 break;
             }
         }
-        self.total_bytes += approx_bytes;
+        self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
         self.order.push_back(key.clone());
         self.entries.insert(key, (val, approx_bytes));
     }
@@ -372,4 +377,28 @@ pub fn analyze_committed_revision_with_cache(
         analysis_duration_ms: duration_ms,
         approx_bytes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RevisionLruCache;
+
+    #[test]
+    fn oversize_entry_never_exceeds_byte_budget() {
+        let mut cache: RevisionLruCache<String> = RevisionLruCache::with_byte_budget(4, 2048);
+        cache.insert_with_bytes("k1".to_string(), "ok".to_string(), 1024);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.approx_bytes(), 1024);
+
+        // An entry larger than 2048 bytes must not be retained even if the cache would become empty.
+        cache.insert_with_bytes("k_huge".to_string(), "too_big".to_string(), 4096);
+        assert!(cache.get("k_huge").is_none());
+        assert!(cache.approx_bytes() <= 2048);
+
+        // Re-inserting an existing key as oversize removes the old entry rather than exceeding budget.
+        cache.insert_with_bytes("k1".to_string(), "too_big".to_string(), 4096);
+        assert!(cache.get("k1").is_none());
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.approx_bytes(), 0);
+    }
 }

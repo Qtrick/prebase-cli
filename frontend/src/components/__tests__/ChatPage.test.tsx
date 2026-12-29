@@ -115,9 +115,43 @@ describe('ChatPage', () => {
         onInspectFile={vi.fn()}
       />
     );
-    expect(html).toContain('Ask about Working tree (r1)');
-    expect(html).toContain('How are the main modules in this repository organized?');
+    expect(html).toContain('What would you like to understand?');
+    expect(html).toContain('Working tree (r1)');
+    expect(html).toContain('Explore architecture');
+    expect(html).toContain('Trace dependencies');
+    expect(html).toContain('Ask about your codebase…');
     expect(api.prepareAiTask).not.toHaveBeenCalled();
+  });
+
+  it('hides starter suggestions when showSuggestions is false or when composerText is non-empty', () => {
+    const htmlHidden = renderToStaticMarkup(
+      <ChatPage
+        {...baseChatProps}
+        showSuggestions={false}
+        currentContext={{ kind: 'working_tree', published_revision: 1 }}
+        currentContextLabel="Working tree (r1)"
+        threads={[]}
+        activeThreadId={null}
+        onSelectThread={vi.fn()}
+        onInspectFile={vi.fn()}
+      />
+    );
+    expect(htmlHidden).toContain('What would you like to understand?');
+    expect(htmlHidden).not.toContain('Explore architecture');
+
+    const htmlTyping = renderToStaticMarkup(
+      <ChatPage
+        {...baseChatProps}
+        composerText="Explain auth"
+        currentContext={{ kind: 'working_tree', published_revision: 1 }}
+        currentContextLabel="Working tree (r1)"
+        threads={[]}
+        activeThreadId={null}
+        onSelectThread={vi.fn()}
+        onInspectFile={vi.fn()}
+      />
+    );
+    expect(htmlTyping).not.toContain('Explore architecture');
   });
 
   it('imports existing AiRequestResult into a thread without API calls and renders mismatch banner, citations, and ai-target-link', () => {

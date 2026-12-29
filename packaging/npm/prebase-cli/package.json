@@ -1,0 +1,27 @@
+{
+  "name": "@prebase/cli",
+  "version": "0.1.0",
+  "description": "Local-first codebase intelligence and interactive architecture graphs",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Qtrick/prebase-cli.git"
+  },
+  "homepage": "https://github.com/Qtrick/prebase-cli",
+  "bin": {
+    "prebase": "./bin/prebase.js"
+  },
+  "files": [
+    "bin/prebase.js",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "optionalDependencies": {
+    "@prebase/cli-darwin-arm64": "0.1.0",
+    "@prebase/cli-darwin-x64": "0.1.0",
+    "@prebase/cli-linux-x64-gnu": "0.1.0",
+    "@prebase/cli-win32-x64": "0.1.0"
+  }
+}

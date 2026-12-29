@@ -200,7 +200,10 @@ impl AppState {
             architecture_cache: Mutex::new(crate::revision::RevisionLruCache::new(
                 MAX_CACHED_COMPARISONS,
             )),
-            cochange_sample_cache: Mutex::new(crate::revision::RevisionLruCache::new(8)),
+            cochange_sample_cache: Mutex::new(crate::revision::RevisionLruCache::with_byte_budget(
+                8,
+                crate::revision::MAX_COCHANGE_SAMPLE_CACHE_BYTES,
+            )),
             revision_in_flight: Mutex::new(HashMap::new()),
             revision_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
             history_search_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),

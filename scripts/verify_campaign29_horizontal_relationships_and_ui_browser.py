@@ -12,14 +12,56 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
-import zipfile
 from playwright.sync_api import sync_playwright, expect
-from browser_test_helpers import poll_until
+from browser_test_helpers import poll_until, stop_server_process
 from product_picker_test_helpers import choose_product_option
-from verify_campaign27_historical_relationships_browser import start_server, stop_server, find_free_port
+from verify_campaign27_historical_relationships_browser import start_server, find_free_port
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / 'test-results' / 'campaign29-browser'
+
+
+def build_c29_fixture(repo: Path) -> None:
+    """Create a deterministic repository with an exact 15-file focus area and 0 dependents."""
+    (repo / 'crates' / 'prebase-cli' / 'src' / 'commands').mkdir(parents=True, exist_ok=True)
+    (repo / 'crates' / 'prebase-core' / 'src').mkdir(parents=True, exist_ok=True)
+    (repo / 'crates' / 'prebase-core' / 'src' / 'lib.rs').write_text(
+        'pub fn core_helper() -> usize { 42 }\n',
+        encoding='utf-8',
+    )
+    (repo / 'crates' / 'prebase-cli' / 'src' / 'main.rs').write_text(
+        "mod commands;\nfn main() { let _ = commands::analyze::run(); }\n",
+        encoding='utf-8',
+    )
+    (repo / 'crates' / 'prebase-cli' / 'src' / 'commands' / 'mod.rs').write_text(
+        'pub mod analyze;\npub mod inspect;\n',
+        encoding='utf-8',
+    )
+    (repo / 'crates' / 'prebase-cli' / 'src' / 'commands' / 'analyze.rs').write_text(
+        'pub fn run() -> usize { 1 }\n',
+        encoding='utf-8',
+    )
+    (repo / 'crates' / 'prebase-cli' / 'src' / 'commands' / 'inspect.rs').write_text(
+        'pub fn inspect() -> usize { 2 }\n',
+        encoding='utf-8',
+    )
+    for idx in range(1, 12):
+        (repo / 'crates' / 'prebase-cli' / 'src' / f'mod_{idx:02d}.rs').write_text(
+            f'pub fn m_{idx:02d}() -> usize {{ {idx} }}\n',
+            encoding='utf-8',
+        )
+    (repo / 'Cargo.toml').write_text(
+        '[workspace]\nmembers = ["crates/prebase-cli", "crates/prebase-core"]\n',
+        encoding='utf-8',
+    )
+    for args in (
+        ['init', '-b', 'main'],
+        ['config', 'user.name', 'PreBase C29'],
+        ['config', 'user.email', 'c29@prebase.local'],
+        ['add', '.'],
+        ['commit', '-m', 'fixture: exact 15-member area with zero dependents'],
+    ):
+        subprocess.run(['git', *args], cwd=str(repo), check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def ready(page):
@@ -70,8 +112,7 @@ def main():
     os.environ['NO_PROXY']='127.0.0.1,localhost'
     with tempfile.TemporaryDirectory(prefix='prebase-c29-') as temp:
         base=Path(temp); repo=base/'repo';repo.mkdir()
-        archive=subprocess.check_output(['git','archive','--format=zip','HEAD'],cwd=ROOT)
-        zipfile.ZipFile(io.BytesIO(archive)).extractall(repo)
+        build_c29_fixture(repo)
         proc,url=start_server(repo,base/'home',find_free_port(),base/'server.log')
         try:
             with sync_playwright() as p:
@@ -134,6 +175,7 @@ def main():
                     (failure/'geometry.json').write_text(json.dumps(state,indent=2),encoding='utf-8')
                     raise
                 finally:browser.close()
-        finally:stop_server(proc)
+        finally:
+            stop_server_process(proc)
 
 if __name__=='__main__':main()

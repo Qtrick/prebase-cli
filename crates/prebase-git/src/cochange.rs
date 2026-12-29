@@ -17,6 +17,7 @@ pub const DEFAULT_COCHANGE_LIMIT: usize = 25;
 pub const MAX_COCHANGE_LIMIT: usize = 100;
 pub const MAX_EVIDENCE_PER_PAIR: usize = 20;
 pub const MAX_OVERVIEW_AREA_PAIRS: usize = 50;
+pub const MAX_INTERMEDIATE_PAIR_CONTRIBUTIONS: usize = 250_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -659,150 +660,259 @@ fn cmp_rational_desc(n1: usize, d1: usize, n2: usize, d2: usize) -> std::cmp::Or
 
 /// Aggregate a pinned `FirstParentHistorySample` into deterministic co-change
 /// associations for a file, an area, or repository-wide area pairs.
+///
+/// Uses a two-pass bounded aggregation:
+/// 1. Pass 1 counts compact `(usize, usize)` entity pairs (capped at `MAX_INTERMEDIATE_PAIR_CONTRIBUTIONS`)
+///    without allocating evidence structs.
+/// 2. Ranks and limits to at most `limit` winning pairs.
+/// 3. Pass 2 materializes bounded `CochangeEvidenceItem` lists only for the selected pairs.
 pub fn query_cochange(
     sample: &FirstParentHistorySample,
     repository_id: &str,
     query: &CochangeQuery,
     file_to_area: &dyn Fn(&str) -> String,
 ) -> HistoricalAssociationResponse {
+    query_cochange_with_pair_budget(
+        sample,
+        repository_id,
+        query,
+        file_to_area,
+        MAX_INTERMEDIATE_PAIR_CONTRIBUTIONS,
+    )
+}
+
+/// Same as `query_cochange`, with an explicit intermediate unique-pair budget for deterministic
+/// bounded-memory execution and testing.
+pub fn query_cochange_with_pair_budget(
+    sample: &FirstParentHistorySample,
+    repository_id: &str,
+    query: &CochangeQuery,
+    file_to_area: &dyn Fn(&str) -> String,
+    max_intermediate_pairs: usize,
+) -> HistoricalAssociationResponse {
     let min_support = query.min_support.clamp(1, 100);
     let mut limit = query.limit.clamp(1, MAX_COCHANGE_LIMIT);
     if query.entity_kind == CochangeEntityKind::Area && query.canonical_entity_id.is_none() {
         limit = limit.min(MAX_OVERVIEW_AREA_PAIRS);
     }
+    let pair_budget = max_intermediate_pairs.max(1);
 
-    let mut entity_touches: BTreeMap<String, usize> = BTreeMap::new();
-    let mut pair_counts: BTreeMap<(String, String), (usize, Vec<CochangeEvidenceItem>)> =
-        BTreeMap::new();
+    let mut entity_ids: Vec<String> = Vec::new();
+    let mut entity_to_idx: HashMap<String, usize> = HashMap::new();
+    let mut entity_touches: Vec<usize> = Vec::new();
+    let mut pair_counts: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut intermediate_truncated = false;
 
+    let intern_entity = |entity_id: String,
+                         ids: &mut Vec<String>,
+                         map: &mut HashMap<String, usize>,
+                         touches: &mut Vec<usize>|
+     -> usize {
+        if let Some(&idx) = map.get(&entity_id) {
+            idx
+        } else {
+            let idx = ids.len();
+            ids.push(entity_id.clone());
+            map.insert(entity_id, idx);
+            touches.push(0);
+            idx
+        }
+    };
+
+    // Pass 1: count compact integer pair frequencies without allocating CochangeEvidenceItem.
     for obs in &sample.observations {
-        // Map commit touches to distinct entities for the requested kind.
-        let mut commit_entities: BTreeMap<String, (String, &'static str)> = BTreeMap::new();
+        let mut seen_in_obs: HashSet<usize> = HashSet::with_capacity(obs.touches.len());
+        let mut obs_indices: Vec<usize> = Vec::with_capacity(obs.touches.len());
         for t in &obs.touches {
             let entity_id = match query.entity_kind {
                 CochangeEntityKind::File => t.anchor_file_id.clone(),
                 CochangeEntityKind::Area => file_to_area(&t.anchor_file_id),
             };
-            commit_entities
-                .entry(entity_id)
-                .or_insert_with(|| (t.historical_path.clone(), t.mapping_basis));
+            let idx = intern_entity(
+                entity_id,
+                &mut entity_ids,
+                &mut entity_to_idx,
+                &mut entity_touches,
+            );
+            if seen_in_obs.insert(idx) {
+                obs_indices.push(idx);
+            }
         }
 
-        for eid in commit_entities.keys() {
-            *entity_touches.entry(eid.clone()).or_insert(0) += 1;
+        for &idx in &obs_indices {
+            entity_touches[idx] += 1;
         }
 
         if let Some(ref focus) = query.canonical_entity_id {
-            let Some((focus_path, focus_basis)) = commit_entities.get(focus).cloned() else {
+            let Some(&focus_idx) = entity_to_idx.get(focus) else {
                 continue;
             };
-            for (other, (other_path, other_basis)) in &commit_entities {
-                if other == focus {
+            if !seen_in_obs.contains(&focus_idx) {
+                continue;
+            }
+            for &other_idx in &obs_indices {
+                if other_idx == focus_idx {
                     continue;
                 }
-                let (ea, eb, pa, pb, ba, bb) = if focus <= other {
-                    (
-                        focus.clone(),
-                        other.clone(),
-                        focus_path.clone(),
-                        other_path.clone(),
-                        focus_basis,
-                        *other_basis,
-                    )
+                let key = if entity_ids[focus_idx] <= entity_ids[other_idx] {
+                    (focus_idx, other_idx)
                 } else {
-                    (
-                        other.clone(),
-                        focus.clone(),
-                        other_path.clone(),
-                        focus_path.clone(),
-                        *other_basis,
-                        focus_basis,
-                    )
+                    (other_idx, focus_idx)
                 };
-                let entry = pair_counts
-                    .entry((ea, eb))
-                    .or_insert_with(|| (0, Vec::new()));
-                entry.0 += 1;
-                if entry.1.len() < MAX_EVIDENCE_PER_PAIR {
-                    entry.1.push(CochangeEvidenceItem {
-                        commit_sha: obs.commit_sha.clone(),
-                        committed_at: obs.committed_at.clone(),
-                        summary: obs.summary.clone(),
-                        entity_a_path: pa,
-                        entity_b_path: pb,
-                        mapping_basis_a: ba.to_string(),
-                        mapping_basis_b: bb.to_string(),
-                    });
+                if let Some(cnt) = pair_counts.get_mut(&key) {
+                    *cnt += 1;
+                } else if pair_counts.len() < pair_budget {
+                    pair_counts.insert(key, 1);
+                } else {
+                    intermediate_truncated = true;
                 }
             }
         } else {
-            let keys: Vec<(String, (String, &'static str))> = commit_entities.into_iter().collect();
-            for i in 0..keys.len() {
-                for j in (i + 1)..keys.len() {
-                    let (ea, (pa, ba)) = &keys[i];
-                    let (eb, (pb, bb)) = &keys[j];
-                    let entry = pair_counts
-                        .entry((ea.clone(), eb.clone()))
-                        .or_insert_with(|| (0, Vec::new()));
-                    entry.0 += 1;
-                    if entry.1.len() < MAX_EVIDENCE_PER_PAIR {
-                        entry.1.push(CochangeEvidenceItem {
-                            commit_sha: obs.commit_sha.clone(),
-                            committed_at: obs.committed_at.clone(),
-                            summary: obs.summary.clone(),
-                            entity_a_path: pa.clone(),
-                            entity_b_path: pb.clone(),
-                            mapping_basis_a: ba.to_string(),
-                            mapping_basis_b: bb.to_string(),
-                        });
+            obs_indices.sort_by(|a, b| entity_ids[*a].cmp(&entity_ids[*b]));
+            for i in 0..obs_indices.len() {
+                for j in (i + 1)..obs_indices.len() {
+                    let key = (obs_indices[i], obs_indices[j]);
+                    if let Some(cnt) = pair_counts.get_mut(&key) {
+                        *cnt += 1;
+                    } else if pair_counts.len() < pair_budget {
+                        pair_counts.insert(key, 1);
+                    } else {
+                        intermediate_truncated = true;
                     }
                 }
             }
         }
     }
 
-    let mut rows: Vec<(usize, usize, CochangeAssociation)> = Vec::new();
-    for ((ea, eb), (shared, evidence)) in pair_counts {
+    struct RankedCandidate {
+        idx_a: usize,
+        idx_b: usize,
+        shared: usize,
+        union: usize,
+    }
+
+    let mut candidates: Vec<RankedCandidate> = Vec::new();
+    for ((idx_a, idx_b), shared) in pair_counts {
         if shared < min_support {
             continue;
         }
-        let na = *entity_touches.get(&ea).unwrap_or(&0);
-        let nb = *entity_touches.get(&eb).unwrap_or(&0);
+        let na = entity_touches[idx_a];
+        let nb = entity_touches[idx_b];
         let union = na + nb - shared;
-        let assoc = CochangeAssociation {
-            pair_id: canonical_pair_id(&ea, &eb),
-            entity_a: ea,
-            entity_b: eb,
-            changes_a: na,
-            changes_b: nb,
-            shared_changes: shared,
-            jaccard: round_ratio(shared, union),
-            a_conditioned_fraction: round_ratio(shared, na),
-            b_conditioned_fraction: round_ratio(shared, nb),
-            evidence_count: shared,
-            evidence_truncated: shared > evidence.len(),
-            evidence,
-        };
-        rows.push((shared, union, assoc));
+        candidates.push(RankedCandidate {
+            idx_a,
+            idx_b,
+            shared,
+            union,
+        });
     }
 
-    rows.sort_by(|(s1, u1, a1), (s2, u2, a2)| {
-        s2.cmp(s1)
-            .then_with(|| cmp_rational_desc(*s1, *u1, *s2, *u2))
-            .then_with(|| a1.entity_a.cmp(&a2.entity_a))
-            .then_with(|| a1.entity_b.cmp(&a2.entity_b))
+    candidates.sort_by(|a, b| {
+        b.shared
+            .cmp(&a.shared)
+            .then_with(|| cmp_rational_desc(a.shared, a.union, b.shared, b.union))
+            .then_with(|| entity_ids[a.idx_a].cmp(&entity_ids[b.idx_a]))
+            .then_with(|| entity_ids[a.idx_b].cmp(&entity_ids[b.idx_b]))
     });
 
-    let total_matching = rows.len();
-    let result_truncated = total_matching > limit;
-    let associations: Vec<CochangeAssociation> =
-        rows.into_iter().take(limit).map(|(_, _, a)| a).collect();
+    let total_matching = candidates.len();
+    let result_truncated = total_matching > limit || intermediate_truncated;
+    candidates.truncate(limit);
+
+    // Pass 2: materialize bounded CochangeEvidenceItem lists only for selected <= limit pairs.
+    let mut selected_evidence: Vec<Vec<CochangeEvidenceItem>> = vec![Vec::new(); candidates.len()];
+    if !candidates.is_empty() {
+        let mut selected_lookup: HashMap<(usize, usize), usize> =
+            HashMap::with_capacity(candidates.len());
+        let mut interested_entities: HashSet<usize> = HashSet::with_capacity(candidates.len() * 2);
+        for (slot, cand) in candidates.iter().enumerate() {
+            selected_lookup.insert((cand.idx_a, cand.idx_b), slot);
+            interested_entities.insert(cand.idx_a);
+            interested_entities.insert(cand.idx_b);
+        }
+
+        for obs in &sample.observations {
+            let mut obs_meta: HashMap<usize, (&str, &'static str)> = HashMap::new();
+            for t in &obs.touches {
+                let entity_id = match query.entity_kind {
+                    CochangeEntityKind::File => t.anchor_file_id.as_str(),
+                    CochangeEntityKind::Area => {
+                        let area = file_to_area(&t.anchor_file_id);
+                        if let Some(&idx) = entity_to_idx.get(&area) {
+                            if interested_entities.contains(&idx) {
+                                obs_meta
+                                    .entry(idx)
+                                    .or_insert((t.historical_path.as_str(), t.mapping_basis));
+                            }
+                        }
+                        continue;
+                    }
+                };
+                if let Some(&idx) = entity_to_idx.get(entity_id) {
+                    if interested_entities.contains(&idx) {
+                        obs_meta
+                            .entry(idx)
+                            .or_insert((t.historical_path.as_str(), t.mapping_basis));
+                    }
+                }
+            }
+
+            if obs_meta.len() < 2 {
+                continue;
+            }
+            for ((idx_a, idx_b), slot) in &selected_lookup {
+                let ev_vec = &mut selected_evidence[*slot];
+                if ev_vec.len() >= MAX_EVIDENCE_PER_PAIR {
+                    continue;
+                }
+                if let (Some((pa, ba)), Some((pb, bb))) = (obs_meta.get(idx_a), obs_meta.get(idx_b))
+                {
+                    ev_vec.push(CochangeEvidenceItem {
+                        commit_sha: obs.commit_sha.clone(),
+                        committed_at: obs.committed_at.clone(),
+                        summary: obs.summary.clone(),
+                        entity_a_path: (*pa).to_string(),
+                        entity_b_path: (*pb).to_string(),
+                        mapping_basis_a: (*ba).to_string(),
+                        mapping_basis_b: (*bb).to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    let associations: Vec<CochangeAssociation> = candidates
+        .into_iter()
+        .zip(selected_evidence)
+        .map(|(cand, evidence)| {
+            let ea = &entity_ids[cand.idx_a];
+            let eb = &entity_ids[cand.idx_b];
+            let na = entity_touches[cand.idx_a];
+            let nb = entity_touches[cand.idx_b];
+            CochangeAssociation {
+                pair_id: canonical_pair_id(ea, eb),
+                entity_a: ea.clone(),
+                entity_b: eb.clone(),
+                changes_a: na,
+                changes_b: nb,
+                shared_changes: cand.shared,
+                jaccard: round_ratio(cand.shared, cand.union),
+                a_conditioned_fraction: round_ratio(cand.shared, na),
+                b_conditioned_fraction: round_ratio(cand.shared, nb),
+                evidence_count: cand.shared,
+                evidence_truncated: cand.shared > evidence.len(),
+                evidence,
+            }
+        })
+        .collect();
     let returned = associations.len();
 
-    let entity_touch_count = query
-        .canonical_entity_id
-        .as_ref()
-        .map(|id| *entity_touches.get(id).unwrap_or(&0));
+    let entity_touch_count = query.canonical_entity_id.as_ref().map(|id| {
+        entity_to_idx
+            .get(id)
+            .map(|&idx| entity_touches[idx])
+            .unwrap_or(0)
+    });
 
     let status = if sample.sample.included_commits < 2
         || (sample.sample.shallow && sample.sample.included_commits < min_support)
@@ -812,19 +922,27 @@ pub fn query_cochange(
         CochangeStatus::Available
     };
 
+    let mut sample_meta = sample.sample.clone();
     let mut limitations = vec![
         "Historical co-change is empirical correlation in Git history, not proof of static dependency, runtime execution, or causality.".to_string(),
         "First-parent traversal excludes side-branch-only commits, merge commits, initial root commits, broad commits, and uncommitted working-tree edits.".to_string(),
     ];
-    if sample.sample.shallow {
+    if sample_meta.shallow {
         limitations.push(
             "Repository is a shallow clone; history stops at the shallow boundary.".to_string(),
         );
     }
-    if sample.sample.unresolved_lineage_count > 0 {
+    if sample_meta.unresolved_lineage_count > 0 {
         limitations.push(format!(
             "{} rename/collision lineage transition(s) could not be safely bridged and were stopped at the boundary.",
-            sample.sample.unresolved_lineage_count
+            sample_meta.unresolved_lineage_count
+        ));
+    }
+    if intermediate_truncated {
+        sample_meta.scan_truncated = true;
+        sample_meta.result_completeness = ResultCompleteness::PartialTruncated;
+        limitations.push(format!(
+            "Distinct entity pair tracking reached the intermediate budget ({pair_budget} pairs); lower-frequency new pairs beyond the budget were omitted."
         ));
     }
 
@@ -834,11 +952,11 @@ pub fn query_cochange(
         query: CochangeQueryInfo {
             entity_kind: query.entity_kind,
             canonical_entity_id: query.canonical_entity_id.clone(),
-            requested_commits: sample.sample.requested_commits,
+            requested_commits: sample_meta.requested_commits,
             min_support,
             limit,
         },
-        sample: sample.sample.clone(),
+        sample: sample_meta,
         entity_touch_count,
         status,
         associations,

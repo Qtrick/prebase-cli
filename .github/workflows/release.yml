@@ -4,6 +4,13 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      rehearsal:
+        description: 'Dry-run release packaging rehearsal (never publishes GitHub Release or registries)'
+        required: true
+        default: true
+        type: boolean
 
 permissions:
   contents: read
@@ -14,12 +21,31 @@ env:
 
 jobs:
   verify:
-    name: Verify Before Publishing
+    name: Verify Before Packaging
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Verify Tag CI Status Gate (Tag Push Only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          PASS_COUNT=$(gh run list \
+            --repo "${{ github.repository }}" \
+            --workflow ci.yml \
+            --commit "${{ github.sha }}" \
+            --status success \
+            --json databaseId \
+            --jq 'length')
+          echo "Passing CI runs on commit ${{ github.sha }}: ${PASS_COUNT}"
+          test "${PASS_COUNT}" -ge 1
 
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -41,6 +67,7 @@ jobs:
       - name: Install and test frontend
         run: |
           npm --prefix frontend ci
+          npm --prefix frontend run typecheck
           npm --prefix frontend test
           npm --prefix frontend run build
 
@@ -50,8 +77,10 @@ jobs:
       - name: Run Clippy Lints
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Verify Apache-2.0 License Compliance
-        run: python3 scripts/verify_license_compliance.py
+      - name: Verify Apache-2.0 License & Distribution Manifests
+        run: |
+          python3 scripts/verify_license_compliance.py
+          python3 scripts/generate_distribution.py --self-test
 
       - name: Run workspace tests
         run: cargo test --workspace --locked
@@ -119,13 +148,11 @@ jobs:
           chmod 755 "$STAGE_DIR/prebase"
           cp LICENSE "$STAGE_DIR/LICENSE"
           cp NOTICE.md "$STAGE_DIR/NOTICE.md"
-          tar -czf "dist/$ARCHIVE_NAME" -C "$STAGE_DIR" prebase LICENSE NOTICE.md
-          # The archive must contain the exact allowlisted files at its root.
+          COPYFILE_DISABLE=1 tar -czf "dist/$ARCHIVE_NAME" -C "$STAGE_DIR" prebase LICENSE NOTICE.md
           ACTUAL_MEMBERS="$(tar -tzf "dist/$ARCHIVE_NAME" | sed 's|^\./||' | LC_ALL=C sort)"
           EXPECTED_MEMBERS="$(printf 'LICENSE\nNOTICE.md\nprebase\n' | LC_ALL=C sort)"
           test "$ACTUAL_MEMBERS" = "$EXPECTED_MEMBERS"
           test -s "dist/$ARCHIVE_NAME"
-          # Compute checksum recording archive basename only for portable verification
           (cd dist && if command -v sha256sum >/dev/null 2>&1; then
             sha256sum "$ARCHIVE_NAME" > "$ARCHIVE_NAME.sha256"
             sha256sum -c "$ARCHIVE_NAME.sha256"
@@ -174,34 +201,54 @@ jobs:
           retention-days: 14
 
   create-release:
-    name: Publish GitHub Release
+    name: Stage Draft Release & Distribution Manifests
     needs: build-release
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
       - name: Download all built artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: release-assets
 
-      - name: Verify downloaded assets
+      - name: Verify downloaded assets and generate manifest + formula + WinGet YAML
         run: |
           set -euo pipefail
           ls -R release-assets
-          # Three tar.gz archives + one Windows zip archive, plus four checksum files.
           test "$(find release-assets -name '*.tar.gz' | wc -l)" -eq 3
           test "$(find release-assets -name '*.zip' | wc -l)" -eq 1
           test "$(find release-assets -name '*.sha256' | wc -l)" -eq 4
           for f in release-assets/*/*.sha256; do
             (cd "$(dirname "$f")" && if command -v sha256sum >/dev/null 2>&1; then sha256sum -c "$(basename "$f")"; else shasum -a 256 -c "$(basename "$f")"; fi)
           done
+          mkdir -p release-manifests
+          python3 scripts/generate_distribution.py \
+            --assets-dir release-assets \
+            --out-dir release-manifests \
+            --strict-all
+          cp packaging/homebrew/Formula/prebase.rb release-manifests/prebase.rb
+          cp packaging/winget/*.yaml release-manifests/
 
-      - name: Create Release
+      - name: Upload staged release manifests (Rehearsal + Tag)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-distribution-manifests
+          path: release-manifests/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Create Draft GitHub Release (Tag Push Only, Owner Must Publish Manually)
+        if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
-          files: release-assets/**/*
-          draft: false
+          files: |
+            release-assets/**/*
+            release-manifests/*
+          draft: true
           prerelease: false
           generate_release_notes: true

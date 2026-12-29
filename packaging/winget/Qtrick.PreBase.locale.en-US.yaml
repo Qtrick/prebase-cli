@@ -1,0 +1,12 @@
+PackageIdentifier: Qtrick.PreBase
+PackageVersion: 0.1.0
+PackageLocale: en-US
+Publisher: PreBase Contributors
+PublisherUrl: https://github.com/Qtrick/prebase-cli
+PackageName: PreBase CLI
+PackageUrl: https://github.com/Qtrick/prebase-cli
+License: Apache-2.0
+LicenseUrl: https://github.com/Qtrick/prebase-cli/blob/main/LICENSE
+ShortDescription: Local-first codebase intelligence and interactive architecture graphs.
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

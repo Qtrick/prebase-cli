@@ -295,6 +295,7 @@ describe('WorkspacePreferences persistence & sanitization', () => {
       showAnalysisIndicators: true,
       showGraphTips: true,
       showLiveNotices: true,
+      showChatSuggestions: true,
       disableTransitionalAnimations: false,
     });
   });
@@ -312,6 +313,7 @@ describe('WorkspacePreferences persistence & sanitization', () => {
       showAnalysisIndicators: false,
       showGraphTips: false,
       showLiveNotices: true,
+      showChatSuggestions: true,
       disableTransitionalAnimations: false,
     });
   });
@@ -336,6 +338,7 @@ describe('WorkspacePreferences persistence & sanitization', () => {
         showAnalysisIndicators: false,
         showGraphTips: true,
         showLiveNotices: false,
+        showChatSuggestions: true,
         disableTransitionalAnimations: false,
       });
     }
@@ -362,6 +365,7 @@ describe('WorkspacePreferences persistence & sanitization', () => {
         showAnalysisIndicators: true,
         showGraphTips: true,
         showLiveNotices: true,
+        showChatSuggestions: true,
         disableTransitionalAnimations: true,
       })
     ).toBe(false);
@@ -374,6 +378,7 @@ describe('WorkspacePreferences persistence & sanitization', () => {
       showAnalysisIndicators: false,
       showGraphTips: true,
       showLiveNotices: false,
+      showChatSuggestions: true,
       disableTransitionalAnimations: true,
     };
     expect(writeWorkspacePreferences(next)).toBe(true);
@@ -822,6 +827,7 @@ describe('SettingsPage Appearance toggle', () => {
     showAnalysisIndicators: false,
     showGraphTips: true,
     showLiveNotices: false,
+    showChatSuggestions: true,
     disableTransitionalAnimations: false,
   };
 
@@ -942,6 +948,7 @@ describe('SettingsPage Appearance toggle', () => {
       showAnalysisIndicators: false,
       showGraphTips: true,
       showLiveNotices: false,
+      showChatSuggestions: true,
       disableTransitionalAnimations: true,
     });
   });

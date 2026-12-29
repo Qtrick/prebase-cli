@@ -71,7 +71,38 @@
 .analysis-issue-title button:hover { text-decoration: underline; }
 .analysis-issues p, .analysis-issues small { color: var(--text-secondary); font-size: 12px; line-height: 1.6; margin-top: 7px; overflow-wrap: anywhere; }
 .workspace-empty { padding: 30px 0; color: var(--text-secondary); font-size: 13px; }
-.nav-count { margin-left: auto; color: var(--text-secondary); background: var(--bg-surface); border-radius: 4px; padding: 1px 5px; font-size: 11px; }
+.nav-count {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 18px;
+  min-width: 18px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+  color: var(--text-secondary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+}
+.nav-count.is-positive {
+  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.45);
+}
+:root[data-theme="light"] .nav-count.is-positive {
+  color: #92400e;
+  background: #fef3c7;
+  border-color: rgba(217, 119, 6, 0.48);
+}
+.nav-count.is-unknown {
+  color: var(--text-muted, var(--text-secondary));
+  background: transparent;
+  border-color: var(--border-subtle);
+}
 .path-explorer-panel { min-width: 0; display: flex; flex-direction: column; height: 100%; font-size: 12px; overflow-y: auto; }
 .path-explorer-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 16px; border-bottom: 1px solid var(--border-subtle); }
 .path-explorer-title { display: flex; align-items: center; gap: 8px; font-weight: 600; }

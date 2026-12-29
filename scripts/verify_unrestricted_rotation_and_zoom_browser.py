@@ -299,8 +299,13 @@ def main():
 
     finally:
         try:
-            proc.send_signal(signal.SIGINT)
-            proc.wait(timeout=5)
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
         except Exception:
             pass
         try:

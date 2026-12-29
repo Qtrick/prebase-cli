@@ -26,7 +26,7 @@ from playwright.sync_api import expect, sync_playwright
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT_DIR / "scripts"))
-from browser_test_helpers import resolve_prebase_binary  # noqa: E402
+from browser_test_helpers import resolve_prebase_binary, stop_server_process, wait_for_bootstrap_url_from_pipe  # noqa: E402
 
 BIN = resolve_prebase_binary(ROOT_DIR)
 OUT_DIR = ROOT_DIR / "test-results" / "campaign39-browser"
@@ -87,23 +87,6 @@ def create_c39_fixture() -> tuple[Path, str, str]:
     return repo, base_sha, head_sha
 
 
-def wait_for_bootstrap_url(proc: subprocess.Popen, timeout_s: float = 20.0) -> str:
-    deadline = time.time() + timeout_s
-    lines: list[str] = []
-    while time.time() < deadline:
-        line = proc.stdout.readline()
-        if not line:
-            if proc.poll() is not None:
-                raise RuntimeError(f"Server exited early: {''.join(lines)}")
-            time.sleep(0.05)
-            continue
-        lines.append(line)
-        m = re.search(r"(http://127\.0\.0\.1:\d+/\?bootstrap=[A-Za-z0-9_-]+[^\s]*)", line)
-        if m:
-            return m.group(1)
-    raise TimeoutError(f"Timed out waiting for bootstrap URL; output: {''.join(lines)}")
-
-
 def verify_cli(repo: Path, base_sha: str, head_sha: str) -> None:
     co = subprocess.run(
         [str(BIN), "--json", "cochange", "area_a/alpha.ts", "--repo", str(repo), "--commits", "200", "--min-support", "2"],
@@ -146,7 +129,7 @@ def main() -> None:
             text=True,
         )
         try:
-            url = wait_for_bootstrap_url(proc)
+            url = wait_for_bootstrap_url_from_pipe(proc)
             ok(f"Server started for C39 browser verification on port {port}")
             with sync_playwright() as p:
                 browser = p.chromium.launch(headless=True)
@@ -211,11 +194,7 @@ def main() -> None:
                 page.screenshot(path=str(OUT_DIR / "c39_1024_dark_narrow.png"))
                 browser.close()
         finally:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+            stop_server_process(proc, timeout_s=5.0)
     finally:
         shutil.rmtree(repo, ignore_errors=True)
 

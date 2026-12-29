@@ -1,0 +1,20 @@
+{
+  "name": "@prebase/cli-linux-x64-gnu",
+  "version": "0.1.0",
+  "description": "PreBase CLI native binary for Linux x86_64 (glibc)",
+  "license": "Apache-2.0",
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "libc": [
+    "glibc"
+  ],
+  "files": [
+    "bin/prebase",
+    "LICENSE",
+    "NOTICE.md"
+  ]
+}

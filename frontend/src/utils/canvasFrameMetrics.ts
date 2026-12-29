@@ -32,18 +32,24 @@ export function measureCanvasFrameMetrics(
   }
 
   const rawDpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
-  const dpr = Math.min(Math.max(0.5, rawDpr), maxDpr);
+  const maxSafeDpr = Math.min(maxDpr, MAX_BACKING_DIM / cssWidth, MAX_BACKING_DIM / cssHeight);
+  const dpr = Math.min(Math.max(0.5, rawDpr), maxSafeDpr);
 
   const dpBox = (entry as ResizeObserverEntry & {
     devicePixelContentBoxSize?: ReadonlyArray<{ inlineSize: number; blockSize: number }>;
   })?.devicePixelContentBoxSize?.[0];
 
-  const rawBackingW = dpBox && dpBox.inlineSize > 0
+  let rawBackingW = dpBox && dpBox.inlineSize > 0
     ? Math.round(dpBox.inlineSize)
     : Math.round(cssWidth * dpr);
-  const rawBackingH = dpBox && dpBox.blockSize > 0
+  let rawBackingH = dpBox && dpBox.blockSize > 0
     ? Math.round(dpBox.blockSize)
     : Math.round(cssHeight * dpr);
+
+  if (rawBackingW > MAX_BACKING_DIM || rawBackingH > MAX_BACKING_DIM || (dpBox && rawDpr > maxDpr)) {
+    rawBackingW = Math.round(cssWidth * dpr);
+    rawBackingH = Math.round(cssHeight * dpr);
+  }
 
   const backingWidth = Math.max(1, Math.min(MAX_BACKING_DIM, rawBackingW));
   const backingHeight = Math.max(1, Math.min(MAX_BACKING_DIM, rawBackingH));

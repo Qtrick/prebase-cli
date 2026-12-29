@@ -23,6 +23,8 @@ import time
 from playwright.sync_api import expect, sync_playwright
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT_DIR / "scripts"))
+from browser_test_helpers import redact_bootstrap_url  # noqa: E402
 RELEASE_BIN = ROOT_DIR / "target" / "release" / ("prebase.exe" if os.name == "nt" else "prebase")
 DEBUG_BIN = ROOT_DIR / "target" / "debug" / ("prebase.exe" if os.name == "nt" else "prebase")
 BIN = Path(os.environ.get("PREBASE_BIN") or (RELEASE_BIN if RELEASE_BIN.exists() else DEBUG_BIN))
@@ -114,14 +116,14 @@ def wait_for_bootstrap_url(proc: subprocess.Popen, timeout_s: float = 20.0) -> s
         line = proc.stdout.readline()
         if not line:
             if proc.poll() is not None:
-                raise RuntimeError(f"Server exited early: {''.join(lines)}")
+                raise RuntimeError(f"Server exited early: {redact_bootstrap_url(''.join(lines))}")
             time.sleep(0.05)
             continue
         lines.append(line)
         m = re.search(r"(http://127\.0\.0\.1:\d+/\?bootstrap=[A-Za-z0-9_-]+[^\s]*)", line)
         if m:
             return m.group(1)
-    raise TimeoutError(f"Timed out waiting for bootstrap URL; output: {''.join(lines)}")
+    raise TimeoutError(f"Timed out waiting for bootstrap URL; output: {redact_bootstrap_url(''.join(lines))}")
 
 
 def main() -> None:

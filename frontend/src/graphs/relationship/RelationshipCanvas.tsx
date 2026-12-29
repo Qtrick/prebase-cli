@@ -395,10 +395,15 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
       liveMetricsRef.current = metrics;
       const intW = Math.round(metrics.cssWidth);
       const intH = Math.round(metrics.cssHeight);
-      if (prev.valid && (prev.cssWidth !== metrics.cssWidth || prev.cssHeight !== metrics.cssHeight)) {
-        // Commit measured dimensions before presenting the corresponding layout.
-        // A layout effect below paints that committed geometry before composition.
-      } else if (prev.backingWidth !== metrics.backingWidth || prev.backingHeight !== metrics.backingHeight) {
+      if (
+        prev.valid &&
+        (prev.cssWidth !== metrics.cssWidth ||
+          prev.cssHeight !== metrics.cssHeight ||
+          prev.backingWidth !== metrics.backingWidth ||
+          prev.backingHeight !== metrics.backingHeight)
+      ) {
+        // Always schedule a repaint when logical CSS or backing dimensions change,
+        // even if rounded integer `dimensions` stays unchanged across fractional steps.
         requestRender();
       }
       setDimensions((cur) => (cur.width === intW && cur.height === intH ? cur : { width: intW, height: intH }));
@@ -420,12 +425,23 @@ export const RelationshipCanvas: React.FC<RelationshipCanvasProps> = ({
       handleMetrics(measureCanvasFrameMetrics(el));
     });
 
+    const handleTransitionSettle = (ev: TransitionEvent) => {
+      if (ev.propertyName === 'width' || ev.propertyName === 'flex-basis' || ev.propertyName === 'max-width') {
+        handleMetrics(measureCanvasFrameMetrics(el));
+      }
+    };
+    const workspaceRoot = el.closest('.workspace-container') ?? document;
+    workspaceRoot.addEventListener('transitionend', handleTransitionSettle as EventListener);
+    workspaceRoot.addEventListener('transitioncancel', handleTransitionSettle as EventListener);
+
     // Initial measurement
     handleMetrics(measureCanvasFrameMetrics(el));
 
     return () => {
       ro.disconnect();
       unsubDpr();
+      workspaceRoot.removeEventListener('transitionend', handleTransitionSettle as EventListener);
+      workspaceRoot.removeEventListener('transitioncancel', handleTransitionSettle as EventListener);
     };
   }, [requestRender, hasActiveCanvas]);
 

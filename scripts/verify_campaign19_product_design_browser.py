@@ -177,15 +177,28 @@ def main() -> int:
                 # C04/C10: Park pointer outside canvas and collapse/reopen left sidebar at DPR=2
                 page.mouse.move(20, 20)
                 page.get_by_role('button', name='Collapse repository inspector', exact=True).click()
-                page.wait_for_timeout(400)
-                m_closed = page.evaluate("""() => {
+                m_closed = poll_until(page, """() => {
                     const c = document.querySelector('.relationship-canvas');
+                    const d = window.__prebaseRelationshipDebug;
+                    if (!c || !d) return null;
                     const r = c.getBoundingClientRect();
+                    if (r.width <= 0 || r.height <= 0) return null;
+                    const rx = c.width / r.width;
+                    const ry = c.height / r.height;
+                    if (Math.abs(rx - ry) >= 0.02 || Math.abs(d.dimensions.width - r.width) >= 1.5 || Math.abs(d.canvas.width - c.width) >= 1) {
+                        return null;
+                    }
                     return { cssW: r.width, cssH: r.height, bmpW: c.width, bmpH: c.height };
-                }""")
+                }""", timeout_s=5.0)
                 assert abs((m_closed['bmpW'] / m_closed['cssW']) - (m_closed['bmpH'] / m_closed['cssH'])) < 0.02, m_closed
                 page.get_by_role('button', name='Show repository inspector', exact=True).click()
-                page.wait_for_timeout(400)
+                poll_until(page, """() => {
+                    const c = document.querySelector('.relationship-canvas');
+                    const d = window.__prebaseRelationshipDebug;
+                    if (!c || !d) return false;
+                    const r = c.getBoundingClientRect();
+                    return Math.abs((c.width / r.width) - (c.height / r.height)) < 0.02 && Math.abs(d.dimensions.width - r.width) < 1.5;
+                }""", timeout_s=5.0)
 
                 # C02: Narrow viewport 1020x840 keeps exit X visible & undistorted
                 page.set_viewport_size({'width': 1020, 'height': 840})

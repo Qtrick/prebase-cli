@@ -25,7 +25,7 @@ cp "$TARGET_DIR/prebase" "$STAGE_DIR/prebase"
 chmod 755 "$STAGE_DIR/prebase"
 cp "$ROOT_DIR/LICENSE" "$STAGE_DIR/LICENSE"
 cp "$ROOT_DIR/NOTICE.md" "$STAGE_DIR/NOTICE.md"
-tar -czf "$PACKAGE_PATH" -C "$STAGE_DIR" prebase LICENSE NOTICE.md
+COPYFILE_DISABLE=1 tar -czf "$PACKAGE_PATH" -C "$STAGE_DIR" prebase LICENSE NOTICE.md
 
 # Verify archive integrity, exact member allowlist, and non-emptiness
 ACTUAL_MEMBERS="$(tar -tzf "$PACKAGE_PATH" | sed 's|^\./||' | LC_ALL=C sort)"
@@ -46,6 +46,13 @@ else
     echo "Error: neither sha256sum nor shasum is available to compute SHA256 checksum." >&2
     exit 1
 fi
+
+echo "--> Validating package & updating distribution manifest..."
+python3 "$ROOT_DIR/scripts/generate_distribution.py" \
+    --assets-dir "$DIST_DIR" \
+    --out-dir "$DIST_DIR" \
+    --manifest-name "release-manifest.local.json" \
+    --version "$VERSION"
 
 echo "==> Package created:"
 echo "    Archive:  ${PACKAGE_PATH}"

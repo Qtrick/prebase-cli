@@ -1,0 +1,14 @@
+PackageIdentifier: Qtrick.PreBase
+PackageVersion: 0.1.0
+InstallerLocale: en-US
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+  - RelativeFilePath: prebase.exe
+    PortableCommandAlias: prebase
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/Qtrick/prebase-cli/releases/download/v0.1.0/prebase-windows-x86_64.zip
+    InstallerSha256: PENDING_SHA256_X86_64_PC_WINDOWS_MSVC
+ManifestType: installer
+ManifestVersion: 1.6.0
