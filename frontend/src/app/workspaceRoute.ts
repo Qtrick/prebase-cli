@@ -15,13 +15,26 @@ export interface WorkspaceRouteState {
 
 const MAX_PARAM_LEN = 512;
 
+function hasUnsafePathShape(candidate: string): boolean {
+  if (!candidate || candidate.trim().length === 0 || candidate.length > MAX_PARAM_LEN) return true;
+  if (candidate.includes('\0') || /[\x00-\x1f\x7f]/.test(candidate)) return true;
+  const trimmed = candidate.trimStart();
+  if (trimmed.startsWith('/') || trimmed.startsWith('\\')) return true;
+  if (/^[A-Za-z]:/.test(trimmed)) return true;
+  const segments = candidate.split(/[\\/]/);
+  return segments.some((s) => s === '..');
+}
+
 function isSafeRelativeFocus(val: string | null): string | null {
-  if (!val || val.length > MAX_PARAM_LEN) return null;
-  if (val.includes('\0') || /[\r\n]/.test(val)) return null;
-  if (val.startsWith('/') || val.startsWith('\\')) return null;
-  if (/^[A-Za-z]:/.test(val)) return null;
-  const segments = val.split(/[\\/]/);
-  if (segments.some((s) => s === '..')) return null;
+  if (!val || hasUnsafePathShape(val)) return null;
+  if (val.includes('%')) {
+    try {
+      const decodedOnce = decodeURIComponent(val);
+      if (hasUnsafePathShape(decodedOnce)) return null;
+    } catch {
+      // Malformed percent sequence is treated as literal; already checked by hasUnsafePathShape.
+    }
+  }
   return val;
 }
 
@@ -30,7 +43,7 @@ function isSafeRevParam(val: string | null): string | null {
   const trimmed = val.trim();
   if (!trimmed || trimmed.length > 128) return null;
   if (trimmed.startsWith('-') || /\s/.test(trimmed)) return null;
-  if (trimmed.includes('..') || /[\0\r\n]/.test(trimmed)) return null;
+  if (trimmed.includes('..') || /[\x00-\x1f\x7f]/.test(trimmed)) return null;
   return trimmed;
 }
 
@@ -48,6 +61,7 @@ export function parseWorkspaceRoute(search: string): WorkspaceRouteState {
   try {
     const params = new URLSearchParams(search);
     const view = params.get('view');
+    const net = params.get('net');
     const dest = params.get('destination');
     const layout = params.get('layout');
     const settings = params.get('settings');
@@ -55,9 +69,11 @@ export function parseWorkspaceRoute(search: string): WorkspaceRouteState {
     const area = isSafeRelativeFocus(params.get('area'));
     const rev = isSafeRevParam(params.get('rev'));
 
-    const networkViewMode: '3d' | '2d' = view === '2d' ? '2d' : '3d';
     const lastCenter: 'network' | 'history' =
       view === 'temporal' || dest === 'history' ? 'history' : 'network';
+
+    const networkViewMode: '3d' | '2d' =
+      view === '2d' || (view === 'temporal' && net === '2d') ? '2d' : '3d';
 
     let destination: WorkspaceDestination = lastCenter;
     if (dest === 'network' || dest === 'history' || dest === 'analysis' || dest === 'settings') {
@@ -65,10 +81,11 @@ export function parseWorkspaceRoute(search: string): WorkspaceRouteState {
     }
 
     const network2dView: Network2DView | null =
-      layout === 'relationships' || layout === 'areas' ? layout : null;
+      networkViewMode === '2d' && (layout === 'relationships' || layout === 'areas') ? layout : null;
 
     const settingsCategory: SettingsCategory =
-      settings === 'ai' || settings === 'appearance' || settings === 'graph' || settings === 'analysis'
+      destination === 'settings' &&
+      (settings === 'ai' || settings === 'appearance' || settings === 'graph' || settings === 'analysis')
         ? settings
         : 'ai';
 
@@ -96,8 +113,14 @@ export function serializeWorkspaceRoute(
 
   if (state.lastCenter === 'history' || state.destination === 'history') {
     params.set('view', 'temporal');
+    if (state.networkViewMode === '2d') {
+      params.set('net', '2d');
+    } else {
+      params.delete('net');
+    }
   } else {
     params.set('view', state.networkViewMode);
+    params.delete('net');
   }
 
   if (state.destination === 'analysis' || state.destination === 'settings') {
@@ -113,7 +136,7 @@ export function serializeWorkspaceRoute(
   }
 
   if (state.destination === 'settings') {
-    params.set('settings', state.settingsCategory !== 'ai' ? state.settingsCategory : 'ai');
+    params.set('settings', state.settingsCategory);
   } else {
     params.delete('settings');
   }

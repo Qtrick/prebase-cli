@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
 import pathlib
@@ -86,10 +87,26 @@ def compute_sha256(path: pathlib.Path) -> str:
 
 def parse_sha256_file(sha_path: pathlib.Path) -> tuple[str, str]:
     content = sha_path.read_text(encoding="utf-8").strip()
-    m = re.match(r"^([0-9a-fA-F]{64})\s+\*?(.+)$", content)
+    if not content or "\n" in content or "\r" in content:
+        raise ValueError(f"Malformed sha256 file: {sha_path}")
+    m = re.match(r"^([0-9a-fA-F]{64})\s+\*?([^\r\n]+)$", content)
     if not m:
         raise ValueError(f"Malformed sha256 file: {sha_path}")
     return m.group(1).lower(), m.group(2).strip()
+
+
+def _validate_archive_member_path(raw_name: str, clean_name: str, archive_path: pathlib.Path) -> None:
+    if (
+        not clean_name
+        or "\x00" in raw_name
+        or "\\" in raw_name
+        or raw_name.startswith("/")
+        or clean_name.startswith("/")
+        or clean_name.startswith("./")
+        or re.match(r"^[A-Za-z]:", clean_name)
+        or ".." in pathlib.PurePosixPath(clean_name).parts
+    ):
+        raise ValueError(f"Unsafe archive member path in {archive_path}: {raw_name}")
 
 
 def validate_archive_members(
@@ -106,8 +123,7 @@ def validate_archive_members(
                 if m.issym() or m.islnk() or not m.isreg():
                     raise ValueError(f"Forbidden non-regular/link member in {archive_path}: {m.name}")
                 clean = m.name[2:] if m.name.startswith("./") else m.name
-                if clean.startswith("/") or ".." in pathlib.PurePosixPath(clean).parts:
-                    raise ValueError(f"Unsafe archive member path in {archive_path}: {m.name}")
+                _validate_archive_member_path(m.name, clean, archive_path)
                 if clean == expected_bin and not (m.mode & stat.S_IXUSR):
                     raise ValueError(f"Executable bit missing on {clean} in {archive_path}")
                 names.append(clean)
@@ -119,12 +135,15 @@ def validate_archive_members(
             infos = zf.infolist()
             names = []
             for info in infos:
-                # External attr symlink bit 0o120000
-                if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                if info.is_dir() or (info.external_attr & 0x10) != 0:
+                    raise ValueError(f"Forbidden directory member in {archive_path}: {info.filename}")
+                mode_type = (info.external_attr >> 16) & 0o170000
+                if mode_type == 0o120000:
                     raise ValueError(f"Forbidden symlink member in {archive_path}: {info.filename}")
-                clean = info.filename
-                if clean.startswith("/") or ".." in pathlib.PurePosixPath(clean).parts:
-                    raise ValueError(f"Unsafe zip member path in {archive_path}: {info.filename}")
+                if mode_type not in (0, 0o100000):
+                    raise ValueError(f"Forbidden non-regular member in {archive_path}: {info.filename}")
+                clean = info.filename[2:] if info.filename.startswith("./") else info.filename
+                _validate_archive_member_path(info.filename, clean, archive_path)
                 names.append(clean)
             if sorted(names) != expected:
                 raise ValueError(f"Unexpected zip members in {archive_path}: {sorted(names)} != {expected}")
@@ -134,7 +153,20 @@ def validate_archive_members(
 
 def verify_and_collect_assets(assets_dir: pathlib.Path, version: str, strict_all: bool) -> dict[str, dict[str, Any]]:
     results: dict[str, dict[str, Any]] = {}
-    all_files = {p.name: p for p in assets_dir.rglob("*") if p.is_file()}
+    all_files: dict[str, pathlib.Path] = {}
+    expected_archive_names = {
+        name
+        for spec in TARGETS.values()
+        for name in ([spec["archive"]] + [a.format(version=version) for a in spec["archive_aliases"]])
+    }
+    for p in sorted(assets_dir.rglob("*")):
+        if p.is_symlink():
+            raise ValueError(f"Forbidden symlink asset in {assets_dir}: {p}")
+        if not p.is_file():
+            continue
+        if p.name in expected_archive_names and p.name in all_files:
+            raise ValueError(f"Duplicate archive filename {p.name} in {assets_dir}: {all_files[p.name]} and {p}")
+        all_files[p.name] = p
 
     for triple, spec in TARGETS.items():
         candidates = [spec["archive"]] + [a.format(version=version) for a in spec["archive_aliases"]]
@@ -297,12 +329,86 @@ def write_distribution_artifacts(
     return manifest_path
 
 
+def _write_synthetic_tar_gz(
+    archive_path: pathlib.Path,
+    entries: list[tuple[str, bytes, int, int, str]],
+) -> None:
+    """Deterministically build a tar.gz archive from explicit TarInfo metadata (host-chmod independent)."""
+    with tarfile.open(archive_path, "w:gz") as tf:
+        for name, payload, mode, mtype, linkname in entries:
+            info = tarfile.TarInfo(name=name)
+            info.type = mtype
+            info.mode = mode
+            info.mtime = 0
+            info.uid = 0
+            info.gid = 0
+            info.uname = ""
+            info.gname = ""
+            if linkname:
+                info.linkname = linkname
+            if mtype == tarfile.REGTYPE:
+                info.size = len(payload)
+                tf.addfile(info, io.BytesIO(payload))
+            else:
+                info.size = 0
+                tf.addfile(info)
+
+
+def _write_synthetic_zip(
+    archive_path: pathlib.Path,
+    entries: list[tuple[str, bytes, int]],
+) -> None:
+    """Deterministically build a zip archive from explicit ZipInfo metadata."""
+    with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, payload, ext_attr in entries:
+            zi = zipfile.ZipInfo(name, date_time=(2026, 1, 1, 0, 0, 0))
+            zi.external_attr = ext_attr
+            zf.writestr(zi, payload)
+
+
+def _write_sha256_sidecar(archive_path: pathlib.Path, recorded_name: str | None = None) -> None:
+    sha = compute_sha256(archive_path)
+    name = recorded_name if recorded_name is not None else archive_path.name
+    (archive_path.parent / f"{archive_path.name}.sha256").write_text(f"{sha}  {name}\n", encoding="utf-8")
+
+
+def _build_valid_synthetic_assets(
+    assets_dir: pathlib.Path,
+    lic_bytes: bytes,
+    notice_bytes: bytes,
+) -> None:
+    if assets_dir.exists():
+        shutil.rmtree(assets_dir)
+    assets_dir.mkdir(parents=True)
+    for spec in TARGETS.values():
+        arch_path = assets_dir / spec["archive"]
+        if spec["format"] == "tar.gz":
+            _write_synthetic_tar_gz(
+                arch_path,
+                [
+                    (spec["bin"], b"#!/bin/sh\necho prebase 0.1.0\n", 0o755, tarfile.REGTYPE, ""),
+                    ("LICENSE", lic_bytes, 0o644, tarfile.REGTYPE, ""),
+                    ("NOTICE.md", notice_bytes, 0o644, tarfile.REGTYPE, ""),
+                ],
+            )
+        else:
+            _write_synthetic_zip(
+                arch_path,
+                [
+                    (spec["bin"], b"MZ\x90\x00prebase-synthetic\n", 0o100755 << 16),
+                    ("LICENSE", lic_bytes, 0o100644 << 16),
+                    ("NOTICE.md", notice_bytes, 0o100644 << 16),
+                ],
+            )
+        _write_sha256_sidecar(arch_path)
+
+
 def run_self_test() -> None:
     version = read_cargo_version()
     lic_bytes = (ROOT / "LICENSE").read_bytes()
     notice_bytes = (ROOT / "NOTICE.md").read_bytes()
 
-    # Check npm launcher & all 4 platform package manifests stay version-aligned & free of postinstall hooks
+    # P41.10: Check npm launcher & all 4 platform package manifests stay version-aligned & free of postinstall hooks
     launcher_pkg = json.loads((ROOT / "packaging" / "npm" / "prebase-cli" / "package.json").read_text(encoding="utf-8"))
     assert launcher_pkg["version"] == version, f"npm version {launcher_pkg['version']} != {version}"
     assert launcher_pkg["license"] == LICENSE_SPDX
@@ -317,36 +423,25 @@ def run_self_test() -> None:
         assert "postinstall" not in pjson.get("scripts", {}), f"{pdir} must not define postinstall"
         assert opt_deps.get(pjson["name"]) == version, f"optionalDependencies mismatch for {pjson['name']}"
 
+    def expect_error(assets_dir: pathlib.Path, exc_type: type[Exception], msg_substr: str) -> None:
+        try:
+            verify_and_collect_assets(assets_dir, version, strict_all=True)
+        except exc_type as exc:
+            assert msg_substr in str(exc), f"Expected {msg_substr!r} in {exc!r}"
+            return
+        raise AssertionError(f"Expected {exc_type.__name__} containing {msg_substr!r}")
+
     with tempfile.TemporaryDirectory(prefix="prebase-dist-selftest-") as tmp:
         tmp_path = pathlib.Path(tmp)
         assets_dir = tmp_path / "assets"
-        assets_dir.mkdir()
-        stage = tmp_path / "stage"
-        stage.mkdir()
 
-        # Build synthetic valid archives for all 4 targets
+        # P41.1: Build deterministic synthetic valid archives for all 4 targets
+        _build_valid_synthetic_assets(assets_dir, lic_bytes, notice_bytes)
         for triple, spec in TARGETS.items():
-            sub = stage / triple
-            sub.mkdir()
-            bpath = sub / spec["bin"]
-            bpath.write_bytes(b"#!/bin/sh\necho prebase 0.1.0\n")
             if spec["format"] == "tar.gz":
-                os.chmod(bpath, 0o755)
-            (sub / "LICENSE").write_bytes(lic_bytes)
-            (sub / "NOTICE.md").write_bytes(notice_bytes)
-
-            arch_path = assets_dir / spec["archive"]
-            if spec["format"] == "tar.gz":
-                with tarfile.open(arch_path, "w:gz") as tf:
-                    for item in (spec["bin"], "LICENSE", "NOTICE.md"):
-                        tf.add(sub / item, arcname=item)
-            else:
-                with zipfile.ZipFile(arch_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                    for item in (spec["bin"], "LICENSE", "NOTICE.md"):
-                        zf.write(sub / item, arcname=item)
-            sha = compute_sha256(arch_path)
-            (assets_dir / f"{spec['archive']}.sha256").write_text(f"{sha}  {spec['archive']}\n", encoding="utf-8")
-
+                with tarfile.open(assets_dir / spec["archive"], "r:gz") as tf:
+                    bin_info = tf.getmember(spec["bin"])
+                    assert bin_info.isreg() and (bin_info.mode & stat.S_IXUSR), f"Missing +x metadata on {triple}"
         collected = verify_and_collect_assets(assets_dir, version, strict_all=True)
         assert len(collected) == 4
         formula = render_homebrew_formula(version, collected)
@@ -355,37 +450,193 @@ def run_self_test() -> None:
         winget = render_winget_manifests(version, collected)
         assert "PENDING_SHA256" not in winget["Qtrick.PreBase.installer.yaml"]
 
-        # Negative test 1: tampered archive must fail checksum check
+        # P41.2: Unix binary mode 0o644 with valid SHA-256 -> rejected specifically for missing execute bit
+        _build_valid_synthetic_assets(assets_dir, lic_bytes, notice_bytes)
+        bad_mode_tar = assets_dir / "prebase-macos-aarch64.tar.gz"
+        _write_synthetic_tar_gz(
+            bad_mode_tar,
+            [
+                ("prebase", b"#!/bin/sh\necho prebase\n", 0o644, tarfile.REGTYPE, ""),
+                ("LICENSE", lic_bytes, 0o644, tarfile.REGTYPE, ""),
+                ("NOTICE.md", notice_bytes, 0o644, tarfile.REGTYPE, ""),
+            ],
+        )
+        _write_sha256_sidecar(bad_mode_tar)
+        expect_error(assets_dir, ValueError, "Executable bit missing")
+
+        # P41.3: Tampered archive after hash generation -> SHA-256 mismatch
+        _build_valid_synthetic_assets(assets_dir, lic_bytes, notice_bytes)
         tar_path = assets_dir / "prebase-linux-x86_64.tar.gz"
         tar_path.write_bytes(tar_path.read_bytes() + b"\x00")
-        try:
-            verify_and_collect_assets(assets_dir, version, strict_all=True)
-            raise AssertionError("Tampered archive unexpectedly passed verification")
-        except ValueError as exc:
-            assert "SHA-256 mismatch" in str(exc)
+        expect_error(assets_dir, ValueError, "SHA-256 mismatch")
 
-        # Negative test 2: unexpected archive member must fail allowlist check
-        bad_dir = tmp_path / "bad"
-        bad_dir.mkdir()
-        (bad_dir / "prebase").write_bytes(b"bin")
-        os.chmod(bad_dir / "prebase", 0o755)
-        (bad_dir / "LICENSE").write_bytes(lic_bytes)
-        (bad_dir / "NOTICE.md").write_bytes(notice_bytes)
-        (bad_dir / "evil.txt").write_bytes(b"bad")
-        bad_tar = assets_dir / "prebase-linux-x86_64.tar.gz"
-        with tarfile.open(bad_tar, "w:gz") as tf:
-            for item in ("prebase", "LICENSE", "NOTICE.md", "evil.txt"):
-                tf.add(bad_dir / item, arcname=item)
-        (assets_dir / "prebase-linux-x86_64.tar.gz.sha256").write_text(
-            f"{compute_sha256(bad_tar)}  prebase-linux-x86_64.tar.gz\n", encoding="utf-8"
+        # P41.4: Valid hash + extra member (tar & zip) -> rejected for unexpected member
+        _build_valid_synthetic_assets(assets_dir, lic_bytes, notice_bytes)
+        extra_tar = assets_dir / "prebase-linux-x86_64.tar.gz"
+        _write_synthetic_tar_gz(
+            extra_tar,
+            [
+                ("prebase", b"bin", 0o755, tarfile.REGTYPE, ""),
+                ("LICENSE", lic_bytes, 0o644, tarfile.REGTYPE, ""),
+                ("NOTICE.md", notice_bytes, 0o644, tarfile.REGTYPE, ""),
+                ("evil.txt", b"bad", 0o644, tarfile.REGTYPE, ""),
+            ],
         )
-        try:
-            verify_and_collect_assets(assets_dir, version, strict_all=True)
-            raise AssertionError("Archive with unexpected member unexpectedly passed")
-        except ValueError as exc:
-            assert "Unexpected archive members" in str(exc)
+        _write_sha256_sidecar(extra_tar)
+        expect_error(assets_dir, ValueError, "Unexpected archive members")
 
-        # Check npm launcher syntax & node check if node present
+        _build_valid_synthetic_assets(assets_dir, lic_bytes, notice_bytes)
+        extra_zip = assets_dir / "prebase-windows-x86_64.zip"
+        _write_synthetic_zip(
+            extra_zip,
+            [
+                ("prebase.exe", b"bin", 0o100755 << 16),
+                ("LICENSE", lic_bytes, 0o100644 << 16),
+                ("NOTICE.md", notice_bytes, 0o100644 << 16),
+                ("extra.txt", b"bad", 0o100644 << 16),
+            ],
+        )
+        _write_sha256_sidecar(extra_zip)
+        expect_error(assets_dir, ValueError, "Unexpected zip members")
+
+        # P41.5: Missing LICENSE, NOTICE.md, or binary
+        for missing_item in ("LICENSE", "NOTICE.md", "prebase"):
+            _build_valid_synthetic_assets(assets_dir, lic_bytes, notice_bytes)
+            m_tar = assets_dir / "prebase-linux-x86_64.tar.gz"
+            entries = [
+                (name, data, mode, tarfile.REGTYPE, "")
+                for name, data, mode in (
+                    ("prebase", b"bin", 0o755),
+                    ("LICENSE", lic_bytes, 0o644),
+                    ("NOTICE.md", notice_bytes, 0o644),
+                )
+                if name != missing_item
+            ]
+            _write_synthetic_tar_gz(m_tar, entries)
+            _write_sha256_sidecar(m_tar)
+            expect_error(assets_dir, ValueError, "Unexpected archive members")
+
+        # P41.6: Duplicate member name / normalized duplicate / directory entry
+        _build_valid_synthetic_assets(assets_dir, lic_bytes, notice_bytes)
+        dup_tar = assets_dir / "prebase-linux-x86_64.tar.gz"
+        _write_synthetic_tar_gz(
+            dup_tar,
+            [
+                ("prebase", b"bin", 0o755, tarfile.REGTYPE, ""),
+                ("./prebase", b"bin2", 0o755, tarfile.REGTYPE, ""),
+                ("LICENSE", lic_bytes, 0o644, tarfile.REGTYPE, ""),
+                ("NOTICE.md", notice_bytes, 0o644, tarfile.REGTYPE, ""),
+            ],
+        )
+        _write_sha256_sidecar(dup_tar)
+        expect_error(assets_dir, ValueError, "Unexpected archive members")
+
+        _build_valid_synthetic_assets(assets_dir, lic_bytes, notice_bytes)
+        dir_tar = assets_dir / "prebase-linux-x86_64.tar.gz"
+        _write_synthetic_tar_gz(
+            dir_tar,
+            [
+                ("prebase", b"", 0o755, tarfile.DIRTYPE, ""),
+                ("LICENSE", lic_bytes, 0o644, tarfile.REGTYPE, ""),
+                ("NOTICE.md", notice_bytes, 0o644, tarfile.REGTYPE, ""),
+            ],
+        )
+        _write_sha256_sidecar(dir_tar)
+        expect_error(assets_dir, ValueError, "Forbidden non-regular/link member")
+
+        _build_valid_synthetic_assets(assets_dir, lic_bytes, notice_bytes)
+        dir_zip = assets_dir / "prebase-windows-x86_64.zip"
+        _write_synthetic_zip(
+            dir_zip,
+            [
+                ("prebase.exe/", b"", 0o040755 << 16),
+                ("LICENSE", lic_bytes, 0o100644 << 16),
+                ("NOTICE.md", notice_bytes, 0o100644 << 16),
+            ],
+        )
+        _write_sha256_sidecar(dir_zip)
+        expect_error(assets_dir, ValueError, "Forbidden directory member")
+
+        # P41.7: TAR symlink & hardlink, ZIP symlink
+        for link_type in (tarfile.SYMTYPE, tarfile.LNKTYPE):
+            _build_valid_synthetic_assets(assets_dir, lic_bytes, notice_bytes)
+            sym_tar = assets_dir / "prebase-linux-x86_64.tar.gz"
+            _write_synthetic_tar_gz(
+                sym_tar,
+                [
+                    ("prebase", b"", 0o777, link_type, "/etc/passwd"),
+                    ("LICENSE", lic_bytes, 0o644, tarfile.REGTYPE, ""),
+                    ("NOTICE.md", notice_bytes, 0o644, tarfile.REGTYPE, ""),
+                ],
+            )
+            _write_sha256_sidecar(sym_tar)
+            expect_error(assets_dir, ValueError, "Forbidden non-regular/link member")
+
+        _build_valid_synthetic_assets(assets_dir, lic_bytes, notice_bytes)
+        sym_zip = assets_dir / "prebase-windows-x86_64.zip"
+        _write_synthetic_zip(
+            sym_zip,
+            [
+                ("prebase.exe", b"/etc/passwd", 0o120777 << 16),
+                ("LICENSE", lic_bytes, 0o100644 << 16),
+                ("NOTICE.md", notice_bytes, 0o100644 << 16),
+            ],
+        )
+        _write_sha256_sidecar(sym_zip)
+        expect_error(assets_dir, ValueError, "Forbidden symlink member")
+
+        # P41.8: Traversal, absolute path, backslash, drive prefix in TAR and ZIP
+        for bad_name in ("../evil", "/abs/prebase", "sub\\evil", "C:evil"):
+            _build_valid_synthetic_assets(assets_dir, lic_bytes, notice_bytes)
+            bad_t = assets_dir / "prebase-linux-x86_64.tar.gz"
+            _write_synthetic_tar_gz(
+                bad_t,
+                [
+                    (bad_name, b"bin", 0o755, tarfile.REGTYPE, ""),
+                    ("LICENSE", lic_bytes, 0o644, tarfile.REGTYPE, ""),
+                    ("NOTICE.md", notice_bytes, 0o644, tarfile.REGTYPE, ""),
+                ],
+            )
+            _write_sha256_sidecar(bad_t)
+            expect_error(assets_dir, ValueError, "Unsafe archive member path")
+
+            _build_valid_synthetic_assets(assets_dir, lic_bytes, notice_bytes)
+            bad_z = assets_dir / "prebase-windows-x86_64.zip"
+            _write_synthetic_zip(
+                bad_z,
+                [
+                    (bad_name, b"bin", 0o100755 << 16),
+                    ("LICENSE", lic_bytes, 0o100644 << 16),
+                    ("NOTICE.md", notice_bytes, 0o100644 << 16),
+                ],
+            )
+            _write_sha256_sidecar(bad_z)
+            expect_error(assets_dir, ValueError, "Unsafe archive member path")
+
+        # P41.9: Malformed/absent/mismatched SHA sidecar, missing target, duplicate archive filename
+        _build_valid_synthetic_assets(assets_dir, lic_bytes, notice_bytes)
+        (assets_dir / "prebase-linux-x86_64.tar.gz.sha256").write_text("not-a-sha\n", encoding="utf-8")
+        expect_error(assets_dir, ValueError, "Malformed sha256 file")
+
+        _build_valid_synthetic_assets(assets_dir, lic_bytes, notice_bytes)
+        (assets_dir / "prebase-linux-x86_64.tar.gz.sha256").unlink()
+        expect_error(assets_dir, FileNotFoundError, "Missing checksum file")
+
+        _build_valid_synthetic_assets(assets_dir, lic_bytes, notice_bytes)
+        _write_sha256_sidecar(assets_dir / "prebase-linux-x86_64.tar.gz", "wrong-name.tar.gz")
+        expect_error(assets_dir, ValueError, "Checksum filename mismatch")
+
+        _build_valid_synthetic_assets(assets_dir, lic_bytes, notice_bytes)
+        (assets_dir / "prebase-linux-x86_64.tar.gz").unlink()
+        expect_error(assets_dir, FileNotFoundError, "Missing release asset")
+
+        _build_valid_synthetic_assets(assets_dir, lic_bytes, notice_bytes)
+        dup_sub = assets_dir / "nested"
+        dup_sub.mkdir()
+        shutil.copy2(assets_dir / "prebase-linux-x86_64.tar.gz", dup_sub / "prebase-linux-x86_64.tar.gz")
+        expect_error(assets_dir, ValueError, "Duplicate archive filename")
+
+        # P41.10 continued: Check npm launcher syntax & node check if node present
         if shutil.which("node"):
             js = ROOT / "packaging" / "npm" / "prebase-cli" / "bin" / "prebase.js"
             subprocess.run(["node", "--check", str(js)], check=True)

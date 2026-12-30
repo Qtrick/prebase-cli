@@ -455,6 +455,8 @@ export const App: React.FC = () => {
   const [areaMapFocusedAreaId, setAreaMapFocusedAreaId] = useState<string | null>(initialParams.initialFocusArea);
   const initialRevRestoredRef = useRef(false);
   const [pendingInitialRev, setPendingInitialRev] = useState<string | null>(initialParams.initialRev);
+  const pendingInitialRevRef = useRef<string | null>(initialParams.initialRev);
+  pendingInitialRevRef.current = pendingInitialRev;
   const workspacePreferencesRef = useRef(workspacePreferences);
   workspacePreferencesRef.current = workspacePreferences;
   const [preferencePersistenceError, setPreferencePersistenceError] = useState(false);
@@ -773,8 +775,9 @@ export const App: React.FC = () => {
             setLiveRevision(snap.revision);
 
             // Resolve initial or queued CLI navigation focus target once snapshot is available
+            // Defer resolution if an initial ?rev= is still resolving so working tree never invalidates historical-only focus.
             const targetPath = pendingNavFocusRef.current ?? initialParams.initialFocusPath;
-            if (targetPath && !focusResolvedRef.current) {
+            if (targetPath && !focusResolvedRef.current && !pendingInitialRevRef.current) {
               focusResolvedRef.current = true;
               pendingNavFocusRef.current = null;
               const matched = resolveInitialFocusNode(targetPath, snap.nodes);
@@ -1216,9 +1219,10 @@ export const App: React.FC = () => {
           showLiveNotice(`Live update: ${fileNotice} (rev ${newSnap.revision})`);
         }
 
-        // Defect D: Resolve initial or queued CLI navigation focus target once first snapshot is applied
+        // Defect D: Resolve initial or queued CLI navigation focus target once first snapshot is applied.
+        // Defer resolution if an initial ?rev= is still resolving so working tree never invalidates historical-only focus.
         const targetPath = pendingNavFocusRef.current ?? initialParams.initialFocusPath;
-        if (targetPath && !focusResolvedRef.current) {
+        if (targetPath && !focusResolvedRef.current && !pendingInitialRevRef.current) {
           focusResolvedRef.current = true;
           pendingNavFocusRef.current = null;
           const matched = resolveInitialFocusNode(targetPath, newSnap.nodes);
@@ -1231,13 +1235,18 @@ export const App: React.FC = () => {
           }
         }
 
-        // Re-sync selections only when actively viewing the live working tree
-        if (viewContextRef.current.kind === 'working-tree' && !isCompareOpenRef.current) {
+        // Re-sync selections only when actively viewing the live working tree (and no initial rev restore is pending)
+        if (!pendingInitialRevRef.current && viewContextRef.current.kind === 'working-tree' && !isCompareOpenRef.current) {
           setSelectedNode((prev) => reconcileSelectedNodeOnSnapshot(prev, newSnap.nodes));
           setSelectedEdge((prev) => reconcileSelectedEdgeOnSnapshot(prev, newSnap.edges));
           setSelectedAreaIds((prev) =>
             prev.filter((areaId) => reconcileSelectedAreaOnSnapshot(areaId, newSnap.nodes) !== null)
           );
+          setAreaMapFocusedAreaId((prev) => {
+            if (!prev) return null;
+            const nextStruct = deriveRepositoryStructure(newSnap.nodes, newSnap.edges);
+            return nextStruct.areaMap.has(prev) ? prev : null;
+          });
           setSelectedFolderPath((prev) => {
             if (!prev) return null;
             const nextFolders = deriveRepositoryFolders(newSnap.nodes);
@@ -1648,7 +1657,7 @@ export const App: React.FC = () => {
         : selectedNode?.relative_path ?? null;
     const revParam =
       viewContext.kind === 'committed'
-        ? viewContext.fullRef || viewContext.commitId
+        ? viewContext.commitId
         : pendingInitialRev;
     const newSearch = serializeWorkspaceRoute(
       {
@@ -1700,32 +1709,43 @@ export const App: React.FC = () => {
     [activeSnapshot]
   );
 
-  const reconcileSelectionsToSnapshot = useCallback((targetSnap: GraphSnapshot) => {
-    setSelectedNode((prev) => reconcileSelectedNodeOnSnapshot(prev, targetSnap.nodes));
-    setSelectedEdge((prev) => reconcileSelectedEdgeOnSnapshot(prev, targetSnap.edges));
-    setSelectedAreaIds((prev) =>
-      prev.filter((areaId) => reconcileSelectedAreaOnSnapshot(areaId, targetSnap.nodes) !== null)
-    );
-    setSelectedAreaEdge(null);
-    setSelectedCycleGroup(null);
-    setActiveDependencyPath(null);
-    setSelectedFolderPath((prev) => {
-      if (!prev) return null;
-      const nextFolders = deriveRepositoryFolders(targetSnap.nodes);
-      return reconcileFolderPath(prev, nextFolders.folderMap);
-    });
-    setRelationshipFocus((prev) => {
-      if (!prev) return null;
-      if (prev.kind === 'area') {
-        const nextStruct = deriveRepositoryStructure(targetSnap.nodes, targetSnap.edges);
-        return nextStruct.areaMap.has(prev.areaId) ? prev : null;
+  const reconcileSelectionsToSnapshot = useCallback(
+    (targetSnap: GraphSnapshot, { preserveFocus = false }: { preserveFocus?: boolean } = {}) => {
+      if (!preserveFocus) {
+        setSelectedNode((prev) => reconcileSelectedNodeOnSnapshot(prev, targetSnap.nodes));
       }
-      const { nextFocusNodeId, missingNotice } = reconcileFocusNodeOnSnapshot(prev.nodeId, targetSnap.nodes);
-      if (missingNotice) setMissingFocusPath(missingNotice);
-      return nextFocusNodeId ? { kind: 'file', nodeId: nextFocusNodeId } : null;
-    });
-    setFocusHistory((prev) => reconcileFocusHistoryOnSnapshot(prev, targetSnap.nodes));
-  }, []);
+      setSelectedEdge((prev) => reconcileSelectedEdgeOnSnapshot(prev, targetSnap.edges));
+      const nextStruct = deriveRepositoryStructure(targetSnap.nodes, targetSnap.edges);
+      setSelectedAreaIds((prev) =>
+        prev.filter((areaId) => reconcileSelectedAreaOnSnapshot(areaId, targetSnap.nodes) !== null)
+      );
+      setAreaMapFocusedAreaId((prev) => (prev && nextStruct.areaMap.has(prev) ? prev : null));
+      setSelectedAreaEdge(null);
+      setSelectedCycleGroup(null);
+      setActiveDependencyPath(null);
+      if (preserveFocus) {
+        setSelectedFolderPath(null);
+        setFocusHistory([]);
+        return;
+      }
+      setSelectedFolderPath((prev) => {
+        if (!prev) return null;
+        const nextFolders = deriveRepositoryFolders(targetSnap.nodes);
+        return reconcileFolderPath(prev, nextFolders.folderMap);
+      });
+      setRelationshipFocus((prev) => {
+        if (!prev) return null;
+        if (prev.kind === 'area') {
+          return nextStruct.areaMap.has(prev.areaId) ? prev : null;
+        }
+        const { nextFocusNodeId, missingNotice } = reconcileFocusNodeOnSnapshot(prev.nodeId, targetSnap.nodes);
+        if (missingNotice) setMissingFocusPath(missingNotice);
+        return nextFocusNodeId ? { kind: 'file', nodeId: nextFocusNodeId } : null;
+      });
+      setFocusHistory((prev) => reconcileFocusHistoryOnSnapshot(prev, targetSnap.nodes));
+    },
+    []
+  );
 
   const openCommittedRevision = useCallback(
     async (revOrCommit: string, displayLabel: string, fullRef?: string) => {
@@ -1752,7 +1772,7 @@ export const App: React.FC = () => {
 
         const resolvedDisplayRef =
           /^[0-9a-f]{12,64}$/i.test(displayLabel.trim()) &&
-          resolved.commit_id.toLowerCase().startsWith(displayLabel.trim().toLowerCase())
+            resolved.commit_id.toLowerCase().startsWith(displayLabel.trim().toLowerCase())
             ? resolved.short_commit_id
             : displayLabel;
         setCommittedSnapshot(nextSnap);
@@ -1763,8 +1783,25 @@ export const App: React.FC = () => {
           displayRef: resolvedDisplayRef,
           fullRef: fullRef || revOrCommit,
         });
+        pendingInitialRevRef.current = null;
+        setPendingInitialRev(null);
         setPendingBranchLabel(null);
-        reconcileSelectionsToSnapshot(nextSnap);
+        const pendingFocusTarget = pendingNavFocusRef.current ?? initialParams.initialFocusPath;
+        if (pendingFocusTarget && !focusResolvedRef.current) {
+          focusResolvedRef.current = true;
+          pendingNavFocusRef.current = null;
+          const matched = resolveInitialFocusNode(pendingFocusTarget, nextSnap.nodes);
+          if (matched) {
+            setSelectedNode(matched);
+            setFocusNodeId(matched.id);
+            setMissingFocusPath(null);
+          } else {
+            setMissingFocusPath(pendingFocusTarget);
+          }
+          reconcileSelectionsToSnapshot(nextSnap, { preserveFocus: true });
+        } else {
+          reconcileSelectionsToSnapshot(nextSnap);
+        }
         loadedHistoryKeyRef.current = '';
         setSelectedCommit(null);
         setSelectedHistorySegment(null);
@@ -1783,7 +1820,9 @@ export const App: React.FC = () => {
         if (err instanceof Error && err.name === 'AbortError') return;
         if (reqGen !== contextRequestGenRef.current) return;
         setPendingBranchLabel(null);
-        setBranchSwitchError(err instanceof Error ? err.message : 'Failed to load branch');
+        const rawMsg = err instanceof Error ? err.message : 'Failed to load revision';
+        const cleanReason = rawMsg.replace(/^API error \d+ on [^:]+:\s*/, '');
+        setBranchSwitchError(`Could not load revision '${displayLabel}': ${cleanReason}`);
       }
     },
     [loadCommits, reconcileSelectionsToSnapshot]
@@ -1800,23 +1839,44 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (!sessionInitialized || !initialParams.initialRev || initialRevRestoredRef.current) return;
     initialRevRestoredRef.current = true;
-    void openCommittedRevision(
+    const restorePromise = openCommittedRevision(
       initialParams.initialRev,
       initialParams.initialRev,
       initialParams.initialRev
-    ).finally(() => {
+    );
+    const restoreGen = contextRequestGenRef.current;
+    void restorePromise.finally(() => {
+      if (contextRequestGenRef.current !== restoreGen) return;
+      pendingInitialRevRef.current = null;
       setPendingInitialRev(null);
+      // If revision failed to resolve and focus wasn't resolved yet, fall back to resolving against working tree
+      const fallbackFocus = pendingNavFocusRef.current ?? initialParams.initialFocusPath;
+      if (fallbackFocus && !focusResolvedRef.current && snapshotRef.current) {
+        focusResolvedRef.current = true;
+        pendingNavFocusRef.current = null;
+        const matched = resolveInitialFocusNode(fallbackFocus, snapshotRef.current.nodes);
+        if (matched) {
+          setSelectedNode(matched);
+          setFocusNodeId(matched.id);
+          setMissingFocusPath(null);
+        } else {
+          setMissingFocusPath(fallbackFocus);
+        }
+      }
     });
-  }, [sessionInitialized, initialParams.initialRev, openCommittedRevision]);
+  }, [sessionInitialized, initialParams.initialRev, initialParams.initialFocusPath, openCommittedRevision]);
 
   const handleReturnToWorkingTree = useCallback(() => {
     contextAbortRef.current?.abort();
     contextRequestGenRef.current += 1;
+    pendingInitialRevRef.current = null;
+    setPendingInitialRev(null);
     setIsCompareOpen(false);
     setComparison(null);
     setSelectedComparisonEntry(null);
     setPendingBranchLabel(null);
     setBranchSwitchError(null);
+    setMissingFocusPath(null);
     setViewContext({ kind: 'working-tree' });
     setCommittedSnapshot(null);
     if (snapshotRef.current) {
@@ -3762,6 +3822,7 @@ export const App: React.FC = () => {
                     viewContext={viewContext}
                     pendingBranchLabel={pendingBranchLabel}
                     branchSwitchError={branchSwitchError}
+                    onDismissBranchError={() => setBranchSwitchError(null)}
                     onSelectWorkingTree={handleReturnToWorkingTree}
                     onSelectBranch={handleSelectCommittedBranch}
                     onOpenCompare={() => void handleOpenCompare()}
@@ -5044,7 +5105,12 @@ export const App: React.FC = () => {
                               onKeyDown={(e) => {
                                 if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
                                   e.preventDefault();
-                                  handleSelectNetwork2DView(network2DView === 'areas' ? 'relationships' : 'areas');
+                                  const nextView = network2DView === 'areas' ? 'relationships' : 'areas';
+                                  handleSelectNetwork2DView(nextView);
+                                  const targetBtn = e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="radio"]')[
+                                    nextView === 'areas' ? 0 : 1
+                                  ];
+                                  targetBtn?.focus();
                                 }
                               }}
                             >
@@ -5052,6 +5118,7 @@ export const App: React.FC = () => {
                                 type="button"
                                 role="radio"
                                 aria-checked={network2DView === 'areas'}
+                                tabIndex={network2DView === 'areas' ? 0 : -1}
                                 className={`network-2d-mode-btn ${network2DView === 'areas' ? 'active' : ''}`}
                                 title="Area map: explore boundaries across repository"
                                 onClick={() => handleSelectNetwork2DView('areas')}
@@ -5062,6 +5129,7 @@ export const App: React.FC = () => {
                                 type="button"
                                 role="radio"
                                 aria-checked={network2DView === 'relationships'}
+                                tabIndex={network2DView === 'relationships' ? 0 : -1}
                                 className={`network-2d-mode-btn ${network2DView === 'relationships' ? 'active' : ''}`}
                                 title="Relationships: inspect dependencies around selected file or area"
                                 onClick={() => handleSelectNetwork2DView('relationships')}
@@ -5908,13 +5976,12 @@ export const App: React.FC = () => {
               {workspacePreferences.showAnalysisIndicators && (
                 <>
                   <span
-                    className={`nav-count ${
-                      analysisIssueCount === null
-                        ? 'is-unknown'
-                        : analysisIssueCount > 0
-                          ? 'is-positive'
-                          : 'is-zero'
-                    }`}
+                    className={`nav-count ${analysisIssueCount === null
+                      ? 'is-unknown'
+                      : analysisIssueCount > 0
+                        ? 'is-positive'
+                        : 'is-zero'
+                      }`}
                   >
                     {analysisIssueCount === null
                       ? '—'

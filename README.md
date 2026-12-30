@@ -81,11 +81,11 @@ AI features are **disabled by default** and **off unless you configure your own 
 ```
 
 ### Windows (x86_64)
-> **Platform status**: Native Windows x86_64 support (handle-based path containment, Windows ACLs, `LockFileEx` startup locking, process liveness checks, PowerShell build/install scripts, and Windows CI/release workflows) is verified on `windows-latest` CI.
+> **Platform status**: Native Windows x86_64 implementation (handle-based path containment, Windows ACLs, `LockFileEx` startup locking, process liveness checks, PowerShell build/install scripts, and Windows CI/release workflows) is built and tested against `windows-latest` CI; check the CI workflow status on the target commit before use.
 
-### Prebuilt Release Artifacts vs. Source Builds
-- **Prebuilt binaries & distribution templates** (drafted on `v*` release tags; not yet published): `.github/workflows/release.yml` packages `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu` (glibc), and `x86_64-pc-windows-msvc` archives with `LICENSE`, `NOTICE.md`, `.sha256`, and `release-manifest.json`. Staged Homebrew (`packaging/homebrew/Formula/prebase.rb`), WinGet (`packaging/winget/`), and `@prebase/cli` npm wrapper (`packaging/npm/`) manifests live in-repo (unpublished until tagged release). See [docs/implementation/PUBLIC_DISTRIBUTION_READINESS.md](docs/implementation/PUBLIC_DISTRIBUTION_READINESS.md).
-- **Source build & fast developer iteration**: Use `./scripts/install.sh` (or `./scripts/build.sh --install`) for a full optimized release build, or `./scripts/build.sh --dev` / `./scripts/dev.sh` during active frontend development to skip Rust recompilation on frontend edits.
+### Source Builds vs. Staged Distribution Templates
+- **Current installation (from source)**: Use `./scripts/install.sh` (macOS/Linux) or `.\scripts\install.ps1` (Windows), or `./scripts/build.sh --dev` / `./scripts/dev.sh` during active frontend development.
+- **Prebuilt binaries & package templates (not yet publicly published)**: `.github/workflows/release.yml` packages `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu` (glibc), and `x86_64-pc-windows-msvc` archives with `LICENSE`, `NOTICE.md`, `.sha256`, and `release-manifest.json` into a **draft** GitHub Release on `v*` tags only after CI passes. Staged `@prebase/cli` npm wrapper (`packaging/npm/`), Homebrew (`packaging/homebrew/Formula/prebase.rb`), and WinGet (`packaging/winget/`) templates live in-repo as unpublished staging manifests; pushing a tag does **not** automatically publish any public release or package manager channel. See [docs/implementation/PUBLIC_DISTRIBUTION_READINESS.md](docs/implementation/PUBLIC_DISTRIBUTION_READINESS.md).
 
 ```powershell
 # Build & install to %LOCALAPPDATA%\PreBase\bin\prebase.exe

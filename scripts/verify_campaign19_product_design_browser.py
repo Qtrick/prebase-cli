@@ -19,8 +19,11 @@ import time
 from pathlib import Path
 from playwright.sync_api import expect, sync_playwright
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from browser_test_helpers import resolve_prebase_binary, stop_server_process  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
-BIN = Path(os.environ.get('PREBASE_BIN', str(ROOT / ('target/release/prebase.exe' if os.name == 'nt' else 'target/release/prebase'))))
+BIN = resolve_prebase_binary(ROOT)
 OUT = ROOT / 'test-results' / 'campaign19-browser'
 
 
@@ -224,9 +227,7 @@ def main() -> int:
                 assert not errors, f'Unexpected page errors: {errors}'
                 browser.close()
         finally:
-            proc.terminate()
-            proc.wait(timeout=5)
-            log_file.close()
+            stop_server_process(proc, log_fp=log_file)
 
     print('Campaign 19 browser verification PASSED.')
     return 0

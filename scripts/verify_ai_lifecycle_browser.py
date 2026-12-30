@@ -4,14 +4,16 @@ import json
 import os
 from pathlib import Path
 import re
-import select
 import signal
 import socket
 import subprocess
+import sys
 import time
 from playwright.sync_api import expect, sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'scripts'))
+from browser_test_helpers import stop_server_process  # noqa: E402
 OUT = ROOT / 'test-results' / 'campaign07-ai-lifecycle'
 
 
@@ -24,7 +26,8 @@ def main():
     command = ['cargo', 'test', '-p', 'prebase-server', '--test', 'ai_infrastructure_tests', '--locked',
                'campaign07_ai_browser_fixture_server', '--', '--ignored', '--nocapture']
     log = open(OUT / 'fixture-server.log', 'w')
-    proc = subprocess.Popen(command, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    kwargs = {'start_new_session': True} if os.name != 'nt' else {}
+    proc = subprocess.Popen(command, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT, **kwargs)
     base = f'http://127.0.0.1:{port}'
     try:
         deadline = time.monotonic() + 120
@@ -104,11 +107,13 @@ def main():
                 'status': 'passed'}, indent=2))
             browser.close()
     finally:
-        # Terminate only the process group created above, never an existing PreBase daemon.
-        if proc.poll() is None:
-            os.killpg(proc.pid, signal.SIGTERM)
-        proc.wait(timeout=10)
-        log.close()
+        # Terminate only the process group / owned process created above, never an existing PreBase daemon.
+        if os.name != 'nt' and proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except Exception:
+                pass
+        stop_server_process(proc, timeout_s=10.0, log_fp=log)
     print(f'PASS: real API AI lifecycle browser checks; evidence: {OUT}')
 
 

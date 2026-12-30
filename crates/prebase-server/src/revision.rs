@@ -401,4 +401,39 @@ mod tests {
         assert_eq!(cache.len(), 0);
         assert_eq!(cache.approx_bytes(), 0);
     }
+
+    #[test]
+    fn byte_budget_lru_eviction_recency_replacement_and_saturation() {
+        // Capacity 0 clamps to 1; byte budget below 1024 clamps to 1024.
+        let mut tiny: RevisionLruCache<u32> = RevisionLruCache::with_byte_budget(0, 100);
+        tiny.insert_with_bytes("a".to_string(), 1, 512);
+        tiny.insert_with_bytes("b".to_string(), 2, 512);
+        assert_eq!(tiny.len(), 1);
+        assert!(tiny.get("a").is_none());
+        assert_eq!(tiny.get("b"), Some(2));
+
+        let mut cache: RevisionLruCache<u32> = RevisionLruCache::with_byte_budget(4, 2048);
+        cache.insert_with_bytes("k1".to_string(), 1, 1024);
+        cache.insert_with_bytes("k2".to_string(), 2, 1024);
+        assert_eq!(cache.approx_bytes(), 2048);
+
+        // Touch k1 so k2 becomes least-recently-used.
+        assert_eq!(cache.get("k1"), Some(1));
+        cache.insert_with_bytes("k3".to_string(), 3, 1024);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.approx_bytes(), 2048);
+        assert!(cache.get("k2").is_none());
+        assert_eq!(cache.get("k1"), Some(1));
+        assert_eq!(cache.get("k3"), Some(3));
+
+        // Replace k3 with smaller entry -> byte count drops accurately.
+        cache.insert_with_bytes("k3".to_string(), 30, 256);
+        assert_eq!(cache.approx_bytes(), 1280);
+        assert_eq!(cache.get("k3"), Some(30));
+
+        // usize::MAX oversize never overflows saturating arithmetic.
+        cache.insert_with_bytes("k_max".to_string(), 99, usize::MAX);
+        assert!(cache.get("k_max").is_none());
+        assert_eq!(cache.approx_bytes(), 1280);
+    }
 }

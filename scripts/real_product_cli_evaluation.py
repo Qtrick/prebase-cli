@@ -20,7 +20,10 @@ import re
 from playwright.sync_api import sync_playwright, expect
 
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-BIN = os.path.join(ROOT_DIR, "target", "release", "prebase")
+sys.path.insert(0, os.path.join(ROOT_DIR, "scripts"))
+from browser_test_helpers import resolve_prebase_binary, stop_server_process  # noqa: E402
+
+BIN = str(resolve_prebase_binary(ROOT_DIR))
 FAILURE_ARTIFACT_DIR = os.environ.get(
     "PREBASE_FAILURE_ARTIFACT_DIR", os.path.join(ROOT_DIR, "test-results", "failure-artifacts")
 )

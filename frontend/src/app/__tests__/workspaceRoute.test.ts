@@ -1,5 +1,11 @@
 import { describe, it, expect } from 'vitest';
-import { parseWorkspaceRoute, serializeWorkspaceRoute } from '../workspaceRoute';
+import {
+  parseWorkspaceRoute,
+  serializeWorkspaceRoute,
+  type WorkspaceDestination,
+  type WorkspaceRouteState,
+} from '../workspaceRoute';
+import type { Network2DView, SettingsCategory } from '../../components/SettingsPage';
 
 describe('workspaceRoute continuity parsing and serialization', () => {
   it('parses Network 2D, focus, area, History, Analysis, and Settings categories safely', () => {
@@ -107,5 +113,81 @@ describe('workspaceRoute continuity parsing and serialization', () => {
     expect(params.get('focus')).toBeNull();
     expect(params.get('area')).toBeNull();
     expect(params.get('layout')).toBeNull();
+  });
+
+  it('round-trips all compound destination/lastCenter/networkViewMode/layout/settings combinations', () => {
+    const destinations: WorkspaceDestination[] = ['network', 'history', 'analysis', 'settings'];
+    const centers: Array<'network' | 'history'> = ['network', 'history'];
+    const modes: Array<'3d' | '2d'> = ['3d', '2d'];
+    const layouts: Array<Network2DView | null> = [null, 'relationships', 'areas'];
+    const categories: SettingsCategory[] = ['ai', 'appearance', 'graph', 'analysis'];
+
+    for (const destination of destinations) {
+      for (const lastCenter of centers) {
+        if (destination === 'network' && lastCenter !== 'network') continue;
+        if (destination === 'history' && lastCenter !== 'history') continue;
+        for (const networkViewMode of modes) {
+          for (const rawLayout of layouts) {
+            const network2dView = networkViewMode === '2d' ? rawLayout : null;
+            for (const rawCat of categories) {
+              const settingsCategory: SettingsCategory = destination === 'settings' ? rawCat : 'ai';
+              const state: WorkspaceRouteState = {
+                destination,
+                lastCenter,
+                networkViewMode,
+                network2dView,
+                settingsCategory,
+                focusPath: 'src/nested dir/file ü.ts',
+                focusArea: networkViewMode === '2d' && network2dView === 'areas' ? 'src/nested dir' : null,
+                rev: '0123456789abcdef0123456789abcdef01234567',
+              };
+              const serialized = serializeWorkspaceRoute(state, '?unrelated=keep');
+              const parsed = parseWorkspaceRoute(`?${serialized}`);
+              expect(parsed).toEqual(state);
+              // Idempotence across second round-trip
+              expect(serializeWorkspaceRoute(parsed, `?${serialized}`)).toBe(serialized);
+            }
+          }
+        }
+      }
+    }
+  });
+
+  it('rejects double-encoded traversal, UNC/drive paths, control chars, and normalizes duplicate params', () => {
+    expect(
+      parseWorkspaceRoute(
+        '?focus=..%252Fsecret&area=\\\\server\\share&rev=bad%0Aref&destination=settings&destination=network'
+      )
+    ).toMatchObject({
+      focusPath: null,
+      focusArea: null,
+      rev: null,
+      destination: 'settings',
+    });
+
+    const normalized = serializeWorkspaceRoute(
+      {
+        destination: 'settings',
+        lastCenter: 'history',
+        networkViewMode: '2d',
+        network2dView: 'relationships',
+        settingsCategory: 'appearance',
+        focusPath: 'src/a b/c.ts',
+        focusArea: null,
+        rev: null,
+      },
+      '?view=3d&view=temporal&destination=network&destination=settings&settings=ai&settings=appearance'
+    );
+    const parsed = parseWorkspaceRoute(`?${normalized}`);
+    expect(parsed).toEqual({
+      destination: 'settings',
+      lastCenter: 'history',
+      networkViewMode: '2d',
+      network2dView: 'relationships',
+      settingsCategory: 'appearance',
+      focusPath: 'src/a b/c.ts',
+      focusArea: null,
+      rev: null,
+    });
   });
 });

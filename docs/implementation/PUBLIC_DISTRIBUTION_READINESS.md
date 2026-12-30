@@ -12,10 +12,10 @@ PreBase CLI (`prebase-cli` v0.1.0, Apache-2.0) compiles to a **single native exe
 
 | Target Triple | CI & Release Asset (`.github/workflows/release.yml`) | Runtime Verification Status | Public Channel Status |
 |---|---|---|---|
-| `aarch64-apple-darwin` (macOS arm64) | `prebase-macos-aarch64.tar.gz` | **Tested natively** on macOS arm64 (`release.yml`, `package.sh`, npm pack smoke) | Ready once `v*` tag is pushed & published |
-| `x86_64-apple-darwin` (macOS x86_64) | `prebase-macos-x86_64.tar.gz` | Compiled & packaged in CI; **not natively executed** on Intel hardware | Disclose Intel/Rosetta caveat until smoked |
-| `x86_64-unknown-linux-gnu` (Linux x64 glibc) | `prebase-linux-x86_64.tar.gz` | Smoked natively in `ubuntu-latest` CI | Ready once `v*` tag is pushed & published |
-| `x86_64-pc-windows-msvc` (Windows x64) | `prebase-windows-x86_64.zip` | Smoked natively in `windows-latest` CI (`release.yml` & `ci.yml`) | Ready once `windows-latest` CI is green on tagged SHA |
+| `aarch64-apple-darwin` (macOS arm64) | `prebase-macos-aarch64.tar.gz` | **Tested natively** on macOS arm64 (`package.sh`, local smoke & CI `macos-latest`) | Staged template only; public release pending Campaign 42/43 gates |
+| `x86_64-apple-darwin` (macOS x86_64) | `prebase-macos-x86_64.tar.gz` | Cross-compiled in release workflow; **not natively executed** on Intel hardware | Staged template only; Intel runtime verification deferred to Campaign 42 |
+| `x86_64-unknown-linux-gnu` (Linux x64 glibc) | `prebase-linux-x86_64.tar.gz` | Executed on `ubuntu-latest` CI when matrix passes | Staged template only; public release pending Campaign 42/43 gates |
+| `x86_64-pc-windows-msvc` (Windows x64) | `prebase-windows-x86_64.zip` | Executed on `windows-latest` CI when matrix passes | Staged template only; public release pending Campaign 42/43 gates |
 | Linux ARM64 / musl (Alpine), Windows ARM64 | Not built | Explicitly unsupported | Launcher rejects with clear message; never falls back to x64 |
 
 **Remote Release Status:** Baseline `main` has **0 published releases and 0 `v*` tags** (`https://github.com/Qtrick/prebase-cli`).

@@ -2163,27 +2163,30 @@ pub async fn handle_cochange(
     }
 
     let git = state.git_engine.clone();
-    if !git.is_git_repository() {
-        return Err((
-            StatusCode::NOT_FOUND,
-            "Repository has no Git history".to_string(),
-        ));
-    }
-
     let rev_input = query
         .rev
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
-    let anchor_commit = tokio::task::spawn_blocking(move || {
-        if let Some(ref r) = rev_input {
-            git.resolve_revision(r).map(|res| res.commit_id)
-        } else {
-            git.get_head_commit().ok_or_else(|| {
-                prebase_git::GitError::InvalidRevision("No committed HEAD found".into())
-            })
+    let git_for_rev = git.clone();
+    let (anchor_commit, shallow_key) = tokio::task::spawn_blocking(move || {
+        if !git_for_rev.is_git_repository() {
+            return Err(prebase_git::GitError::NotAGitRepository(
+                git_for_rev.root_path().to_path_buf(),
+            ));
         }
+        let commit = if let Some(ref r) = rev_input {
+            git_for_rev.resolve_revision(r).map(|res| res.commit_id)?
+        } else {
+            git_for_rev.get_head_commit().ok_or_else(|| {
+                prebase_git::GitError::InvalidRevision("No committed HEAD found".into())
+            })?
+        };
+        let shallow = git_for_rev
+            .shallow_state_marker()
+            .unwrap_or_else(|| "full".to_string());
+        Ok::<(String, String), prebase_git::GitError>((commit, shallow))
     })
     .await
     .map_err(|_| {
@@ -2192,7 +2195,16 @@ pub async fn handle_cochange(
             "Git worker failed".to_string(),
         )
     })?
-    .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid revision: {e}")))?;
+    .map_err(|e| match e {
+        prebase_git::GitError::NotAGitRepository(_) => (
+            StatusCode::NOT_FOUND,
+            "Repository has no Git history".to_string(),
+        ),
+        other => (
+            StatusCode::BAD_REQUEST,
+            format!("Invalid revision: {other}"),
+        ),
+    })?;
 
     // Analyze/fetch immutable snapshot at the pinned anchor commit (never working tree!)
     let analysis = state.get_or_analyze_revision(&anchor_commit).await?;
@@ -2228,10 +2240,6 @@ pub async fn handle_cochange(
         .unwrap_or(DEFAULT_COCHANGE_LIMIT)
         .clamp(1, MAX_COCHANGE_LIMIT);
 
-    let shallow_key = state
-        .git_engine
-        .shallow_state_marker()
-        .unwrap_or_else(|| "full".to_string());
     let cache_key = format!(
         "cochange:{}:{}:{}:{}:{}:{}",
         state.canonical_root.display(),
@@ -2254,7 +2262,6 @@ pub async fn handle_cochange(
             )
         })?;
 
-    let cached_sample = state.cochange_sample_cache.lock().unwrap().get(&cache_key);
     let cq = CochangeQuery {
         entity_kind,
         canonical_entity_id,
@@ -2269,6 +2276,7 @@ pub async fn handle_cochange(
     let files_clone = anchor_files;
     let response = tokio::task::spawn_blocking(move || -> Result<prebase_git::cochange::HistoricalAssociationResponse, (StatusCode, String)> {
         let _permit = permit;
+        let cached_sample = state_clone.cochange_sample_cache.lock().unwrap().get(&cache_key);
         let sample = if let Some(s) = cached_sample {
             s
         } else {

@@ -20,9 +20,9 @@ from playwright.sync_api import sync_playwright, expect
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT_DIR / "scripts"))
-from browser_test_helpers import poll_until
+from browser_test_helpers import poll_until, resolve_prebase_binary
 
-BIN = Path(os.environ.get("PREBASE_BIN") or (ROOT_DIR / "target" / "release" / "prebase"))
+BIN = resolve_prebase_binary(ROOT_DIR)
 OUT_DIR = ROOT_DIR / "test-results" / "campaign24-browser"
 
 

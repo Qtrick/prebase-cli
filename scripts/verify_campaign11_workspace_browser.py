@@ -7,12 +7,16 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 from playwright.sync_api import expect, sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
-BIN = ROOT / 'target' / 'release' / ('prebase.exe' if os.name == 'nt' else 'prebase')
+sys.path.insert(0, str(ROOT / 'scripts'))
+from browser_test_helpers import resolve_prebase_binary  # noqa: E402
+
+BIN = resolve_prebase_binary(ROOT)
 OUT = ROOT / 'test-results' / 'campaign11-workspace'
 
 

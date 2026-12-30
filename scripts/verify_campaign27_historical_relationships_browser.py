@@ -28,15 +28,15 @@ from urllib.request import urlopen
 from playwright.sync_api import expect, sync_playwright
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from browser_test_helpers import poll_until  # noqa: E402
+from browser_test_helpers import (  # noqa: E402
+    poll_until,
+    resolve_prebase_binary,
+    stop_server_process,
+    wait_for_bootstrap_url_from_pipe,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
-BIN = Path(
-    os.environ.get(
-        "PREBASE_BIN",
-        str(ROOT / "target" / "release" / ("prebase.exe" if os.name == "nt" else "prebase")),
-    )
-)
+BIN = resolve_prebase_binary(ROOT)
 OUT_DIR = ROOT / "test-results" / "campaign27-browser"
 
 
@@ -117,51 +117,35 @@ def create_synthetic_fixture(repo: Path) -> None:
     git(repo, "commit", "-m", "chore: c27 synthetic fixture")
 
 
-def start_server(repo: Path, home: Path, port: int, log_path: Path) -> tuple[subprocess.Popen, str]:
+def start_server(repo: Path, home: Path, port: int, log_path: Path | None = None) -> tuple[subprocess.Popen, str]:
+    del log_path
     env = os.environ.copy()
     env["HOME"] = str(home)
     env["USERPROFILE"] = str(home)
+    env["XDG_CONFIG_HOME"] = str(home / ".config")
+    env["APPDATA"] = str(home / "AppData" / "Roaming")
+    env["LOCALAPPDATA"] = str(home / "AppData" / "Local")
     env["NO_PROXY"] = "127.0.0.1,localhost"
-    log_f = open(log_path, "w", encoding="utf-8")
+    env["NO_COLOR"] = "1"
     proc = subprocess.Popen(
         [str(BIN), "--port", str(port), "--no-open", "--no-watch", "map", str(repo)],
         cwd=str(repo),
         env=env,
-        stdout=log_f,
+        stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
     )
     try:
-        wait_for_health(port, timeout_s=45.0)
-    except Exception as exc:
-        proc.terminate()
-        proc.wait(timeout=5)
-        log_tail = log_path.read_text(encoding="utf-8", errors="ignore")[-1000:]
-        raise RuntimeError(f"{exc}\n--- server.log ---\n{log_tail}") from exc
-    deadline = time.time() + 10.0
-    bootstrap_url = None
-    while time.time() < deadline:
-        txt = log_path.read_text(encoding="utf-8", errors="ignore")
-        m = re.search(rf"http://127\.0\.0\.1:{port}/\?bootstrap=[^\s]+", txt)
-        if m:
-            bootstrap_url = m.group(0)
-            break
-        time.sleep(0.1)
-    if not bootstrap_url:
-        proc.terminate()
-        proc.wait(timeout=5)
-        raise RuntimeError(f"Failed to read bootstrap URL from {log_path}")
+        bootstrap_url = wait_for_bootstrap_url_from_pipe(proc, timeout_s=45.0)
+        wait_for_health(port, timeout_s=15.0)
+    except Exception:
+        stop_server_process(proc)
+        raise
     return proc, bootstrap_url
 
 
 def stop_server(proc: subprocess.Popen) -> None:
-    if proc.poll() is None:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5)
+    stop_server_process(proc)
 
 
 def assert_no_hud_overlap(page) -> None:

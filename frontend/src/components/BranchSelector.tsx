@@ -32,6 +32,7 @@ interface BranchSelectorProps {
   viewContext?: RepositoryViewContext;
   pendingBranchLabel?: string | null;
   branchSwitchError?: string | null;
+  onDismissBranchError?: () => void;
   onSelectWorkingTree?: () => void;
   onSelectBranch?: (branch: BranchInfo) => void;
   onOpenCompare?: () => void;
@@ -82,6 +83,7 @@ export const BranchSelector: React.FC<BranchSelectorProps> = ({
   viewContext = { kind: 'working-tree' },
   pendingBranchLabel = null,
   branchSwitchError = null,
+  onDismissBranchError,
   onSelectWorkingTree,
   onSelectBranch,
   onOpenCompare,
@@ -317,6 +319,9 @@ export const BranchSelector: React.FC<BranchSelectorProps> = ({
     }
   };
 
+  const rowOptionId = (fullRef: string) =>
+    `branch-opt-${fullRef.replace(/[^A-Za-z0-9_-]/g, '_')}`;
+
   const renderBranchRow = (branch: BranchInfo) => {
     const isHighlighted = branch.full_ref === highlightedRef;
     const isViewed =
@@ -324,6 +329,7 @@ export const BranchSelector: React.FC<BranchSelectorProps> = ({
     return (
       <button
         key={branch.full_ref}
+        id={rowOptionId(branch.full_ref)}
         ref={(el) => {
           if (el) rowRefs.current.set(branch.full_ref, el);
           else rowRefs.current.delete(branch.full_ref);
@@ -437,7 +443,18 @@ export const BranchSelector: React.FC<BranchSelectorProps> = ({
 
       {branchSwitchError && (
         <div className="branch-switch-error" role="alert">
-          {branchSwitchError}
+          <span>{branchSwitchError}</span>
+          {onDismissBranchError && (
+            <button
+              type="button"
+              className="branch-switch-error-dismiss"
+              onClick={onDismissBranchError}
+              aria-label="Dismiss revision error"
+              title="Dismiss revision error"
+            >
+              <X size={12} aria-hidden="true" />
+            </button>
+          )}
         </div>
       )}
 
@@ -489,6 +506,7 @@ export const BranchSelector: React.FC<BranchSelectorProps> = ({
                 placeholder="Filter local & remote branches..."
                 value={filterQuery}
                 aria-label="Filter branches"
+                aria-activedescendant={highlightedRef ? rowOptionId(highlightedRef) : undefined}
                 onChange={(e) => setFilterQuery(e.target.value)}
                 onKeyDown={handlePopupKeyDown}
               />

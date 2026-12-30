@@ -23,7 +23,7 @@ jobs:
   test:
     name: Test & Lint (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -54,6 +54,7 @@ jobs:
 
       - name: Record toolchain versions
         run: |
+          uname -a
           node --version
           npm --version
           rustc --version
@@ -104,181 +105,27 @@ jobs:
       - name: Build PreBase Binary
         run: cargo build --release --locked --bin prebase
 
-      - name: Run Release Binary Smoke Verification
-        run: python3 scripts/smoke_test_release_binary.py
-
-      - name: Run Offline Apache-2.0 License & Packaging Verification
+      - name: Run Failure-Isolated Verification Suite Inventory
+        env:
+          PREBASE_BIN: ${{ github.workspace }}/target/release/prebase
         run: |
-          python3 scripts/verify_license_compliance.py
-          python3 scripts/generate_distribution.py --self-test
+          set -euo pipefail
+          python3 scripts/ci_suite_runner.py --validate-inventory
+          TARGET_OS="$(if [ "${{ runner.os }}" = "macOS" ]; then echo macos; else echo linux; fi)"
+          python3 scripts/ci_suite_runner.py \
+            --os "$TARGET_OS" \
+            --bin "$PREBASE_BIN" \
+            --sha "${{ github.sha }}" \
+            --summary-json "test-results/ci-summary-${{ matrix.os }}.json"
 
-      - name: Run CLI Workflow & Lifecycle Verification
-        run: python3 scripts/verify_cli_workflows.py
-
-      - name: Run CLI Installation & Symlink Verification
-        run: python3 scripts/verify_installation_workflows.py
-
-      - name: Run Development Workflow & Decoupling Verification
-        run: python3 scripts/verify_dev_workflow.py
-
-      - name: Run Real Product CLI & Graph Correctness Evaluation
-        run: python3 scripts/real_product_cli_evaluation.py
-
-      - name: Run RFC 6265 Cookie Port Isolation Tests
-        run: python3 scripts/test_cookie_port_scoping.py
-
-      - name: Run Benchmark Robustness & Security Checks
-        run: python3 scripts/test_benchmark_robustness.py
-
-      - name: Run Stage 2 2D Relationship Explorer E2E Verification
-        run: python3 scripts/e2e_stage2_verification.py
-
-      - name: Run Full E2E & Live Filesystem Synchronization Verification
-        run: python3 scripts/e2e_full_verification.py
-
-      - name: Run 3D Network Orb Real Browser Verification
-        run: python3 scripts/verify_orb_browser.py
-
-      - name: Run Multi-Area Exploration Browser Verification
-        run: python3 scripts/verify_area_exploration_browser.py
-
-      - name: Run Synchronized Area Labels & Motion Browser Verification
-        run: python3 scripts/verify_area_labels_browser.py
-
-      - name: Run Temporal DAG & Auth Lifecycle Real Browser Verification
-        run: python3 scripts/verify_temporal_lifecycle_browser.py
-
-      - name: Run Watcher Feedback Loop Verification
-        run: python3 scripts/verify_watcher_feedback_loop.py
-
-      - name: Run Behavioral Regression Real Browser Verification
-        run: python3 scripts/verify_behavioral_regression_browser.py
-
-      - name: Run Unrestricted 3D Rotation & Native Zoom Browser Verification
-        run: python3 scripts/verify_unrestricted_rotation_and_zoom_browser.py
-
-      - name: Run Installed Browser Session Reuse E2E Verification
-        run: python3 scripts/verify_session_reuse_browser.py
-
-      - name: Run Unified Navigation & Branch Discovery Browser Verification
-        run: python3 scripts/verify_navigation_browser.py
-
-      - name: Run Revision-Aware Architecture & Branch Comparison Browser Verification
-        run: python3 scripts/verify_revision_and_comparison_browser.py
-
-      - name: Run AI Infrastructure Offline & Security Browser Verification
-        run: python3 scripts/verify_ai_infrastructure_browser.py
-
-      - name: Run AI Request Lifecycle Browser Verification
-        run: python3 scripts/verify_ai_lifecycle_browser.py
-
-      - name: Run Canonical Architecture Browser Verification
-        run: python3 scripts/verify_architecture_comparison_browser.py
-
-      - name: Run Campaign 10 Integrated Workspace & AI-Off Browser Verification
-        run: python3 scripts/verify_campaign10_workspace_browser.py
-
-      - name: Run Campaign 11 Composer, ModelPicker, Centering & Motion Browser Verification
-        run: python3 scripts/verify_campaign11_workspace_browser.py
-
-      - name: Run Campaign 12 Motion, Geometry & Reduced-Motion Browser Verification
-        run: python3 scripts/verify_campaign12_motion_browser.py
-
-      - name: Run Campaign 13 Sidebar Symmetry, Toolbar Stability & Card Geometry Verification
-        run: python3 scripts/verify_campaign13_sidebar_browser.py
-
-      - name: Run Campaign 14 Visual Identity & Graph-Aware Ask PreBase Verification
-        run: python3 scripts/verify_campaign14_graph_context_browser.py
-
-      - name: Run Campaign 15 Selected Area Anchor & AI Result Presentation Verification
-        run: python3 scripts/verify_campaign15_selection_and_summary_browser.py
-
-      - name: Run Campaign 16 Adaptive 2D Relationships & Interactive Network Verification
-        run: python3 scripts/verify_campaign16_relationship_layouts_browser.py
-
-      - name: Run Campaign 17 Unified 2D Graph, Spatial Drill-Down & Model Picker Verification
-        run: python3 scripts/verify_campaign17_unified_graph_and_model_picker_browser.py
-
-      - name: Run Campaign 18 Geometry, Viewport Stability & Reverse Navigation Verification
-        run: python3 scripts/verify_campaign18_geometry_and_navigation_browser.py
-
-      - name: Run Campaign 19 Product Design, HUD Placement & Visual Consistency Verification
-        run: python3 scripts/verify_campaign19_product_design_browser.py
-
-      - name: Run Campaign 20 Temporal Intelligence, Comparison Selectors & Optional AI Grouping Verification
-        run: python3 scripts/verify_campaign20_temporal_comparison_browser.py
-
-      - name: Run Campaign 21 History Search, Bounded Scroll, Comparison UI & Context-Aware Chat Verification
-        run: python3 scripts/verify_campaign21_history_search_and_chat_browser.py
-
-      - name: Run Campaign 22 Deterministic Resource & Virtualization Efficiency Verification
-        run: python3 scripts/verify_campaign22_resource_efficiency.py
-
-      - name: Run Campaign 22 Performance, Temporal Expansion & Optional Auto-Summary Browser Verification
-        run: python3 scripts/verify_campaign22_performance_temporal_and_auto_summary_browser.py
-
-      - name: Run Campaign 23 History Comparison Workbench & Embedded Network Graph Verification
-        run: python3 scripts/verify_campaign23_history_comparison_workbench_browser.py
-
-      - name: Run Campaign 24 Floating Comparison, 2D Graph & Workspace Stability Verification
-        run: python3 scripts/verify_campaign24_floating_comparison_workspace_browser.py
-
-      - name: Run Campaign 25 Comparison Graph & Design Verification
-        run: python3 scripts/verify_campaign25_comparison_graph_and_design_browser.py
-
-      - name: Run Campaign 26 Area Hubs, Analysis & Compact AI Verification
-        run: python3 scripts/verify_campaign26_area_hubs_analysis_and_compact_ai_browser.py
-
-      - name: Run Campaign 26B Dual 2D Views & Area-Map Parity Verification
-        run: python3 scripts/verify_campaign26b_dual_2d_views_browser.py
-
-      - name: Run Campaign 27 Historical Relationships Restoration Verification
-        run: python3 scripts/verify_campaign27_historical_relationships_browser.py
-
-      - name: Run Campaign 28 Adaptive Graph Readability Verification
-        run: python3 scripts/verify_campaign28_adaptive_graph_readability_browser.py
-
-      - name: Run Campaign 29 Horizontal Relationships and UI Verification
-        run: python3 scripts/verify_campaign29_horizontal_relationships_and_ui_browser.py
-
-      - name: Run Campaign 29 Frame Transition Verification
-        run: python3 scripts/verify_campaign29_transitions_browser.py
-
-      - name: Run Campaign 30 Explicit Detail, Routing, and UI Verification
-        run: python3 scripts/verify_campaign30_explicit_detail_routing_and_ui_browser.py
-
-      - name: Run Campaign 31 Explicit Relationships, Motion, and Dock Verification
-        run: python3 scripts/verify_campaign31_explicit_relationships_and_graph_motion_browser.py
-
-      - name: Run Campaign 32 Graph Identity, Interaction, and Navigation Verification
-        run: python3 scripts/verify_campaign32_graph_identity_interaction_and_navigation_browser.py
-
-      - name: Run Campaign 33 Area Rearrangement, Motion, and Parity Verification
-        run: python3 scripts/verify_campaign33_area_rearrangement_and_motion_browser.py
-
-      - name: Run Campaign 34 Canonical Graph Semantics and Edge Interaction Verification
-        run: python3 scripts/verify_campaign34_canonical_graph_browser.py
-
-      - name: Run Campaign 35 Symbol Intelligence and AI Advice Verification
-        run: python3 scripts/verify_campaign35_symbol_and_ai_browser.py
-
-      - name: Run Campaign 36 Declared Relationships and Agent Handoff Verification
-        run: python3 scripts/verify_campaign36_declared_relationships_and_agent_handoff_browser.py
-
-      - name: Run Campaign 37 Cross-Language API Contracts and Freshness Verification
-        run: python3 scripts/verify_campaign37_api_contracts_and_freshness_browser.py
-
-      - name: Run Campaign 38 Operational Intelligence and Agent CLI Verification
-        run: python3 scripts/verify_campaign38_operational_intelligence_and_agent_cli_browser.py
-
-      - name: Run Campaign 39 Historical Intelligence, Evolution, and Freshness Verification
-        run: python3 scripts/verify_campaign39_historical_intelligence_evolution_and_freshness_browser.py
-
-      - name: Run Campaign 40 Final Release Readiness, Continuity, and Ask PreBase Verification
-        run: python3 scripts/verify_campaign40_release_readiness_and_continuity_browser.py
-
-      - name: Run Performance Benchmarks
-        run: ./scripts/benchmark.sh
+      - name: Upload CI suite summary
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-summary-${{ matrix.os }}
+          path: test-results/ci-summary-${{ matrix.os }}.json
+          if-no-files-found: ignore
+          retention-days: 7
 
       # Upload browser failure artifacts (sanitized failure screenshots and diagnostics)
       - name: Upload browser failure artifacts on failure
@@ -296,10 +143,26 @@ jobs:
   test-windows:
     name: Test & Lint (windows-latest)
     runs-on: windows-latest
-    timeout-minutes: 40
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Validate PowerShell Script Syntax
+        shell: pwsh
+        run: |
+          $errors = @()
+          foreach ($file in Get-ChildItem -Path 'scripts/*.ps1') {
+            $parseErrors = $null
+            $tokens = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$parseErrors)
+            if ($parseErrors -and $parseErrors.Count -gt 0) {
+              $errors += "$($file.Name): $($parseErrors[0].Message)"
+            }
+          }
+          if ($errors.Count -gt 0) {
+            throw ($errors -join "`n")
+          }
 
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -310,6 +173,23 @@ jobs:
         uses: dtolnay/rust-toolchain@ff7f6a3374ce205788da40198ec918bd5d67aea7 # 1.99.0
         with:
           components: rustfmt, clippy
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+
+      - name: Record toolchain versions
+        shell: pwsh
+        run: |
+          Write-Host "OS Architecture: $([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture)"
+          node --version
+          npm --version
+          rustc --version
+          cargo --version
+          cargo clippy --version
+          git --version
+          python --version
 
       - name: Install Frontend Dependencies & Run Frontend Tests
         shell: pwsh
@@ -345,85 +225,39 @@ jobs:
       - name: Run Workspace Tests
         run: cargo test --workspace --locked --verbose
 
-      - name: Setup Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.11'
-
       - name: Build PreBase Release Binary
         run: cargo build --release --locked --bin prebase
 
-      - name: Run Release Binary Smoke Verification
-        run: python scripts/smoke_test_release_binary.py target/release/prebase.exe
-
-      - name: Run Offline Apache-2.0 License & Packaging Verification
-        run: |
-          python scripts/verify_license_compliance.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/generate_distribution.py --self-test
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
       - name: Install Browser Verification Dependencies
+        shell: pwsh
         run: |
           python -m pip install -r requirements-test.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m playwright install chromium
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Verify Native Windows Workspace and Architecture UI
+      - name: Run Failure-Isolated Windows Verification Suite Inventory
         shell: pwsh
         env:
-          PREBASE_BIN: target/release/prebase.exe
+          PREBASE_BIN: ${{ github.workspace }}\target\release\prebase.exe
         run: |
-          function Invoke-Suite([string]$Script) {
-            Write-Host "==> Running $Script"
-            python $Script
-            if ($LASTEXITCODE -ne 0) {
-              Write-Error "Suite failed: $Script (exit code $LASTEXITCODE)"
-              exit $LASTEXITCODE
-            }
-          }
-          $suites = @(
-            'scripts/verify_watcher_feedback_loop.py',
-            'scripts/verify_behavioral_regression_browser.py',
-            'scripts/verify_ai_infrastructure_browser.py',
-            'scripts/verify_architecture_comparison_browser.py',
-            'scripts/verify_campaign10_workspace_browser.py',
-            'scripts/verify_campaign11_workspace_browser.py',
-            'scripts/verify_campaign12_motion_browser.py',
-            'scripts/verify_campaign13_sidebar_browser.py',
-            'scripts/verify_campaign14_graph_context_browser.py',
-            'scripts/verify_campaign15_selection_and_summary_browser.py',
-            'scripts/verify_campaign16_relationship_layouts_browser.py',
-            'scripts/verify_campaign17_unified_graph_and_model_picker_browser.py',
-            'scripts/verify_campaign18_geometry_and_navigation_browser.py',
-            'scripts/verify_campaign19_product_design_browser.py',
-            'scripts/verify_campaign20_temporal_comparison_browser.py',
-            'scripts/verify_campaign21_history_search_and_chat_browser.py',
-            'scripts/verify_campaign22_resource_efficiency.py',
-            'scripts/verify_campaign22_performance_temporal_and_auto_summary_browser.py',
-            'scripts/verify_campaign23_history_comparison_workbench_browser.py',
-            'scripts/verify_campaign24_floating_comparison_workspace_browser.py',
-            'scripts/verify_campaign25_comparison_graph_and_design_browser.py',
-            'scripts/verify_campaign26_area_hubs_analysis_and_compact_ai_browser.py',
-            'scripts/verify_campaign26b_dual_2d_views_browser.py',
-            'scripts/verify_campaign27_historical_relationships_browser.py',
-            'scripts/verify_campaign28_adaptive_graph_readability_browser.py',
-            'scripts/verify_campaign29_horizontal_relationships_and_ui_browser.py',
-            'scripts/verify_campaign29_transitions_browser.py',
-            'scripts/verify_campaign30_explicit_detail_routing_and_ui_browser.py',
-            'scripts/verify_campaign31_explicit_relationships_and_graph_motion_browser.py',
-            'scripts/verify_campaign32_graph_identity_interaction_and_navigation_browser.py',
-            'scripts/verify_campaign33_area_rearrangement_and_motion_browser.py',
-            'scripts/verify_campaign34_canonical_graph_browser.py',
-            'scripts/verify_campaign35_symbol_and_ai_browser.py',
-            'scripts/verify_campaign36_declared_relationships_and_agent_handoff_browser.py',
-            'scripts/verify_campaign37_api_contracts_and_freshness_browser.py',
-            'scripts/verify_campaign38_operational_intelligence_and_agent_cli_browser.py',
-            'scripts/verify_campaign39_historical_intelligence_evolution_and_freshness_browser.py',
-            'scripts/verify_campaign40_release_readiness_and_continuity_browser.py'
-          )
-          foreach ($s in $suites) { Invoke-Suite $s }
+          python scripts/ci_suite_runner.py --validate-inventory
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/ci_suite_runner.py `
+            --os windows `
+            --bin "$env:PREBASE_BIN" `
+            --sha "${{ github.sha }}" `
+            --summary-json "test-results/ci-summary-windows-latest.json"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload CI suite summary (Windows)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-summary-windows-latest
+          path: test-results/ci-summary-windows-latest.json
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Upload browser failure artifacts on failure
         if: failure()
@@ -433,3 +267,20 @@ jobs:
           path: test-results/failure-artifacts/
           if-no-files-found: ignore
           retention-days: 7
+
+  ci-gate:
+    name: CI Aggregate Gate
+    needs: [ test, test-windows ]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify All Required OS Lanes Succeeded
+        run: |
+          echo "Unix matrix (ubuntu-latest, macos-latest): ${{ needs.test.result }}"
+          echo "Windows (windows-latest): ${{ needs.test-windows.result }}"
+          if [ "${{ needs.test.result }}" != "success" ] || [ "${{ needs.test-windows.result }}" != "success" ]; then
+            echo "CI Gate FAILED: one or more required OS lanes did not succeed."
+            exit 1
+          fi
+          echo "CI Gate PASSED for commit ${{ github.sha }}."

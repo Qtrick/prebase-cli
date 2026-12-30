@@ -8,7 +8,9 @@ Playwright's ``page.wait_for_function(str)`` can trigger ``EvalError`` under
 
 from __future__ import annotations
 
+import json
 import os
+import platform
 import queue
 import re
 import subprocess
@@ -139,25 +141,6 @@ def wait_for_3d_camera_settled(
     description: str = "3D camera settled",
 ) -> dict[str, Any]:
     """Wait until 3D orb camera motion (inertia, animation, gesture) settles and painted pose matches committed pose across consecutive animation frames."""
-    def _settled_state() -> dict[str, Any] | None:
-        return page.evaluate(
-            """() => {
-                const dbg = window.__prebaseNetworkDebug;
-                if (!dbg) return null;
-                const snap = dbg.getFrameSnapshot?.();
-                const cam = dbg.getCamera?.();
-                if (!snap || !cam) return null;
-                if (snap.isInertiaActive || snap.isCameraAnimating || snap.isGestureHeld) return null;
-                if (snap.isCameraSettled === false) return null;
-                return {
-                    snap,
-                    camera: cam,
-                    nodes: dbg.getProjectedNodes?.() || [],
-                    selectedNodeId: dbg.getSelectedNodeId?.() ?? null,
-                };
-            }"""
-        )
-
     first = poll_until(
         page,
         """() => {
@@ -228,10 +211,12 @@ def wait_for_3d_camera_settled(
     return second
 
 
-_BOOTSTRAP_TOKEN_RE = re.compile(r"((?:[?&]|\b)bootstrap=)[^&\s\"']+")
-_SESSION_COOKIE_RE = re.compile(r"(prebase_session(?:_\d+)?=)[^\s;\"']+")
+_BOOTSTRAP_TOKEN_RE = re.compile(r"((?:[?&]|\b)bootstrap(?:=|%3D))[^&\s\"']+", re.IGNORECASE)
+_SESSION_COOKIE_RE = re.compile(r"(prebase_session(?:_\d+)?(?:=|%3D))[^\s;\"']+", re.IGNORECASE)
 _SESSION_HEADER_RE = re.compile(r"(x-prebase-session:\s*)[^\r\n\"']+", re.IGNORECASE)
 _BEARER_TOKEN_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._-]+", re.IGNORECASE)
+_JSON_TOKEN_RE = re.compile(r'("(?:bootstrap_token|session_token)"\s*:\s*")[^"]+(")', re.IGNORECASE)
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
 def redact_bootstrap_url(text: str) -> str:
@@ -242,7 +227,81 @@ def redact_bootstrap_url(text: str) -> str:
     text = _SESSION_COOKIE_RE.sub(r"\1[REDACTED]", text)
     text = _SESSION_HEADER_RE.sub(r"\1[REDACTED]", text)
     text = _BEARER_TOKEN_RE.sub(r"\1[REDACTED]", text)
+    text = _JSON_TOKEN_RE.sub(r'\1[REDACTED]\2', text)
     return text
+
+
+def capture_sanitized_failure_artifacts(
+    root_dir: str | Path,
+    suite_name: str,
+    page: Any,
+    phase: str,
+    extra_meta: dict[str, Any] | None = None,
+) -> Path | None:
+    """Capture screenshot and sanitized non-secret failure diagnostics while page/context is alive."""
+    safe_suite = re.sub(r"[^A-Za-z0-9._-]+", "-", suite_name).strip("-") or "suite"
+    out_dir = Path(root_dir) / "test-results" / "failure-artifacts" / safe_suite
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        return None
+
+    try:
+        if page is not None and not page.is_closed():
+            page.screenshot(path=str(out_dir / "failure.png"))
+    except Exception:
+        pass
+
+    diag: dict[str, Any] = {
+        "suite": safe_suite,
+        "phase": phase,
+        "os": os.name,
+        "platform": platform.system().lower(),
+        "arch": platform.machine(),
+    }
+    if extra_meta:
+        diag["meta"] = extra_meta
+    try:
+        if page is not None and not page.is_closed():
+            diag["browser"] = page.evaluate(
+                """() => {
+                    const params = new URLSearchParams(window.location.search);
+                    const safeRoute = {};
+                    for (const key of ['view', 'destination', 'layout', 'settings']) {
+                        if (params.has(key)) safeRoute[key] = params.get(key);
+                    }
+                    safeRoute.hasRev = params.has('rev');
+                    safeRoute.hasFocus = params.has('focus');
+                    safeRoute.hasArea = params.has('area');
+                    safeRoute.hasBootstrap = params.has('bootstrap');
+                    return {
+                        route: safeRoute,
+                        viewport: { width: window.innerWidth, height: window.innerHeight },
+                        theme: document.documentElement.getAttribute('data-theme'),
+                        motion: document.documentElement.getAttribute('data-motion'),
+                        camera: window.__prebaseNetworkDebug?.getCamera?.() ?? null,
+                        networkFrame: window.__prebaseNetworkDebug?.getFrameSnapshot?.() ?? null,
+                        relationship: window.__prebaseRelationshipDebug
+                            ? {
+                                mode: window.__prebaseRelationshipDebug.mode,
+                                dimensions: window.__prebaseRelationshipDebug.dimensions,
+                                canvas: window.__prebaseRelationshipDebug.canvas,
+                              }
+                            : null,
+                    };
+                }"""
+            )
+    except Exception:
+        pass
+
+    try:
+        (out_dir / "failure-diagnostics.json").write_text(
+            redact_bootstrap_url(json.dumps(diag, indent=2)),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+    return out_dir
 
 
 def wait_for_bootstrap_url_from_pipe(
@@ -286,7 +345,8 @@ def wait_for_bootstrap_url_from_pipe(
                 break
             continue
         lines.append(item)
-        m = re.search(r"(http://127\.0\.0\.1:\d+/\?bootstrap=[A-Za-z0-9_-]+[^\s]*)", item)
+        clean_line = _ANSI_RE.sub("", item)
+        m = re.search(r"(http://127\.0\.0\.1:\d+/\?bootstrap=[A-Za-z0-9_-]+[^\s\"']*)", clean_line)
         if m:
             return m.group(1)
 

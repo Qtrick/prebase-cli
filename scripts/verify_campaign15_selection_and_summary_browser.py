@@ -21,7 +21,10 @@ from pathlib import Path
 from playwright.sync_api import sync_playwright, expect
 
 ROOT = Path(__file__).resolve().parent.parent
-BIN = ROOT / ('target/release/prebase.exe' if os.name == 'nt' else 'target/release/prebase')
+sys.path.insert(0, str(ROOT / 'scripts'))
+from browser_test_helpers import resolve_prebase_binary  # noqa: E402
+
+BIN = resolve_prebase_binary(ROOT)
 OUT = ROOT / 'test-results' / 'campaign15-browser'
 
 

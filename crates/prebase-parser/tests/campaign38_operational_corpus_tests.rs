@@ -23,15 +23,25 @@ fn self_repo_extracts_workflows_scripts_package_checks_and_related_checks() {
         "expected self repo to extract operational_edges"
     );
 
-    // ci.yml -> verify_campaign37_api_contracts_and_freshness_browser.py
+    // ci.yml -> scripts/ci_suite_runner.py (failure-isolated CI inventory runner)
     assert!(
         op_edges.iter().any(|e| {
             e.source_file_id == ".github/workflows/ci.yml"
-                && e.target_file_id == "scripts/verify_campaign37_api_contracts_and_freshness_browser.py"
+                && e.target_file_id == "scripts/ci_suite_runner.py"
                 && e.category == OperationalRelationCategory::CheckInvocation
         }),
-        "expected ci.yml -> verify_campaign37_api_contracts_and_freshness_browser.py CheckInvocation"
+        "expected ci.yml -> scripts/ci_suite_runner.py CheckInvocation"
     );
+
+    // ci.yml aggregate gate job: ci-gate needs both test and test-windows
+    let ci_gate_job = result
+        .snapshot
+        .workflow_jobs
+        .iter()
+        .find(|j| j.file_id == ".github/workflows/ci.yml" && j.job_id == "ci-gate")
+        .expect("expected ci.yml ci-gate job");
+    assert!(ci_gate_job.needs.contains(&"test".to_string()));
+    assert!(ci_gate_job.needs.contains(&"test-windows".to_string()));
 
     // release.yml job order: verify -> build-release -> create-release
     let build_job = result

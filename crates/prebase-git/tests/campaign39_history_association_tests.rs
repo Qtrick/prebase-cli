@@ -3,9 +3,10 @@ use std::path::Path;
 use std::process::Command;
 
 use prebase_git::cochange::{
-    query_cochange, query_cochange_with_pair_budget, sample_first_parent_history,
-    CochangeEntityKind, CochangeQuery, CochangeSampleMetadata, CochangeStatus, CommitObservation,
-    FirstParentHistorySample, ResultCompleteness, TouchRecord, COCHANGE_POLICY_VERSION,
+    query_cochange, query_cochange_with_budgets, query_cochange_with_pair_budget,
+    sample_first_parent_history, CochangeEntityKind, CochangeQuery, CochangeSampleMetadata,
+    CochangeStatus, CommitObservation, FirstParentHistorySample, ResultCompleteness, TouchRecord,
+    COCHANGE_POLICY_VERSION, MAX_COCHANGE_LIMIT,
 };
 use prebase_git::GitEngine;
 use tempfile::tempdir;
@@ -520,4 +521,103 @@ fn query_cochange_two_pass_limits_evidence_and_preserves_canonical_order() {
     assert_eq!(res.associations[0].evidence.len(), 3);
     assert_eq!(res.associations[1].entity_b, "src/f02.rs");
     assert_eq!(res.associations[1].evidence.len(), 3);
+}
+
+#[test]
+fn h41_repeated_observations_work_budget_marks_partial_and_preserves_determinism() {
+    // H41.5: 100 identical 10-file observations -> 45 unique pairs (well under pair_budget=250_000),
+    // yet 4,500 pair operations exceed an explicit work_budget=500 -> must cut off deterministically
+    // at observation boundary, mark PartialTruncated, and match Pass 1/Pass 2 evidence counts.
+    let mut observations = Vec::new();
+    for c in 0..100 {
+        let touches = (0..10)
+            .map(|f| TouchRecord {
+                anchor_file_id: format!("src/m{f:02}.rs"),
+                historical_path: format!("src/m{f:02}.rs"),
+                mapping_basis: "exact",
+            })
+            .collect();
+        observations.push(CommitObservation {
+            commit_sha: format!("{c:040x}"),
+            committed_at: "2026-01-01T00:00:00Z".to_string(),
+            summary: format!("repeat {c}"),
+            touches,
+        });
+    }
+    let sample = synthetic_sample(observations);
+    let q = CochangeQuery {
+        entity_kind: CochangeEntityKind::File,
+        canonical_entity_id: None,
+        requested_commits: 200,
+        min_support: 1,
+        limit: 10,
+        max_changed_paths: 50,
+    };
+
+    let res_a = query_cochange_with_budgets(&sample, "repo", &q, &area_for, 1000, 500);
+    let res_b = query_cochange_with_budgets(&sample, "repo", &q, &area_for, 1000, 500);
+    assert_eq!(res_a.associations, res_b.associations);
+    assert!(res_a.result_truncated);
+    assert!(res_a.sample.scan_truncated);
+    assert_eq!(
+        res_a.sample.result_completeness,
+        ResultCompleteness::PartialTruncated
+    );
+    assert!(res_a
+        .limitations
+        .iter()
+        .any(|l| l.contains("computational work budget")));
+    // 500 / 45 = 11 full observations processed -> shared_changes == 11 and evidence.len() == 11
+    assert_eq!(res_a.associations[0].shared_changes, 11);
+    assert_eq!(res_a.associations[0].evidence.len(), 11);
+}
+
+#[test]
+fn h41_out_of_range_query_limits_and_missing_focus_are_clamped_safely() {
+    // H41.3 / H41.9: extreme/zero query bounds clamp cleanly without panic or overflow.
+    let obs = vec![CommitObservation {
+        commit_sha: "c".repeat(40),
+        committed_at: "2026-01-01T00:00:00Z".to_string(),
+        summary: "single".to_string(),
+        touches: vec![
+            TouchRecord {
+                anchor_file_id: "a.rs".to_string(),
+                historical_path: "a.rs".to_string(),
+                mapping_basis: "exact",
+            },
+            TouchRecord {
+                anchor_file_id: "a.rs".to_string(), // duplicate within same commit
+                historical_path: "a.rs".to_string(),
+                mapping_basis: "exact",
+            },
+            TouchRecord {
+                anchor_file_id: "b.rs".to_string(),
+                historical_path: "b.rs".to_string(),
+                mapping_basis: "exact",
+            },
+        ],
+    }];
+    let sample = synthetic_sample(obs);
+    let extreme_q = CochangeQuery {
+        entity_kind: CochangeEntityKind::File,
+        canonical_entity_id: Some("a.rs".to_string()),
+        requested_commits: usize::MAX,
+        min_support: 0,
+        limit: usize::MAX,
+        max_changed_paths: usize::MAX,
+    };
+    let res = query_cochange(&sample, "repo", &extreme_q, &area_for);
+    assert_eq!(res.query.min_support, 1);
+    assert_eq!(res.query.limit, MAX_COCHANGE_LIMIT);
+    assert_eq!(res.entity_touch_count, Some(1));
+    assert_eq!(res.associations.len(), 1);
+    assert_eq!(res.associations[0].shared_changes, 1);
+
+    let missing_q = CochangeQuery {
+        canonical_entity_id: Some("does_not_exist.rs".to_string()),
+        ..extreme_q
+    };
+    let res_missing = query_cochange(&sample, "repo", &missing_q, &area_for);
+    assert_eq!(res_missing.entity_touch_count, Some(0));
+    assert!(res_missing.associations.is_empty());
 }

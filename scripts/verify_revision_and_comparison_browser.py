@@ -17,7 +17,6 @@ Verifies in headless Chromium via Playwright against an isolated divergent Git f
 import os
 import re
 import shutil
-import signal
 import socket
 import subprocess
 import sys
@@ -26,13 +25,10 @@ import time
 from playwright.sync_api import sync_playwright, expect
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from browser_test_helpers import resolve_prebase_binary, stop_server_process  # noqa: E402
 
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-DEFAULT_RELEASE_BIN = os.path.join(ROOT_DIR, "target", "release", "prebase")
-DEFAULT_DEBUG_BIN = os.path.join(ROOT_DIR, "target", "debug", "prebase")
-BIN = os.environ.get("PREBASE_BIN") or (
-    DEFAULT_RELEASE_BIN if os.path.exists(DEFAULT_RELEASE_BIN) else DEFAULT_DEBUG_BIN
-)
+BIN = str(resolve_prebase_binary(ROOT_DIR))
 SCREENSHOT_DIR = os.path.join(ROOT_DIR, "test-results", "revision-comparison-screenshots")
 os.makedirs(SCREENSHOT_DIR, exist_ok=True)
 
@@ -284,13 +280,7 @@ def main() -> None:
         ok("9. Non-mutation proof passed: HEAD and dirty working tree untouched")
 
     finally:
-        if proc is not None and proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
+        stop_server_process(proc)
         shutil.rmtree(repo, ignore_errors=True)
 
 

@@ -17,7 +17,11 @@ pub const DEFAULT_COCHANGE_LIMIT: usize = 25;
 pub const MAX_COCHANGE_LIMIT: usize = 100;
 pub const MAX_EVIDENCE_PER_PAIR: usize = 20;
 pub const MAX_OVERVIEW_AREA_PAIRS: usize = 50;
+/// Maximum distinct `(entity_a, entity_b)` pairs retained in Pass 1 intermediate map.
 pub const MAX_INTERMEDIATE_PAIR_CONTRIBUTIONS: usize = 250_000;
+/// Maximum pair-enumeration loop operations executed during Pass 1 aggregation so high-fanout
+/// samples cannot cause unbounded CPU spin even when unique pair keys stay below `pair_budget`.
+pub const MAX_PAIR_ENUMERATION_OPS: usize = 2_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -167,9 +171,14 @@ impl FirstParentHistorySample {
     pub fn approx_bytes(&self) -> usize {
         let mut total = std::mem::size_of::<Self>() + self.sample.coverage_summary.len();
         for obs in &self.observations {
-            total += obs.commit_sha.len() + obs.committed_at.len() + obs.summary.len();
+            total += std::mem::size_of::<CommitObservation>()
+                + obs.commit_sha.len()
+                + obs.committed_at.len()
+                + obs.summary.len();
             for t in &obs.touches {
-                total += t.anchor_file_id.len() + t.historical_path.len() + 16;
+                total += std::mem::size_of::<TouchRecord>()
+                    + t.anchor_file_id.len()
+                    + t.historical_path.len();
             }
         }
         total
@@ -672,12 +681,13 @@ pub fn query_cochange(
     query: &CochangeQuery,
     file_to_area: &dyn Fn(&str) -> String,
 ) -> HistoricalAssociationResponse {
-    query_cochange_with_pair_budget(
+    query_cochange_with_budgets(
         sample,
         repository_id,
         query,
         file_to_area,
         MAX_INTERMEDIATE_PAIR_CONTRIBUTIONS,
+        MAX_PAIR_ENUMERATION_OPS,
     )
 }
 
@@ -690,18 +700,42 @@ pub fn query_cochange_with_pair_budget(
     file_to_area: &dyn Fn(&str) -> String,
     max_intermediate_pairs: usize,
 ) -> HistoricalAssociationResponse {
+    query_cochange_with_budgets(
+        sample,
+        repository_id,
+        query,
+        file_to_area,
+        max_intermediate_pairs,
+        MAX_PAIR_ENUMERATION_OPS,
+    )
+}
+
+/// Same as `query_cochange`, with explicit intermediate unique-pair and total pair-enumeration
+/// operation budgets for bounded memory and CPU execution.
+pub fn query_cochange_with_budgets(
+    sample: &FirstParentHistorySample,
+    repository_id: &str,
+    query: &CochangeQuery,
+    file_to_area: &dyn Fn(&str) -> String,
+    max_intermediate_pairs: usize,
+    max_pair_operations: usize,
+) -> HistoricalAssociationResponse {
     let min_support = query.min_support.clamp(1, 100);
     let mut limit = query.limit.clamp(1, MAX_COCHANGE_LIMIT);
     if query.entity_kind == CochangeEntityKind::Area && query.canonical_entity_id.is_none() {
         limit = limit.min(MAX_OVERVIEW_AREA_PAIRS);
     }
     let pair_budget = max_intermediate_pairs.max(1);
+    let work_budget = max_pair_operations.max(1);
 
     let mut entity_ids: Vec<String> = Vec::new();
     let mut entity_to_idx: HashMap<String, usize> = HashMap::new();
     let mut entity_touches: Vec<usize> = Vec::new();
     let mut pair_counts: HashMap<(usize, usize), usize> = HashMap::new();
     let mut intermediate_truncated = false;
+    let mut work_truncated = false;
+    let mut pair_ops_used: usize = 0;
+    let mut processed_observations: usize = 0;
 
     let intern_entity = |entity_id: String,
                          ids: &mut Vec<String>,
@@ -739,9 +773,32 @@ pub fn query_cochange_with_pair_budget(
             }
         }
 
+        let obs_ops = if let Some(ref focus) = query.canonical_entity_id {
+            if let Some(&focus_idx) = entity_to_idx.get(focus) {
+                if seen_in_obs.contains(&focus_idx) {
+                    obs_indices.len().saturating_sub(1)
+                } else {
+                    0
+                }
+            } else {
+                0
+            }
+        } else {
+            let n = obs_indices.len();
+            n.saturating_mul(n.saturating_sub(1)) / 2
+        };
+
+        // Stop cleanly between observations if enumerating this observation would exceed the CPU budget
+        // (while still allowing at least the first observation up to work_budget).
+        if processed_observations > 0 && pair_ops_used.saturating_add(obs_ops) > work_budget {
+            work_truncated = true;
+            break;
+        }
+
         for &idx in &obs_indices {
             entity_touches[idx] += 1;
         }
+        processed_observations += 1;
 
         if let Some(ref focus) = query.canonical_entity_id {
             let Some(&focus_idx) = entity_to_idx.get(focus) else {
@@ -754,6 +811,11 @@ pub fn query_cochange_with_pair_budget(
                 if other_idx == focus_idx {
                     continue;
                 }
+                if pair_ops_used >= work_budget {
+                    work_truncated = true;
+                    break;
+                }
+                pair_ops_used += 1;
                 let key = if entity_ids[focus_idx] <= entity_ids[other_idx] {
                     (focus_idx, other_idx)
                 } else {
@@ -769,8 +831,13 @@ pub fn query_cochange_with_pair_budget(
             }
         } else {
             obs_indices.sort_by(|a, b| entity_ids[*a].cmp(&entity_ids[*b]));
-            for i in 0..obs_indices.len() {
+            'outer: for i in 0..obs_indices.len() {
                 for j in (i + 1)..obs_indices.len() {
+                    if pair_ops_used >= work_budget {
+                        work_truncated = true;
+                        break 'outer;
+                    }
+                    pair_ops_used += 1;
                     let key = (obs_indices[i], obs_indices[j]);
                     if let Some(cnt) = pair_counts.get_mut(&key) {
                         *cnt += 1;
@@ -781,6 +848,10 @@ pub fn query_cochange_with_pair_budget(
                     }
                 }
             }
+        }
+
+        if work_truncated {
+            break;
         }
     }
 
@@ -816,10 +887,11 @@ pub fn query_cochange_with_pair_budget(
     });
 
     let total_matching = candidates.len();
-    let result_truncated = total_matching > limit || intermediate_truncated;
+    let result_truncated = total_matching > limit || intermediate_truncated || work_truncated;
     candidates.truncate(limit);
 
-    // Pass 2: materialize bounded CochangeEvidenceItem lists only for selected <= limit pairs.
+    // Pass 2: materialize bounded CochangeEvidenceItem lists only for selected <= limit pairs
+    // over the exact observation prefix processed in Pass 1.
     let mut selected_evidence: Vec<Vec<CochangeEvidenceItem>> = vec![Vec::new(); candidates.len()];
     if !candidates.is_empty() {
         let mut selected_lookup: HashMap<(usize, usize), usize> =
@@ -831,7 +903,7 @@ pub fn query_cochange_with_pair_budget(
             interested_entities.insert(cand.idx_b);
         }
 
-        for obs in &sample.observations {
+        for obs in &sample.observations[..processed_observations] {
             let mut obs_meta: HashMap<usize, (&str, &'static str)> = HashMap::new();
             for t in &obs.touches {
                 let entity_id = match query.entity_kind {
@@ -943,6 +1015,14 @@ pub fn query_cochange_with_pair_budget(
         sample_meta.result_completeness = ResultCompleteness::PartialTruncated;
         limitations.push(format!(
             "Distinct entity pair tracking reached the intermediate budget ({pair_budget} pairs); lower-frequency new pairs beyond the budget were omitted."
+        ));
+    }
+    if work_truncated {
+        sample_meta.scan_truncated = true;
+        sample_meta.result_completeness = ResultCompleteness::PartialTruncated;
+        limitations.push(format!(
+            "Pair enumeration reached the computational work budget ({work_budget} operations across {processed_observations} of {} observations); ranking is partial.",
+            sample.observations.len()
         ));
     }
 

@@ -35,16 +35,14 @@ import tempfile
 import subprocess
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from browser_test_helpers import poll_until
+from browser_test_helpers import poll_until, resolve_prebase_binary, stop_server_process
 import socket
 import re
 import urllib.request
 from playwright.sync_api import sync_playwright
 
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-BIN_RELEASE = os.path.join(ROOT_DIR, "target", "release", "prebase")
-BIN_DEBUG = os.path.join(ROOT_DIR, "target", "debug", "prebase")
-BIN = BIN_RELEASE if os.path.exists(BIN_RELEASE) else BIN_DEBUG
+BIN = str(resolve_prebase_binary(ROOT_DIR))
 PREFERRED_PORT = 19993
 
 TARGET_VIEWPORTS = [
@@ -386,6 +384,9 @@ def run_suite():
                 log(f"[{vp_name}] Switching to 2D Relationships mode...")
                 mode_2d_btn = page.locator('button[title*="2D Relationship"]')
                 mode_2d_btn.click()
+                rel_tab = page.locator('.network-2d-mode-bar').get_by_role('radio', name='Relationships', exact=True)
+                if rel_tab.is_visible():
+                    rel_tab.click()
                 page.wait_for_selector(".relationship-container, .relationship-empty-state", timeout=5000)
                 time.sleep(0.2)
                 verify_geometry_invariants(page, vp_name, "State F: 2D Relationships Mode", w, h)
@@ -483,11 +484,7 @@ def run_suite():
     finally:
         if proc:
             log("Shutting down PreBase server...")
-            proc.send_signal(signal.SIGTERM)
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+            stop_server_process(proc, log_fp=log_file if 'log_file' in locals() else None)
         shutil.rmtree(temp_dir, ignore_errors=True)
         shutil.rmtree(log_dir, ignore_errors=True)
 

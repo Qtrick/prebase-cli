@@ -23,9 +23,9 @@ from playwright.sync_api import sync_playwright, expect
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT_DIR / "scripts"))
-from browser_test_helpers import poll_until
+from browser_test_helpers import poll_until, resolve_prebase_binary
 
-BIN = Path(os.environ.get("PREBASE_BIN") or (ROOT_DIR / "target" / "release" / "prebase"))
+BIN = resolve_prebase_binary(ROOT_DIR)
 OUT_DIR = ROOT_DIR / "test-results" / "campaign26-browser"
 
 
@@ -64,7 +64,7 @@ def build_c26_fixture(repo: Path) -> None:
             imp = ""
             if a_idx > 0 and f_idx == 0:
                 prev_area = areas[a_idx - 1]
-                rel = os.path.relpath(repo / prev_area / f"mod_{a_idx-1}_0.ts", repo / area)
+                rel = os.path.relpath(repo / prev_area / f"mod_{a_idx-1}_0.ts", repo / area).replace(os.sep, "/")
                 imp = f"import {{ fn_{a_idx-1}_0 }} from '{rel.replace('.ts', '')}';\n"
             p.write_text(f"{imp}export const fn_{a_idx}_{f_idx} = () => {a_idx * 10 + f_idx};\n", encoding="utf-8")
 

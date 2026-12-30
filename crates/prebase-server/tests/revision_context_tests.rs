@@ -493,3 +493,102 @@ async fn test_git_compare_endpoints_auth_and_results() {
     assert!(diff.patch.contains("feature/alt version"));
     assert!(!diff.patch.contains("DIRTY WORKING TREE"));
 }
+
+#[tokio::test]
+async fn test_cochange_route_auth_concurrency_and_health_responsiveness() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    git_cmd(&root, &["init", "-b", "main"]);
+    git_cmd(&root, &["config", "user.name", "PreBase Cochange"]);
+    git_cmd(&root, &["config", "user.email", "cochange@prebase.dev"]);
+
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/a.ts"), "export const a = 0;\n").unwrap();
+    fs::write(root.join("src/b.ts"), "export const b = 0;\n").unwrap();
+    commit_all(&root, "root");
+
+    for i in 1..=3 {
+        fs::write(root.join("src/a.ts"), format!("export const a = {i};\n")).unwrap();
+        fs::write(root.join("src/b.ts"), format!("export const b = {i};\n")).unwrap();
+        commit_all(&root, &format!("tx {i}"));
+    }
+
+    let state = Arc::new(AppState::new(
+        root.clone(),
+        "cochange-test".to_string(),
+        "repo-cochange-test".to_string(),
+        TEST_SESSION_TOKEN.to_string(),
+        None,
+        TEST_PORT,
+        false,
+    ));
+    let app = create_router(state.clone());
+
+    // Unauthenticated cochange rejected
+    let unauth = app
+        .clone()
+        .oneshot(unauthed_get("/api/v1/cochange?kind=file&entity=src%2Fa.ts"))
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // Concurrent authenticated cochange + health requests succeed without permit leak or reactor stall
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let router = app.clone();
+        handles.push(tokio::spawn(async move {
+            router
+                .oneshot(authed_get(
+                    "/api/v1/cochange?kind=file&entity=src%2Fa.ts&min_support=2",
+                ))
+                .await
+                .unwrap()
+        }));
+    }
+    let health_resp = app
+        .clone()
+        .oneshot(unauthed_get("/api/v1/health"))
+        .await
+        .unwrap();
+    assert_eq!(health_resp.status(), StatusCode::OK);
+
+    for h in handles {
+        let resp = h.await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 256)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["status"], "available");
+        assert_eq!(body["associations"][0]["shared_changes"], 3);
+    }
+
+    // Wait: keep git and rev_input declarations right before spawn_blocking
+    // All permits must have been returned cleanly and sample cache must hold 1 bounded entry
+    assert_eq!(state.revision_semaphore.available_permits(), 2);
+    assert_eq!(state.cochange_sample_cache.lock().unwrap().len(), 1);
+    assert!(
+        state.cochange_sample_cache.lock().unwrap().approx_bytes()
+            <= prebase_server::revision::MAX_COCHANGE_SAMPLE_CACHE_BYTES
+    );
+
+    // Pinned ?rev= isolation: uncommitted dirty edits in working tree must not affect cochange
+    let head_sha = git_cmd(&root, &["rev-parse", "HEAD"]).trim().to_string();
+    fs::write(root.join("src/dirty_only.ts"), "export const dirty = 1;\n").unwrap();
+    let pinned_resp = app
+        .clone()
+        .oneshot(authed_get(&format!(
+            "/api/v1/cochange?kind=file&entity=src%2Fa.ts&min_support=2&rev={head_sha}"
+        )))
+        .await
+        .unwrap();
+    assert_eq!(pinned_resp.status(), StatusCode::OK);
+    let dirty_resp = app
+        .clone()
+        .oneshot(authed_get(&format!(
+            "/api/v1/cochange?kind=file&entity=src%2Fdirty_only.ts&rev={head_sha}"
+        )))
+        .await
+        .unwrap();
+    assert_eq!(dirty_resp.status(), StatusCode::NOT_FOUND);
+}
