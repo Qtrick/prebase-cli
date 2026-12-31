@@ -349,10 +349,22 @@ def wait_for_bootstrap_url_from_pipe(
 
         if state["url"] is not None:
             return str(state["url"])
+        pipe_ended = bool(state["eof"])
         safe_tail = redact_bootstrap_url("".join(recent_lines))
 
-    if proc.poll() is not None:
-        raise RuntimeError(f"Server exited early ({proc.returncode}): {safe_tail}")
+    # Pipe EOF can arrive slightly before the OS marks the child process terminated
+    # (notably on Windows). Reconcile child exit within the remaining startup budget.
+    if pipe_ended and proc.poll() is None:
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            try:
+                proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                pass
+
+    exit_code = proc.poll()
+    if exit_code is not None:
+        raise RuntimeError(f"Server exited early ({exit_code}): {safe_tail}")
     raise TimeoutError(f"Timed out after {timeout_s:.1f}s waiting for bootstrap URL; output: {safe_tail}")
 
 

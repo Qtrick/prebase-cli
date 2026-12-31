@@ -11,6 +11,7 @@ Deterministic tests for scripts/ci_suite_runner.py and browser_test_helpers.py:
 
 from __future__ import annotations
 
+import io
 import json
 import os
 from pathlib import Path
@@ -412,9 +413,94 @@ def test_process_helpers_and_redaction() -> None:
         bth.wait_for_bootstrap_url_from_pipe(p_err, timeout_s=5.0)
         raise AssertionError("Expected RuntimeError on early exit")
     except RuntimeError as exc:
+        assert "(2)" in str(exc), f"Expected exit code 2 in RuntimeError: {exc}"
         assert "LEAK999" not in str(exc), f"Bootstrap token leaked in exception: {exc}"
     finally:
         bth.stop_server_process(p_err)
+
+    # Deterministic EOF-before-exit race: stdout reaches EOF while poll() is still None until wait(timeout=remaining)
+    class _EofBeforeExitPopen:
+        def __init__(self) -> None:
+            self.stdout = io.StringIO("bootstrap=LEAK_EOF_RACE\n")
+            self.returncode: int | None = None
+            self.wait_timeouts: list[float | None] = []
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def wait(self, timeout: float | None = None) -> int:
+            self.wait_timeouts.append(timeout)
+            assert timeout is not None and 0 < timeout <= 2.0, f"Invalid bounded wait timeout: {timeout}"
+            self.returncode = 2
+            return 2
+
+    fake_eof_exit = _EofBeforeExitPopen()
+    try:
+        bth.wait_for_bootstrap_url_from_pipe(fake_eof_exit, timeout_s=2.0)  # type: ignore[arg-type]
+        raise AssertionError("Expected RuntimeError when pipe EOF precedes child exit")
+    except RuntimeError as exc:
+        assert "(2)" in str(exc), f"Expected exit code 2 in EOF race error: {exc}"
+        assert "LEAK_EOF_RACE" not in str(exc), f"Token leaked in EOF race error: {exc}"
+        assert len(fake_eof_exit.wait_timeouts) == 1, f"Expected single bounded wait(): {fake_eof_exit.wait_timeouts}"
+
+    # Real subprocess closing inherited pipe descriptors before delayed exit (os._exit prevents exit-flush errors)
+    p_eof_real = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import os, time; os.write(1, b'bootstrap=LEAK_REAL_EOF\\n'); os.close(1); os.close(2); time.sleep(0.2); os._exit(2)",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    try:
+        bth.wait_for_bootstrap_url_from_pipe(p_eof_real, timeout_s=3.0)
+        raise AssertionError("Expected RuntimeError on delayed real subprocess exit after pipe EOF")
+    except RuntimeError as exc:
+        assert "(2)" in str(exc), f"Expected exit code 2 from real EOF race child: {exc}"
+        assert "LEAK_REAL_EOF" not in str(exc), f"Token leaked in real EOF race exception: {exc}"
+    finally:
+        bth.stop_server_process(p_eof_real)
+
+    # Pipe-ended-but-still-live child must still respect original deadline and raise TimeoutError
+    class _PipeEndedStillLivePopen:
+        def __init__(self) -> None:
+            self.stdout = io.StringIO("bootstrap=LEAK_STILL_ALIVE\n")
+            self.returncode: int | None = None
+            self.wait_timeouts: list[float | None] = []
+
+        def poll(self) -> int | None:
+            return None
+
+        def wait(self, timeout: float | None = None) -> int:
+            self.wait_timeouts.append(timeout)
+            raise subprocess.TimeoutExpired(cmd="fake-live", timeout=float(timeout or 0))
+
+    fake_still_live = _PipeEndedStillLivePopen()
+    try:
+        bth.wait_for_bootstrap_url_from_pipe(fake_still_live, timeout_s=0.25)  # type: ignore[arg-type]
+        raise AssertionError("Expected TimeoutError when child stays alive after pipe EOF")
+    except TimeoutError as exc:
+        assert "LEAK_STILL_ALIVE" not in str(exc), f"Token leaked on pipe-ended timeout: {exc}"
+        assert len(fake_still_live.wait_timeouts) == 1
+        assert fake_still_live.wait_timeouts[0] is not None and fake_still_live.wait_timeouts[0] <= 0.25
+
+    # Real open-pipe timeout without bootstrap URL raises TimeoutError after deadline and cleans up child
+    p_no_url = subprocess.Popen(
+        [sys.executable, "-c", "import sys, time; print('bootstrap=LEAK_NO_URL', flush=True); time.sleep(30)"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    try:
+        bth.wait_for_bootstrap_url_from_pipe(p_no_url, timeout_s=0.35)
+        raise AssertionError("Expected TimeoutError when child emits no bootstrap URL")
+    except TimeoutError as exc:
+        assert "LEAK_NO_URL" not in str(exc), f"Token leaked in open-pipe timeout: {exc}"
+    finally:
+        bth.stop_server_process(p_no_url)
+        assert p_no_url.poll() is not None
 
     p_sleep = subprocess.Popen(
         [sys.executable, "-c", "import time; time.sleep(30)"],
