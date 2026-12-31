@@ -593,19 +593,39 @@ done
 
         # Send signal to in-flight benchmark process
         proc.send_signal(sig)
-        stdout, stderr = proc.communicate(timeout=8)
+        def _decode_tail(buf: bytes | str | None, limit: int = 1000) -> str:
+            if isinstance(buf, bytes):
+                return buf[-(limit * 4):].decode("utf-8", errors="replace")[-limit:]
+            if isinstance(buf, str):
+                return buf[-limit:]
+            return ""
+
+        try:
+            stdout, stderr = proc.communicate(timeout=20)
+        except subprocess.TimeoutExpired as exc:
+            out_full = _decode_tail(exc.stdout, limit=8000)
+            m_dir = re.search(r"Benchmark scratch directory:\s*(\S+)", out_full)
+            if m_dir:
+                bench_dir = m_dir.group(1)
+            fail_msg(
+                f"{sig_name} cleanup timed out after 20s; stdout_tail={out_full[-1000:]!r}, stderr_tail={_decode_tail(exc.stderr)!r}"
+            )
+            return False
+
+        # Extract scratch directory upfront so finally: cleans it even on failure
+        m_dir = re.search(r"Benchmark scratch directory:\s*(\S+)", stdout)
+        if m_dir:
+            bench_dir = m_dir.group(1)
 
         # 1. Verify exact expected exit code (130 for INT, 143 for TERM)
         if proc.returncode != expected_rc:
             fail_msg(f"Expected exit code {expected_rc} on {sig_name}, got {proc.returncode}. stderr: {stderr}")
             return False
 
-        # 2. Extract scratch directory and verify removal
-        m_dir = re.search(r"Benchmark scratch directory:\s*(\S+)", stdout)
-        if not m_dir:
+        # 2. Verify scratch directory was located and removed
+        if not bench_dir:
             fail_msg(f"Could not locate scratch directory in output: {stdout}")
             return False
-        bench_dir = m_dir.group(1)
         if os.path.exists(bench_dir):
             fail_msg(f"Benchmark scratch directory was NOT removed on {sig_name}: {bench_dir}")
             return False
@@ -630,6 +650,16 @@ done
                 pass
         if proc.poll() is None:
             proc.kill()
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
         if bench_dir and os.path.exists(bench_dir):
             import shutil
             shutil.rmtree(bench_dir, ignore_errors=True)

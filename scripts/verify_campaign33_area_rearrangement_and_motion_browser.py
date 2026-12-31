@@ -650,7 +650,7 @@ def main() -> None:
                     gen_a3 = f_a3["transitionGeneration"]
 
                     now_s = clock_page.evaluate("() => Date.now() / 1000.0")
-                    clock_page.clock.pause_at(now_s + 0.05)
+                    clock_page.clock.pause_at(now_s + 10.0)
                     c7_rect = canvas_rect(clock_page)
                     clock_page.mouse.click(c7_rect["x"] + beta_a3["sx"], c7_rect["y"] + beta_a3["sy"])
 
