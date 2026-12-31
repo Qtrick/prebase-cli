@@ -182,6 +182,31 @@ def assert_ok(
         )
 
 
+def run_timed_stage_cmd(
+    stage_label: str,
+    cmd: list[str],
+    cwd: Path,
+    env: dict[str, str],
+    timeout: int = 300,
+) -> subprocess.CompletedProcess[str]:
+    log(f"  -> {stage_label} (timeout={timeout}s)...")
+    t0 = time.monotonic()
+    try:
+        res = run_cmd(cmd, cwd=cwd, env=env, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        elapsed = time.monotonic() - t0
+        out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        raise TestFailure(
+            f"{stage_label} timed out after {elapsed:.1f}s (limit={timeout}s)\n"
+            f"--- STDOUT ---\n{mask_credentials(out[-1200:])}\n"
+            f"--- STDERR ---\n{mask_credentials(err[-1200:])}"
+        ) from exc
+    elapsed = time.monotonic() - t0
+    log(f"  <- {stage_label} finished in {elapsed:.1f}s (rc={res.returncode})")
+    return res
+
+
 def copy_isolated_repo(dest: Path) -> None:
     def ignore_fn(_src: str, names: list[str]) -> set[str]:
         return {n for n in names if n in IGNORED_COPY_NAMES}
@@ -741,14 +766,16 @@ def test_L_dev_sh_forwarding_and_stale_restart(ctx: VerifyContext) -> None:
 def test_M_release_build_and_build_rs_enforcement(ctx: VerifyContext) -> None:
     ensure_dev_built(ctx)
     # Warm release fingerprint on prebase-assets and prebase binary with valid dist/
-    res_warm_assets = run_cmd(
+    res_warm_assets = run_timed_stage_cmd(
+        "M.0a warm release cargo check -p prebase-assets",
         ["cargo", "check", "--release", "--locked", "-p", "prebase-assets"],
         cwd=ctx.isolated_repo,
         env=ctx.base_env,
         timeout=300,
     )
     assert_ok(res_warm_assets, "warm release cargo check -p prebase-assets")
-    res_warm_bin = run_cmd(
+    res_warm_bin = run_timed_stage_cmd(
+        "M.0b warm release cargo check --bin prebase",
         ["cargo", "check", "--release", "--locked", "--bin", "prebase"],
         cwd=ctx.isolated_repo,
         env=ctx.base_env,
@@ -761,7 +788,8 @@ def test_M_release_build_and_build_rs_enforcement(ctx: VerifyContext) -> None:
     saved = index_html.read_bytes()
     try:
         index_html.unlink()
-        res_missing_assets = run_cmd(
+        res_missing_assets = run_timed_stage_cmd(
+            "M.1a missing dist/index.html check -p prebase-assets",
             ["cargo", "check", "--release", "--locked", "-p", "prebase-assets"],
             cwd=ctx.isolated_repo,
             env=ctx.base_env,
@@ -772,7 +800,8 @@ def test_M_release_build_and_build_rs_enforcement(ctx: VerifyContext) -> None:
             "Release build requires frontend assets" in (res_missing_assets.stderr + res_missing_assets.stdout),
             f"Unexpected prebase-assets build.rs error:\n{res_missing_assets.stderr}",
         )
-        res_missing_bin = run_cmd(
+        res_missing_bin = run_timed_stage_cmd(
+            "M.1b missing dist/index.html check --bin prebase",
             ["cargo", "check", "--release", "--locked", "--bin", "prebase"],
             cwd=ctx.isolated_repo,
             env=ctx.base_env,
@@ -786,7 +815,8 @@ def test_M_release_build_and_build_rs_enforcement(ctx: VerifyContext) -> None:
 
         # Empty index.html must also fail closed
         index_html.write_bytes(b"")
-        res_empty = run_cmd(
+        res_empty = run_timed_stage_cmd(
+            "M.1c empty dist/index.html check -p prebase-assets",
             ["cargo", "check", "--release", "--locked", "-p", "prebase-assets"],
             cwd=ctx.isolated_repo,
             env=ctx.base_env,
@@ -801,7 +831,8 @@ def test_M_release_build_and_build_rs_enforcement(ctx: VerifyContext) -> None:
     evil_link = ctx.dist_dir / "release_evil_link"
     try:
         evil_link.symlink_to(sentinel)
-        res_sym = run_cmd(
+        res_sym = run_timed_stage_cmd(
+            "M.2 symlink dist/ rejection check -p prebase-assets",
             ["cargo", "check", "--release", "--locked", "-p", "prebase-assets"],
             cwd=ctx.isolated_repo,
             env=ctx.base_env,
@@ -817,7 +848,13 @@ def test_M_release_build_and_build_rs_enforcement(ctx: VerifyContext) -> None:
             evil_link.unlink()
 
     # 3. Full release build via scripts/build.sh
-    res_rel = run_cmd([str(ctx.build_sh)], cwd=ctx.isolated_repo, env=ctx.base_env, timeout=900)
+    res_rel = run_timed_stage_cmd(
+        "M.3 full release scripts/build.sh",
+        [str(ctx.build_sh)],
+        cwd=ctx.isolated_repo,
+        env=ctx.base_env,
+        timeout=900,
+    )
     assert_ok(res_rel, "release scripts/build.sh")
     check(ctx.release_bin.is_file(), f"Missing release binary at {ctx.release_bin}")
 
@@ -836,7 +873,8 @@ def test_N_install_vs_link_and_shell_syntax(ctx: VerifyContext) -> None:
         bin_dir = Path(bin_dir_str)
         target_bin = bin_dir / "prebase"
 
-        r_link = run_cmd(
+        r_link = run_timed_stage_cmd(
+            "N.1 build.sh --dev --link --skip-frontend",
             [str(ctx.build_sh), "--dev", "--link", "--skip-frontend", "--bin-dir", bin_dir_str],
             cwd=ctx.isolated_repo,
             env=ctx.base_env,
@@ -845,7 +883,8 @@ def test_N_install_vs_link_and_shell_syntax(ctx: VerifyContext) -> None:
         assert_ok(r_link, "build.sh --dev --link --bin-dir")
         check(target_bin.is_symlink(), "Expected symlink after --link")
 
-        r_inst = run_cmd(
+        r_inst = run_timed_stage_cmd(
+            "N.2 build.sh --install --skip-frontend",
             [str(ctx.build_sh), "--install", "--skip-frontend", "--bin-dir", bin_dir_str],
             cwd=ctx.isolated_repo,
             env=ctx.base_env,

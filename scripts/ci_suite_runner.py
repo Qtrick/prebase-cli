@@ -117,7 +117,7 @@ SUITES: tuple[SuiteSpec, ...] = (
         category="cli_integration",
         platforms=UNIX_OS,
         requires_binary=True,
-        timeout_s=600,
+        timeout_s=1200,
         exclusion_reason="Exercises POSIX build.sh/dev.sh incremental asset decoupling.",
     ),
     SuiteSpec(

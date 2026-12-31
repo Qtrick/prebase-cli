@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from unittest.mock import patch
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT_DIR / "scripts"))
@@ -271,19 +272,111 @@ def test_failure_isolation_and_timeout_execution() -> None:
         except ValueError:
             pass
 
-        # Missing binary must mark binary-requiring suites BLOCKED and exit nonzero
+        # Missing binary must mark binary-requiring suites BLOCKED and exit nonzero.
+        # Pass the checked-out HEAD SHA when inside a Git repo so the real CI SHA guard passes.
         missing_bin = tmp_path / "does-not-exist-prebase"
         summary_path = tmp_path / "blocked-summary.json"
+        head_sha = "abc"
+        if (ROOT_DIR / ".git").exists():
+            res_head = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=str(ROOT_DIR),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res_head.returncode == 0 and res_head.stdout.strip():
+                head_sha = res_head.stdout.strip()
         rc = csr.run_suites(
             target_os=csr.detect_os(),
             bin_path=missing_bin,
-            sha="abc",
+            sha=head_sha,
             suite_ids=["release-binary-smoke"],
             summary_json=summary_path,
         )
         assert rc != 0
         blocked = json.loads(summary_path.read_text(encoding="utf-8"))
+        assert blocked["mode"] == "targeted"
         assert blocked["results"][0]["status"] == "BLOCKED"
+
+
+def test_ci_identity_guard_under_github_actions() -> None:
+    """Exercise the real suites=None GITHUB_ACTIONS=true host OS and commit SHA guard."""
+    with tempfile.TemporaryDirectory(prefix="prebase-ci-identity-test-") as tmp:
+        tmp_path = Path(tmp)
+        actual_os = csr.detect_os()
+        wrong_os = "windows" if actual_os != "windows" else "linux"
+
+        real_head: str | None = None
+        if (ROOT_DIR / ".git").exists():
+            head_proc = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=str(ROOT_DIR),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if head_proc.returncode == 0 and head_proc.stdout.strip():
+                real_head = head_proc.stdout.strip()
+
+        with patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}, clear=False):
+            # 1. Wrong OS rejected before running any suite
+            bad_os_summary = tmp_path / "bad-os.json"
+            try:
+                csr.run_suites(
+                    target_os=wrong_os,
+                    bin_path=None,
+                    sha=real_head or "0" * 40,
+                    suite_ids=["license-compliance"],
+                    summary_json=bad_os_summary,
+                )
+                raise AssertionError("Expected CI lane OS mismatch ValueError")
+            except ValueError as exc:
+                assert "CI lane OS mismatch" in str(exc), f"Unexpected error: {exc}"
+            assert not bad_os_summary.exists(), "Suite summary should not be written when OS guard fails"
+
+            if real_head is not None:
+                # 2. Wrong SHA rejected before running any suite on real checkout
+                bad_sha_summary = tmp_path / "bad-sha.json"
+                wrong_sha = ("f" if real_head[0] != "f" else "0") + real_head[1:]
+                try:
+                    csr.run_suites(
+                        target_os=actual_os,
+                        bin_path=None,
+                        sha=wrong_sha,
+                        suite_ids=["license-compliance"],
+                        summary_json=bad_sha_summary,
+                    )
+                    raise AssertionError("Expected CI SHA mismatch ValueError")
+                except ValueError as exc:
+                    assert "CI SHA mismatch" in str(exc), f"Unexpected error: {exc}"
+                assert not bad_sha_summary.exists(), "Suite summary should not be written when SHA guard fails"
+
+                # 3. Real host OS + real HEAD SHA accepted cleanly on targeted non-recursive suite
+                ok_summary_path = tmp_path / "ok-targeted.json"
+                rc_ok = csr.run_suites(
+                    target_os=actual_os,
+                    bin_path=None,
+                    sha=real_head,
+                    suite_ids=["license-compliance"],
+                    summary_json=ok_summary_path,
+                )
+                assert rc_ok == 0
+                ok_summary = json.loads(ok_summary_path.read_text(encoding="utf-8"))
+                assert ok_summary["mode"] == "targeted"
+                assert ok_summary["sha"] == real_head
+                assert ok_summary["results"][0]["status"] == "PASS"
+
+        # Verify strict UTF-8 decoding vs cp1252 mojibake on JSON containing Unicode filenames
+        expected_unicode = "src/nested dir/caf\u00e9 file.ts"
+        raw_utf8 = json.dumps({"query": {"file": expected_unicode}}, ensure_ascii=False).encode("utf-8")
+        assert json.loads(raw_utf8.decode("cp1252"))["query"]["file"] != expected_unicode
+        assert json.loads(raw_utf8.decode("utf-8", errors="strict"))["query"]["file"] == expected_unicode
+        try:
+            b"\xff\xfe\xfd".decode("utf-8", errors="strict")
+            raise AssertionError("Invalid UTF-8 bytes must raise UnicodeDecodeError")
+        except UnicodeDecodeError:
+            pass
 
 
 def test_process_helpers_and_redaction() -> None:
@@ -378,8 +471,9 @@ def test_process_helpers_and_redaction() -> None:
 def main() -> None:
     test_inventory_and_gate_logic()
     test_failure_isolation_and_timeout_execution()
+    test_ci_identity_guard_under_github_actions()
     test_process_helpers_and_redaction()
-    print("[PASS] CI suite inventory, failure isolation, timeout, and process/redaction tests passed")
+    print("[PASS] CI suite inventory, failure isolation, CI identity guard, timeout, and process/redaction tests passed")
 
 
 if __name__ == "__main__":

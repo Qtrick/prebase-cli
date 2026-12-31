@@ -64,6 +64,44 @@ def run_git(cwd: Path, *args: str) -> str:
     return res.stdout.strip()
 
 
+def parse_strict_utf8_json(raw_stdout: bytes, *, context: str) -> dict:
+    try:
+        decoded = raw_stdout.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise AssertionError(
+            f"{context}: stdout is not valid UTF-8 ({exc}; preview={ascii(raw_stdout[:120])})"
+        ) from exc
+    try:
+        return json.loads(decoded)
+    except json.JSONDecodeError as exc:
+        raise AssertionError(
+            f"{context}: invalid JSON ({exc}; preview={ascii(decoded[:120])})"
+        ) from exc
+
+
+def run_cli_utf8_json(
+    args: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    context: str,
+) -> dict:
+    res = subprocess.run(
+        args,
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=False,
+    )
+    if res.returncode != 0:
+        err_preview = ascii(res.stderr.decode("utf-8", errors="replace")[:300])
+        out_preview = ascii(res.stdout.decode("utf-8", errors="replace")[:300])
+        raise AssertionError(
+            f"{context}: CLI exited with {res.returncode} (stdout={out_preview}, stderr={err_preview})"
+        )
+    return parse_strict_utf8_json(res.stdout, context=context)
+
+
 def create_c41_fixture() -> dict:
     repo = Path(tempfile.mkdtemp(prefix="prebase_c41_"))
     run_git(repo, "init", "-b", "main")
@@ -438,29 +476,38 @@ def main() -> None:
             outside_dir = Path(tempfile.mkdtemp(prefix="prebase_c41_outside_"))
             try:
                 iso_env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home), "NO_COLOR": "1"}
-                v_out = subprocess.run([str(BIN), "--version"], cwd=outside_dir, env=iso_env, check=True, capture_output=True, text=True)
+                v_out = subprocess.run([str(BIN), "--version"], cwd=outside_dir, env=iso_env, check=True, capture_output=True, text=True, encoding="utf-8", errors="replace")
                 assert "prebase" in v_out.stdout.lower()
-                h_out = subprocess.run([str(BIN), "--help"], cwd=outside_dir, env=iso_env, check=True, capture_output=True, text=True)
+                h_out = subprocess.run([str(BIN), "--help"], cwd=outside_dir, env=iso_env, check=True, capture_output=True, text=True, encoding="utf-8", errors="replace")
                 assert "cochange" in h_out.stdout
-                c_out = subprocess.run(
-                    [str(BIN), "--json", "checks", "--", "src/nested dir/café file.ts", str(repo)],
+
+                expected_unicode_file = "src/nested dir/café file.ts"
+                c_data = run_cli_utf8_json(
+                    [str(BIN), "--json", "checks", "--", expected_unicode_file, str(repo)],
                     cwd=outside_dir,
                     env=iso_env,
-                    check=True,
-                    capture_output=True,
-                    text=True,
+                    context="outside-repo checks",
                 )
-                assert json.loads(c_out.stdout)["query"]["file"] == "src/nested dir/café file.ts"
-                cc_out = subprocess.run(
-                    [str(BIN), "--json", "cochange", "--repo", str(repo), "--rev", c2, "--", "src/nested dir/café file.ts"],
+                observed_check_file = c_data.get("query", {}).get("file")
+                assert observed_check_file == expected_unicode_file, (
+                    f"checks query.file mismatch: expected={ascii(expected_unicode_file)} observed={ascii(observed_check_file)}"
+                )
+
+                cc_data = run_cli_utf8_json(
+                    [str(BIN), "--json", "cochange", "--repo", str(repo), "--rev", c2, "--", expected_unicode_file],
                     cwd=outside_dir,
                     env=iso_env,
-                    check=True,
-                    capture_output=True,
-                    text=True,
+                    context="outside-repo cochange",
                 )
-                assert json.loads(cc_out.stdout)["sample"]["anchor_commit"] == c2
-                ok("D / F: Isolated outside-repo CLI checks & cochange '--' literal argument parsing verified")
+                observed_cc_file = cc_data.get("query", {}).get("canonical_entity_id")
+                assert observed_cc_file == expected_unicode_file, (
+                    f"cochange canonical_entity_id mismatch: expected={ascii(expected_unicode_file)} observed={ascii(observed_cc_file)}"
+                )
+                observed_anchor = cc_data.get("sample", {}).get("anchor_commit")
+                assert observed_anchor == c2, (
+                    f"cochange anchor_commit mismatch: expected={ascii(c2)} observed={ascii(observed_anchor)}"
+                )
+                ok("D / F: Isolated outside-repo CLI checks & cochange '--' literal UTF-8 JSON parsing verified")
             finally:
                 shutil.rmtree(outside_dir, ignore_errors=True)
 
