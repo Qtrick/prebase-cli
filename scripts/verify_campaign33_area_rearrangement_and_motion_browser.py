@@ -310,6 +310,85 @@ def assert_point_on_circle_boundary(px: float, py: float, cx: float, cy: float, 
     assert abs(dist - r) <= tol, f"Expected boundary attachment dist={dist:.2f} near r={r:.2f} (±{tol})"
 
 
+def point_to_segment_distance(px: float, py: float, x1: float, y1: float, x2: float, y2: float) -> float:
+    dx = x2 - x1
+    dy = y2 - y1
+    len_sq = dx * dx + dy * dy
+    if len_sq == 0.0:
+        return math.hypot(px - x1, py - y1)
+    t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / len_sq))
+    return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
+
+
+def is_point_clear_of_pickable_targets(px: float, py: float, frame: dict, margin: float = 1.5) -> bool:
+    for h in frame.get("hubs", []):
+        if not h.get("pickable"):
+            continue
+        hit_r = max(float(h["radiusPx"]) + 6.0, 11.0) + margin
+        if math.hypot(px - float(h["sx"]), py - float(h["sy"])) <= hit_r:
+            return False
+    for n in frame.get("nodes", []):
+        if not n.get("pickable"):
+            continue
+        if n.get("shape") == "circle":
+            hit_r = max(float(n["widthPx"]) / 2.0 + 6.0, 11.0) + margin
+            if math.hypot(px - float(n["sx"]), py - float(n["sy"])) <= hit_r:
+                return False
+        else:
+            dx = max(0.0, abs(px - float(n["sx"])) - float(n["widthPx"]) / 2.0)
+            dy = max(0.0, abs(py - float(n["sy"])) - float(n["heightPx"]) / 2.0)
+            if math.hypot(dx, dy) <= 6.0 + margin:
+                return False
+    for e in frame.get("edges", []):
+        if not e.get("pickable"):
+            continue
+        pts = e.get("points") or []
+        for idx in range(1, len(pts)):
+            d = point_to_segment_distance(
+                px,
+                py,
+                float(pts[idx - 1]["x"]),
+                float(pts[idx - 1]["y"]),
+                float(pts[idx]["x"]),
+                float(pts[idx]["y"]),
+            )
+            if d <= 7.0 + margin:
+                return False
+    return True
+
+
+def find_ghost_only_canvas_point(page, frame: dict, ghost_hub: dict, rect: dict) -> tuple[float, float] | None:
+    gx = float(ghost_hub["sx"])
+    gy = float(ghost_hub["sy"])
+    r = float(ghost_hub["radiusPx"])
+    candidates: list[tuple[float, float]] = [(gx, gy)]
+    for frac in (0.35, 0.65, 0.85):
+        for step in range(12):
+            ang = (2.0 * math.pi * step) / 12.0
+            candidates.append((gx + frac * r * math.cos(ang), gy + frac * r * math.sin(ang)))
+
+    w = float(rect["width"])
+    h = float(rect["height"])
+    rx = float(rect["x"])
+    ry = float(rect["y"])
+    for cx, cy in candidates:
+        if cx < 2.0 or cx > w - 2.0 or cy < 2.0 or cy > h - 2.0:
+            continue
+        if not is_point_clear_of_pickable_targets(cx, cy, frame, margin=1.5):
+            continue
+        is_canvas_top = page.evaluate(
+            """([vx, vy]) => {
+                const canvas = document.querySelector("[data-testid='normal-2d-area-map'] canvas");
+                const el = document.elementFromPoint(vx, vy);
+                return Boolean(canvas && el === canvas);
+            }""",
+            [rx + cx, ry + cy],
+        )
+        if is_canvas_top:
+            return (cx, cy)
+    return None
+
+
 def main() -> None:
     binary = resolve_binary()
     fixture_dir = Path(tempfile.mkdtemp(prefix="prebase-c33-fixture-"))
@@ -538,28 +617,178 @@ def main() -> None:
                 rect = canvas_rect(page)
 
                 # Case 7: Midpoint hover & click (shared pickable; exiting non-pickable)
-                alpha_ov2 = hub_by_area(f_ov2, "src/alpha")
-                page.mouse.click(rect["x"] + alpha_ov2["sx"], rect["y"] + alpha_ov2["sy"])
-                f_a3 = wait_area_settled(page)
-                beta_a3 = hub_by_area(f_a3, "src/beta")
-                delta_a3 = hub_by_area(f_a3, "src/delta")
-                page.mouse.click(rect["x"] + beta_a3["sx"], rect["y"] + beta_a3["sy"])
-                time.sleep(0.18)
-                mid_snap = page.evaluate("() => window.__prebaseNormal2DOverviewDebug.getPresentedFrame()")
-                if mid_snap["phase"] == "animating":
-                    # Hover exiting delta ghost -> must NOT set pointer cursor or select delta
-                    page.mouse.move(rect["x"] + delta_a3["sx"], rect["y"] + delta_a3["sy"])
-                    cur_ghost = page.evaluate("() => document.querySelector('[data-testid=\"normal-2d-area-map\"] canvas')?.style.cursor")
-                    assert cur_ghost != "pointer", "Exiting ghost must not expose pointer cursor"
-                    # Click shared gamma at its live interpolated coordinate -> retargets to gamma
-                    gamma_mid = hub_by_area(mid_snap, "src/gamma")
-                    if gamma_mid and gamma_mid["pickable"]:
-                        page.mouse.click(rect["x"] + gamma_mid["sx"], rect["y"] + gamma_mid["sy"])
-                f_post_mid = wait_area_settled(page)
+                # Run in an isolated browser context with Playwright Clock installed before page load so
+                # the short 520ms rearrangement window can be observed deterministically at an explicit
+                # exiting-ghost frame without altering production animation timings or other real-time cases.
+                # Reuse the authenticated session cookie via storage_state because the single-use bootstrap
+                # URL was already redeemed by the primary context.
+                base_app_url = startup_url.split("?", 1)[0]
+                clock_context = browser.new_context(
+                    viewport={"width": 1440, "height": 900},
+                    storage_state=context.storage_state(),
+                )
+                clock_page = clock_context.new_page()
+                clock_page.on("pageerror", lambda e: console_errors.append(mask_credentials(str(e))))
+                try:
+                    clock_page.clock.install()
+                    clock_page.goto(base_app_url, wait_until="domcontentloaded", timeout=20000)
+                    clock_page.wait_for_selector(".status-indicator:has-text('Index Ready')", timeout=30000)
+                    clock_page.locator("button.mode-btn:has-text('2D Graph')").click()
+                    clock_page.locator(".network-2d-mode-bar").get_by_role("radio", name="Area map", exact=True).click()
+                    clock_page.wait_for_selector("[data-testid='normal-2d-area-map'] canvas", timeout=15000)
+                    f_ov_c7 = wait_area_settled(clock_page)
+                    assert f_ov_c7["toScopeKey"].startswith("__all__:")
+                    c7_rect = canvas_rect(clock_page)
+                    alpha_ov_c7 = hub_by_area(f_ov_c7, "src/alpha")
+                    assert alpha_ov_c7 is not None
+                    clock_page.mouse.click(c7_rect["x"] + alpha_ov_c7["sx"], c7_rect["y"] + alpha_ov_c7["sy"])
+                    f_a3 = wait_area_settled(clock_page)
+                    assert f_a3["toScopeKey"].startswith("src/alpha:compact"), f"Expected alpha compact scope, got {f_a3['toScopeKey']}"
+                    beta_a3 = hub_by_area(f_a3, "src/beta")
+                    delta_a3 = hub_by_area(f_a3, "src/delta")
+                    assert beta_a3 is not None and delta_a3 is not None
+                    gen_a3 = f_a3["transitionGeneration"]
+
+                    now_s = clock_page.evaluate("() => Date.now() / 1000.0")
+                    clock_page.clock.pause_at(now_s + 0.05)
+                    c7_rect = canvas_rect(clock_page)
+                    clock_page.mouse.click(c7_rect["x"] + beta_a3["sx"], c7_rect["y"] + beta_a3["sy"])
+
+                    mid_snap = None
+                    delta_mid = None
+                    ghost_pt = None
+                    for elapsed_ms in range(100, 281, 20):
+                        step_ms = 100 if elapsed_ms == 100 else 20
+                        clock_page.clock.run_for(step_ms)
+                        cand = clock_page.evaluate("() => window.__prebaseNormal2DOverviewDebug.getPresentedFrame()")
+                        if (
+                            cand
+                            and cand["transitionGeneration"] == gen_a3 + 1
+                            and cand["fromScopeKey"].startswith("src/alpha:")
+                            and cand["toScopeKey"].startswith("src/beta:")
+                            and cand["phase"] == "animating"
+                        ):
+                            d_cand = hub_by_area(cand, "src/delta")
+                            if (
+                                d_cand
+                                and d_cand["phase"] == "exiting"
+                                and d_cand["pickable"] is False
+                                and d_cand["alpha"] >= 0.25
+                            ):
+                                c7_rect = canvas_rect(clock_page)
+                                pt = find_ghost_only_canvas_point(clock_page, cand, d_cand, c7_rect)
+                                if pt is not None:
+                                    mid_snap = cand
+                                    delta_mid = d_cand
+                                    ghost_pt = pt
+                                    break
+
+                    assert mid_snap is not None and delta_mid is not None and ghost_pt is not None, (
+                        "Failed to observe deterministic A->B mid-transition with visible non-pickable exiting src/delta "
+                        f"(last frame={clock_page.evaluate('() => window.__prebaseNormal2DOverviewDebug.getPresentedFrame()')})"
+                    )
+                    assert math.hypot(delta_mid["sx"] - delta_a3["sx"], delta_mid["sy"] - delta_a3["sy"]) <= 0.75
+
+                    clock_page.evaluate(
+                        """() => {
+                            const canvas = document.querySelector("[data-testid='normal-2d-area-map'] canvas");
+                            window.__c33Case7Events = [];
+                            const rec = (kind) => (e) => {
+                                const fr = window.__prebaseNormal2DOverviewDebug?.getPresentedFrame?.();
+                                window.__c33Case7Events.push({
+                                    kind,
+                                    targetIsCanvas: e.target === canvas,
+                                    clientX: e.clientX,
+                                    clientY: e.clientY,
+                                    frameGen: fr?.frameGeneration ?? null,
+                                    transGen: fr?.transitionGeneration ?? null,
+                                });
+                            };
+                            canvas.addEventListener("pointermove", rec("pointermove"), { capture: true });
+                            canvas.addEventListener("pointerdown", rec("pointerdown"), { capture: true });
+                        }"""
+                    )
+
+                    gx, gy = ghost_pt
+                    clock_page.mouse.move(c7_rect["x"] + gx, c7_rect["y"] + gy)
+                    clock_page.clock.run_for(16)
+                    events_after_move = clock_page.evaluate("() => window.__c33Case7Events || []")
+                    assert any(
+                        ev["kind"] == "pointermove"
+                        and ev["targetIsCanvas"] is True
+                        and ev["transGen"] == gen_a3 + 1
+                        for ev in events_after_move
+                    ), f"Ghost pointermove did not hit canvas during transition gen {gen_a3 + 1}: {events_after_move}"
+
+                    mid_after_move = clock_page.evaluate("() => window.__prebaseNormal2DOverviewDebug.getPresentedFrame()")
+                    assert mid_after_move["transitionGeneration"] == gen_a3 + 1
+                    assert mid_after_move["phase"] == "animating"
+                    delta_after_move = hub_by_area(mid_after_move, "src/delta")
+                    assert delta_after_move is not None and delta_after_move["phase"] == "exiting"
+                    assert delta_after_move["pickable"] is False
+                    assert is_point_clear_of_pickable_targets(gx, gy, mid_after_move, margin=0.5), (
+                        "Active pickable target overlapped ghost sample before cursor read"
+                    )
+
+                    cur_ghost = clock_page.evaluate(
+                        "() => document.querySelector('[data-testid=\"normal-2d-area-map\"] canvas')?.style.cursor"
+                    )
+                    assert cur_ghost != "pointer", f"Exiting ghost must not expose pointer cursor (got {cur_ghost!r})"
+                    assert clock_page.locator(".graph-hover-tooltip").count() == 0, (
+                        "Exiting ghost must not open a hover tooltip"
+                    )
+
+                    # Click exiting ghost -> must NOT select src/delta
+                    clock_page.mouse.click(c7_rect["x"] + gx, c7_rect["y"] + gy)
+                    clock_page.clock.run_for(16)
+                    events_after_click = clock_page.evaluate("() => window.__c33Case7Events || []")
+                    assert any(
+                        ev["kind"] == "pointerdown"
+                        and ev["targetIsCanvas"] is True
+                        and ev["transGen"] == gen_a3 + 1
+                        for ev in events_after_click
+                    ), f"Ghost pointerdown did not hit canvas during transition gen {gen_a3 + 1}: {events_after_click}"
+                    mid_after_click = clock_page.evaluate("() => window.__prebaseNormal2DOverviewDebug.getPresentedFrame()")
+                    assert mid_after_click["transitionGeneration"] == gen_a3 + 1, (
+                        f"Clicking exiting ghost unexpectedly changed transitionGeneration to {mid_after_click['transitionGeneration']}"
+                    )
+                    assert mid_after_click["toScopeKey"].startswith("src/beta:"), (
+                        f"Clicking exiting ghost unexpectedly changed scope to {mid_after_click['toScopeKey']}"
+                    )
+
+                    # Hover & click shared src/gamma at its current live coordinate during the same transition -> retargets to gamma
+                    c7_rect = canvas_rect(clock_page)
+                    gamma_mid = hub_by_area(mid_after_click, "src/gamma")
+                    assert gamma_mid is not None and gamma_mid["phase"] == "shared" and gamma_mid["pickable"] is True
+                    clock_page.mouse.move(c7_rect["x"] + gamma_mid["sx"], c7_rect["y"] + gamma_mid["sy"])
+                    clock_page.clock.run_for(16)
+                    cur_gamma = clock_page.evaluate(
+                        "() => document.querySelector('[data-testid=\"normal-2d-area-map\"] canvas')?.style.cursor"
+                    )
+                    assert cur_gamma == "pointer", f"Shared pickable gamma must expose pointer cursor (got {cur_gamma!r})"
+                    clock_page.mouse.click(c7_rect["x"] + gamma_mid["sx"], c7_rect["y"] + gamma_mid["sy"])
+                    clock_page.clock.resume()
+                    f_post_mid = wait_area_settled(clock_page)
+                    assert f_post_mid["toScopeKey"].startswith("src/gamma:"), (
+                        f"Expected midpoint gamma click to retarget to src/gamma, got {f_post_mid['toScopeKey']}"
+                    )
+                    assert f_post_mid["transitionGeneration"] > gen_a3 + 1
+                    metrics_report["case7_delta_mid_alpha"] = round(float(delta_mid["alpha"]), 3)
+                    metrics_report["case7_mid_progress"] = round(float(mid_snap["progress"]), 3)
+                    metrics_report["case7_ghost_cursor"] = cur_ghost
+                    metrics_report["case7_gamma_cursor"] = cur_gamma
+                except Exception as exc:
+                    dump_failure(clock_page, "case7", exc, console_errors)
+                    raise
+                finally:
+                    clock_context.close()
 
                 # Case 8: Rapid A -> B -> C -> A interruption & quiescence
-                page.get_by_role("button", name="All areas", exact=True).click()
+                all_areas_c8 = page.get_by_role("button", name="All areas", exact=True)
+                if all_areas_c8.count() > 0 and all_areas_c8.first.is_visible():
+                    all_areas_c8.first.click()
                 f_ov3 = wait_area_settled(page)
+                rect = canvas_rect(page)
                 a3 = hub_by_area(f_ov3, "src/alpha")
                 page.mouse.click(rect["x"] + a3["sx"], rect["y"] + a3["sy"])
                 time.sleep(0.10)
