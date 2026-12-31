@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -25,19 +26,113 @@ import browser_test_helpers as bth  # noqa: E402
 import ci_suite_runner as csr  # noqa: E402
 
 
+EXPECTED_ALL_SUITE_IDS: frozenset[str] = frozenset(
+    {
+        "license-compliance",
+        "distribution-self-test",
+        "ci-runner-self-test",
+        "release-binary-smoke",
+        "cli-workflows",
+        "installation-workflows",
+        "dev-workflow",
+        "real-product-cli-eval",
+        "cookie-port-scoping",
+        "benchmark-robustness",
+        "e2e-stage2",
+        "e2e-full",
+        "orb-browser",
+        "area-exploration-browser",
+        "area-labels-browser",
+        "temporal-lifecycle-browser",
+        "watcher-feedback-loop",
+        "behavioral-regression",
+        "unrestricted-rotation-zoom",
+        "session-reuse-browser",
+        "navigation-browser",
+        "revision-comparison-browser",
+        "ai-infrastructure-browser",
+        "ai-lifecycle-browser",
+        "architecture-comparison-browser",
+        "workspace-chrome-geometry",
+        "campaign10",
+        "campaign11",
+        "campaign12",
+        "campaign13",
+        "campaign14",
+        "campaign15",
+        "campaign16",
+        "campaign17",
+        "campaign18",
+        "campaign19",
+        "campaign20",
+        "campaign21",
+        "campaign22-resource",
+        "campaign22-perf",
+        "campaign23",
+        "campaign24",
+        "campaign25",
+        "campaign26",
+        "campaign26b",
+        "campaign27",
+        "campaign28",
+        "campaign29-horizontal",
+        "campaign29-transitions",
+        "campaign30",
+        "campaign31",
+        "campaign32",
+        "campaign33",
+        "campaign34",
+        "campaign35",
+        "campaign36",
+        "campaign37",
+        "campaign38",
+        "campaign39",
+        "campaign40",
+        "campaign41",
+        "unix-benchmarks",
+    }
+)
+EXPECTED_WINDOWS_EXCLUDED_IDS: frozenset[str] = frozenset(
+    {
+        "cli-workflows",
+        "installation-workflows",
+        "dev-workflow",
+        "benchmark-robustness",
+        "e2e-stage2",
+        "e2e-full",
+        "orb-browser",
+        "area-exploration-browser",
+        "area-labels-browser",
+        "temporal-lifecycle-browser",
+        "session-reuse-browser",
+        "unix-benchmarks",
+    }
+)
+
+
 def test_inventory_and_gate_logic() -> None:
     csr.validate_inventory()
-    for os_name in csr.ALL_OS:
-        selected = csr.suites_for_os(os_name)
-        assert len(selected) >= 35, f"Too few suites for {os_name}: {len(selected)}"
-        ids = [s.id for s in selected]
-        assert "distribution-self-test" in ids
-        assert "campaign12" in ids
-        assert "campaign19" in ids
-        assert "campaign29-horizontal" in ids
-        assert "campaign39" in ids
-        assert "campaign40" in ids
-        assert "cookie-port-scoping" in ids
+    actual_all = {s.id for s in csr.SUITES}
+    assert actual_all == EXPECTED_ALL_SUITE_IDS, (
+        f"Mandatory CI suite inventory drift: missing={sorted(EXPECTED_ALL_SUITE_IDS - actual_all)}, "
+        f"extra={sorted(actual_all - EXPECTED_ALL_SUITE_IDS)}"
+    )
+    assert {s.id for s in csr.suites_for_os("linux")} == EXPECTED_ALL_SUITE_IDS
+    assert {s.id for s in csr.suites_for_os("macos")} == EXPECTED_ALL_SUITE_IDS
+    assert {s.id for s in csr.suites_for_os("windows")} == (EXPECTED_ALL_SUITE_IDS - EXPECTED_WINDOWS_EXCLUDED_IDS)
+
+    # Removing a mandatory suite (e.g. campaign41) fails the checked-in contract; empty/invalid category fails validate_inventory
+    reduced = tuple(s for s in csr.SUITES if s.id != "campaign41")
+    assert {s.id for s in reduced} != EXPECTED_ALL_SUITE_IDS
+    for bad_inv in (
+        (),
+        (csr.SuiteSpec("x", "scripts/test_ci_suite_runner.py", "bogus", csr.ALL_OS, requires_binary=False),),
+    ):
+        try:
+            csr.validate_inventory(suites=bad_inv)
+            raise AssertionError("Expected ValueError on invalid inventory")
+        except ValueError:
+            pass
 
     expected = ["a", "b"]
     sha = "deadbeef" * 5
@@ -51,6 +146,16 @@ def test_inventory_and_gate_logic() -> None:
     }
     passed, reasons = csr.evaluate_run_summary(ok_summary, expected, expected_os="linux", expected_sha=sha)
     assert passed and not reasons, reasons
+
+    # Empty expected list, empty results, boolean exit_code, or NaN/negative duration all fail closed
+    for bad_payload, exp in (
+        ({"os": "linux", "sha": sha, "results": []}, []),
+        ({"os": "linux", "sha": sha, "results": []}, expected),
+        ({"os": "linux", "sha": sha, "results": [{"id": "a", "status": "PASS", "exit_code": False}, {"id": "b", "status": "PASS", "exit_code": 0}]}, expected),
+        ({"os": "linux", "sha": sha, "results": [{"id": "a", "status": "PASS", "exit_code": 0, "duration_s": float("nan")}, {"id": "b", "status": "PASS", "exit_code": 0, "duration_s": 0.1}]}, expected),
+    ):
+        p_bad, r_bad = csr.evaluate_run_summary(bad_payload, exp)
+        assert not p_bad and r_bad, f"Expected failure on {bad_payload!r}"
 
     # Missing suite
     passed, reasons = csr.evaluate_run_summary(
@@ -116,9 +221,9 @@ def test_failure_isolation_and_timeout_execution() -> None:
         hang_script.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
 
         test_specs = (
-            csr.SuiteSpec("s-fail", fail_script.name, "test", csr.ALL_OS, requires_binary=False, timeout_s=10),
-            csr.SuiteSpec("s-pass", pass_script.name, "test", csr.ALL_OS, requires_binary=False, timeout_s=10),
-            csr.SuiteSpec("s-hang", hang_script.name, "test", csr.ALL_OS, requires_binary=False, timeout_s=1),
+            csr.SuiteSpec("s-fail", fail_script.name, "ci", csr.ALL_OS, requires_binary=False, timeout_s=10),
+            csr.SuiteSpec("s-pass", pass_script.name, "ci", csr.ALL_OS, requires_binary=False, timeout_s=10),
+            csr.SuiteSpec("s-hang", hang_script.name, "ci", csr.ALL_OS, requires_binary=False, timeout_s=1),
         )
         summary_file = tmp_path / "isolation-summary.json"
         rc = csr.run_suites(
@@ -138,6 +243,33 @@ def test_failure_isolation_and_timeout_execution() -> None:
         assert results[1]["status"] == "PASS" and results[1]["exit_code"] == 0
         assert results[2]["status"] == "TIMEOUT" and results[2]["exit_code"] == -1
         assert summary["passed"] is False and len(summary["failure_reasons"]) == 2
+        assert summary["mode"] == "full"
+
+        # Targeted filter marks mode as targeted and rejects unknown filters
+        targ_summary = tmp_path / "targeted-summary.json"
+        rc_t = csr.run_suites(
+            target_os=csr.detect_os(),
+            bin_path=None,
+            sha="abc123",
+            suite_ids=["s-pass"],
+            summary_json=targ_summary,
+            suites=test_specs,
+            root_dir=tmp_path,
+        )
+        assert rc_t == 0
+        assert json.loads(targ_summary.read_text(encoding="utf-8"))["mode"] == "targeted"
+        try:
+            csr.run_suites(
+                target_os=csr.detect_os(),
+                bin_path=None,
+                sha="abc123",
+                suite_ids=["does-not-exist"],
+                suites=test_specs,
+                root_dir=tmp_path,
+            )
+            raise AssertionError("Unknown suite filter should fail closed")
+        except ValueError:
+            pass
 
         # Missing binary must mark binary-requiring suites BLOCKED and exit nonzero
         missing_bin = tmp_path / "does-not-exist-prebase"
@@ -199,6 +331,48 @@ def test_process_helpers_and_redaction() -> None:
     )
     bth.stop_server_process(p_sleep, timeout_s=0.5)
     assert p_sleep.poll() is not None
+
+    # Bounded pipe draining test: emit bootstrap URL followed by 2500 noisy lines
+    p_flood = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import sys; print('http://127.0.0.1:51235/?bootstrap=TOK_FLOOD_77&view=3d', flush=True)\n"
+            "for i in range(2500): print(f'flood-line-{i}')\n"
+            "sys.stdout.flush()",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    try:
+        flood_url = bth.wait_for_bootstrap_url_from_pipe(p_flood, timeout_s=5.0)
+        assert flood_url == "http://127.0.0.1:51235/?bootstrap=TOK_FLOOD_77&view=3d"
+        rc_flood = p_flood.wait(timeout=5.0)
+        assert rc_flood == 0, f"Child blocked or failed during post-bootstrap drain: rc={rc_flood}"
+    finally:
+        bth.stop_server_process(p_flood)
+
+    # Failure artifact capture test: creates sanitized diagnostics without leaking secret token
+    class _FakePage:
+        url = "http://127.0.0.1:51235/?bootstrap=SECRET_PAGE_TOK&view=2d#hash"
+
+        def is_closed(self) -> bool:
+            return False
+
+        def screenshot(self, *, path: str) -> None:
+            Path(path).write_bytes(b"PNG_STUB")
+
+        def evaluate(self, _expr: str) -> dict[str, object]:
+            return {"viewport": {"width": 820, "height": 720}}
+
+    art_dir = bth.capture_sanitized_failure_artifacts(ROOT_DIR, "ci-runner-self-test-artifact", _FakePage(), "synthetic-fail")
+    try:
+        diag_text = (art_dir / "failure-diagnostics.json").read_text(encoding="utf-8")
+        assert "SECRET_PAGE_TOK" not in diag_text, f"Token leaked in failure diagnostics: {diag_text}"
+        assert (art_dir / "failure.png").is_file()
+    finally:
+        shutil.rmtree(art_dir, ignore_errors=True)
 
 
 def main() -> None:

@@ -1,4 +1,5 @@
 import type { AiRequestResult, AgentHandoffPlan, EvidenceItem } from '../types/ai';
+import { formatChecksHandoffCommands } from './cliCommand';
 
 export interface FormatAgentHandoffOptions {
   result: AiRequestResult;
@@ -36,6 +37,23 @@ function makeSafeFence(content: string): string {
     }
   }
   return '`'.repeat(maxRun + 1);
+}
+
+/** CommonMark inline code span preserving literal backticks cleanly without stripping characters. */
+function makeSafeInlineCode(content: string): string {
+  let maxRun = 0;
+  let current = 0;
+  for (let i = 0; i < content.length; i++) {
+    if (content[i] === '`') {
+      current++;
+      if (current > maxRun) maxRun = current;
+    } else {
+      current = 0;
+    }
+  }
+  const delim = '`'.repeat(maxRun + 1);
+  const pad = content.startsWith('`') || content.endsWith('`') ? ' ' : '';
+  return `${delim}${pad}${content}${pad}${delim}`;
 }
 
 function formatBullets(items: readonly string[], emptyFallback: string): string {
@@ -161,9 +179,19 @@ export function formatAgentHandoffMarkdown({
     '',
     '## Verification & Acceptance Criteria',
     ...(fallbackIssue
-      ? [
-          `- **PreBase check query (read-only)**: \`prebase --json checks ${fallbackIssue.file_path} .\``,
-        ]
+      ? (() => {
+          const cmds = formatChecksHandoffCommands(fallbackIssue.file_path);
+          const jsonFence = makeSafeFence(cmds.argvJson);
+          return [
+            '- **PreBase check query (structured literal argv JSON, no shell interpolation)**:',
+            `${jsonFence}json`,
+            cmds.argvJson,
+            jsonFence,
+            ...(cmds.posixShell
+              ? [`- **POSIX shell literal equivalent**: ${makeSafeInlineCode(cmds.posixShell)}`]
+              : []),
+          ];
+        })()
       : []),
     '### Verification Steps',
     formatBullets(handoff.verification_steps, 'Run the project typechecker, linter, and relevant tests.'),

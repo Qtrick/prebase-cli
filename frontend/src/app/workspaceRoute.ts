@@ -70,7 +70,13 @@ export function parseWorkspaceRoute(search: string): WorkspaceRouteState {
     const rev = isSafeRevParam(params.get('rev'));
 
     const lastCenter: 'network' | 'history' =
-      view === 'temporal' || dest === 'history' ? 'history' : 'network';
+      dest === 'network'
+        ? 'network'
+        : dest === 'history'
+          ? 'history'
+          : view === 'temporal'
+            ? 'history'
+            : 'network';
 
     const networkViewMode: '3d' | '2d' =
       view === '2d' || (view === 'temporal' && net === '2d') ? '2d' : '3d';
@@ -111,7 +117,12 @@ export function serializeWorkspaceRoute(
 ): string {
   const params = new URLSearchParams(currentSearch);
 
-  if (state.lastCenter === 'history' || state.destination === 'history') {
+  const effectiveCenter: 'network' | 'history' =
+    state.destination === 'network' || state.destination === 'history'
+      ? state.destination
+      : state.lastCenter;
+
+  if (effectiveCenter === 'history') {
     params.set('view', 'temporal');
     if (state.networkViewMode === '2d') {
       params.set('net', '2d');

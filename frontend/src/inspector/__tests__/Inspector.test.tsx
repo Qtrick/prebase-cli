@@ -2,6 +2,7 @@ import { describe, it, expect, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import {
   Inspector,
+  describeCochangeCompleteness,
   getNodeRelationshipSentence,
   getEdgeRelationshipSentence,
 } from '../Inspector';
@@ -10,6 +11,7 @@ import {
   DependencyEdge,
   GraphSnapshot,
   ArchitecturalInsights,
+  HistoricalAssociationResponse,
 } from '../../types/graph';
 
 // Mock api methods to avoid network requests during component rendering
@@ -927,6 +929,87 @@ describe('Inspector Unit & Behavioral Tests', () => {
         expect(html).toContain('crates/core');
         expect(html).toContain('Back to all areas');
         expect(html).toContain('+ Compare');
+      });
+    });
+
+    describe('describeCochangeCompleteness (Work Item E)', () => {
+      const makeCochange = (
+        completeness: HistoricalAssociationResponse['sample']['result_completeness'],
+        overrides?: Partial<HistoricalAssociationResponse>
+      ): HistoricalAssociationResponse => ({
+        schema_version: '1.0.0',
+        repository_id: 'repo',
+        query: {
+          entity_kind: 'file',
+          canonical_entity_id: 'src/a.ts',
+          requested_commits: 200,
+          min_support: 2,
+          limit: 25,
+        },
+        sample: {
+          anchor_commit: 'abc1234',
+          traversal_policy: 'first_parent',
+          policy_version: 'v1',
+          max_changed_paths: 50,
+          requested_commits: 200,
+          visited_commits: 50,
+          included_commits: 40,
+          skipped_roots: 0,
+          skipped_merges: 0,
+          skipped_bulk: 0,
+          skipped_empty: 0,
+          skipped_unavailable: 0,
+          excluded_path_count: 0,
+          unresolved_lineage_count: 0,
+          shallow: completeness === 'partial_shallow',
+          scan_truncated: completeness === 'partial_truncated',
+          result_completeness: completeness,
+          coverage_summary: '40 usable commits',
+        },
+        status: 'available',
+        associations: [],
+        total_matching: 0,
+        returned: 0,
+        result_truncated: false,
+        limitations: [],
+        ...overrides,
+      });
+
+      it('marks partial truncated empty result as incomplete rather than a definitive negative', () => {
+        const res = describeCochangeCompleteness(
+          makeCochange('partial_truncated', {
+            limitations: ['Work budget stopped after 10 commits.'],
+          })
+        );
+        expect(res.isPartial).toBe(true);
+        expect(res.notice).toContain('Partial result');
+        expect(res.notice).toContain('Work budget stopped after 10 commits.');
+        expect(res.emptyMessage).toContain('in the analyzed portion');
+      });
+
+      it('distinguishes display limit truncation on complete window from work-cap truncation', () => {
+        const res = describeCochangeCompleteness(
+          makeCochange('complete_window', {
+            returned: 25,
+            total_matching: 42,
+            result_truncated: true,
+            associations: [
+              {
+                pair_id: 'p1',
+                entity_a: 'src/a.ts',
+                entity_b: 'src/b.ts',
+                changes_a: 3,
+                changes_b: 3,
+                shared_changes: 3,
+                evidence_count: 1,
+                evidence_truncated: false,
+                evidence: [],
+              },
+            ],
+          })
+        );
+        expect(res.isPartial).toBe(false);
+        expect(res.notice).toBe('Showing top 25 of 42 matching pairs (display limit 25).');
       });
     });
   });

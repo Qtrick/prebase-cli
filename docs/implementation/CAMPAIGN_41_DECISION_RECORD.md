@@ -1,7 +1,7 @@
 # Campaign 41 Decision Record — Release-Blocking CI Recovery, Cross-Platform Continuity & Final Stabilization
 
-- **Status:** `LOCAL_GATE_PASSED_REMOTE_PENDING` (all locally runnable macOS arm64 gates and independent reviews pass; exact-SHA remote GitHub Actions validation on `ubuntu-latest`, `macos-latest`, and `windows-latest` awaits manual owner commit and push)
-- **Baseline Commit:** `5f00ab3c08ff4efe1ed373c4990db4a3927f3382` (`main`)
+- **Status:** `LOCAL_GATE_PASSED_REMOTE_PENDING` (Campaign 41B closeout completed on top of baseline commit `04f545380afcbb4fb98a7506742df0f083008669`; see [CAMPAIGN_41B_CLOSEOUT.md](CAMPAIGN_41B_CLOSEOUT.md) for `#91` follow-up closeout evidence and exact final `B41.01`–`B41.10` acceptance ledger)
+- **Campaign 41 Initial Baseline Commit:** `5f00ab3c08ff4efe1ed373c4990db4a3927f3382` (`main`); **Campaign 41B Baseline Commit:** `04f545380afcbb4fb98a7506742df0f083008669` (`main`)
 - **Host / Toolchain Verified Locally:** macOS `Darwin 27.2.0` (`arm64`), `rustc 1.99.0 (b940084d7 2026-09-28)`, `cargo 1.99.0 (5f94df478 2026-08-27)`, `node v24.17.0`, `npm 12.2.0`, `Python 3.13.13`, `playwright 1.64.1`
 
 ---
@@ -13,7 +13,7 @@ Inspection of GitHub Actions Run `#90` (`52589604995` on `5f00ab3`) established 
 1. **`Test & Lint (windows-latest)` (`162727366684`) — Step 13 (`python scripts/generate_distribution.py --self-test`):**
    - Failed with `ValueError: Executable bit missing on prebase in ...prebase-macos-aarch64.tar.gz`.
    - **Root Cause:** The synthetic test fixture wrote files to the Windows host filesystem, called `os.chmod(bpath, 0o755)` (which on Windows only toggles the read-only attribute and drops POSIX `+x`), and added them via `tf.add(...)`.
-   - **Downstream Masked Suites:** Windows `smoke`, CLI/browser integration suites, and native packaging tests did not run.
+   - **Downstream Masked Suites:** Windows `generate_distribution.py --self-test` ran immediately before browser verification suites, skipping Windows browser integration suites (native `smoke` / build / unit checks had already run prior to that step).
 2. **`Test & Lint (macos-latest)` (`162727367083`) and `Test & Lint (ubuntu-latest)` (`162727367363`) — Step 40 (`scripts/verify_campaign12_motion_browser.py:334`):**
    - Timed out waiting for `canvas.network-canvas` after `page.reload()` on Settings > Appearance.
    - **Root Cause:** Campaign 40 intentionally made Settings destination and category persist across reload; C12 still asserted that reload reset the workspace to Network 3D.
@@ -51,8 +51,14 @@ Inspection of GitHub Actions Run `#90` (`52589604995` on `5f00ab3`) established 
 - **Failure Isolation & Gate Semantics:** Runner continues executing all platform-applicable suites even after a failure so downstream regressions surface in one run; emits `ci-summary-<os>.json`, appends `$GITHUB_STEP_SUMMARY`, terminates leaked subprocess trees (`taskkill /F /T /PID` on Windows, `os.killpg` on POSIX), and captures redacted failure artifacts. GitHub Actions `ci-gate` checks `needs.test.result == 'success' && needs.test-windows.result == 'success'`.
 
 ### 4.2 URL Route Schema & Backward Compatibility (`workspaceRoute.ts`)
-- **Canonical State:** `view=network | temporal | analysis | settings`, `mode=3d | 2d`, `net=2d` (emitted when `view=temporal` and `networkViewMode === '2d'`, preserving active 2D canvas across non-network tabs), `scope`, `layout=horizontal | vertical | auto | area`, `depth=1 | 2`, `dir=all | dependents | dependencies`, `density=compact | detailed`, `focus`, `rev`, `compare`, `compareLayout`, `area`, `ai=1`.
-- **Backward Compatibility & Hardening:** Legacy `view=network` (default omitted) + `mode=2d` / `layout=...` URLs still hydrate cleanly. `hasUnsafePathShape` and single-pass `decodeURIComponent` validation reject control bytes, `..` segments, Windows drive prefixes, UNC paths, and malformed `%`-encodings without mutating legitimate Unicode or space-containing paths (`test/docs/feature one & café.ts`).
+- **Canonical Parameters (actual parser/serializer schema):**
+  - `view`: `'3d' | '2d' | 'temporal'` (defaults to `'3d'` when absent; `'temporal'` represents History center)
+  - `net`: `'2d'` (emitted only while `view=temporal` so active `2D` network mode survives `History`/`Settings`/`Analysis` round-trips)
+  - `destination`: `'network' | 'history' | 'analysis' | 'settings'` (omitted in serialized URLs when active center matches `view`; takes precedence over `view` if both conflict on parse)
+  - `layout`: `'relationships' | 'areas'` (present when `networkViewMode === '2d'`, omitted in `'3d'`)
+  - `settings`: `'ai' | 'appearance' | 'graph' | 'analysis'` (present when `destination === 'settings'`)
+  - `focus`: relative file path (when focused); `area`: relative area ID (when focused); `rev`: pinned revision commit SHA or ref name (normalized to immutable commit SHA once resolved)
+- **Canonical Precedence & Backward Compatibility:** Active `destination` (`'network'` or `'history'`) sets `lastCenter`, and `serializeWorkspaceRoute` serializes `view` from `effectiveCenter` (`destination` when `'network'`/`'history'`, otherwise `lastCenter`) so conflicting deep links (e.g., `?view=temporal&destination=network&net=2d&layout=areas`) normalize cleanly on first parse and stay idempotent across reloads. `hasUnsafePathShape` and single-pass `decodeURIComponent` validation reject control bytes, `..` segments, Windows drive prefixes, UNC paths, and malformed `%`-encodings while preserving legitimate Unicode and space-containing paths (`src/nested dir/café file.ts`).
 
 ---
 

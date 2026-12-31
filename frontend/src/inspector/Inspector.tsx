@@ -42,6 +42,7 @@ import {
   makeDependencyEdgeRef,
   makeFileRef,
 } from '../utils/graphContextRefs';
+import { formatArgvCliCommand, formatCochangeCliCommand } from '../utils/cliCommand';
 import {
   X,
   ArrowRight,
@@ -68,6 +69,65 @@ import {
   ChevronUp,
   Plus,
 } from 'lucide-react';
+
+export function describeCochangeCompleteness(data: HistoricalAssociationResponse): {
+  isPartial: boolean;
+  notice: string | null;
+  emptyMessage: string;
+} {
+  const completeness = data.sample.result_completeness;
+  const minSupport = data.query.min_support;
+  const limitationsText = data.limitations.join(' ').trim();
+
+  if (completeness === 'partial_truncated') {
+    return {
+      isPartial: true,
+      notice: limitationsText
+        ? `Partial result (work or scan budget reached): ${limitationsText}`
+        : 'Partial result: history scan or pair budget was reached before finishing the commit window.',
+      emptyMessage: `No co-changed files met min support (${minSupport}) in the analyzed portion (incomplete sample — additional history or narrower scope may be needed).`,
+    };
+  }
+  if (completeness === 'partial_shallow') {
+    return {
+      isPartial: true,
+      notice: limitationsText || 'Partial result: shallow Git history limits historical coverage.',
+      emptyMessage: `No co-changed files met min support (${minSupport}) in the available shallow commits.`,
+    };
+  }
+  if (completeness === 'partial_unresolved_lineage') {
+    return {
+      isPartial: true,
+      notice: limitationsText || 'Partial result: some file renames or historical lineages could not be resolved.',
+      emptyMessage: `No co-changed files met min support (${minSupport}) across resolved commits in the analyzed portion.`,
+    };
+  }
+  if (completeness === 'unavailable') {
+    return {
+      isPartial: true,
+      notice: limitationsText || 'Git history is unavailable for this revision.',
+      emptyMessage: 'Git history is unavailable for this revision.',
+    };
+  }
+
+  let emptyMessage = `No co-changed files met min support (${minSupport}) in this sampled window.`;
+  if (data.status === 'insufficient_history') {
+    emptyMessage = 'Insufficient local history to establish repeated co-change patterns.';
+  } else if (data.status === 'not_committed') {
+    emptyMessage = 'File is not yet present in committed Git history.';
+  }
+
+  const notice =
+    data.associations.length > 0 && data.result_truncated
+      ? `Showing top ${data.returned} of ${data.total_matching} matching pairs (display limit ${data.query.limit}).`
+      : null;
+
+  return {
+    isPartial: false,
+    notice,
+    emptyMessage,
+  };
+}
 
 interface InspectorProps {
   selectedNode: FileNode | null;
@@ -2294,11 +2354,7 @@ export const Inspector: React.FC<InspectorProps> = ({
                     {relatedChecks.suggested_commands.length > 0 && (
                       <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '4px' }}>
                         {relatedChecks.suggested_commands.slice(0, 4).map((cmd, idx) => {
-                          const cmdText = cmd.argv
-                            .map((arg) =>
-                              /^[A-Za-z0-9._:/=-]+$/.test(arg) ? arg : `'${arg.replace(/'/g, `'\\''`)}'`
-                            )
-                            .join(' ');
+                          const cmdText = formatArgvCliCommand(cmd.argv).command;
                           const isCopied = copiedCheckCmdIdx === idx;
                           return (
                             <div
@@ -2423,11 +2479,34 @@ export const Inspector: React.FC<InspectorProps> = ({
                     <span>{cochangeError}</span>
                   </div>
                 )}
-                {cochangeData && (
+                {cochangeData && (() => {
+                  const completenessInfo = describeCochangeCompleteness(cochangeData);
+                  const cliShort = formatCochangeCliCommand(
+                    selectedNode.relative_path,
+                    cochangeData.sample.anchor_commit.slice(0, 12)
+                  );
+                  const cliFull = formatCochangeCliCommand(
+                    selectedNode.relative_path,
+                    cochangeData.sample.anchor_commit
+                  );
+                  return (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
                     <div style={{ fontSize: '11px', color: 'var(--text-secondary)', lineHeight: 1.45 }}>
                       {cochangeData.sample.coverage_summary}
                     </div>
+                    {completenessInfo.notice && (
+                      <div
+                        data-testid="cochange-completeness-notice"
+                        className={completenessInfo.isPartial ? 'impact-cycle-alert' : undefined}
+                        style={
+                          completenessInfo.isPartial
+                            ? { fontSize: '11px', lineHeight: 1.4, marginBottom: '2px' }
+                            : { fontSize: '11px', color: 'var(--text-muted)', lineHeight: 1.4 }
+                        }
+                      >
+                        <span>{completenessInfo.notice}</span>
+                      </div>
+                    )}
                     <details style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>
                       <summary style={{ cursor: 'pointer' }}>History sample details</summary>
                       <div style={{ marginTop: '4px', lineHeight: 1.45 }}>
@@ -2438,10 +2517,8 @@ export const Inspector: React.FC<InspectorProps> = ({
                       </div>
                     </details>
                     {cochangeData.associations.length === 0 ? (
-                      <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
-                        {cochangeData.status === 'insufficient_history'
-                          ? 'Insufficient local history to establish repeated co-change patterns.'
-                          : `No co-changed files met min support (${cochangeData.query.min_support}).`}
+                      <div data-testid="cochange-empty-message" style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+                        {completenessInfo.emptyMessage}
                       </div>
                     ) : (
                       <ul className="relation-list" aria-label="Co-changed files">
@@ -2489,16 +2566,16 @@ export const Inspector: React.FC<InspectorProps> = ({
                                   </ul>
                                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
                                     <code className="mono" style={{ fontSize: '10px', wordBreak: 'break-all' }}>
-                                      prebase --json cochange {JSON.stringify(selectedNode.relative_path)} --rev {cochangeData.sample.anchor_commit.slice(0, 12)}
+                                      {cliShort.command}
                                     </code>
                                     <button
                                       type="button"
                                       className="network-preset-btn"
                                       style={{ padding: '2px 6px', fontSize: '10px', flexShrink: 0 }}
+                                      title={`Copy ${cliFull.shellLabel}`}
                                       onClick={() => {
-                                        const cmd = `prebase --json cochange ${JSON.stringify(selectedNode.relative_path)} --rev ${cochangeData.sample.anchor_commit}`;
                                         if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-                                          void navigator.clipboard.writeText(cmd);
+                                          void navigator.clipboard.writeText(cliFull.command);
                                           setCopiedCochangeCli(true);
                                           window.setTimeout(() => setCopiedCochangeCli(false), 1500);
                                         }
@@ -2515,7 +2592,8 @@ export const Inspector: React.FC<InspectorProps> = ({
                       </ul>
                     )}
                   </div>
-                )}
+                  );
+                })()}
               </div>
             )}
 

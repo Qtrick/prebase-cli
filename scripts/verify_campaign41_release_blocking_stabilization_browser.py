@@ -23,6 +23,9 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
+import urllib.error
+import urllib.request
 from urllib.parse import quote
 
 from playwright.sync_api import expect, sync_playwright
@@ -224,6 +227,35 @@ def main() -> None:
                     expect(page.locator("canvas[aria-label='Repository 2D area map']")).to_be_visible(timeout=10000)
                     ok("R41.4: Compound 2D Areas -> History -> Analysis reload verified")
 
+                    # 3b. D1: Conflicting route canonicalizes deterministically & 3D -> Settings > Graph -> reload -> Back -> 3D
+                    phase = "route-contradiction-and-3d-settings"
+                    base_origin_url = page.url.split("?")[0]
+                    page.goto(
+                        f"{base_origin_url}?view=temporal&destination=network&net=2d&layout=areas",
+                        wait_until="domcontentloaded",
+                    )
+                    expect(page.locator("canvas[aria-label='Repository 2D area map']")).to_be_visible(timeout=15000)
+                    poll_until(
+                        page,
+                        "() => { const p = new URLSearchParams(location.search); return p.get('view') === '2d' && p.get('layout') === 'areas' && !p.has('destination') && !p.has('net'); }",
+                        timeout_s=10,
+                        description="conflicting route normalized cleanly to 2D areas",
+                    )
+                    page.reload(wait_until="domcontentloaded")
+                    expect(page.locator("canvas[aria-label='Repository 2D area map']")).to_be_visible(timeout=15000)
+
+                    # 3D -> Settings > Graph -> reload -> Back -> 3D
+                    page.get_by_role("radio", name=re.compile(r"3D")).first.click()
+                    expect(page.locator("canvas.network-canvas")).to_be_visible(timeout=10000)
+                    bottom_nav.get_by_role("button", name="Settings", exact=True).click()
+                    page.get_by_role("button", name="Graph behavior", exact=True).click()
+                    poll_until(page, "() => new URLSearchParams(location.search).get('settings') === 'graph'")
+                    page.reload(wait_until="domcontentloaded")
+                    expect(page.locator(".settings-category-panel h2")).to_contain_text("Graph behavior", timeout=15000)
+                    page.get_by_role("button", name="Back to workspace", exact=True).click()
+                    expect(page.locator("canvas.network-canvas")).to_be_visible(timeout=10000)
+                    ok("R41.5 / D1: Route contradiction canonicalization & 3D -> Settings > Graph reload verified")
+
                     # 4. R41.8 & R41.9: Unicode/spaces focus path & invalid traversal normalization
                     phase = "unicode-and-unsafe-route-params"
                     base_origin_url = page.url.split("?")[0]
@@ -301,7 +333,7 @@ def main() -> None:
                     )
                     ok("R41.11 / R41.12: Branch movement did not alter pinned immutable commit or historical-only focus")
 
-                    # 6. R41.13: Return to working tree + unknown revision alert + 1024x768 light screenshot
+                    # 6. R41.13: Return to working tree + unknown revision alert + partial co-change UI check + 1024x768 light screenshot
                     phase = "working-tree-return-and-missing-rev"
                     page.get_by_role("button", name="Live", exact=True).click()
                     poll_until(
@@ -310,6 +342,58 @@ def main() -> None:
                         timeout_s=10,
                         description="return to live working tree clears committed rev and stale historical selection",
                     )
+
+                    # Work Item E in real Chromium Inspector: mock partial_truncated cochange response
+                    def _mock_partial_cochange(route):
+                        payload = {
+                            "schema_version": "1.0.0",
+                            "repository_id": repo.name,
+                            "query": {
+                                "entity_kind": "file",
+                                "canonical_entity_id": "src/nested dir/café file.ts",
+                                "requested_commits": 200,
+                                "min_support": 2,
+                                "limit": 25,
+                            },
+                            "sample": {
+                                "anchor_commit": c2,
+                                "traversal_policy": "first_parent",
+                                "policy_version": "v1",
+                                "max_changed_paths": 50,
+                                "requested_commits": 200,
+                                "visited_commits": 2,
+                                "included_commits": 2,
+                                "skipped_roots": 0,
+                                "skipped_merges": 0,
+                                "skipped_bulk": 0,
+                                "skipped_empty": 0,
+                                "skipped_unavailable": 0,
+                                "excluded_path_count": 0,
+                                "unresolved_lineage_count": 0,
+                                "shallow": False,
+                                "scan_truncated": True,
+                                "result_completeness": "partial_truncated",
+                                "coverage_summary": "2 usable of 2 visited commits",
+                            },
+                            "entity_touch_count": 1,
+                            "status": "available",
+                            "associations": [],
+                            "total_matching": 0,
+                            "returned": 0,
+                            "result_truncated": False,
+                            "limitations": ["Work budget stopped pair aggregation after 1 of 2 usable commits."],
+                        }
+                        route.fulfill(status=200, content_type="application/json", body=json.dumps(payload))
+
+                    page.route("**/api/v1/cochange*", _mock_partial_cochange)
+                    page.goto(f"{base_origin_url}?view=2d&layout=relationships&focus={quote('src/nested dir/café file.ts', safe='')}", wait_until="domcontentloaded")
+                    expect(page.locator("[data-testid='analyze-cochange-btn']")).to_be_visible(timeout=15000)
+                    page.locator("[data-testid='analyze-cochange-btn']").click()
+                    expect(page.locator("[data-testid='cochange-completeness-notice']")).to_contain_text("Partial result", timeout=10000)
+                    expect(page.locator("[data-testid='cochange-empty-message']")).to_contain_text("in the analyzed portion")
+                    page.unroute("**/api/v1/cochange*", _mock_partial_cochange)
+                    ok("E: Inspector renders explicit partial-result notice and qualified empty message in browser")
+
                     # Unknown revision shows honest error alert without committed masquerade
                     page.goto(f"{base_origin_url}?rev=nonexistent-ref-41", wait_until="domcontentloaded")
                     expect(page.locator(".branch-switch-error[role='alert']")).to_be_visible(timeout=15000)
@@ -338,7 +422,80 @@ def main() -> None:
         finally:
             stop_server_process(proc)
 
-        # 7. R41.16 / R41.17: Ordinary restart on changed port & same port -> clean auth, AI off
+        # 7. R41.16 / R41.17: Ordinary restart on SAME port & changed port + isolated outside-repo CLI usage
+        # Restart server on the SAME port (port1) against a second synthetic repo (repo2), preserving browser context cookies
+        repo2 = Path(tempfile.mkdtemp(prefix="prebase_c41_repo2_"))
+        try:
+            (repo2 / "src").mkdir(parents=True, exist_ok=True)
+            (repo2 / "src" / "repo2_unique.ts").write_text("export const repoTwoOnly = 42;\n", encoding="utf-8")
+            run_git(repo2, "init", "-b", "main")
+            run_git(repo2, "config", "user.email", "c41@prebase.local")
+            run_git(repo2, "config", "user.name", "PreBase C41")
+            run_git(repo2, "add", ".")
+            run_git(repo2, "commit", "-m", "feat: repo2 init")
+
+            # Outside-repo isolated CLI invocation check (version, help, checks -- <file>, cochange -- <file>)
+            outside_dir = Path(tempfile.mkdtemp(prefix="prebase_c41_outside_"))
+            try:
+                iso_env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home), "NO_COLOR": "1"}
+                v_out = subprocess.run([str(BIN), "--version"], cwd=outside_dir, env=iso_env, check=True, capture_output=True, text=True)
+                assert "prebase" in v_out.stdout.lower()
+                h_out = subprocess.run([str(BIN), "--help"], cwd=outside_dir, env=iso_env, check=True, capture_output=True, text=True)
+                assert "cochange" in h_out.stdout
+                c_out = subprocess.run(
+                    [str(BIN), "--json", "checks", "--", "src/nested dir/café file.ts", str(repo)],
+                    cwd=outside_dir,
+                    env=iso_env,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                assert json.loads(c_out.stdout)["query"]["file"] == "src/nested dir/café file.ts"
+                cc_out = subprocess.run(
+                    [str(BIN), "--json", "cochange", "--repo", str(repo), "--rev", c2, "--", "src/nested dir/café file.ts"],
+                    cwd=outside_dir,
+                    env=iso_env,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                assert json.loads(cc_out.stdout)["sample"]["anchor_commit"] == c2
+                ok("D / F: Isolated outside-repo CLI checks & cochange '--' literal argument parsing verified")
+            finally:
+                shutil.rmtree(outside_dir, ignore_errors=True)
+
+            # Wait briefly for port1 release after proc stop
+            for _ in range(40):
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                    if s.connect_ex(("127.0.0.1", port1)) != 0:
+                        break
+                time.sleep(0.1)
+
+            proc_same, bootstrap_same = launch_server(repo2, home, port1, watch=False)
+            try:
+                with sync_playwright() as p:
+                    browser = p.chromium.launch(headless=True)
+                    ctx = browser.new_context(viewport={"width": 1280, "height": 800})
+                    # Plant an invalid/stale session cookie for port1 before connecting without bootstrap
+                    ctx.add_cookies([{"name": f"prebase_session_{port1}", "value": "stale-old-session", "url": f"http://127.0.0.1:{port1}"}])
+                    pg = ctx.new_page()
+                    pg.goto(f"http://127.0.0.1:{port1}/", wait_until="domcontentloaded")
+                    status_code = pg.evaluate("() => fetch('/api/v1/network').then(r => r.status)")
+                    assert status_code == 401, f"Stale session cookie on same port was accepted! status={status_code}"
+
+                    # Now load valid new bootstrap URL -> clean repo2 + AI still off
+                    pg.goto(bootstrap_same, wait_until="domcontentloaded")
+                    expect(pg.locator("canvas.network-canvas")).to_be_visible(timeout=15000)
+                    poll_until(pg, "() => (document.body.innerText || '').includes('prebase_c41_repo2_')")
+                    assert pg.locator("button[aria-label='Toggle Ask PreBase']").count() == 0
+                    ctx.close()
+                    browser.close()
+                ok("R41.16 / R41.17: Same-port restart rejected stale cookie, served repo2 cleanly, and kept AI off")
+            finally:
+                stop_server_process(proc_same)
+        finally:
+            shutil.rmtree(repo2, ignore_errors=True)
+
         port2 = find_free_port()
         while port2 == port1:
             port2 = find_free_port()
@@ -351,7 +508,7 @@ def main() -> None:
                 expect(page.locator("canvas.network-canvas")).to_be_visible(timeout=15000)
                 assert page.locator("button[aria-label='Toggle Ask PreBase']").count() == 0
                 browser.close()
-            ok("R41.16 / R41.17: Restart on new port established fresh auth and kept AI off")
+            ok("R41.16 / R41.17: Restart on changed port established fresh auth and kept AI off")
         finally:
             stop_server_process(proc2)
     finally:

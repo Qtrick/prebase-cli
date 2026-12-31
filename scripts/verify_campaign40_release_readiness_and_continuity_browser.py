@@ -427,8 +427,24 @@ def main() -> None:
                 timeout_s=5,
                 description="820px collapsed bottom-nav non-overlap",
             )
+            toolbar_fit = poll_until(
+                page,
+                """() => {
+                    const mc = document.querySelector('.main-content')?.getBoundingClientRect();
+                    const search = document.querySelector('.search-box-container')?.getBoundingClientRect();
+                    const more = document.querySelector("button[aria-label='More view options']")?.getBoundingClientRect();
+                    if (!mc || !search || !more) return null;
+                    return { mcRight: mc.right, moreRight: more.right, searchWidth: search.width, moreWidth: more.width };
+                }""",
+                predicate=lambda v: v is not None and v["moreWidth"] >= 24 and v["moreRight"] <= v["mcRight"] + 0.5,
+                timeout_s=5,
+                description="820px docked Ask PreBase toolbar unclipped More view options",
+            )
+            page.locator("button[aria-label='More view options']").click()
+            page.get_by_role("menu", name="View options").wait_for(state="visible", timeout=3000)
+            page.keyboard.press("Escape")
             page.screenshot(path=str(OUT_DIR / "06_narrow_820_dark.png"))
-            ok(f"Captured 820x720 narrow layout without bottom-nav overlap ({nav_fit})")
+            ok(f"Captured 820x720 narrow layout without bottom-nav or toolbar clipping ({nav_fit}, {toolbar_fit})")
 
             browser.close()
     finally:

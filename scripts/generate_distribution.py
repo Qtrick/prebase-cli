@@ -135,15 +135,19 @@ def validate_archive_members(
             infos = zf.infolist()
             names = []
             for info in infos:
+                raw_name = getattr(info, "orig_filename", info.filename)
+                norm_name = info.filename
                 if info.is_dir() or (info.external_attr & 0x10) != 0:
-                    raise ValueError(f"Forbidden directory member in {archive_path}: {info.filename}")
+                    raise ValueError(f"Forbidden directory member in {archive_path}: {raw_name}")
                 mode_type = (info.external_attr >> 16) & 0o170000
                 if mode_type == 0o120000:
-                    raise ValueError(f"Forbidden symlink member in {archive_path}: {info.filename}")
+                    raise ValueError(f"Forbidden symlink member in {archive_path}: {raw_name}")
                 if mode_type not in (0, 0o100000):
-                    raise ValueError(f"Forbidden non-regular member in {archive_path}: {info.filename}")
-                clean = info.filename[2:] if info.filename.startswith("./") else info.filename
-                _validate_archive_member_path(info.filename, clean, archive_path)
+                    raise ValueError(f"Forbidden non-regular member in {archive_path}: {raw_name}")
+                if raw_name != norm_name:
+                    raise ValueError(f"Unsafe archive member path in {archive_path}: {raw_name}")
+                clean = norm_name[2:] if norm_name.startswith("./") else norm_name
+                _validate_archive_member_path(raw_name, clean, archive_path)
                 names.append(clean)
             if sorted(names) != expected:
                 raise ValueError(f"Unexpected zip members in {archive_path}: {sorted(names)} != {expected}")
@@ -358,10 +362,12 @@ def _write_synthetic_zip(
     archive_path: pathlib.Path,
     entries: list[tuple[str, bytes, int]],
 ) -> None:
-    """Deterministically build a zip archive from explicit ZipInfo metadata."""
+    """Deterministically build a zip archive preserving raw member names across hosts."""
     with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for name, payload, ext_attr in entries:
             zi = zipfile.ZipInfo(name, date_time=(2026, 1, 1, 0, 0, 0))
+            zi.orig_filename = name
+            zi.filename = name
             zi.external_attr = ext_attr
             zf.writestr(zi, payload)
 
@@ -585,20 +591,21 @@ def run_self_test() -> None:
         _write_sha256_sidecar(sym_zip)
         expect_error(assets_dir, ValueError, "Forbidden symlink member")
 
-        # P41.8: Traversal, absolute path, backslash, drive prefix in TAR and ZIP
-        for bad_name in ("../evil", "/abs/prebase", "sub\\evil", "C:evil"):
+        # P41.8: Traversal, absolute path, backslash, drive prefix, NUL byte in TAR and ZIP
+        for bad_name in ("../evil", "/abs/prebase", "sub\\evil", "C:evil", "prebase.exe\x00.txt"):
             _build_valid_synthetic_assets(assets_dir, lic_bytes, notice_bytes)
             bad_t = assets_dir / "prebase-linux-x86_64.tar.gz"
-            _write_synthetic_tar_gz(
-                bad_t,
-                [
-                    (bad_name, b"bin", 0o755, tarfile.REGTYPE, ""),
-                    ("LICENSE", lic_bytes, 0o644, tarfile.REGTYPE, ""),
-                    ("NOTICE.md", notice_bytes, 0o644, tarfile.REGTYPE, ""),
-                ],
-            )
-            _write_sha256_sidecar(bad_t)
-            expect_error(assets_dir, ValueError, "Unsafe archive member path")
+            if "\x00" not in bad_name:
+                _write_synthetic_tar_gz(
+                    bad_t,
+                    [
+                        (bad_name, b"bin", 0o755, tarfile.REGTYPE, ""),
+                        ("LICENSE", lic_bytes, 0o644, tarfile.REGTYPE, ""),
+                        ("NOTICE.md", notice_bytes, 0o644, tarfile.REGTYPE, ""),
+                    ],
+                )
+                _write_sha256_sidecar(bad_t)
+                expect_error(assets_dir, ValueError, "Unsafe archive member path")
 
             _build_valid_synthetic_assets(assets_dir, lic_bytes, notice_bytes)
             bad_z = assets_dir / "prebase-windows-x86_64.zip"
@@ -611,7 +618,30 @@ def run_self_test() -> None:
                 ],
             )
             _write_sha256_sidecar(bad_z)
+            if bad_name == "sub\\evil":
+                with zipfile.ZipFile(bad_z, "r") as zf:
+                    raw_names = [getattr(i, "orig_filename", i.filename) for i in zf.infolist()]
+                    assert "sub\\evil" in raw_names, f"Backslash raw name did not survive writer->reader: {raw_names}"
             expect_error(assets_dir, ValueError, "Unsafe archive member path")
+
+        # Simulated Windows os.sep check on raw backslash ZIP (independent of host OS)
+        _build_valid_synthetic_assets(assets_dir, lic_bytes, notice_bytes)
+        emulated_win_zip = assets_dir / "prebase-windows-x86_64.zip"
+        orig_sep = os.sep
+        try:
+            os.sep = "\\"
+            _write_synthetic_zip(
+                emulated_win_zip,
+                [
+                    ("sub\\evil", b"bin", 0o100755 << 16),
+                    ("LICENSE", lic_bytes, 0o100644 << 16),
+                    ("NOTICE.md", notice_bytes, 0o100644 << 16),
+                ],
+            )
+            _write_sha256_sidecar(emulated_win_zip)
+            expect_error(assets_dir, ValueError, "Unsafe archive member path")
+        finally:
+            os.sep = orig_sep
 
         # P41.9: Malformed/absent/mismatched SHA sidecar, missing target, duplicate archive filename
         _build_valid_synthetic_assets(assets_dir, lic_bytes, notice_bytes)

@@ -15,6 +15,7 @@ import argparse
 from dataclasses import asdict, dataclass
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -27,6 +28,17 @@ from typing import Any
 ROOT_DIR = Path(__file__).resolve().parent.parent
 ALL_OS = ("linux", "macos", "windows")
 UNIX_OS = ("linux", "macos")
+VALID_CATEGORIES = frozenset(
+    {
+        "packaging",
+        "ci",
+        "smoke",
+        "cli_integration",
+        "foundational_browser",
+        "campaigns",
+        "benchmarks",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -336,11 +348,15 @@ def suites_for_os(target_os: str, suites: tuple[SuiteSpec, ...] | None = None) -
 def validate_inventory(root_dir: Path | None = None, suites: tuple[SuiteSpec, ...] | None = None) -> None:
     base_root = ROOT_DIR if root_dir is None else root_dir
     active_suites = SUITES if suites is None else suites
+    if not active_suites:
+        raise ValueError("Suite inventory cannot be empty")
     seen: set[str] = set()
     for spec in active_suites:
         if not spec.id or spec.id in seen:
             raise ValueError(f"Duplicate or empty suite id: {spec.id!r}")
         seen.add(spec.id)
+        if spec.category not in VALID_CATEGORIES:
+            raise ValueError(f"Suite {spec.id} has unknown category: {spec.category!r}")
         script_path = base_root / spec.script
         if not script_path.is_file():
             raise FileNotFoundError(f"Suite {spec.id} references missing script: {spec.script}")
@@ -455,19 +471,24 @@ def evaluate_run_summary(
     reasons: list[str] = []
     if not isinstance(summary, dict):
         return False, ["Summary payload is not a JSON object"]
-    if expected_os and summary.get("os") != expected_os:
-        reasons.append(f"OS mismatch: expected {expected_os!r}, got {summary.get('os')!r}")
+    if not expected_ids:
+        return False, ["Expected suite list cannot be empty"]
+    os_val = summary.get("os")
+    if os_val not in ALL_OS:
+        reasons.append(f"Invalid or unknown summary OS: {os_val!r}")
+    if expected_os and os_val != expected_os:
+        reasons.append(f"OS mismatch: expected {expected_os!r}, got {os_val!r}")
     if expected_sha and summary.get("sha") != expected_sha:
         reasons.append(f"SHA mismatch: expected {expected_sha!r}, got {summary.get('sha')!r}")
 
     raw_results = summary.get("results")
-    if not isinstance(raw_results, list):
-        reasons.append("Missing or non-list 'results' field")
+    if not isinstance(raw_results, list) or len(raw_results) == 0:
+        reasons.append("Missing, non-list, or empty 'results' field")
         return False, reasons
 
     by_id: dict[str, dict[str, Any]] = {}
     for entry in raw_results:
-        if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
+        if not isinstance(entry, dict) or not isinstance(entry.get("id"), str) or not entry["id"]:
             reasons.append(f"Malformed result entry: {entry!r}")
             continue
         sid = entry["id"]
@@ -487,20 +508,31 @@ def evaluate_run_summary(
         entry = by_id.get(sid)
         if not entry:
             continue
-        if entry.get("status") != "PASS" or entry.get("exit_code") != 0:
+        exit_code = entry.get("exit_code")
+        if isinstance(exit_code, bool) or not isinstance(exit_code, int):
+            reasons.append(f"Suite {sid} has non-integer exit_code: {exit_code!r}")
+            continue
+        if "duration_s" in entry:
+            dur = entry["duration_s"]
+            if isinstance(dur, bool) or not isinstance(dur, (int, float)) or not math.isfinite(float(dur)) or float(dur) < 0.0:
+                reasons.append(f"Suite {sid} has invalid duration_s: {dur!r}")
+                continue
+        if entry.get("status") != "PASS" or exit_code != 0:
             reasons.append(
-                f"Suite {sid} non-pass: status={entry.get('status')!r}, exit_code={entry.get('exit_code')!r}"
+                f"Suite {sid} non-pass: status={entry.get('status')!r}, exit_code={exit_code!r}"
             )
 
     return len(reasons) == 0, reasons
 
 
 def format_markdown_summary(summary: dict[str, Any], passed: bool, reasons: list[str]) -> str:
+    mode_label = "TARGETED PARTIAL RUN" if summary.get("mode") == "targeted" else "FULL SUITE RUN"
     lines = [
-        f"## PreBase CI Verification Summary ({summary.get('os')}, {summary.get('arch')})",
+        f"## PreBase CI Verification Summary ({summary.get('os')}, {summary.get('arch')}) — {mode_label}",
         "",
         f"- **Result:** {'PASS' if passed else 'FAIL'}",
-        f"- **Commit SHA:** `{summary.get('sha') or 'unknown'}`",
+        f"- **Mode:** `{summary.get('mode') or 'full'}`",
+        f"- **Commit SHA:** `{summary.get('sha') or 'local-archive/unknown'}`",
         f"- **Binary SHA-256:** `{summary.get('binary_sha256') or 'none'}`",
         f"- **Suites Executed:** {len(summary.get('results', []))}",
         "",
@@ -534,7 +566,24 @@ def run_suites(
 ) -> int:
     base_root = ROOT_DIR if root_dir is None else root_dir
     validate_inventory(root_dir=base_root, suites=suites)
+    if os.environ.get("GITHUB_ACTIONS") == "true" and suites is None:
+        actual_host = detect_os()
+        if target_os != actual_host:
+            raise ValueError(f"CI lane OS mismatch: requested {target_os!r} on host {actual_host!r}")
+        if (base_root / ".git").exists() and sha:
+            head_res = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=str(base_root),
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if head_res.returncode == 0 and head_res.stdout.strip() != sha:
+                raise ValueError(f"CI SHA mismatch: --sha {sha!r} != git HEAD {head_res.stdout.strip()!r}")
+
     selected = suites_for_os(target_os, suites=suites)
+    is_targeted = bool(categories or suite_ids)
     if categories:
         cat_set = set(categories)
         selected = [s for s in selected if s.category in cat_set]
@@ -544,6 +593,8 @@ def run_suites(
         missing_wanted = sorted(wanted - {s.id for s in selected})
         if missing_wanted:
             raise ValueError(f"Unknown or unsupported suite ID(s) for {target_os}: {missing_wanted}")
+    if not selected:
+        raise ValueError(f"Filter matched 0 suites for {target_os}")
 
     needs_bin = any(s.requires_binary for s in selected)
     resolved_bin: Path | None = None
@@ -600,9 +651,10 @@ def run_suites(
 
     summary: dict[str, Any] = {
         "schema_version": "1.0.0",
+        "mode": "targeted" if is_targeted else "full",
         "os": target_os,
         "arch": platform.machine(),
-        "sha": sha,
+        "sha": sha or "local-archive/unknown",
         "binary_path": str(resolved_bin) if resolved_bin else None,
         "binary_sha256": binary_sha256,
         "binary_version": binary_version,

@@ -4379,6 +4379,12 @@ button:focus-visible,
 }
 
 @container workspace (max-width: 620px) {
+  .primary-toolbar-left,
+  .search-box-container {
+    min-width: 110px;
+    flex: 1 1 120px;
+  }
+
   .toolbar-btn .btn-label {
     display: none;
   }
@@ -4420,7 +4426,14 @@ button:focus-visible,
   }
 
   .primary-toolbar {
+    gap: 6px 8px;
     padding: 6px 10px;
+  }
+
+  .primary-toolbar-left,
+  .search-box-container {
+    min-width: 90px;
+    flex: 1 1 100px;
   }
 }
 

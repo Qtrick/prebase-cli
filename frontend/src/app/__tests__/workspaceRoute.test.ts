@@ -190,4 +190,57 @@ describe('workspaceRoute continuity parsing and serialization', () => {
       rev: null,
     });
   });
+
+  it('canonicalizes conflicting view and destination parameters idempotently on reload', () => {
+    const cases: Array<{
+      raw: string;
+      expectedDest: 'network' | 'history';
+      expectedMode: '3d' | '2d';
+      expectedLayout: 'areas' | 'relationships' | null;
+    }> = [
+      {
+        raw: '?view=temporal&destination=network&net=2d&layout=areas',
+        expectedDest: 'network',
+        expectedMode: '2d',
+        expectedLayout: 'areas',
+      },
+      {
+        raw: '?view=2d&destination=history&layout=relationships',
+        expectedDest: 'history',
+        expectedMode: '2d',
+        expectedLayout: 'relationships',
+      },
+      {
+        raw: '?view=3d&destination=history',
+        expectedDest: 'history',
+        expectedMode: '3d',
+        expectedLayout: null,
+      },
+      {
+        raw: '?view=3d&view=temporal&destination=network&net=2d&layout=relationships&focus=..%252Fetc%252Fpasswd',
+        expectedDest: 'network',
+        expectedMode: '3d',
+        expectedLayout: null,
+      },
+      {
+        raw: '?view=temporal&view=3d&destination=network&net=2d&layout=relationships&focus=..%252Fetc%252Fpasswd',
+        expectedDest: 'network',
+        expectedMode: '2d',
+        expectedLayout: 'relationships',
+      },
+    ];
+
+    for (const tc of cases) {
+      const p1 = parseWorkspaceRoute(tc.raw);
+      expect(p1.destination).toBe(tc.expectedDest);
+      expect(p1.lastCenter).toBe(tc.expectedDest);
+      expect(p1.networkViewMode).toBe(tc.expectedMode);
+      expect(p1.network2dView).toBe(tc.expectedLayout);
+
+      const s1 = serializeWorkspaceRoute(p1, tc.raw);
+      const p2 = parseWorkspaceRoute(`?${s1}`);
+      expect(p2).toEqual(p1);
+      expect(serializeWorkspaceRoute(p2, `?${s1}`)).toBe(s1);
+    }
+  });
 });

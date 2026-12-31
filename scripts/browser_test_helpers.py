@@ -8,10 +8,10 @@ Playwright's ``page.wait_for_function(str)`` can trigger ``EvalError`` under
 
 from __future__ import annotations
 
+import collections
 import json
 import os
 import platform
-import queue
 import re
 import subprocess
 import threading
@@ -308,49 +308,49 @@ def wait_for_bootstrap_url_from_pipe(
     proc: subprocess.Popen[str],
     timeout_s: float = 20.0,
 ) -> str:
-    """Wait for the PreBase bootstrap URL from a piped stdout without blocking indefinitely."""
+    """Wait for the PreBase bootstrap URL from a piped stdout while keeping line retention bounded."""
     if proc.stdout is None:
         raise RuntimeError("Process stdout pipe is unavailable")
 
-    out_q: queue.Queue[str | None] = queue.Queue()
-    lines: list[str] = []
+    cond = threading.Condition()
+    recent_lines: collections.deque[str] = collections.deque(maxlen=40)
+    state: dict[str, Any] = {"url": None, "eof": False}
+    url_re = re.compile(r"(http://127\.0\.0\.1:\d+/\?bootstrap=[A-Za-z0-9_-]+[^\s\"']*)")
 
     def _reader() -> None:
         try:
             assert proc.stdout is not None
             for line in iter(proc.stdout.readline, ""):
-                out_q.put(line)
+                clean_line = _ANSI_RE.sub("", line)
+                m = url_re.search(clean_line)
+                with cond:
+                    recent_lines.append(line)
+                    if m and state["url"] is None:
+                        state["url"] = m.group(1)
+                    cond.notify_all()
         except Exception:
             pass
         finally:
-            out_q.put(None)
+            with cond:
+                state["eof"] = True
+                cond.notify_all()
 
     threading.Thread(target=_reader, daemon=True).start()
     deadline = time.monotonic() + timeout_s
-    eof = False
 
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        try:
-            item = out_q.get(timeout=min(0.1, remaining))
-        except queue.Empty:
-            if proc.poll() is not None and eof:
+    with cond:
+        while state["url"] is None:
+            if state["eof"]:
                 break
-            continue
-        if item is None:
-            eof = True
-            if proc.poll() is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 break
-            continue
-        lines.append(item)
-        clean_line = _ANSI_RE.sub("", item)
-        m = re.search(r"(http://127\.0\.0\.1:\d+/\?bootstrap=[A-Za-z0-9_-]+[^\s\"']*)", clean_line)
-        if m:
-            return m.group(1)
+            cond.wait(timeout=min(0.1, remaining))
 
-    safe_tail = redact_bootstrap_url("".join(lines[-20:]))
+        if state["url"] is not None:
+            return str(state["url"])
+        safe_tail = redact_bootstrap_url("".join(recent_lines))
+
     if proc.poll() is not None:
         raise RuntimeError(f"Server exited early ({proc.returncode}): {safe_tail}")
     raise TimeoutError(f"Timed out after {timeout_s:.1f}s waiting for bootstrap URL; output: {safe_tail}")

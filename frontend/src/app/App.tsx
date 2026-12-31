@@ -15,6 +15,7 @@ import { projectSnapshotForScope } from '../utils/graphPresentation';
 import { ProductSelect } from '../components/ProductSelect';
 import { CommitMembershipStatus, CommitSummary, ComparisonMembershipResult, GitStatus, ServerEvent } from '../types/temporal';
 import { api, initSession, defaultNetworkCoordinator } from '../transport/api';
+import { runCommittedRevisionSwitch } from './revisionSwitch';
 import { registerWorkspaceNavigateHandler } from '../transport/workspaceNavigation';
 import { NetworkCanvas, RevealRequest } from '../graphs/network/NetworkCanvas';
 import { RelationshipCanvas, Viewport2D } from '../graphs/relationship/RelationshipCanvas';
@@ -1755,77 +1756,72 @@ export const App: React.FC = () => {
       compareAbortRef.current?.abort();
       compareReqGenRef.current += 1;
 
-      contextAbortRef.current?.abort();
-      const controller = new AbortController();
-      contextAbortRef.current = controller;
-      const reqGen = ++contextRequestGenRef.current;
-
-      setPendingBranchLabel(displayLabel);
-      setBranchSwitchError(null);
-
-      try {
-        const resolved = await api.resolveGitRevision(revOrCommit, controller.signal);
-        if (reqGen !== contextRequestGenRef.current) return;
-
-        const nextSnap = await api.getNetwork(controller.signal, resolved.commit_id);
-        if (reqGen !== contextRequestGenRef.current) return;
-
-        const resolvedDisplayRef =
-          /^[0-9a-f]{12,64}$/i.test(displayLabel.trim()) &&
-            resolved.commit_id.toLowerCase().startsWith(displayLabel.trim().toLowerCase())
-            ? resolved.short_commit_id
-            : displayLabel;
-        setCommittedSnapshot(nextSnap);
-        setViewContext({
-          kind: 'committed',
-          commitId: resolved.commit_id,
-          shortCommitId: resolved.short_commit_id,
-          displayRef: resolvedDisplayRef,
-          fullRef: fullRef || revOrCommit,
-        });
-        pendingInitialRevRef.current = null;
-        setPendingInitialRev(null);
-        setPendingBranchLabel(null);
-        const pendingFocusTarget = pendingNavFocusRef.current ?? initialParams.initialFocusPath;
-        if (pendingFocusTarget && !focusResolvedRef.current) {
-          focusResolvedRef.current = true;
-          pendingNavFocusRef.current = null;
-          const matched = resolveInitialFocusNode(pendingFocusTarget, nextSnap.nodes);
-          if (matched) {
-            setSelectedNode(matched);
-            setFocusNodeId(matched.id);
-            setMissingFocusPath(null);
-          } else {
-            setMissingFocusPath(pendingFocusTarget);
-          }
-          reconcileSelectionsToSnapshot(nextSnap, { preserveFocus: true });
-        } else {
-          reconcileSelectionsToSnapshot(nextSnap);
-        }
-        loadedHistoryKeyRef.current = '';
-        setSelectedCommit(null);
-        setSelectedHistorySegment(null);
-        setExpandedSegmentIds(new Set());
-        setCommits([]);
-        setNextCursor(null);
-        setHasMoreCommits(false);
-        setActiveThemeGroupId(null);
-        setActiveThemeMemberHashes(null);
-        setAnnouncement(`Switched to committed branch ${displayLabel} (${resolved.short_commit_id})`);
-        if (activeTabRef.current === 'temporal') {
-          activeRevRef.current = resolved.commit_id;
-          void loadCommits(temporalFilterPathRef.current);
-        }
-      } catch (err: unknown) {
-        if (err instanceof Error && err.name === 'AbortError') return;
-        if (reqGen !== contextRequestGenRef.current) return;
-        setPendingBranchLabel(null);
-        const rawMsg = err instanceof Error ? err.message : 'Failed to load revision';
-        const cleanReason = rawMsg.replace(/^API error \d+ on [^:]+:\s*/, '');
-        setBranchSwitchError(`Could not load revision '${displayLabel}': ${cleanReason}`);
-      }
+      await runCommittedRevisionSwitch(
+        {
+          contextAbortRef,
+          contextRequestGenRef,
+          pendingInitialRevRef,
+          resolveGitRevision: (rev, signal) => api.resolveGitRevision(rev, signal),
+          getNetwork: (signal, commitId) => api.getNetwork(signal, commitId),
+          onStartSwitch: (label) => {
+            setPendingBranchLabel(label);
+            setBranchSwitchError(null);
+          },
+          onClearPendingInitialRev: () => {
+            setPendingInitialRev(null);
+          },
+          onApplyCommittedSnapshot: ({ resolved, snapshot: nextSnap, resolvedDisplayRef, fullRef: targetRef }) => {
+            setCommittedSnapshot(nextSnap);
+            setViewContext({
+              kind: 'committed',
+              commitId: resolved.commit_id,
+              shortCommitId: resolved.short_commit_id,
+              displayRef: resolvedDisplayRef,
+              fullRef: targetRef,
+            });
+            setPendingBranchLabel(null);
+            const pendingFocusTarget = pendingNavFocusRef.current ?? initialParams.initialFocusPath;
+            if (pendingFocusTarget && !focusResolvedRef.current) {
+              focusResolvedRef.current = true;
+              pendingNavFocusRef.current = null;
+              const matched = resolveInitialFocusNode(pendingFocusTarget, nextSnap.nodes);
+              if (matched) {
+                setSelectedNode(matched);
+                setFocusNodeId(matched.id);
+                setMissingFocusPath(null);
+              } else {
+                setMissingFocusPath(pendingFocusTarget);
+              }
+              reconcileSelectionsToSnapshot(nextSnap, { preserveFocus: true });
+            } else {
+              reconcileSelectionsToSnapshot(nextSnap);
+            }
+            loadedHistoryKeyRef.current = '';
+            setSelectedCommit(null);
+            setSelectedHistorySegment(null);
+            setExpandedSegmentIds(new Set());
+            setCommits([]);
+            setNextCursor(null);
+            setHasMoreCommits(false);
+            setActiveThemeGroupId(null);
+            setActiveThemeMemberHashes(null);
+            setAnnouncement(`Switched to committed branch ${displayLabel} (${resolved.short_commit_id})`);
+            if (activeTabRef.current === 'temporal') {
+              activeRevRef.current = resolved.commit_id;
+              void loadCommits(temporalFilterPathRef.current);
+            }
+          },
+          onError: (msg) => {
+            setPendingBranchLabel(null);
+            setBranchSwitchError(msg);
+          },
+        },
+        revOrCommit,
+        displayLabel,
+        fullRef
+      );
     },
-    [loadCommits, reconcileSelectionsToSnapshot]
+    [initialParams.initialFocusPath, loadCommits, reconcileSelectionsToSnapshot]
   );
 
   const handleSelectCommittedBranch = useCallback(
