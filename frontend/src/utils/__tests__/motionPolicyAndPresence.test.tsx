@@ -798,6 +798,99 @@ describe('usePresence lifecycle', () => {
     expect(rafQueue.size).toBe(0);
     expect(vi.getTimerCount()).toBe(0);
   });
+
+  it('defers fallback exit and enter settle while elementRef still has a running CSS animation', () => {
+    let playState: 'running' | 'finished' = 'running';
+    const slotEl = {
+      getAnimations: () => [{ playState }],
+    } as unknown as HTMLElement;
+    const slotRef = { current: slotEl };
+    let latest: ReturnType<typeof usePresence> | null = null;
+
+    function Harness({ targetOpen }: { targetOpen: boolean }) {
+      latest = usePresence(targetOpen, true, 300, 260, slotRef);
+      return null;
+    }
+
+    root = createRoot(container as unknown as Element);
+    act(() => {
+      root!.render(React.createElement(Harness, { targetOpen: true }));
+    });
+    expect(latest!.phase).toBe('open');
+
+    // Close pane while CSS width transition is delayed / still running past closeDurationMs + 80 (340ms)
+    act(() => {
+      root!.render(React.createElement(Harness, { targetOpen: false }));
+    });
+    expect(latest!.phase).toBe('closing');
+
+    act(() => {
+      vi.advanceTimersByTime(340);
+    });
+    expect(latest!.phase).toBe('closing');
+    expect(latest!.mounted).toBe(true);
+    expect(latest!.isTransitioning).toBe(true);
+
+    // Real transitionend -> finishExit unmounts immediately and clears deferred timer
+    playState = 'finished';
+    act(() => {
+      latest!.finishExit();
+    });
+    expect(latest!.phase).toBe('unmounted');
+    expect(latest!.mounted).toBe(false);
+    expect(latest!.isTransitioning).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Reopen pane while CSS width transition runs past openDurationMs + 40 (340ms)
+    playState = 'running';
+    act(() => {
+      root!.render(React.createElement(Harness, { targetOpen: true }));
+    });
+    expect(latest!.phase).toBe('entering');
+    // Flush raf1 and raf2
+    act(() => {
+      const cbs1 = Array.from(rafQueue.values());
+      rafQueue.clear();
+      cbs1.forEach((cb) => cb(16));
+    });
+    act(() => {
+      const cbs2 = Array.from(rafQueue.values());
+      rafQueue.clear();
+      cbs2.forEach((cb) => cb(32));
+    });
+    expect(latest!.phase).toBe('open');
+    expect(latest!.isTransitioning).toBe(true);
+
+    act(() => {
+      vi.advanceTimersByTime(340);
+    });
+    expect(latest!.isTransitioning).toBe(true);
+
+    // Once animation finishes, deferred fallback settles isTransitioning cleanly
+    playState = 'finished';
+    act(() => {
+      vi.advanceTimersByTime(50);
+    });
+    expect(latest!.isTransitioning).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+
+    // If a CSS animation stays 'running' indefinitely without transitionend, bounded cap settles cleanly
+    playState = 'running';
+    act(() => {
+      root!.render(React.createElement(Harness, { targetOpen: false }));
+    });
+    expect(latest!.phase).toBe('closing');
+    act(() => {
+      vi.advanceTimersByTime(340 + 350);
+    });
+    expect(latest!.phase).toBe('closing');
+    act(() => {
+      vi.advanceTimersByTime(50);
+    });
+    expect(latest!.phase).toBe('unmounted');
+    expect(latest!.mounted).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
 });
 
 describe('SettingsPage Appearance toggle', () => {

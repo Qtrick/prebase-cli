@@ -1,13 +1,17 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { type RefObject, useCallback, useEffect, useRef, useState } from 'react';
 import { MOTION_TIMINGS } from './motionPolicy';
 
 export type PresencePhase = 'unmounted' | 'entering' | 'open' | 'closing';
+
+const ACTIVE_ANIMATION_POLL_MS = 50;
+const MAX_ACTIVE_ANIMATION_POLLS = 8;
 
 export function usePresence(
   targetOpen: boolean,
   motionEnabled: boolean,
   openDurationMs: number = MOTION_TIMINGS.paneOpenMs,
-  closeDurationMs: number = MOTION_TIMINGS.paneCloseMs
+  closeDurationMs: number = MOTION_TIMINGS.paneCloseMs,
+  elementRef?: RefObject<HTMLElement | null>
 ) {
   const [phase, setPhase] = useState<PresencePhase>(targetOpen ? 'open' : 'unmounted');
   const [isEnteringTransition, setIsEnteringTransition] = useState(false);
@@ -19,6 +23,8 @@ export function usePresence(
   const enterSettleTimerRef = useRef<number | null>(null);
   const raf1Ref = useRef<number | null>(null);
   const raf2Ref = useRef<number | null>(null);
+  const elementRefRef = useRef(elementRef);
+  elementRefRef.current = elementRef;
 
   const clearScheduled = useCallback(() => {
     if (timerRef.current !== null) {
@@ -43,6 +49,30 @@ export function usePresence(
     clearScheduled();
     const myTransitionId = ++transitionIdRef.current;
 
+    const hasRunningAnimation = () =>
+      Boolean(
+        elementRefRef.current?.current
+          ?.getAnimations?.()
+          .some((anim) => anim.playState === 'running')
+      );
+
+    const scheduleFallback = (
+      slotRef: { current: number | null },
+      initialDelayMs: number,
+      onSettle: () => void,
+      pollsRemaining: number = MAX_ACTIVE_ANIMATION_POLLS
+    ) => {
+      slotRef.current = window.setTimeout(() => {
+        if (transitionIdRef.current !== myTransitionId) return;
+        if (pollsRemaining > 0 && hasRunningAnimation()) {
+          scheduleFallback(slotRef, ACTIVE_ANIMATION_POLL_MS, onSettle, pollsRemaining - 1);
+          return;
+        }
+        slotRef.current = null;
+        onSettle();
+      }, initialDelayMs);
+    };
+
     if (!motionEnabled) {
       const immediate: PresencePhase = targetOpen ? 'open' : 'unmounted';
       phaseRef.current = immediate;
@@ -61,10 +91,9 @@ export function usePresence(
         phaseRef.current = 'open';
         setPhase('open');
         setIsEnteringTransition(true);
-        enterSettleTimerRef.current = window.setTimeout(() => {
-          if (transitionIdRef.current !== myTransitionId) return;
+        scheduleFallback(enterSettleTimerRef, openDurationMs + 40, () => {
           setIsEnteringTransition(false);
-        }, openDurationMs + 40);
+        });
         return clearScheduled;
       }
       phaseRef.current = 'entering';
@@ -74,23 +103,25 @@ export function usePresence(
         if (transitionIdRef.current !== myTransitionId) return;
         raf2Ref.current = window.requestAnimationFrame(() => {
           if (transitionIdRef.current !== myTransitionId) return;
+          if (timerRef.current !== null) {
+            window.clearTimeout(timerRef.current);
+            timerRef.current = null;
+          }
           phaseRef.current = 'open';
           setPhase('open');
-          enterSettleTimerRef.current = window.setTimeout(() => {
-            if (transitionIdRef.current !== myTransitionId) return;
+          scheduleFallback(enterSettleTimerRef, openDurationMs + 40, () => {
             setIsEnteringTransition(false);
-          }, openDurationMs + 40);
+          });
         });
       });
       // Bounded safety fallback in case RAF is throttled in background tabs.
-      timerRef.current = window.setTimeout(() => {
-        if (transitionIdRef.current !== myTransitionId) return;
+      scheduleFallback(timerRef, openDurationMs + 80, () => {
         if (phaseRef.current === 'entering') {
           phaseRef.current = 'open';
           setPhase('open');
           setIsEnteringTransition(false);
         }
-      }, openDurationMs + 80);
+      });
     } else {
       setIsEnteringTransition(false);
       if (phaseRef.current === 'unmounted') {
@@ -98,13 +129,12 @@ export function usePresence(
       }
       phaseRef.current = 'closing';
       setPhase('closing');
-      timerRef.current = window.setTimeout(() => {
-        if (transitionIdRef.current !== myTransitionId) return;
+      scheduleFallback(timerRef, closeDurationMs + 80, () => {
         if (phaseRef.current === 'closing') {
           phaseRef.current = 'unmounted';
           setPhase('unmounted');
         }
-      }, closeDurationMs + 80);
+      });
     }
 
     return clearScheduled;

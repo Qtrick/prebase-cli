@@ -3476,18 +3476,22 @@ export const App: React.FC = () => {
     }, 350);
     return () => window.clearTimeout(timer);
   }, [sessionInitialized]);
+  const leftSlotRef = useRef<HTMLElement | null>(null);
+  const agentSlotRef = useRef<HTMLElement | null>(null);
   const leftPresence = usePresence(
     layoutPrefs.leftPaneOpen,
     motionPolicy.motionEnabled,
     MOTION_TIMINGS.paneOpenMs,
-    MOTION_TIMINGS.paneCloseMs
+    MOTION_TIMINGS.paneCloseMs,
+    leftSlotRef
   );
   const agentTargetOpen = aiEnabled && layoutPrefs.agentPaneMode !== 'closed';
   const agentPresence = usePresence(
     agentTargetOpen,
     motionPolicy.motionEnabled,
     MOTION_TIMINGS.paneOpenMs,
-    MOTION_TIMINGS.paneCloseMs
+    MOTION_TIMINGS.paneCloseMs,
+    agentSlotRef
   );
 
   // Preserve the last non-closed right pane mode so closing from expanded does not snap to docked.
@@ -3548,8 +3552,6 @@ export const App: React.FC = () => {
       ? settledAgentModeRef.current
       : renderedAgentMode;
 
-  const leftSlotRef = useRef<HTMLElement | null>(null);
-  const agentSlotRef = useRef<HTMLElement | null>(null);
   const isLeftClosing = leftPresence.phase === 'closing';
   const isAgentClosing = agentPresence.phase === 'closing';
   const isAnyPaneTransitioning =
