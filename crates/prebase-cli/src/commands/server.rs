@@ -403,12 +403,21 @@ async fn run_detached_server(
         cmd.creation_flags(0x0000_0008 | 0x0800_0000);
     }
 
+    // Clear HANDLE_FLAG_INHERIT on the parent's standard handles around CreateProcessW so a
+    // detached child does not hold piped stdio handles open when spawned with bInheritHandles=TRUE.
+    #[cfg(windows)]
+    let _stdio_inherit_guard = WindowsStdHandleInheritGuard::clear_standard_handles();
+
     let mut child = cmd.spawn()?;
+
+    #[cfg(windows)]
+    drop(_stdio_inherit_guard);
+
     let pid = child.id();
 
     let start_wait = Instant::now();
     let mut ready_session = None;
-    while start_wait.elapsed() < Duration::from_secs(5) {
+    while start_wait.elapsed() < Duration::from_secs(10) {
         if let Some(status) = child.try_wait()? {
             // If another concurrent invocation won the startup lock and this child reused it
             // cleanly with --no-open (exit code 0), reuse that live session rather than failing.
@@ -455,4 +464,61 @@ async fn run_detached_server(
     }
 
     Ok(())
+}
+
+/// Temporarily clears `HANDLE_FLAG_INHERIT` on the parent's standard handles while spawning a
+/// detached background child on Windows so piped parent handles are never held open by the daemon.
+#[cfg(windows)]
+struct WindowsStdHandleInheritGuard {
+    restored: Vec<(isize, u32)>,
+}
+
+#[cfg(windows)]
+impl WindowsStdHandleInheritGuard {
+    fn clear_standard_handles() -> Self {
+        use windows_sys::Win32::Foundation::{
+            GetHandleInformation, SetHandleInformation, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+        };
+        use windows_sys::Win32::System::Console::{
+            GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        };
+
+        let mut restored = Vec::with_capacity(3);
+        for std_id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            // SAFETY: GetStdHandle returns an inherited OS handle for the standard stream or
+            // null/INVALID_HANDLE_VALUE when detached/unassigned; Get/SetHandleInformation only
+            // inspect and restore the existing HANDLE_FLAG_INHERIT bit on valid handles.
+            unsafe {
+                let handle = GetStdHandle(std_id);
+                if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                    let mut flags = 0u32;
+                    if GetHandleInformation(handle, &mut flags) != 0
+                        && (flags & HANDLE_FLAG_INHERIT) != 0
+                        && SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) != 0
+                    {
+                        restored.push((handle as isize, flags));
+                    }
+                }
+            }
+        }
+        Self { restored }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsStdHandleInheritGuard {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
+        for (handle_raw, orig_flags) in self.restored.drain(..) {
+            // SAFETY: handle_raw came from GetStdHandle in clear_standard_handles for a handle owned
+            // by this process; restoring only HANDLE_FLAG_INHERIT reverts our temporary clear.
+            unsafe {
+                SetHandleInformation(
+                    handle_raw as HANDLE,
+                    HANDLE_FLAG_INHERIT,
+                    orig_flags & HANDLE_FLAG_INHERIT,
+                );
+            }
+        }
+    }
 }

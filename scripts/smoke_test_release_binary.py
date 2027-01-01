@@ -124,6 +124,23 @@ def resolve_command(command_arg: str | None) -> str:
     raise FileNotFoundError(f"Binary not found: {candidate}")
 
 
+def _isolated_git_env(base_env: dict[str, str], empty_hooks_dir: Path) -> dict[str, str]:
+    git_env = {
+        k: v
+        for k, v in base_env.items()
+        if not k.upper().startswith("GIT_")
+    }
+    git_env["GIT_TERMINAL_PROMPT"] = "0"
+    git_env["GIT_CONFIG_NOSYSTEM"] = "1"
+    git_env["GIT_CONFIG_GLOBAL"] = os.devnull
+    git_env["GIT_AUTHOR_NAME"] = "Smoke Tester"
+    git_env["GIT_AUTHOR_EMAIL"] = "smoke@prebase.dev"
+    git_env["GIT_COMMITTER_NAME"] = "Smoke Tester"
+    git_env["GIT_COMMITTER_EMAIL"] = "smoke@prebase.dev"
+    git_env["GIT_CONFIG_PARAMETERS"] = f"'core.hooksPath={empty_hooks_dir.as_posix()}' 'commit.gpgsign=false' 'tag.gpgsign=false'"
+    return git_env
+
+
 def run_smoke_test(
     command_path: str,
     *,
@@ -135,54 +152,93 @@ def run_smoke_test(
     if sys.platform != "win32":
         assert os.access(command_path, os.X_OK), f"Command is not executable: {command_path}"
 
-    run_env = dict(env or os.environ)
+    base_tmp = Path(tempfile.mkdtemp(prefix="prebase-smoke-"))
+    empty_hooks_dir = base_tmp / "empty_hooks"
+    empty_hooks_dir.mkdir(parents=True, exist_ok=True)
+    if env is None:
+        isolated_home = base_tmp / "isolated_home"
+        isolated_home.mkdir(parents=True, exist_ok=True)
+        run_env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.lower().startswith("npm_config_") and not k.upper().startswith("GIT_")
+        }
+        run_env["HOME"] = str(isolated_home)
+        run_env["USERPROFILE"] = str(isolated_home)
+        run_env["XDG_CONFIG_HOME"] = str(isolated_home / ".config")
+        run_env["XDG_DATA_HOME"] = str(isolated_home / ".local" / "share")
+        run_env["XDG_STATE_HOME"] = str(isolated_home / ".local" / "state")
+        run_env["APPDATA"] = str(isolated_home / "AppData" / "Roaming")
+        run_env["LOCALAPPDATA"] = str(isolated_home / "AppData" / "Local")
+        run_env["GIT_TERMINAL_PROMPT"] = "0"
+        run_env["GIT_CONFIG_NOSYSTEM"] = "1"
+        run_env["GIT_CONFIG_GLOBAL"] = os.devnull
+        run_env["GIT_CONFIG_PARAMETERS"] = (
+            f"'core.hooksPath={empty_hooks_dir.as_posix()}' 'commit.gpgsign=false' 'tag.gpgsign=false'"
+        )
+        run_env.pop("NODE_OPTIONS", None)
+        run_env.pop("PREBASE_BIN", None)
+    else:
+        run_env = dict(env)
     run_cwd = str(cwd) if cwd else None
 
     log(f"Testing command: {command_path} (expected version: {expected_version})")
 
-    # 1. Exact prebase --version
-    ver_res = subprocess.run(
-        [command_path, "--version"],
-        cwd=run_cwd,
-        env=run_env,
-        capture_output=True,
-        text=False,
-        timeout=15,
-        check=True,
-    )
-    out = ver_res.stdout.decode("utf-8", errors="strict").strip()
-    expected_out = f"prebase {expected_version}"
-    assert out == expected_out, f"Exact --version mismatch: got {out!r}, expected {expected_out!r}"
-    success(f"Verified exact --version: {out}")
-
-    # 2. prebase --help
-    help_res = subprocess.run(
-        [command_path, "--help"],
-        cwd=run_cwd,
-        env=run_env,
-        capture_output=True,
-        text=False,
-        timeout=15,
-        check=True,
-    )
-    help_out = help_res.stdout.decode("utf-8", errors="strict")
-    assert "map" in help_out and "history" in help_out and "status" in help_out and "stop" in help_out, (
-        "Help missing expected subcommands"
-    )
-    success("Verified --help output")
-
     # 3. Create synthetic test repo (with space and unicode directory name)
-    base_tmp = Path(tempfile.mkdtemp(prefix="prebase-smoke-"))
     test_dir = base_tmp / "repo fixture café"
     test_dir.mkdir(parents=True)
     proc = None
+    detach_proc = None
+    detached_started = False
+    detach_port = 0
     try:
-        git = lambda *args: subprocess.check_call(
-            ["git", *args], cwd=test_dir, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        # 1. Exact prebase --version
+        ver_res = subprocess.run(
+            [command_path, "--version"],
+            cwd=run_cwd,
+            env=run_env,
+            capture_output=True,
+            text=False,
+            timeout=15,
+            check=True,
         )
+        out = ver_res.stdout.decode("utf-8", errors="strict").strip()
+        expected_out = f"prebase {expected_version}"
+        assert out == expected_out, f"Exact --version mismatch: got {out!r}, expected {expected_out!r}"
+        success(f"Verified exact --version: {out}")
+
+        # 2. prebase --help
+        help_res = subprocess.run(
+            [command_path, "--help"],
+            cwd=run_cwd,
+            env=run_env,
+            capture_output=True,
+            text=False,
+            timeout=15,
+            check=True,
+        )
+        help_out = help_res.stdout.decode("utf-8", errors="strict")
+        assert "map" in help_out and "history" in help_out and "status" in help_out and "stop" in help_out, (
+            "Help missing expected subcommands"
+        )
+        success("Verified --help output")
+
+        git_env = _isolated_git_env(run_env, empty_hooks_dir)
+
+        def git(*args: str) -> None:
+            subprocess.check_call(
+                ["git", *args],
+                cwd=test_dir,
+                env=git_env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
         git("init", "-b", "main")
         git("config", "user.name", "Smoke Tester")
         git("config", "user.email", "smoke@prebase.dev")
+        git("config", "commit.gpgsign", "false")
+        git("config", "core.hooksPath", str(empty_hooks_dir))
 
         src_dir = test_dir / "src"
         src_dir.mkdir(parents=True, exist_ok=True)
@@ -366,58 +422,117 @@ def run_smoke_test(
         success("Foreground server shut down cleanly with exit code 0 and released port immediately")
 
         # 12. Detached lifecycle: prebase map --detach, prebase status, prebase stop
+        # Redirect map --detach to owned temp files instead of capture_output pipes so
+        # Windows pipe handle inheritance cannot block waiting for daemon exit.
         detach_port = find_free_port()
-        detach_res = subprocess.run(
-            [command_path, "--no-open", "--port", str(detach_port), "map", "--detach", str(test_dir)],
+        detach_stdout_path = base_tmp / "detach-stdout.log"
+        detach_stderr_path = base_tmp / "detach-stderr.log"
+        detach_t0 = time.monotonic()
+        log(f"Stage [detach-spawn] starting `map --detach` on loopback port {detach_port}...")
+        detached_started = True
+        with (
+            open(detach_stdout_path, "wb") as detach_stdout,
+            open(detach_stderr_path, "wb") as detach_stderr,
+        ):
+            detach_proc = subprocess.Popen(
+                [command_path, "--no-open", "--port", str(detach_port), "map", "--detach", str(test_dir)],
+                cwd=str(base_tmp),
+                env=run_env,
+                stdin=subprocess.DEVNULL,
+                stdout=detach_stdout,
+                stderr=detach_stderr,
+            )
+            detach_rc = detach_proc.wait(timeout=20)
+            detach_proc = None
+        detach_elapsed = time.monotonic() - detach_t0
+        detach_out_text = mask_credentials(detach_stdout_path.read_text(encoding="utf-8", errors="replace"))
+        detach_err_text = mask_credentials(detach_stderr_path.read_text(encoding="utf-8", errors="replace"))
+        assert detach_rc == 0, (
+            f"Detached launch failed with exit {detach_rc} in {detach_elapsed:.2f}s.\n"
+            f"STDOUT:\n{detach_out_text[-1000:]}\nSTDERR:\n{detach_err_text[-1000:]}"
+        )
+        log(f"Stage [detach-spawn] parent exited cleanly (rc=0) in {detach_elapsed:.2f}s")
+
+        assert is_port_in_use(detach_port), f"Detached server failed to listen on port {detach_port}"
+        health_status, health_body, _ = http_get(f"http://127.0.0.1:{detach_port}/api/v1/health")
+        assert health_status == 200 and "ok" in health_body, f"Detached health failed: {health_status} {health_body}"
+
+        status_t0 = time.monotonic()
+        status_res = subprocess.run(
+            [command_path, "--json", "status", str(test_dir)],
             cwd=str(base_tmp),
             env=run_env,
             capture_output=True,
             text=False,
-            timeout=20,
+            timeout=15,
             check=True,
         )
-        assert is_port_in_use(detach_port), f"Detached server failed to listen on port {detach_port}"
-        try:
-            status_res = subprocess.run(
-                [command_path, "--json", "status", str(test_dir)],
-                cwd=str(base_tmp),
-                env=run_env,
-                capture_output=True,
-                text=False,
-                timeout=15,
-                check=True,
-            )
-            status_json = json.loads(status_res.stdout.decode("utf-8", errors="strict"))
-            assert status_json.get("active") is True, f"Expected active detached server: {status_json}"
-            assert status_json.get("session", {}).get("port") == detach_port
-        finally:
-            stop_res = subprocess.run(
-                [command_path, "stop", str(test_dir)],
-                cwd=str(base_tmp),
-                env=run_env,
-                capture_output=True,
-                text=False,
-                timeout=15,
-                check=True,
-            )
-            assert stop_res.returncode == 0
+        status_json = json.loads(status_res.stdout.decode("utf-8", errors="strict"))
+        assert status_json.get("active") is True, f"Expected active detached server: {status_json}"
+        session_info = status_json.get("session", {})
+        assert session_info.get("port") == detach_port, f"Unexpected session port: {session_info}"
+        detach_pid = session_info.get("pid")
+        assert isinstance(detach_pid, int) and detach_pid > 0, f"Expected positive session PID: {session_info}"
+        log(f"Stage [detach-status] confirmed active pid={detach_pid} port={detach_port} in {time.monotonic() - status_t0:.2f}s")
+
+        stop_t0 = time.monotonic()
+        stop_res = subprocess.run(
+            [command_path, "stop", str(test_dir)],
+            cwd=str(base_tmp),
+            env=run_env,
+            capture_output=True,
+            text=False,
+            timeout=15,
+            check=True,
+        )
+        assert stop_res.returncode == 0
+        detached_started = False
         for _ in range(30):
             if not is_port_in_use(detach_port):
                 break
             time.sleep(0.1)
         assert not is_port_in_use(detach_port), f"Port {detach_port} still in use after prebase stop"
+
+        post_stop_status = subprocess.run(
+            [command_path, "--json", "status", str(test_dir)],
+            cwd=str(base_tmp),
+            env=run_env,
+            capture_output=True,
+            text=False,
+            timeout=15,
+            check=True,
+        )
+        post_stop_json = json.loads(post_stop_status.stdout.decode("utf-8", errors="strict"))
+        assert post_stop_json.get("active") is False, f"Expected inactive after stop: {post_stop_json}"
+        log(f"Stage [detach-stop] stopped pid={detach_pid} and released port={detach_port} in {time.monotonic() - stop_t0:.2f}s")
         success("Verified detached server lifecycle: map --detach -> status -> stop & port release")
 
     finally:
+        stop_server_process(detach_proc)
+        if detached_started:
+            try:
+                subprocess.run(
+                    [command_path, "stop", str(test_dir)],
+                    cwd=str(base_tmp),
+                    env=run_env,
+                    capture_output=True,
+                    timeout=10,
+                    check=False,
+                )
+            except Exception:
+                pass
         if sys.platform == "win32" and proc is not None and proc.poll() is None:
-            subprocess.run(
-                [command_path, "stop", str(test_dir)],
-                cwd=run_cwd,
-                env=run_env,
-                capture_output=True,
-                timeout=10,
-                check=False,
-            )
+            try:
+                subprocess.run(
+                    [command_path, "stop", str(test_dir)],
+                    cwd=run_cwd or str(base_tmp),
+                    env=run_env,
+                    capture_output=True,
+                    timeout=10,
+                    check=False,
+                )
+            except Exception:
+                pass
         stop_server_process(proc)
         shutil.rmtree(base_tmp, ignore_errors=True)
 

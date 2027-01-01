@@ -20,7 +20,7 @@ PreBase CLI (`prebase-cli` v0.1.0, Apache-2.0) compiles to a **single native exe
 |---|---|---|---|---|
 | macOS Apple Silicon | `aarch64-apple-darwin` | `prebase-macos-aarch64.tar.gz` | `@prebase/cli-darwin-arm64` | Native ARM64 Node.js >= 22 LTS; tested on `macos-latest` CI & local Apple Silicon |
 | Linux x86_64 glibc | `x86_64-unknown-linux-gnu` | `prebase-linux-x86_64.tar.gz` | `@prebase/cli-linux-x64-gnu` | Node.js >= 22 LTS; built/tested on `ubuntu-24.04` x64 glibc |
-| Windows x64 | `x86_64-pc-windows-msvc` | `prebase-windows-x86_64.zip` | `@prebase/cli-win32-x64` | Node.js >= 22 LTS; Windows 11 x64 baseline (tested on `windows-latest` hosted runner + manual physical desktop confirmation in C43) |
+| Windows x64 | `x86_64-pc-windows-msvc` | `prebase-windows-x86_64.zip` | `@prebase/cli-win32-x64` | Node.js >= 22 LTS; Windows 11 x64 intended client baseline (CI verified on `windows-latest` hosted Windows Server x64; physical Windows 11 desktop confirmation tracked in C43) |
 | **Wrapper** | — | — | `@prebase/cli` | Thin Node.js launcher (`bin/prebase.js`, `engines.node >= 22.0.0`), zero install scripts, zero network downloads |
 
 ### Explicitly Unsupported Targets (Fail Closed)
@@ -44,10 +44,11 @@ Generated and strictly validated by [`scripts/generate_distribution.py`](../../s
 ## 4. Clean-Machine Rehearsal & Commands
 
 [`scripts/rehearse_npm_distribution.py`](../../scripts/rehearse_npm_distribution.py) runs a disposable loopback-only (`127.0.0.1`) npm test registry (zero uplinks, full request log audit) and executes:
-1. Single command `npm install -g @prebase/cli` into an isolated clean prefix, cache, `HOME`, and `PATH`.
-2. Verification that only `@prebase/cli` and the single host-matching platform package are installed with exact binary SHA-256 parity.
-3. Full CLI + HTTP + embedded SPA + Playwright browser verification through the installed `prebase` shim (`scripts/smoke_test_release_binary.py` + headless Chromium check).
-4. Separate `--omit=optional` failure diagnostic check, `npm uninstall -g @prebase/cli` (preserving repository and `.prebase` state), `--ignore-scripts` reinstall, and optional genuine `0.1.0 -> 0.1.1` upgrade rehearsal.
+1. Authoritative verification of all 4 packed tarballs against `release-manifest.json`, expected commit SHA, templates, legal bytes, and executable headers prior to registry seeding.
+2. Single command `npm install -g @prebase/cli` into an isolated clean prefix, cache, `HOME`, and `PATH`.
+3. Verification that only `@prebase/cli` and the single host-matching platform package are physically installed (zero duplicates) with exact binary SHA-256 parity.
+4. Full CLI + HTTP + embedded SPA + Playwright browser verification (deterministic commit selection, inspector SHA, Network metrics, Analysis coverage) through the installed `prebase` shim (`scripts/smoke_test_release_binary.py` + headless Chromium check).
+5. Separate real `npm install @prebase/cli --omit=optional` omission test vs. induced missing-package test, `npm uninstall -g @prebase/cli` (preserving Git repository files, `.prebase/`, and persisted `ai_settings.json` preferences), `--ignore-scripts` clean reinstall, and genuine next-patch (`--upgrade-next-patch`) upgrade + version-pin rollback rehearsal.
 
 **Note on running daemons during manual upgrade/uninstall:** Because `DaemonSession` compatibility checks do not yet enforce binary version matching (reserved for Campaign 43), always run `prebase stop` on active repositories before upgrading or uninstalling (especially on Windows where running `.exe` files are locked).
 
@@ -58,7 +59,7 @@ Generated and strictly validated by [`scripts/generate_distribution.py`](../../s
 ### Campaign 42 Verification Sequence (Non-Publishing)
 1. Inspect uncommitted working tree (`git status`, `git diff`), then manually commit and push to `main`.
 2. Confirm all 4 Continuous Integration checks (`ubuntu-latest`, `macos-latest`, `windows-latest`, `CI Aggregate Gate`) succeed on that exact `main` commit SHA.
-3. Trigger **GitHub Actions -> Release -> Run workflow** on `main` with `rehearsal: true` (read-only permissions; produces and verifies all 3 native archives, 4 npm tarballs, `release-manifest.json`, and 3-OS clean-machine install receipts without tagging or publishing).
+3. Trigger **GitHub Actions -> Release -> Run workflow** on `main` (`rehearsal: true`; Python 3.11 + Node 22) to run read-only `verify`, 3 native builds, `assemble-release`, 3-OS clean-machine `verify-npm-install` (bound to `release-manifest.json` + exact SHA), and `release-gate` receipt validation without tagging or publishing. See [`docs/implementation/CAMPAIGN_42B_CLOSURE_RECORD.md`](./CAMPAIGN_42B_CLOSURE_RECORD.md) for current gate status and evidence.
 
 ### Deferred to Campaign 43 (Requires Separate Owner Authorization)
 - Confirming/claiming npm `@prebase` scope ownership (or consistent rename if unavailable) and configuring npm Trusted Publishing (OIDC).

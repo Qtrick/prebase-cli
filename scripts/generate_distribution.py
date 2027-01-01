@@ -78,7 +78,15 @@ TARGETS: dict[str, dict[str, Any]] = {
     },
 }
 
-FORBIDDEN_INSTALL_SCRIPTS = frozenset({"preinstall", "install", "postinstall", "prepare"})
+FORBIDDEN_DEP_FIELDS = (
+    "dependencies",
+    "devDependencies",
+    "peerDependencies",
+    "peerDependenciesMeta",
+    "bundledDependencies",
+    "bundleDependencies",
+)
+EXPECTED_LAUNCHER_ENGINE = ">=22.0.0"
 MAX_BINARY_MEMBER_BYTES = 256 * 1024 * 1024
 MAX_METADATA_MEMBER_BYTES = 2 * 1024 * 1024
 
@@ -250,6 +258,86 @@ def validate_archive_members(
     raise ValueError(f"Unsupported archive format: {fmt}")
 
 
+def _normalize_npm_bin(bin_field: Any) -> dict[str, str] | None:
+    if not isinstance(bin_field, dict):
+        return None
+    normalized: dict[str, str] = {}
+    for k, v in bin_field.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            return None
+        normalized[k] = v[2:] if v.startswith("./") else v
+    return normalized
+
+
+def _validate_package_json_policy(
+    pkg_json: dict[str, Any],
+    *,
+    context: str,
+    expected_name: str,
+    expected_version: str,
+    expected_files: list[str],
+    is_launcher: bool,
+    expected_opt_deps: dict[str, str] | None = None,
+    expected_os: list[str] | None = None,
+    expected_cpu: list[str] | None = None,
+    expected_libc: list[str] | None = None,
+    template_pkg_json: dict[str, Any] | None = None,
+) -> None:
+    if pkg_json.get("name") != expected_name:
+        raise ValueError(f"{context} package name {pkg_json.get('name')!r} != {expected_name!r}")
+    if pkg_json.get("version") != expected_version:
+        raise ValueError(f"{context} version {pkg_json.get('version')!r} != {expected_version!r}")
+    if pkg_json.get("license") != LICENSE_SPDX:
+        raise ValueError(f"{context} license {pkg_json.get('license')!r} != {LICENSE_SPDX!r}")
+    if sorted(pkg_json.get("files", [])) != sorted(expected_files):
+        raise ValueError(f"{context} files allowlist mismatch: {pkg_json.get('files')!r} != {expected_files!r}")
+
+    scripts = pkg_json.get("scripts")
+    if scripts:
+        raise ValueError(f"{context} must not define scripts/hooks: {sorted(scripts.keys()) if isinstance(scripts, dict) else scripts!r}")
+
+    for dep_field in FORBIDDEN_DEP_FIELDS:
+        if dep_field in pkg_json and pkg_json[dep_field] is not None:
+            raise ValueError(f"{context} must not define {dep_field}: {pkg_json[dep_field]!r}")
+
+    if is_launcher:
+        norm_bin = _normalize_npm_bin(pkg_json.get("bin"))
+        if norm_bin != {"prebase": "bin/prebase.js"}:
+            raise ValueError(f"{context} bin mapping mismatch: {pkg_json.get('bin')!r}")
+        if pkg_json.get("engines") != {"node": EXPECTED_LAUNCHER_ENGINE}:
+            raise ValueError(f"{context} engines mismatch: {pkg_json.get('engines')!r}")
+        if expected_opt_deps is not None and pkg_json.get("optionalDependencies") != expected_opt_deps:
+            raise ValueError(
+                f"{context} optionalDependencies {pkg_json.get('optionalDependencies')!r} != {expected_opt_deps!r}"
+            )
+        for forbidden_plat in ("os", "cpu", "libc"):
+            if forbidden_plat in pkg_json and pkg_json[forbidden_plat] is not None:
+                raise ValueError(f"{context} launcher must not restrict {forbidden_plat}: {pkg_json[forbidden_plat]!r}")
+    else:
+        if "bin" in pkg_json and pkg_json["bin"] is not None:
+            raise ValueError(f"{context} leaf platform package must not declare bin: {pkg_json['bin']!r}")
+        if "optionalDependencies" in pkg_json and pkg_json["optionalDependencies"] is not None:
+            raise ValueError(
+                f"{context} leaf platform package must not declare optionalDependencies: {pkg_json['optionalDependencies']!r}"
+            )
+        if expected_os is not None and pkg_json.get("os") != expected_os:
+            raise ValueError(f"{context} os mismatch: {pkg_json.get('os')!r} != {expected_os!r}")
+        if expected_cpu is not None and pkg_json.get("cpu") != expected_cpu:
+            raise ValueError(f"{context} cpu mismatch: {pkg_json.get('cpu')!r} != {expected_cpu!r}")
+        if expected_libc is not None:
+            if pkg_json.get("libc") != expected_libc:
+                raise ValueError(f"{context} libc mismatch: {pkg_json.get('libc')!r} != {expected_libc!r}")
+        elif "libc" in pkg_json and pkg_json["libc"] is not None:
+            raise ValueError(f"{context} must not define libc: {pkg_json.get('libc')!r}")
+
+    if template_pkg_json is not None:
+        for shared_key in ("description", "homepage", "repository"):
+            if template_pkg_json.get(shared_key) != pkg_json.get(shared_key):
+                raise ValueError(
+                    f"{context} template field {shared_key!r} mismatch: {pkg_json.get(shared_key)!r} != {template_pkg_json.get(shared_key)!r}"
+                )
+
+
 def validate_npm_templates(
     expected_version: str,
     *,
@@ -267,25 +355,16 @@ def validate_npm_templates(
     launcher_pkg = json.loads(
         (source_root / "packaging" / "npm" / "prebase-cli" / "package.json").read_text(encoding="utf-8")
     )
-    if launcher_pkg.get("name") != LAUNCHER_PKG_NAME:
-        raise ValueError(f"Launcher package name {launcher_pkg.get('name')!r} != {LAUNCHER_PKG_NAME!r}")
-    if launcher_pkg.get("version") != expected_version:
-        raise ValueError(f"npm launcher version {launcher_pkg.get('version')!r} != {expected_version!r}")
-    if launcher_pkg.get("license") != LICENSE_SPDX:
-        raise ValueError(f"npm launcher license {launcher_pkg.get('license')!r} != {LICENSE_SPDX!r}")
-    if launcher_pkg.get("bin") != {"prebase": "./bin/prebase.js"}:
-        raise ValueError(f"npm launcher bin mismatch: {launcher_pkg.get('bin')!r}")
-    if set(launcher_pkg.get("files", [])) != {"bin/prebase.js", "README.md", "LICENSE", "NOTICE.md"}:
-        raise ValueError(f"npm launcher files allowlist mismatch: {launcher_pkg.get('files')!r}")
-    bad_scripts = FORBIDDEN_INSTALL_SCRIPTS & set(launcher_pkg.get("scripts", {}).keys())
-    if bad_scripts:
-        raise ValueError(f"npm launcher must not define install scripts: {sorted(bad_scripts)}")
-
     expected_opt_deps = {spec["npm_pkg"]: expected_version for spec in TARGETS.values()}
-    if launcher_pkg.get("optionalDependencies") != expected_opt_deps:
-        raise ValueError(
-            f"npm launcher optionalDependencies {launcher_pkg.get('optionalDependencies')!r} != {expected_opt_deps!r}"
-        )
+    _validate_package_json_policy(
+        launcher_pkg,
+        context="Source launcher package.json",
+        expected_name=LAUNCHER_PKG_NAME,
+        expected_version=expected_version,
+        expected_files=["bin/prebase.js", "README.md", "LICENSE", "NOTICE.md"],
+        is_launcher=True,
+        expected_opt_deps=expected_opt_deps,
+    )
 
     platform_root = source_root / "packaging" / "npm" / "platform-packages"
     actual_dirs = sorted(p.name for p in platform_root.iterdir() if p.is_dir())
@@ -296,24 +375,17 @@ def validate_npm_templates(
     for spec in TARGETS.values():
         pdir = spec["npm_dir"]
         pjson = json.loads((platform_root / pdir / "package.json").read_text(encoding="utf-8"))
-        if pjson.get("name") != spec["npm_pkg"]:
-            raise ValueError(f"{pdir} package name {pjson.get('name')!r} != {spec['npm_pkg']!r}")
-        if pjson.get("version") != expected_version:
-            raise ValueError(f"{pdir} version {pjson.get('version')!r} != {expected_version!r}")
-        if pjson.get("license") != LICENSE_SPDX:
-            raise ValueError(f"{pdir} license {pjson.get('license')!r} != {LICENSE_SPDX!r}")
-        if pjson.get("os") != spec["npm_os"] or pjson.get("cpu") != spec["npm_cpu"]:
-            raise ValueError(f"{pdir} os/cpu mismatch: {pjson.get('os')}/{pjson.get('cpu')}")
-        if spec["npm_libc"] is not None and pjson.get("libc") != spec["npm_libc"]:
-            raise ValueError(f"{pdir} libc mismatch: {pjson.get('libc')} != {spec['npm_libc']}")
-        if spec["npm_libc"] is None and "libc" in pjson:
-            raise ValueError(f"{pdir} must not define libc: {pjson.get('libc')}")
-        expected_files = [f"bin/{spec['bin']}", "LICENSE", "NOTICE.md"]
-        if sorted(pjson.get("files", [])) != sorted(expected_files):
-            raise ValueError(f"{pdir} files allowlist mismatch: {pjson.get('files')} != {expected_files}")
-        bad_pscripts = FORBIDDEN_INSTALL_SCRIPTS & set(pjson.get("scripts", {}).keys())
-        if bad_pscripts:
-            raise ValueError(f"{pdir} must not define install scripts: {sorted(bad_pscripts)}")
+        _validate_package_json_policy(
+            pjson,
+            context=f"Source {pdir}/package.json",
+            expected_name=spec["npm_pkg"],
+            expected_version=expected_version,
+            expected_files=[f"bin/{spec['bin']}", "LICENSE", "NOTICE.md"],
+            is_launcher=False,
+            expected_os=spec["npm_os"],
+            expected_cpu=spec["npm_cpu"],
+            expected_libc=spec["npm_libc"],
+        )
 
     # Verify JS launcher PLATFORM_PACKAGES parity with Python TARGETS
     js_path = source_root / "packaging" / "npm" / "prebase-cli" / "bin" / "prebase.js"
@@ -332,19 +404,17 @@ def verify_and_collect_assets(
     *,
     source_root: pathlib.Path = ROOT,
     verify_legal_bytes: bool = True,
-    verify_exec_format: bool = False,
+    verify_exec_format: bool = True,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, bytes]]:
+    if strict_all and not verify_exec_format:
+        raise ValueError("Strict release verification cannot bypass executable header validation")
+
     results: dict[str, dict[str, Any]] = {}
     binary_payloads: dict[str, bytes] = {}
     all_files: dict[str, pathlib.Path] = {}
 
     canonical_archives = {spec["archive"] for spec in TARGETS.values()}
     canonical_sidecars = {f"{name}.sha256" for name in canonical_archives}
-    expected_archive_names = {
-        name
-        for spec in TARGETS.values()
-        for name in ([spec["archive"]] + [a.format(version=version) for a in spec["archive_aliases"]])
-    }
 
     for p in sorted(assets_dir.rglob("*")):
         if p.is_symlink():
@@ -353,22 +423,24 @@ def verify_and_collect_assets(
             continue
         if strict_all and p.name not in canonical_archives and p.name not in canonical_sidecars:
             raise ValueError(f"Unexpected/stale asset in strict release mode: {p.name}")
-        if p.name in expected_archive_names and p.name in all_files:
-            raise ValueError(f"Duplicate archive filename {p.name} in {assets_dir}: {all_files[p.name]} and {p}")
+        if p.name in all_files:
+            raise ValueError(f"Duplicate filename {p.name} in {assets_dir}: {all_files[p.name]} and {p}")
         all_files[p.name] = p
 
     expected_lic = (source_root / "LICENSE").read_bytes()
     expected_notice = (source_root / "NOTICE.md").read_bytes()
 
     for triple, spec in TARGETS.items():
-        candidates = [spec["archive"]] if strict_all else (
-            [spec["archive"]] + [a.format(version=version) for a in spec["archive_aliases"]]
-        )
-        found_path: pathlib.Path | None = None
-        for cname in candidates:
-            if cname in all_files:
-                found_path = all_files[cname]
-                break
+        if strict_all:
+            candidates = [spec["archive"]]
+        else:
+            candidates = [spec["archive"]] + [a.format(version=version) for a in spec["archive_aliases"]]
+        matching_paths = [all_files[cname] for cname in candidates if cname in all_files]
+        if len(matching_paths) > 1:
+            raise ValueError(
+                f"Ambiguous duplicate archive assets for {triple} in {assets_dir}: {[str(p) for p in matching_paths]}"
+            )
+        found_path: pathlib.Path | None = matching_paths[0] if matching_paths else None
         if found_path is None:
             if strict_all:
                 raise FileNotFoundError(f"Missing release asset for {triple} (tried {candidates}) in {assets_dir}")
@@ -383,8 +455,14 @@ def verify_and_collect_assets(
         actual_sha = compute_sha256(found_path)
         if recorded_sha != actual_sha:
             raise ValueError(f"SHA-256 mismatch for {found_path}: recorded {recorded_sha} != actual {actual_sha}")
-        if pathlib.Path(recorded_name).name != found_path.name:
-            raise ValueError(f"Checksum filename mismatch in {sha_path}: {recorded_name} != {found_path.name}")
+        if strict_all:
+            if recorded_name != found_path.name:
+                raise ValueError(
+                    f"Strict checksum filename mismatch in {sha_path}: {recorded_name!r} != {found_path.name!r}"
+                )
+        else:
+            if "/" in recorded_name or "\\" in recorded_name or pathlib.Path(recorded_name).name != found_path.name:
+                raise ValueError(f"Checksum filename mismatch in {sha_path}: {recorded_name!r} != {found_path.name!r}")
 
         payloads = validate_archive_members(found_path, spec["bin"], spec["format"])
         if verify_legal_bytes:
@@ -415,6 +493,8 @@ def verify_and_collect_assets(
             "binary_size_bytes": len(bin_bytes),
             "npm_package": spec["npm_pkg"],
             "members": sorted(payloads.keys()),
+            "exec_header_verified": bool(verify_exec_format),
+            "legal_verified": bool(verify_legal_bytes),
         }
 
     return results, binary_payloads
@@ -439,8 +519,13 @@ def _run_npm_pack(stage_dir: pathlib.Path, out_npm_dir: pathlib.Path, npm_cache_
     global_npmrc = npm_cache_dir / "pack-global.npmrc"
     user_npmrc.write_text("", encoding="utf-8")
     global_npmrc.write_text("", encoding="utf-8")
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.lower().startswith("npm_config_") and k.upper() != "NODE_OPTIONS"
+    }
     env = {
-        **os.environ,
+        **clean_env,
         "npm_config_cache": str(npm_cache_dir),
         "npm_config_userconfig": str(user_npmrc),
         "npm_config_globalconfig": str(global_npmrc),
@@ -456,6 +541,7 @@ def _run_npm_pack(stage_dir: pathlib.Path, out_npm_dir: pathlib.Path, npm_cache_
         env=env,
         capture_output=True,
         text=True,
+        timeout=60,
         check=True,
     )
     _parse_npm_pack_json(dry_res.stdout)
@@ -467,6 +553,7 @@ def _run_npm_pack(stage_dir: pathlib.Path, out_npm_dir: pathlib.Path, npm_cache_
         env=env,
         capture_output=True,
         text=True,
+        timeout=60,
         check=True,
     )
     return _parse_npm_pack_json(pack_res.stdout)
@@ -481,11 +568,14 @@ def verify_npm_tarball(
     expected_exec_paths: set[str],
     expected_binary_member: str | None = None,
     expected_binary_sha256: str | None = None,
+    expected_target: str | None = None,
     expected_opt_deps: dict[str, str] | None = None,
     expected_os: list[str] | None = None,
     expected_cpu: list[str] | None = None,
     expected_libc: list[str] | None = None,
     source_root: pathlib.Path = ROOT,
+    verify_launcher_bytes: bool = True,
+    verify_exec_modes: bool = True,
 ) -> dict[str, Any]:
     if not tarball_path.is_file():
         raise FileNotFoundError(f"Missing npm tarball: {tarball_path}")
@@ -493,6 +583,19 @@ def verify_npm_tarball(
     expected_lic = (source_root / "LICENSE").read_bytes()
     expected_notice = (source_root / "NOTICE.md").read_bytes()
     expected_members = sorted(f"package/{rel}" for rel in expected_files)
+    is_launcher = expected_name == LAUNCHER_PKG_NAME
+
+    template_pkg_json: dict[str, Any] | None = None
+    if is_launcher:
+        tpl_path = source_root / "packaging" / "npm" / "prebase-cli" / "package.json"
+        if tpl_path.is_file():
+            template_pkg_json = json.loads(tpl_path.read_text(encoding="utf-8"))
+    elif expected_target in TARGETS:
+        tpl_path = (
+            source_root / "packaging" / "npm" / "platform-packages" / TARGETS[expected_target]["npm_dir"] / "package.json"
+        )
+        if tpl_path.is_file():
+            template_pkg_json = json.loads(tpl_path.read_text(encoding="utf-8"))
 
     actual_members: list[str] = []
     member_bytes: dict[str, bytes] = {}
@@ -504,7 +607,7 @@ def verify_npm_tarball(
             _validate_archive_member_path(m.name, clean, tarball_path)
             if clean in member_bytes:
                 raise ValueError(f"Duplicate member in {tarball_path}: {clean}")
-            if clean in expected_exec_paths and not (m.mode & stat.S_IXUSR):
+            if verify_exec_modes and clean in expected_exec_paths and not (m.mode & stat.S_IXUSR):
                 raise ValueError(f"Missing executable permission on {clean} in {tarball_path}")
             max_bytes = (
                 MAX_BINARY_MEMBER_BYTES
@@ -525,23 +628,27 @@ def verify_npm_tarball(
         raise ValueError(f"Unexpected tarball members in {tarball_path}: {sorted(actual_members)} != {expected_members}")
 
     pkg_json = json.loads(member_bytes["package/package.json"].decode("utf-8"))
-    if pkg_json.get("name") != expected_name:
-        raise ValueError(f"Tarball package name mismatch in {tarball_path}: {pkg_json.get('name')} != {expected_name}")
-    if pkg_json.get("version") != expected_version:
-        raise ValueError(f"Tarball version mismatch in {tarball_path}: {pkg_json.get('version')} != {expected_version}")
-    if pkg_json.get("license") != LICENSE_SPDX:
-        raise ValueError(f"Tarball license mismatch in {tarball_path}: {pkg_json.get('license')} != {LICENSE_SPDX}")
-    bad_scripts = FORBIDDEN_INSTALL_SCRIPTS & set(pkg_json.get("scripts", {}).keys())
-    if bad_scripts:
-        raise ValueError(f"Tarball {tarball_path} contains forbidden scripts: {sorted(bad_scripts)}")
-    if expected_opt_deps is not None and pkg_json.get("optionalDependencies") != expected_opt_deps:
-        raise ValueError(f"Tarball {tarball_path} optionalDependencies mismatch: {pkg_json.get('optionalDependencies')}")
-    if expected_os is not None and pkg_json.get("os") != expected_os:
-        raise ValueError(f"Tarball {tarball_path} os mismatch: {pkg_json.get('os')}")
-    if expected_cpu is not None and pkg_json.get("cpu") != expected_cpu:
-        raise ValueError(f"Tarball {tarball_path} cpu mismatch: {pkg_json.get('cpu')}")
-    if expected_libc is not None and pkg_json.get("libc") != expected_libc:
-        raise ValueError(f"Tarball {tarball_path} libc mismatch: {pkg_json.get('libc')}")
+    _validate_package_json_policy(
+        pkg_json,
+        context=f"Tarball {tarball_path}",
+        expected_name=expected_name,
+        expected_version=expected_version,
+        expected_files=[f for f in expected_files if f != "package.json"],
+        is_launcher=is_launcher,
+        expected_opt_deps=expected_opt_deps,
+        expected_os=expected_os,
+        expected_cpu=expected_cpu,
+        expected_libc=expected_libc,
+        template_pkg_json=template_pkg_json,
+    )
+
+    if is_launcher and verify_launcher_bytes:
+        expected_js = (source_root / "packaging" / "npm" / "prebase-cli" / "bin" / "prebase.js").read_bytes()
+        expected_readme = (source_root / "packaging" / "npm" / "prebase-cli" / "README.md").read_bytes()
+        if member_bytes["package/bin/prebase.js"] != expected_js:
+            raise ValueError(f"Tarball launcher bin/prebase.js bytes mismatch in {tarball_path}")
+        if member_bytes["package/README.md"] != expected_readme:
+            raise ValueError(f"Tarball launcher README.md bytes mismatch in {tarball_path}")
 
     if member_bytes["package/LICENSE"] != expected_lic:
         raise ValueError(f"Tarball LICENSE mismatch in {tarball_path}")
@@ -550,7 +657,10 @@ def verify_npm_tarball(
 
     bin_sha256: str | None = None
     if expected_binary_member is not None:
-        actual_bin_sha = compute_sha256_bytes(member_bytes[expected_binary_member])
+        bin_bytes = member_bytes[expected_binary_member]
+        if expected_target is not None:
+            verify_executable_header(bin_bytes, expected_target)
+        actual_bin_sha = compute_sha256_bytes(bin_bytes)
         if expected_binary_sha256 and actual_bin_sha != expected_binary_sha256:
             raise ValueError(
                 f"Tarball binary hash mismatch in {tarball_path}: {actual_bin_sha} != {expected_binary_sha256}"
@@ -571,6 +681,101 @@ def verify_npm_tarball(
     }
 
 
+def _pack_platform_package(
+    triple: str,
+    spec: dict[str, Any],
+    binary_bytes: bytes,
+    expected_binary_sha256: str,
+    stage_parent: pathlib.Path,
+    npm_out_dir: pathlib.Path,
+    npm_cache: pathlib.Path,
+    version: str,
+    source_root: pathlib.Path,
+    expected_lic: bytes,
+    expected_notice: bytes,
+) -> dict[str, Any]:
+    pdir = spec["npm_dir"]
+    stage = stage_parent / f"pkg-{pdir}"
+    (stage / "bin").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(
+        source_root / "packaging" / "npm" / "platform-packages" / pdir / "package.json",
+        stage / "package.json",
+    )
+    bin_dst = stage / "bin" / spec["bin"]
+    bin_dst.write_bytes(binary_bytes)
+    if spec["format"] == "tar.gz":
+        os.chmod(bin_dst, 0o755)
+    (stage / "LICENSE").write_bytes(expected_lic)
+    (stage / "NOTICE.md").write_bytes(expected_notice)
+
+    pack_meta = _run_npm_pack(stage, npm_out_dir, npm_cache)
+    tgz_path = npm_out_dir / pack_meta["filename"]
+    exec_paths = {f"package/bin/{spec['bin']}"} if spec["format"] == "tar.gz" else set()
+    verified = verify_npm_tarball(
+        tgz_path,
+        expected_name=spec["npm_pkg"],
+        expected_version=version,
+        expected_files=["package.json", f"bin/{spec['bin']}", "LICENSE", "NOTICE.md"],
+        expected_exec_paths=exec_paths,
+        expected_binary_member=f"package/bin/{spec['bin']}",
+        expected_binary_sha256=expected_binary_sha256,
+        expected_target=triple,
+        expected_os=spec["npm_os"],
+        expected_cpu=spec["npm_cpu"],
+        expected_libc=spec["npm_libc"],
+        source_root=source_root,
+    )
+    verified["npm_pack_unpacked_size"] = pack_meta.get("unpackedSize")
+    return verified
+
+
+def _pack_launcher_package(
+    stage_parent: pathlib.Path,
+    npm_out_dir: pathlib.Path,
+    npm_cache: pathlib.Path,
+    version: str,
+    source_root: pathlib.Path,
+    expected_lic: bytes,
+    expected_notice: bytes,
+    *,
+    verify_exec_modes: bool = True,
+) -> dict[str, Any]:
+    launcher_stage = stage_parent / "pkg-launcher"
+    (launcher_stage / "bin").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(
+        source_root / "packaging" / "npm" / "prebase-cli" / "package.json",
+        launcher_stage / "package.json",
+    )
+    shutil.copy2(
+        source_root / "packaging" / "npm" / "prebase-cli" / "README.md",
+        launcher_stage / "README.md",
+    )
+    js_dst = launcher_stage / "bin" / "prebase.js"
+    shutil.copy2(
+        source_root / "packaging" / "npm" / "prebase-cli" / "bin" / "prebase.js",
+        js_dst,
+    )
+    os.chmod(js_dst, 0o755)
+    (launcher_stage / "LICENSE").write_bytes(expected_lic)
+    (launcher_stage / "NOTICE.md").write_bytes(expected_notice)
+
+    launcher_meta = _run_npm_pack(launcher_stage, npm_out_dir, npm_cache)
+    launcher_tgz = npm_out_dir / launcher_meta["filename"]
+    expected_opt_deps = {spec["npm_pkg"]: version for spec in TARGETS.values()}
+    verified_launcher = verify_npm_tarball(
+        launcher_tgz,
+        expected_name=LAUNCHER_PKG_NAME,
+        expected_version=version,
+        expected_files=["package.json", "bin/prebase.js", "README.md", "LICENSE", "NOTICE.md"],
+        expected_exec_paths={"package/bin/prebase.js"},
+        expected_opt_deps=expected_opt_deps,
+        source_root=source_root,
+        verify_exec_modes=verify_exec_modes,
+    )
+    verified_launcher["npm_pack_unpacked_size"] = launcher_meta.get("unpackedSize")
+    return verified_launcher
+
+
 def manufacture_npm_packages(
     assets: dict[str, dict[str, Any]],
     binary_payloads: dict[str, bytes],
@@ -579,8 +784,17 @@ def manufacture_npm_packages(
     *,
     source_root: pathlib.Path = ROOT,
 ) -> dict[str, dict[str, Any]]:
+    if os.name == "nt":
+        raise RuntimeError(
+            "Full 4-tarball cross-platform npm manufacturing requires a POSIX host because Windows NTFS "
+            "cannot convey POSIX 0755 execute bits for macOS/Linux binaries or bin/prebase.js. "
+            "Run the Ubuntu release assembly job on Linux for complete npm packaging."
+        )
     if set(assets.keys()) != set(TARGETS.keys()):
         raise ValueError(f"Cannot pack complete npm set without all 3 targets: got {sorted(assets.keys())}")
+    for triple, asset in assets.items():
+        if not asset.get("exec_header_verified") or not asset.get("legal_verified"):
+            raise ValueError(f"Cannot pack npm packages without verified exec header and legal bytes for {triple}")
 
     npm_out_dir = out_dir / "npm"
     if npm_out_dir.exists():
@@ -596,75 +810,30 @@ def manufacture_npm_packages(
         npm_cache = tmp_path / "npm-cache"
         npm_cache.mkdir(parents=True)
 
-        # 1. Pack the 3 platform packages
         for triple, spec in TARGETS.items():
-            pdir = spec["npm_dir"]
-            stage = tmp_path / f"pkg-{pdir}"
-            (stage / "bin").mkdir(parents=True)
-            shutil.copy2(
-                source_root / "packaging" / "npm" / "platform-packages" / pdir / "package.json",
-                stage / "package.json",
+            npm_records[spec["npm_pkg"]] = _pack_platform_package(
+                triple,
+                spec,
+                binary_payloads[triple],
+                assets[triple]["binary_sha256"],
+                tmp_path,
+                npm_out_dir,
+                npm_cache,
+                version,
+                source_root,
+                expected_lic,
+                expected_notice,
             )
-            bin_dst = stage / "bin" / spec["bin"]
-            bin_dst.write_bytes(binary_payloads[triple])
-            if spec["format"] == "tar.gz":
-                os.chmod(bin_dst, 0o755)
-            (stage / "LICENSE").write_bytes(expected_lic)
-            (stage / "NOTICE.md").write_bytes(expected_notice)
 
-            pack_meta = _run_npm_pack(stage, npm_out_dir, npm_cache)
-            tgz_path = npm_out_dir / pack_meta["filename"]
-            exec_paths = {f"package/bin/{spec['bin']}"} if spec["format"] == "tar.gz" else set()
-            verified = verify_npm_tarball(
-                tgz_path,
-                expected_name=spec["npm_pkg"],
-                expected_version=version,
-                expected_files=["package.json", f"bin/{spec['bin']}", "LICENSE", "NOTICE.md"],
-                expected_exec_paths=exec_paths,
-                expected_binary_member=f"package/bin/{spec['bin']}",
-                expected_binary_sha256=assets[triple]["binary_sha256"],
-                expected_os=spec["npm_os"],
-                expected_cpu=spec["npm_cpu"],
-                expected_libc=spec["npm_libc"],
-                source_root=source_root,
-            )
-            verified["npm_pack_unpacked_size"] = pack_meta.get("unpackedSize")
-            npm_records[spec["npm_pkg"]] = verified
-
-        # 2. Pack the @prebase/cli launcher package
-        launcher_stage = tmp_path / "pkg-launcher"
-        (launcher_stage / "bin").mkdir(parents=True)
-        shutil.copy2(
-            source_root / "packaging" / "npm" / "prebase-cli" / "package.json",
-            launcher_stage / "package.json",
+        npm_records[LAUNCHER_PKG_NAME] = _pack_launcher_package(
+            tmp_path,
+            npm_out_dir,
+            npm_cache,
+            version,
+            source_root,
+            expected_lic,
+            expected_notice,
         )
-        shutil.copy2(
-            source_root / "packaging" / "npm" / "prebase-cli" / "README.md",
-            launcher_stage / "README.md",
-        )
-        js_dst = launcher_stage / "bin" / "prebase.js"
-        shutil.copy2(
-            source_root / "packaging" / "npm" / "prebase-cli" / "bin" / "prebase.js",
-            js_dst,
-        )
-        os.chmod(js_dst, 0o755)
-        (launcher_stage / "LICENSE").write_bytes(expected_lic)
-        (launcher_stage / "NOTICE.md").write_bytes(expected_notice)
-
-        launcher_meta = _run_npm_pack(launcher_stage, npm_out_dir, npm_cache)
-        launcher_tgz = npm_out_dir / launcher_meta["filename"]
-        expected_opt_deps = {spec["npm_pkg"]: version for spec in TARGETS.values()}
-        verified_launcher = verify_npm_tarball(
-            launcher_tgz,
-            expected_name=LAUNCHER_PKG_NAME,
-            expected_version=version,
-            expected_files=["package.json", "bin/prebase.js", "README.md", "LICENSE", "NOTICE.md"],
-            expected_exec_paths={"package/bin/prebase.js"},
-            expected_opt_deps=expected_opt_deps,
-            source_root=source_root,
-        )
-        verified_launcher["npm_pack_unpacked_size"] = launcher_meta.get("unpackedSize")
-        npm_records[LAUNCHER_PKG_NAME] = verified_launcher
 
     actual_tgzs = sorted(p.name for p in npm_out_dir.iterdir() if p.is_file())
     expected_tgzs = sorted(rec["tarball"] for rec in npm_records.values())
@@ -697,6 +866,16 @@ def write_distribution_manifest(
     manifest_name: str = "release-manifest.json",
 ) -> pathlib.Path:
     out_dir.mkdir(parents=True, exist_ok=True)
+    expected_npm_names = {LAUNCHER_PKG_NAME, *(spec["npm_pkg"] for spec in TARGETS.values())}
+    all_targets_verified = (
+        set(assets.keys()) == set(TARGETS.keys())
+        and all(
+            bool(rec.get("exec_header_verified")) and bool(rec.get("legal_verified"))
+            for rec in assets.values()
+        )
+    )
+    all_npm_verified = set(npm_packages.keys()) == expected_npm_names
+    is_complete = all_targets_verified and all_npm_verified
     manifest = {
         "schema_version": "2.0.0",
         "version": version,
@@ -706,7 +885,7 @@ def write_distribution_manifest(
         "repository": REPO_URL,
         "targets": assets,
         "npm_packages": npm_packages,
-        "status": "complete" if len(assets) == len(TARGETS) and len(npm_packages) == 4 else "partial_local",
+        "status": "complete" if is_complete else "partial_local",
     }
     manifest_path = out_dir / manifest_name
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -805,6 +984,73 @@ def _build_valid_synthetic_assets(
         _write_sha256_sidecar(arch_path)
 
 
+def _build_synthetic_npm_tarballs(
+    out_npm_dir: pathlib.Path,
+    version: str,
+    binary_payloads: dict[str, bytes],
+    lic_bytes: bytes,
+    notice_bytes: bytes,
+    *,
+    source_root: pathlib.Path = ROOT,
+) -> dict[str, pathlib.Path]:
+    """Build deterministic [TEST-FIXTURE] npm .tgz archives with exact TarInfo modes on any OS."""
+    out_npm_dir.mkdir(parents=True, exist_ok=True)
+    tarballs: dict[str, pathlib.Path] = {}
+
+    for triple, spec in TARGETS.items():
+        pdir = spec["npm_dir"]
+        pkg_bytes = (source_root / "packaging" / "npm" / "platform-packages" / pdir / "package.json").read_bytes()
+        bin_mode = 0o755 if spec["format"] == "tar.gz" else 0o644
+        tgz_path = out_npm_dir / f"prebase-cli-{pdir}-{version}.tgz"
+        _write_synthetic_tar_gz(
+            tgz_path,
+            [
+                ("package/package.json", pkg_bytes, 0o644, tarfile.REGTYPE, ""),
+                (f"package/bin/{spec['bin']}", binary_payloads[triple], bin_mode, tarfile.REGTYPE, ""),
+                ("package/LICENSE", lic_bytes, 0o644, tarfile.REGTYPE, ""),
+                ("package/NOTICE.md", notice_bytes, 0o644, tarfile.REGTYPE, ""),
+            ],
+        )
+        tarballs[spec["npm_pkg"]] = tgz_path
+
+    launcher_pkg = (source_root / "packaging" / "npm" / "prebase-cli" / "package.json").read_bytes()
+    launcher_js = (source_root / "packaging" / "npm" / "prebase-cli" / "bin" / "prebase.js").read_bytes()
+    launcher_readme = (source_root / "packaging" / "npm" / "prebase-cli" / "README.md").read_bytes()
+    launcher_tgz = out_npm_dir / f"prebase-cli-{version}.tgz"
+    _write_synthetic_tar_gz(
+        launcher_tgz,
+        [
+            ("package/package.json", launcher_pkg, 0o644, tarfile.REGTYPE, ""),
+            ("package/bin/prebase.js", launcher_js, 0o755, tarfile.REGTYPE, ""),
+            ("package/README.md", launcher_readme, 0o644, tarfile.REGTYPE, ""),
+            ("package/LICENSE", lic_bytes, 0o644, tarfile.REGTYPE, ""),
+            ("package/NOTICE.md", notice_bytes, 0o644, tarfile.REGTYPE, ""),
+        ],
+    )
+    tarballs[LAUNCHER_PKG_NAME] = launcher_tgz
+    return tarballs
+
+
+def _rewrite_tarball_fixture(
+    src_tgz: pathlib.Path,
+    dst_tgz: pathlib.Path,
+    *,
+    replace_bytes: dict[str, bytes] | None = None,
+    replace_modes: dict[str, int] | None = None,
+) -> pathlib.Path:
+    replace_bytes = replace_bytes or {}
+    replace_modes = replace_modes or {}
+    with tarfile.open(src_tgz, "r:gz") as src_tf, tarfile.open(dst_tgz, "w:gz") as dst_tf:
+        for m in src_tf.getmembers():
+            data = replace_bytes[m.name] if m.name in replace_bytes else src_tf.extractfile(m).read()
+            ti = tarfile.TarInfo(name=m.name)
+            ti.size = len(data)
+            ti.mode = replace_modes.get(m.name, m.mode)
+            ti.mtime = 0
+            dst_tf.addfile(ti, io.BytesIO(data))
+    return dst_tgz
+
+
 def run_self_test() -> None:
     version = read_cargo_version()
     lic_bytes = (ROOT / "LICENSE").read_bytes()
@@ -835,9 +1081,104 @@ def run_self_test() -> None:
         )
         assert len(collected) == 3
 
-        # 3. Manufacture & verify real 4 npm tarballs in isolated staging (no template mutation)
+        # C1 bypass guard: strict_all=True must refuse verify_exec_format=False
+        expect_error(
+            assets_dir,
+            ValueError,
+            "Strict release verification cannot bypass executable header validation",
+            verify_exec_format=False,
+        )
+        # Non-strict collection without exec verification must never mark manifest complete
+        unverified_collected, _ = verify_and_collect_assets(
+            assets_dir, version, strict_all=False, verify_legal_bytes=True, verify_exec_format=False
+        )
+        partial_manifest = write_distribution_manifest(
+            tmp_path / "partial_out",
+            version,
+            unverified_collected,
+            {LAUNCHER_PKG_NAME: {}, "@prebase/cli-darwin-arm64": {}, "@prebase/cli-linux-x64-gnu": {}, "@prebase/cli-win32-x64": {}},
+            commit_sha="0" * 40,
+            manifest_name="partial-manifest.json",
+        )
+        assert json.loads(partial_manifest.read_text(encoding="utf-8"))["status"] == "partial_local"
+
+        # 3. Manufacture & verify npm tarballs (full real npm pack on POSIX; host-compatible real npm pack + deterministic POSIX TarInfo fixtures on Windows)
         out_dir = tmp_path / "out"
-        npm_records = manufacture_npm_packages(collected, payloads, out_dir, version, source_root=ROOT)
+        expected_opt_deps = {spec["npm_pkg"]: version for spec in TARGETS.values()}
+        if os.name == "nt":
+            try:
+                manufacture_npm_packages(collected, payloads, out_dir, version, source_root=ROOT)
+                raise AssertionError("Expected Windows full cross-platform manufacture_npm_packages to fail cleanly")
+            except RuntimeError as exc:
+                assert "POSIX host" in str(exc)
+
+            # [REAL-NPM-PACK] Windows host-compatible real npm pack for @prebase/cli-win32-x64 and launcher metadata/content
+            win_npm_dir = out_dir / "npm-win-real"
+            win_npm_dir.mkdir(parents=True)
+            win_cache = tmp_path / "npm-win-cache"
+            win_cache.mkdir(parents=True)
+            win_spec = TARGETS["x86_64-pc-windows-msvc"]
+            win_rec = _pack_platform_package(
+                "x86_64-pc-windows-msvc",
+                win_spec,
+                payloads["x86_64-pc-windows-msvc"],
+                collected["x86_64-pc-windows-msvc"]["binary_sha256"],
+                tmp_path / "win-stage",
+                win_npm_dir,
+                win_cache,
+                version,
+                ROOT,
+                lic_bytes,
+                notice_bytes,
+            )
+            assert win_rec["name"] == "@prebase/cli-win32-x64"
+            _pack_launcher_package(
+                tmp_path / "win-stage",
+                win_npm_dir,
+                win_cache,
+                version,
+                ROOT,
+                lic_bytes,
+                notice_bytes,
+                verify_exec_modes=False,
+            )
+            print("[REAL-NPM-PACK] Verified Windows real `npm pack` for @prebase/cli-win32-x64 and @prebase/cli metadata/bytes")
+
+            # [TEST-FIXTURE] Deterministic TarInfo tarballs for strict POSIX 0755 mode & 4-package manifest tests
+            fixture_tarballs = _build_synthetic_npm_tarballs(
+                out_dir / "npm", version, payloads, lic_bytes, notice_bytes, source_root=ROOT
+            )
+            npm_records: dict[str, dict[str, Any]] = {}
+            for triple, spec in TARGETS.items():
+                exec_paths = {f"package/bin/{spec['bin']}"} if spec["format"] == "tar.gz" else set()
+                npm_records[spec["npm_pkg"]] = verify_npm_tarball(
+                    fixture_tarballs[spec["npm_pkg"]],
+                    expected_name=spec["npm_pkg"],
+                    expected_version=version,
+                    expected_files=["package.json", f"bin/{spec['bin']}", "LICENSE", "NOTICE.md"],
+                    expected_exec_paths=exec_paths,
+                    expected_binary_member=f"package/bin/{spec['bin']}",
+                    expected_binary_sha256=collected[triple]["binary_sha256"],
+                    expected_target=triple,
+                    expected_os=spec["npm_os"],
+                    expected_cpu=spec["npm_cpu"],
+                    expected_libc=spec["npm_libc"],
+                    source_root=ROOT,
+                )
+            npm_records[LAUNCHER_PKG_NAME] = verify_npm_tarball(
+                fixture_tarballs[LAUNCHER_PKG_NAME],
+                expected_name=LAUNCHER_PKG_NAME,
+                expected_version=version,
+                expected_files=["package.json", "bin/prebase.js", "README.md", "LICENSE", "NOTICE.md"],
+                expected_exec_paths={"package/bin/prebase.js"},
+                expected_opt_deps=expected_opt_deps,
+                source_root=ROOT,
+            )
+            print("[TEST-FIXTURE] Verified all 4 deterministic TarInfo npm tarballs including POSIX 0755 execute bits")
+        else:
+            npm_records = manufacture_npm_packages(collected, payloads, out_dir, version, source_root=ROOT)
+            print("[REAL-NPM-PACK] Verified real POSIX `npm pack` manufacturing & strict validation for all 4 packages")
+
         assert len(npm_records) == 4
         manifest_path = write_distribution_manifest(
             out_dir, version, collected, npm_records, commit_sha="0" * 40
@@ -852,34 +1193,142 @@ def run_self_test() -> None:
             "@prebase/cli-win32-x64",
         }
 
-        # Negative npm verification: tampered native binary inside packed tarball is rejected
-        tampered_tgz = out_dir / "npm" / npm_records["@prebase/cli-linux-x64-gnu"]["tarball"]
-        bad_tgz = tmp_path / "tampered.tgz"
-        with tarfile.open(tampered_tgz, "r:gz") as src_tf, tarfile.open(bad_tgz, "w:gz") as dst_tf:
-            for m in src_tf.getmembers():
-                data = src_tf.extractfile(m).read()
-                if m.name == "package/bin/prebase":
-                    data = b"tampered-binary"
-                ti = tarfile.TarInfo(name=m.name)
-                ti.size = len(data)
-                ti.mode = m.mode
-                dst_tf.addfile(ti, io.BytesIO(data))
-        try:
-            verify_npm_tarball(
-                bad_tgz,
-                expected_name="@prebase/cli-linux-x64-gnu",
-                expected_version=version,
-                expected_files=["package.json", "bin/prebase", "LICENSE", "NOTICE.md"],
-                expected_exec_paths={"package/bin/prebase"},
-                expected_binary_member="package/bin/prebase",
-                expected_binary_sha256=collected["x86_64-unknown-linux-gnu"]["binary_sha256"],
-                expected_os=["linux"],
-                expected_cpu=["x64"],
-                expected_libc=["glibc"],
-            )
-            raise AssertionError("Tampered npm tarball should fail verification")
-        except ValueError as exc:
-            assert "binary hash mismatch" in str(exc)
+        # Deterministic C2 negative npm tarball fixtures (run on both Windows and POSIX)
+        linux_tgz = out_dir / "npm" / npm_records["@prebase/cli-linux-x64-gnu"]["tarball"]
+        launcher_tgz = out_dir / "npm" / npm_records[LAUNCHER_PKG_NAME]["tarball"]
+        base_launcher_pkg = json.loads((ROOT / "packaging" / "npm" / "prebase-cli" / "package.json").read_text(encoding="utf-8"))
+        base_linux_pkg = json.loads(
+            (ROOT / "packaging" / "npm" / "platform-packages" / "linux-x64-gnu" / "package.json").read_text(encoding="utf-8")
+        )
+
+        def assert_npm_tarball_rejected(tgz: pathlib.Path, substr: str, **verify_kwargs: Any) -> None:
+            try:
+                verify_npm_tarball(tgz, source_root=ROOT, **verify_kwargs)
+            except ValueError as exc:
+                assert substr in str(exc), f"Expected {substr!r} in {exc!r}"
+                return
+            raise AssertionError(f"Expected verify_npm_tarball to reject {tgz} with {substr!r}")
+
+        linux_verify_kwargs = {
+            "expected_name": "@prebase/cli-linux-x64-gnu",
+            "expected_version": version,
+            "expected_files": ["package.json", "bin/prebase", "LICENSE", "NOTICE.md"],
+            "expected_exec_paths": {"package/bin/prebase"},
+            "expected_binary_member": "package/bin/prebase",
+            "expected_binary_sha256": collected["x86_64-unknown-linux-gnu"]["binary_sha256"],
+            "expected_target": "x86_64-unknown-linux-gnu",
+            "expected_os": ["linux"],
+            "expected_cpu": ["x64"],
+            "expected_libc": ["glibc"],
+        }
+        launcher_verify_kwargs = {
+            "expected_name": LAUNCHER_PKG_NAME,
+            "expected_version": version,
+            "expected_files": ["package.json", "bin/prebase.js", "README.md", "LICENSE", "NOTICE.md"],
+            "expected_exec_paths": {"package/bin/prebase.js"},
+            "expected_opt_deps": expected_opt_deps,
+        }
+
+        # Bad native binary hash + bad ELF header + non-executable 0o644 binary + leaf bin injection
+        assert_npm_tarball_rejected(
+            _rewrite_tarball_fixture(linux_tgz, tmp_path / "bad-bin.tgz", replace_bytes={"package/bin/prebase": _synthetic_exec_stub("x86_64-unknown-linux-gnu") + b"tampered"}),
+            "binary hash mismatch",
+            **linux_verify_kwargs,
+        )
+        assert_npm_tarball_rejected(
+            _rewrite_tarball_fixture(linux_tgz, tmp_path / "bad-elf.tgz", replace_bytes={"package/bin/prebase": b"not-an-elf"}),
+            "Invalid ELF header",
+            **{**linux_verify_kwargs, "expected_binary_sha256": None},
+        )
+        assert_npm_tarball_rejected(
+            _rewrite_tarball_fixture(linux_tgz, tmp_path / "bad-mode-linux.tgz", replace_modes={"package/bin/prebase": 0o644}),
+            "Missing executable permission",
+            **linux_verify_kwargs,
+        )
+        bad_leaf_bin = {**base_linux_pkg, "bin": {"prebase": "./bin/prebase"}}
+        assert_npm_tarball_rejected(
+            _rewrite_tarball_fixture(
+                linux_tgz,
+                tmp_path / "bad-leaf-bin.tgz",
+                replace_bytes={"package/package.json": json.dumps(bad_leaf_bin).encode("utf-8")},
+            ),
+            "must not declare bin",
+            **linux_verify_kwargs,
+        )
+
+        # Bad launcher bin command, runtime dependency, postinstall hook, generic script, engines, optDeps, JS bytes, README bytes, non-exec mode
+        assert_npm_tarball_rejected(
+            _rewrite_tarball_fixture(
+                launcher_tgz,
+                tmp_path / "bad-launcher-bin.tgz",
+                replace_bytes={"package/package.json": json.dumps({**base_launcher_pkg, "bin": {"different-command": "./bin/prebase.js"}}).encode("utf-8")},
+            ),
+            "bin mapping mismatch",
+            **launcher_verify_kwargs,
+        )
+        assert_npm_tarball_rejected(
+            _rewrite_tarball_fixture(
+                launcher_tgz,
+                tmp_path / "bad-launcher-deps.tgz",
+                replace_bytes={"package/package.json": json.dumps({**base_launcher_pkg, "dependencies": {"evil": "1.0.0"}}).encode("utf-8")},
+            ),
+            "must not define dependencies",
+            **launcher_verify_kwargs,
+        )
+        assert_npm_tarball_rejected(
+            _rewrite_tarball_fixture(
+                launcher_tgz,
+                tmp_path / "bad-launcher-scripts.tgz",
+                replace_bytes={"package/package.json": json.dumps({**base_launcher_pkg, "scripts": {"custom": "echo hi"}}).encode("utf-8")},
+            ),
+            "must not define scripts/hooks",
+            **launcher_verify_kwargs,
+        )
+        assert_npm_tarball_rejected(
+            _rewrite_tarball_fixture(
+                launcher_tgz,
+                tmp_path / "bad-launcher-engines.tgz",
+                replace_bytes={"package/package.json": json.dumps({**base_launcher_pkg, "engines": {"node": ">=18.0.0"}}).encode("utf-8")},
+            ),
+            "engines mismatch",
+            **launcher_verify_kwargs,
+        )
+        assert_npm_tarball_rejected(
+            _rewrite_tarball_fixture(
+                launcher_tgz,
+                tmp_path / "bad-launcher-optdeps.tgz",
+                replace_bytes={
+                    "package/package.json": json.dumps(
+                        {**base_launcher_pkg, "optionalDependencies": {**expected_opt_deps, "@prebase/cli-linux-x64-gnu": "9.9.9"}}
+                    ).encode("utf-8")
+                },
+            ),
+            "optionalDependencies",
+            **launcher_verify_kwargs,
+        )
+        assert_npm_tarball_rejected(
+            _rewrite_tarball_fixture(
+                launcher_tgz,
+                tmp_path / "bad-launcher-js.tgz",
+                replace_bytes={"package/bin/prebase.js": b"#!/usr/bin/env node\nconsole.log('hijacked');\n"},
+            ),
+            "bin/prebase.js bytes mismatch",
+            **launcher_verify_kwargs,
+        )
+        assert_npm_tarball_rejected(
+            _rewrite_tarball_fixture(
+                launcher_tgz,
+                tmp_path / "bad-launcher-readme.tgz",
+                replace_bytes={"package/README.md": b"# Altered README\n"},
+            ),
+            "README.md bytes mismatch",
+            **launcher_verify_kwargs,
+        )
+        assert_npm_tarball_rejected(
+            _rewrite_tarball_fixture(launcher_tgz, tmp_path / "bad-launcher-mode.tgz", replace_modes={"package/bin/prebase.js": 0o644}),
+            "Missing executable permission",
+            **launcher_verify_kwargs,
+        )
 
         # 4. Reject stale/extra unexpected files (including old Intel Mac archive) in strict mode
         _build_valid_synthetic_assets(assets_dir, lic_bytes, notice_bytes)
@@ -1113,7 +1562,7 @@ def run_self_test() -> None:
 
         _build_valid_synthetic_assets(assets_dir, lic_bytes, notice_bytes)
         _write_sha256_sidecar(assets_dir / "prebase-linux-x86_64.tar.gz", "wrong-name.tar.gz")
-        expect_error(assets_dir, ValueError, "Checksum filename mismatch")
+        expect_error(assets_dir, ValueError, "Strict checksum filename mismatch")
 
         _build_valid_synthetic_assets(assets_dir, lic_bytes, notice_bytes)
         (assets_dir / "prebase-linux-x86_64.tar.gz").unlink()
@@ -1123,15 +1572,65 @@ def run_self_test() -> None:
         dup_sub = assets_dir / "nested"
         dup_sub.mkdir()
         shutil.copy2(assets_dir / "prebase-linux-x86_64.tar.gz", dup_sub / "prebase-linux-x86_64.tar.gz")
-        expect_error(assets_dir, ValueError, "Duplicate archive filename")
+        expect_error(assets_dir, ValueError, "Duplicate filename")
+
+        # C1: Duplicate canonical .sha256 sidecar in sibling/nested dir (identical bytes) must fail in strict mode
+        _build_valid_synthetic_assets(assets_dir, lic_bytes, notice_bytes)
+        dup_sha_sub = assets_dir / "sibling"
+        dup_sha_sub.mkdir()
+        shutil.copy2(
+            assets_dir / "prebase-linux-x86_64.tar.gz.sha256",
+            dup_sha_sub / "prebase-linux-x86_64.tar.gz.sha256",
+        )
+        expect_error(assets_dir, ValueError, "Duplicate filename")
+
+        # C1: Path-prefixed checksum filename inside .sha256 must fail in strict mode
+        _build_valid_synthetic_assets(assets_dir, lic_bytes, notice_bytes)
+        _write_sha256_sidecar(assets_dir / "prebase-linux-x86_64.tar.gz", "subdir/prebase-linux-x86_64.tar.gz")
+        expect_error(assets_dir, ValueError, "Strict checksum filename mismatch")
+
+        # C1: Canonical + alias archive present together in non-strict mode must fail ambiguity check
+        _build_valid_synthetic_assets(assets_dir, lic_bytes, notice_bytes)
+        alias_tar = assets_dir / f"prebase-v{version}-linux-x86_64.tar.gz"
+        shutil.copy2(assets_dir / "prebase-linux-x86_64.tar.gz", alias_tar)
+        _write_sha256_sidecar(alias_tar)
+        try:
+            verify_and_collect_assets(assets_dir, version, strict_all=False, verify_exec_format=True)
+            raise AssertionError("Expected canonical + alias ambiguity error")
+        except ValueError as exc:
+            assert "Ambiguous duplicate archive assets" in str(exc)
+
+        # C1: Partial archive set produces partial_local manifest status
+        _build_valid_synthetic_assets(assets_dir, lic_bytes, notice_bytes)
+        (assets_dir / "prebase-linux-x86_64.tar.gz").unlink()
+        (assets_dir / "prebase-linux-x86_64.tar.gz.sha256").unlink()
+        partial_assets, _ = verify_and_collect_assets(assets_dir, version, strict_all=False, verify_exec_format=True)
+        assert len(partial_assets) == 2
+        p_manifest = write_distribution_manifest(tmp_path / "partial_only", version, partial_assets, {})
+        assert json.loads(p_manifest.read_text(encoding="utf-8"))["status"] == "partial_local"
+
+        # C1: Removed CLI --no-verify-exec-format switch is rejected
+        cli_bypass_res = subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "generate_distribution.py"), "--no-verify-exec-format"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert cli_bypass_res.returncode != 0
+        assert "unrecognized arguments: --no-verify-exec-format" in cli_bypass_res.stderr
 
         # 15. Check npm launcher syntax and behavioral unit tests
         if shutil.which("node"):
             js = ROOT / "packaging" / "npm" / "prebase-cli" / "bin" / "prebase.js"
             subprocess.run(["node", "--check", str(js)], check=True)
             launcher_test = ROOT / "scripts" / "test_npm_launcher.js"
-            if launcher_test.is_file():
-                subprocess.run(["node", str(launcher_test)], check=True)
+            assert launcher_test.is_file(), f"Missing launcher test script: {launcher_test}"
+            subprocess.run(["node", str(launcher_test)], check=True)
+
+        # 16. Manifest-binding, semver progression & failure-receipt negative tests
+        manifest_test = ROOT / "scripts" / "test_rehearse_manifest_binding.py"
+        assert manifest_test.is_file(), f"Missing manifest binding test script: {manifest_test}"
+        subprocess.run([sys.executable, str(manifest_test)], check=True)
 
     print("[PASS] Distribution packaging generator, npm packing & tamper/allowlist validation verified")
 
@@ -1146,7 +1645,6 @@ def main() -> None:
     parser.add_argument("--commit-sha", default=None, help="Source commit SHA to record in manifest")
     parser.add_argument("--strict-all", action="store_true", help="Require all 3 canonical target assets and pack 4 npm tarballs")
     parser.add_argument("--no-pack-npm", action="store_true", help="Skip packing npm tarballs even in --strict-all mode")
-    parser.add_argument("--no-verify-exec-format", action="store_true", help="Skip ELF/Mach-O/PE magic header verification")
     parser.add_argument("--self-test", action="store_true", help="Run deterministic offline positive/negative self-tests")
     args = parser.parse_args()
 
@@ -1170,7 +1668,7 @@ def main() -> None:
             strict_all=args.strict_all,
             source_root=source_root,
             verify_legal_bytes=True,
-            verify_exec_format=not args.no_verify_exec_format,
+            verify_exec_format=True,
         )
 
     npm_packages: dict[str, dict[str, Any]] = {}

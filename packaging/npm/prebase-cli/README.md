@@ -17,4 +17,4 @@ Unsupported platforms (rejected cleanly at runtime without fallback): Intel Macs
 - Zero `postinstall` or `install` lifecycle scripts.
 - Zero install-time or runtime network downloaders.
 - Native binaries are distributed exclusively via exact-version `optionalDependencies` (`npm install -g @prebase/cli` without `--omit=optional`).
-- Stop running repository servers (`prebase stop`) before manually updating (`npm install -g @prebase/cli@latest`) or uninstalling (`npm uninstall -g @prebase/cli`).
+- Stop running repository servers (`prebase status` / `prebase stop <repo>`) before manually updating (`npm install -g @prebase/cli@latest`), pinning (`npm install -g @prebase/cli@<version>`), or uninstalling (`npm uninstall -g @prebase/cli`). Uninstalling removes the CLI and platform package while preserving your repository files, `.prebase/` directory, and saved workspace settings (`ai_settings.json`).

@@ -76,7 +76,7 @@ AI features are **disabled by default** and **off unless you configure your own 
 #### Supported Launch Platforms (Prebuilt Binary & Planned npm Matrix)
 - **macOS Apple Silicon (`aarch64-apple-darwin`)**: native ARM64 hardware and native ARM64 Node.js >= 22 LTS (`@prebase/cli-darwin-arm64`). Intel Macs (`x86_64-apple-darwin`) and Rosetta x64 Node are unsupported.
 - **Linux x86_64 glibc (`x86_64-unknown-linux-gnu`)**: modern glibc Linux (Ubuntu 24.04 x64 baseline) and Node.js >= 22 LTS (`@prebase/cli-linux-x64-gnu`). Alpine / musl libc and Linux ARM64 are unsupported.
-- **Windows x64 (`x86_64-pc-windows-msvc`)**: supported Windows 11 x64 baseline and Node.js >= 22 LTS (`@prebase/cli-win32-x64`). Windows ARM64 is unsupported.
+- **Windows x64 (`x86_64-pc-windows-msvc`)**: Windows 11 x64 intended client baseline (CI tested on `windows-latest` hosted Windows Server x64; physical Windows 11 desktop confirmation tracked in Campaign 43) and Node.js >= 22 LTS (`@prebase/cli-win32-x64`). Windows ARM64 is unsupported.
 - **User prerequisites**: Node.js >= 22 LTS (v22, v24, or v26) with npm for the planned npm channel, `git` in `PATH` for Git-dependent features, and a contemporary browser for the web UI. Users of the npm package do **not** need Rust or Python.
 
 #### Planned Future Public npm Commands (After Owner Publication in Campaign 43)
@@ -89,11 +89,12 @@ prebase --version
 cd /path/to/your/repo
 prebase
 
-# Stop active repository servers before manual upgrade or uninstall
+# Stop active repository servers before manual upgrade, pin, or uninstall
 prebase status
 prebase stop
 npm install -g @prebase/cli@latest
-npm uninstall -g @prebase/cli   # preserves repository files and .prebase state
+npm install -g @prebase/cli@<version>   # pin / roll back to a specific version
+npm uninstall -g @prebase/cli           # preserves repo files, .prebase state, and ai_settings.json
 ```
 If the launcher reports a missing optional platform package, reinstall without `--omit=optional`; on Apple Silicon under Rosetta, switch to native ARM64 Node.js. Never use `sudo` or bypass system security policies by default.
 

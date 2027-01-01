@@ -62,8 +62,11 @@ fi
 
 if [ "$IS_OFFICIAL_TARGET" = "true" ]; then
     echo "--> Validating local official-target archive..."
+    VALIDATE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/prebase-validate.XXXXXX")"
+    trap 'rm -rf "$STAGE_DIR" "$VALIDATE_DIR"' EXIT
+    cp "$PACKAGE_PATH" "${PACKAGE_PATH}.sha256" "$VALIDATE_DIR/"
     python3 "$ROOT_DIR/scripts/generate_distribution.py" \
-        --assets-dir "$DIST_DIR" \
+        --assets-dir "$VALIDATE_DIR" \
         --out-dir "$DIST_DIR" \
         --manifest-name "release-manifest.local.json" \
         --version "$VERSION"
