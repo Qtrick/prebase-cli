@@ -99,6 +99,17 @@ def verify_frontend_metadata() -> None:
         f"frontend/package-lock.json root license={root_pkg.get('license')!r}"
     )
 
+    npm_manifests = [
+        ROOT / "packaging" / "npm" / "prebase-cli" / "package.json",
+        ROOT / "packaging" / "npm" / "platform-packages" / "darwin-arm64" / "package.json",
+        ROOT / "packaging" / "npm" / "platform-packages" / "linux-x64-gnu" / "package.json",
+        ROOT / "packaging" / "npm" / "platform-packages" / "win32-x64" / "package.json",
+    ]
+    for manifest_path in npm_manifests:
+        assert manifest_path.is_file(), f"Missing npm package manifest: {manifest_path}"
+        m = json.loads(manifest_path.read_text(encoding="utf-8"))
+        assert m.get("license") == "Apache-2.0", f"{manifest_path} license={m.get('license')!r}"
+
 
 def verify_docs_and_notices() -> bytes:
     notice_path = ROOT / "NOTICE.md"
@@ -109,7 +120,17 @@ def verify_docs_and_notices() -> bytes:
     assert "Apache License, Version 2.0" in notice_text
     assert "licensed under either the MIT License or Apache License 2.0" not in notice_text
     # Preserve key upstream attributions
-    for dep in ("Tree-sitter", "Axum & Tower", "Tokio", "React & React-DOM", "Lucide Icons", "Rust-Embed", "Notify"):
+    for dep in (
+        "Tree-sitter",
+        "Axum & Tower",
+        "Tokio",
+        "React & React-DOM",
+        "Lucide Icons",
+        "Rust-Embed",
+        "Notify",
+        "Ring",
+        "OpenSSL Toolkit",
+    ):
         assert dep in notice_text, f"NOTICE.md missing preserved upstream attribution: {dep}"
 
     readme = (ROOT / "README.md").read_text(encoding="utf-8")

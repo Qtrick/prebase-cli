@@ -5,7 +5,8 @@ import {
   deriveRepositoryStructure,
   getAreaIdForPath,
 } from '../../../utils/repositoryAreas';
-import { rankSearchResults, isEditableElement } from '../../../search/SearchBox';
+import { isEditableElement } from '../../../search/SearchBox';
+import { rankUnifiedSearch } from '../../../search/unifiedSearch';
 import { deriveRelationshipGraph } from '../../relationship/deriveRelationshipGraph';
 import { computeDisambiguatedLabels } from '../../../utils/pathDisambiguation';
 import {
@@ -205,7 +206,10 @@ describe('Graph Readability & Semantic Precision Suite', () => {
 
     it('ranks results deterministically: exact filename > prefix > substring > path', () => {
       // Query "card"
-      const results = rankSearchResults(searchFixtures, 'card');
+      const results = rankUnifiedSearch(searchFixtures, [], [], 'card', {
+        filter: 'file',
+        maxFiles: 10,
+      }).groups.files.map((r) => r.node);
 
       // Rank 1: Exact filename match (Card.tsx)
       expect(results[0].id).toBe('1');

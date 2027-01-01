@@ -145,14 +145,72 @@ def main() -> None:
                         scrollTopAtMax: sc.scrollTop,
                         lastNodeY: lastNode.y,
                         lastNodeScreenY: lastNode.y - sc.scrollTop,
+                        scaleK: window.__prebaseTemporalDebug.getTransform?.().k ?? 1,
                       };
                     }""")
                     assert 0 <= scroll_metrics["lastNodeScreenY"] <= scroll_metrics["clientHeight"], (
                         f"Last commit row is offscreen at max scroll! {scroll_metrics}"
                     )
+                    assert scroll_metrics["scaleK"] == 1, f"Expected k=1 scale invariance, got {scroll_metrics['scaleK']}"
                     page.wait_for_timeout(150)
                     page.screenshot(path=str(OUT_DIR / "01-history-bounded-scroll-dark-1280.png"))
                     ok(f"Bounded History scroll verified (lastNodeScreenY={scroll_metrics['lastNodeScreenY']:.1f}px)")
+
+                    # 1b. Native wheel scroll preserves k=1, clamps top/bottom, and pagination preserves anchor
+                    canvas_box = page.locator("canvas.temporal-canvas").bounding_box()
+                    assert canvas_box is not None
+                    page.evaluate("() => { document.querySelector('.temporal-scroll-container').scrollTop = 0; }")
+                    page.mouse.move(canvas_box["x"] + canvas_box["width"] / 2, canvas_box["y"] + canvas_box["height"] / 2)
+                    page.mouse.wheel(0, 320)
+                    wheel_down = poll_until(
+                        page,
+                        """() => {
+                            const sc = document.querySelector('.temporal-scroll-container');
+                            const t = window.__prebaseTemporalDebug?.getTransform?.();
+                            if (!sc || sc.scrollTop <= 0) return null;
+                            return { scrollTop: sc.scrollTop, k: t ? t.k : 1 };
+                        }""",
+                        description="wheel scroll down increases scrollTop",
+                    )
+                    assert wheel_down["k"] == 1, f"Wheel scroll altered zoom k={wheel_down['k']}"
+
+                    page.mouse.wheel(0, -140)
+                    wheel_up = poll_until(
+                        page,
+                        "(prevTop) => { const sc = document.querySelector('.temporal-scroll-container'); return sc && sc.scrollTop < prevTop ? { scrollTop: sc.scrollTop, k: window.__prebaseTemporalDebug?.getTransform?.()?.k ?? 1 } : null; }",
+                        arg=wheel_down["scrollTop"],
+                        description="wheel scroll up decreases scrollTop",
+                    )
+                    assert wheel_up["k"] == 1, f"Wheel scroll up altered zoom k={wheel_up['k']}"
+
+                    # 1c. Keyboard navigation (Home, ArrowDown, ArrowUp, End + auto-scroll into view)
+                    canvas_loc = page.locator("canvas.temporal-canvas")
+                    canvas_loc.focus()
+                    page.keyboard.press("Home")
+                    poll_until(
+                        page,
+                        "() => document.querySelector('.temporal-scroll-container')?.scrollTop === 0",
+                        description="Home scrolls to top",
+                    )
+                    page.keyboard.press("ArrowDown")
+                    expect(page.locator(".left-inspector-pane")).to_contain_text(fixture["hashes"][-2][:7], timeout=5000)
+                    page.keyboard.press("ArrowUp")
+                    expect(page.locator(".left-inspector-pane")).to_contain_text(fixture["head"][:7], timeout=5000)
+                    page.keyboard.press("End")
+                    end_visible = poll_until(
+                        page,
+                        """() => {
+                            const sc = document.querySelector('.temporal-scroll-container');
+                            const nodes = window.__prebaseTemporalDebug?.getLayout?.().nodes || [];
+                            if (!sc || nodes.length === 0) return null;
+                            const last = nodes[nodes.length - 1];
+                            const vy = last.y - sc.scrollTop;
+                            return (vy >= 0 && vy <= sc.clientHeight) ? { vy, h: sc.clientHeight } : null;
+                        }""",
+                        description="End auto-scrolls last commit into view",
+                    )
+                    assert 0 <= end_visible["vy"] <= end_visible["h"]
+                    ok("Native wheel scroll, k=1 invariance, and keyboard nav verified")
 
                     # 2. Persistent Search bar: search body-only token in commit #10 (beyond loaded 50!)
                     search_input = page.get_by_role(
@@ -223,6 +281,54 @@ def main() -> None:
                     page.wait_for_timeout(150)
                     page.screenshot(path=str(OUT_DIR / "04-comparison-redesigned-light-1280.png"))
                     ok("Redesigned comparison header and light/dark themes verified")
+
+                    # 4. Reload under session cookie -> History starts at 50 commits -> verify pagination anchor preservation
+                    page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+                    expect(page.locator("canvas.network-canvas")).to_be_visible(timeout=15000)
+                    page.locator(".bottom-nav").get_by_role("button", name="History").click()
+                    expect(page.locator("canvas.temporal-canvas")).to_be_visible(timeout=15000)
+                    poll_until(
+                        page,
+                        "() => Boolean(window.__prebaseTemporalDebug && window.__prebaseTemporalDebug.getLayout().nodes.length === 50)",
+                        description="50 commits loaded after reload",
+                    )
+                    page.evaluate("() => { document.querySelector('.temporal-scroll-container').scrollTop = 300; }")
+                    anchor_before = page.evaluate("""() => {
+                        const sc = document.querySelector('.temporal-scroll-container');
+                        const nodes = window.__prebaseTemporalDebug.getLayout().nodes;
+                        const anchor = nodes[10];
+                        return {
+                            hash: anchor.commit.hash,
+                            scrollTop: sc.scrollTop,
+                            viewportOffsetY: anchor.y - sc.scrollTop,
+                        };
+                    }""")
+                    page.locator(".pagination-btn").click()
+                    poll_until(
+                        page,
+                        "() => (window.__prebaseTemporalDebug?.getLayout().nodes.length ?? 0) > 50",
+                        description="Load older commits appended nodes",
+                    )
+                    page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+                    anchor_after = page.evaluate("""(targetHash) => {
+                        const sc = document.querySelector('.temporal-scroll-container');
+                        const nodes = window.__prebaseTemporalDebug.getLayout().nodes;
+                        const anchor = nodes.find(n => n.commit.hash === targetHash);
+                        const t = window.__prebaseTemporalDebug?.getTransform?.();
+                        return {
+                            found: Boolean(anchor),
+                            scrollTop: sc.scrollTop,
+                            viewportOffsetY: anchor ? (anchor.y - sc.scrollTop) : null,
+                            k: t ? t.k : 1,
+                        };
+                    }""", anchor_before["hash"])
+                    assert anchor_after["found"], "Anchor commit disappeared after pagination"
+                    assert anchor_after["scrollTop"] > 0, "Scroll position jumped to top after pagination"
+                    assert abs(anchor_after["viewportOffsetY"] - anchor_before["viewportOffsetY"]) <= 2.0, (
+                        f"Anchor viewport Y shifted on pagination: before={anchor_before}, after={anchor_after}"
+                    )
+                    assert anchor_after["k"] == 1
+                    ok("Pagination anchor preservation verified")
 
                     assert len(page_errors) == 0, f"Uncaught page errors: {page_errors}"
                     browser.close()

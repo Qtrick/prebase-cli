@@ -34,20 +34,6 @@ export function isEditableElement(el: Element | null): boolean {
   );
 }
 
-/**
- * Legacy file-only ranking helper preserved for existing callers/tests.
- */
-export function rankSearchResults(
-  files: readonly FileNode[],
-  query: string,
-  limit = 10
-): FileNode[] {
-  return rankUnifiedSearch(files, [], [], query, {
-    filter: 'file',
-    maxFiles: limit,
-  }).groups.files.map((r) => r.node);
-}
-
 function toDomOptionId(key: string): string {
   let safe = 'search-opt-';
   for (let i = 0; i < key.length; i++) {

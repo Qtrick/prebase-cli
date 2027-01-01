@@ -2,7 +2,8 @@ import { describe, it, expect } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { Layers, Compass, Filter, ZoomIn, ZoomOut, Maximize2, RotateCcw, Target, SlidersHorizontal, X } from 'lucide-react';
 import { FileNode } from '../../types/graph';
-import { isEditableElement, rankSearchResults } from '../../search/SearchBox';
+import { isEditableElement } from '../../search/SearchBox';
+import { rankUnifiedSearch } from '../../search/unifiedSearch';
 import { shouldIgnoreGlobalShortcut } from '../App';
 
 // Helper fixtures
@@ -478,7 +479,7 @@ describe('Workspace Chrome & Contextual Navigation Suite', () => {
       expect(shouldIgnoreGlobalShortcut(fakeBodyEvent)).toBe(false);
     });
 
-    it('rankSearchResults deterministically ranks exact matches, prefixes, and substrings', () => {
+    it('rankUnifiedSearch deterministically ranks exact matches, prefixes, and substrings', () => {
       const files: FileNode[] = [
         makeNode('1', 'src/components/Header.tsx', 'Header.tsx'),
         makeNode('2', 'src/components/HeaderModal.tsx', 'HeaderModal.tsx'),
@@ -487,16 +488,25 @@ describe('Workspace Chrome & Contextual Navigation Suite', () => {
       ];
 
       // Exact match gets highest ranking
-      const results = rankSearchResults(files, 'Header.tsx');
+      const results = rankUnifiedSearch(files, [], [], 'Header.tsx', {
+        filter: 'file',
+        maxFiles: 10,
+      }).groups.files.map((r) => r.node);
       expect(results[0].filename).toBe('Header.tsx');
 
       // Prefix match
-      const prefixResults = rankSearchResults(files, 'Header');
+      const prefixResults = rankUnifiedSearch(files, [], [], 'Header', {
+        filter: 'file',
+        maxFiles: 10,
+      }).groups.files.map((r) => r.node);
       expect(prefixResults.map((r) => r.filename)).toContain('Header.tsx');
       expect(prefixResults.map((r) => r.filename)).toContain('HeaderModal.tsx');
 
       // Empty query returns top connected hubs
-      const emptyResults = rankSearchResults(files, '');
+      const emptyResults = rankUnifiedSearch(files, [], [], '', {
+        filter: 'file',
+        maxFiles: 10,
+      }).groups.files.map((r) => r.node);
       expect(emptyResults.length).toBeGreaterThan(0);
     });
   });

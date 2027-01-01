@@ -3,87 +3,241 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { spawnSync } = require('node:child_process');
+const { spawn } = require('node:child_process');
+
+const MIN_NODE_MAJOR = 22;
 
 const PLATFORM_PACKAGES = Object.freeze({
   'darwin-arm64': { pkg: '@prebase/cli-darwin-arm64', bin: 'prebase' },
-  'darwin-x64': { pkg: '@prebase/cli-darwin-x64', bin: 'prebase' },
   'linux-x64': { pkg: '@prebase/cli-linux-x64-gnu', bin: 'prebase' },
   'win32-x64': { pkg: '@prebase/cli-win32-x64', bin: 'prebase.exe' },
 });
 
-function isMuslLinux() {
-  if (process.platform !== 'linux') return false;
-  try {
-    const report = process.report && typeof process.report.getReport === 'function'
-      ? process.report.getReport()
-      : null;
-    if (report && report.header && report.header.glibcVersionRuntime) {
-      return false;
-    }
-  } catch {
-    // Fallback to dynamic linker check below
+function checkNodeVersion(versionString = process.versions.node) {
+  const major = Number.parseInt(String(versionString).split('.')[0], 10);
+  if (!Number.isFinite(major) || major < MIN_NODE_MAJOR) {
+    return {
+      ok: false,
+      error:
+        `prebase: Node.js >= ${MIN_NODE_MAJOR}.0.0 is required (found v${versionString}).\n` +
+        'Upgrade to a supported Node.js LTS release (v22, v24, or v26).',
+    };
   }
-  try {
-    const entries = fs.readdirSync('/lib');
-    return entries.some((name) => name.startsWith('ld-musl-'));
-  } catch {
-    return false;
-  }
+  return { ok: true };
 }
 
-function resolveNativeBinary() {
-  const key = `${process.platform}-${process.arch}`;
-  const target = PLATFORM_PACKAGES[key];
-  if (!target) {
-    console.error(
-      `prebase: prebuilt binaries are not available for platform ${key}.\n` +
-      'Supported npm platforms: darwin-arm64, darwin-x64, linux-x64 (glibc), win32-x64.\n' +
-      'See https://github.com/Qtrick/prebase-cli for source build instructions.'
-    );
-    process.exit(1);
+function detectLinuxLibc(opts = {}) {
+  const platform = opts.platform ?? process.platform;
+  if (platform !== 'linux') {
+    return { kind: 'not-linux' };
   }
 
-  if (process.platform === 'linux' && isMuslLinux()) {
-    console.error(
-      'prebase: Linux prebuilt binaries require glibc (musl libc such as Alpine Linux is unsupported).\n' +
-      'See https://github.com/Qtrick/prebase-cli for source build instructions.'
-    );
-    process.exit(1);
+  let glibcVersion = null;
+  if (opts.glibcVersion !== undefined) {
+    glibcVersion = opts.glibcVersion;
+  } else {
+    try {
+      const report = process.report && typeof process.report.getReport === 'function'
+        ? process.report.getReport()
+        : null;
+      if (report && report.header && report.header.glibcVersionRuntime) {
+        glibcVersion = String(report.header.glibcVersionRuntime);
+      }
+    } catch {
+      // Fall through to linker checks
+    }
   }
+
+  if (glibcVersion) {
+    return { kind: 'glibc', version: glibcVersion };
+  }
+
+  const libEntries = opts.libEntries !== undefined ? opts.libEntries : (() => {
+    try {
+      return fs.readdirSync('/lib');
+    } catch {
+      return [];
+    }
+  })();
+
+  if (libEntries.some((name) => name.startsWith('ld-musl-'))) {
+    return { kind: 'musl' };
+  }
+
+  return { kind: 'unknown' };
+}
+
+function resolvePlatformSupport(opts = {}) {
+  const platform = opts.platform ?? process.platform;
+  const arch = opts.arch ?? process.arch;
+  const key = `${platform}-${arch}`;
+
+  if (key === 'darwin-x64') {
+    return {
+      ok: false,
+      error:
+        'prebase: macOS x64 (Intel / Rosetta) is not supported.\n' +
+        'Supported macOS builds target Apple Silicon (arm64) with native ARM64 Node.js.\n' +
+        'If you are running on Apple Silicon under Rosetta, install and use native ARM64 Node.js.',
+    };
+  }
+
+  const target = PLATFORM_PACKAGES[key];
+  if (!target) {
+    return {
+      ok: false,
+      error:
+        `prebase: prebuilt binaries are not available for platform ${key} (Node.js process.arch=${arch}).\n` +
+        'Supported npm platforms: darwin-arm64 (Apple Silicon), linux-x64 (glibc), win32-x64.\n' +
+        'See https://github.com/Qtrick/prebase-cli for contributor source build instructions.',
+    };
+  }
+
+  if (platform === 'linux') {
+    const libc = detectLinuxLibc({
+      platform,
+      glibcVersion: opts.glibcVersion,
+      libEntries: opts.libEntries,
+    });
+    if (libc.kind === 'musl') {
+      return {
+        ok: false,
+        error:
+          'prebase: Linux prebuilt binaries require glibc (musl libc such as Alpine Linux is unsupported).\n' +
+          'See https://github.com/Qtrick/prebase-cli for contributor source build instructions.',
+      };
+    }
+    if (libc.kind !== 'glibc') {
+      return {
+        ok: false,
+        error:
+          'prebase: could not verify glibc runtime on this Linux host.\n' +
+          'Supported Linux builds require a glibc environment (e.g., Ubuntu 24.04 x64 or compatible).\n' +
+          'See https://github.com/Qtrick/prebase-cli for contributor source build instructions.',
+      };
+    }
+  }
+
+  return { ok: true, target };
+}
+
+function resolveNativeBinary(opts = {}) {
+  const nodeCheck = checkNodeVersion(opts.nodeVersion);
+  if (!nodeCheck.ok) {
+    return { ok: false, error: nodeCheck.error };
+  }
+
+  const support = resolvePlatformSupport(opts);
+  if (!support.ok) {
+    return support;
+  }
+  const { target } = support;
+
+  const resolvePkg = opts.resolvePkg || ((id) => require.resolve(id));
+  const existsSync = opts.existsSync || fs.existsSync;
 
   let pkgJsonPath;
   try {
-    pkgJsonPath = require.resolve(`${target.pkg}/package.json`);
+    pkgJsonPath = resolvePkg(`${target.pkg}/package.json`);
   } catch {
-    console.error(
-      `prebase: optional native package '${target.pkg}' is not installed.\n` +
-      'Reinstall without --omit=optional, or download the release archive from:\n' +
-      'https://github.com/Qtrick/prebase-cli/releases'
-    );
-    process.exit(1);
+    return {
+      ok: false,
+      error:
+        `prebase: optional native package '${target.pkg}' is not installed.\n` +
+        'Reinstall with: npm install -g @prebase/cli (do not pass --omit=optional),\n' +
+        'or download the verified release archive from https://github.com/Qtrick/prebase-cli/releases',
+    };
   }
 
   const binPath = path.join(path.dirname(pkgJsonPath), 'bin', target.bin);
-  if (!fs.existsSync(binPath)) {
-    console.error(`prebase: expected native executable missing at ${binPath}`);
+  if (!existsSync(binPath)) {
+    return {
+      ok: false,
+      error:
+        `prebase: expected native executable is missing from installed package '${target.pkg}'.\n` +
+        'Reinstall @prebase/cli to restore the native binary.',
+    };
+  }
+
+  return { ok: true, binPath, pkg: target.pkg };
+}
+
+function main() {
+  const resolved = resolveNativeBinary();
+  if (!resolved.ok) {
+    console.error(resolved.error);
     process.exit(1);
   }
-  return binPath;
+
+  let child;
+  try {
+    child = spawn(resolved.binPath, process.argv.slice(2), {
+      stdio: 'inherit',
+      shell: false,
+      windowsHide: false,
+    });
+  } catch (err) {
+    console.error(`prebase: failed to launch native executable: ${err.message}`);
+    process.exit(1);
+  }
+
+  let exited = false;
+  const forwardSignals = process.platform === 'win32'
+    ? ['SIGINT', 'SIGTERM']
+    : ['SIGINT', 'SIGTERM', 'SIGHUP'];
+  const handlers = new Map();
+
+  for (const sig of forwardSignals) {
+    const handler = () => {
+      if (!exited && child.pid) {
+        try {
+          child.kill(sig);
+        } catch {
+          // Child may have already exited
+        }
+      }
+    };
+    handlers.set(sig, handler);
+    process.on(sig, handler);
+  }
+
+  const cleanupSignalHandlers = () => {
+    for (const [sig, handler] of handlers) {
+      process.removeListener(sig, handler);
+    }
+  };
+
+  child.on('error', (err) => {
+    exited = true;
+    cleanupSignalHandlers();
+    console.error(`prebase: failed to launch native executable: ${err.message}`);
+    process.exit(1);
+  });
+
+  child.on('exit', (code, sig) => {
+    exited = true;
+    cleanupSignalHandlers();
+    if (sig) {
+      try {
+        process.kill(process.pid, sig);
+        return;
+      } catch {
+        process.exit(1);
+      }
+    }
+    process.exit(code === null ? 1 : code);
+  });
 }
 
-const binPath = resolveNativeBinary();
-const result = spawnSync(binPath, process.argv.slice(2), {
-  stdio: 'inherit',
-  shell: false,
-  windowsHide: false,
-});
+if (require.main === module) {
+  main();
+}
 
-if (result.error) {
-  console.error(`prebase: failed to launch native executable: ${result.error.message}`);
-  process.exit(1);
-}
-if (result.signal) {
-  process.kill(process.pid, result.signal);
-}
-process.exit(result.status === null ? 1 : result.status);
+module.exports = {
+  MIN_NODE_MAJOR,
+  PLATFORM_PACKAGES,
+  checkNodeVersion,
+  detectLinuxLibc,
+  resolvePlatformSupport,
+  resolveNativeBinary,
+};

@@ -69,31 +69,54 @@ AI features are **disabled by default** and **off unless you configure your own 
 
 ---
 
-## Quick Start
+### Quick Start (Current Source Build vs. Planned npm Channel)
 
-### macOS & Linux
+> **Distribution status:** PreBase is currently installed from source (`./scripts/install.sh` / `.\scripts\install.ps1`). Public npm distribution (`@prebase/cli`) is **staged and verified locally in private rehearsal only** — no public npm package, scope reservation, or GitHub Release has been published yet.
+
+#### Supported Launch Platforms (Prebuilt Binary & Planned npm Matrix)
+- **macOS Apple Silicon (`aarch64-apple-darwin`)**: native ARM64 hardware and native ARM64 Node.js >= 22 LTS (`@prebase/cli-darwin-arm64`). Intel Macs (`x86_64-apple-darwin`) and Rosetta x64 Node are unsupported.
+- **Linux x86_64 glibc (`x86_64-unknown-linux-gnu`)**: modern glibc Linux (Ubuntu 24.04 x64 baseline) and Node.js >= 22 LTS (`@prebase/cli-linux-x64-gnu`). Alpine / musl libc and Linux ARM64 are unsupported.
+- **Windows x64 (`x86_64-pc-windows-msvc`)**: supported Windows 11 x64 baseline and Node.js >= 22 LTS (`@prebase/cli-win32-x64`). Windows ARM64 is unsupported.
+- **User prerequisites**: Node.js >= 22 LTS (v22, v24, or v26) with npm for the planned npm channel, `git` in `PATH` for Git-dependent features, and a contemporary browser for the web UI. Users of the npm package do **not** need Rust or Python.
+
+#### Planned Future Public npm Commands (After Owner Publication in Campaign 43)
 ```bash
-# Build & install to ~/.local/bin/prebase
+# Install globally (do not pass --omit=optional)
+npm install -g @prebase/cli
+
+# Verify installation and launch on a repository
+prebase --version
+cd /path/to/your/repo
+prebase
+
+# Stop active repository servers before manual upgrade or uninstall
+prebase status
+prebase stop
+npm install -g @prebase/cli@latest
+npm uninstall -g @prebase/cli   # preserves repository files and .prebase state
+```
+If the launcher reports a missing optional platform package, reinstall without `--omit=optional`; on Apple Silicon under Rosetta, switch to native ARM64 Node.js. Never use `sudo` or bypass system security policies by default.
+
+#### Contributor Installation from Source (macOS, Linux & Windows)
+```bash
+# macOS & Linux: build & install to ~/.local/bin/prebase
 ./scripts/install.sh
 
 # Or run from source in development mode
 ./scripts/dev.sh /path/to/your/repo
 ```
 
-### Windows (x86_64)
-> **Platform status**: Native Windows x86_64 implementation (handle-based path containment, Windows ACLs, `LockFileEx` startup locking, process liveness checks, PowerShell build/install scripts, and Windows CI/release workflows) is built and tested against `windows-latest` CI; check the CI workflow status on the target commit before use.
-
-### Source Builds vs. Staged Distribution Templates
-- **Current installation (from source)**: Use `./scripts/install.sh` (macOS/Linux) or `.\scripts\install.ps1` (Windows), or `./scripts/build.sh --dev` / `./scripts/dev.sh` during active frontend development.
-- **Prebuilt binaries & package templates (not yet publicly published)**: `.github/workflows/release.yml` packages `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu` (glibc), and `x86_64-pc-windows-msvc` archives with `LICENSE`, `NOTICE.md`, `.sha256`, and `release-manifest.json` into a **draft** GitHub Release on `v*` tags only after CI passes. Staged `@prebase/cli` npm wrapper (`packaging/npm/`), Homebrew (`packaging/homebrew/Formula/prebase.rb`), and WinGet (`packaging/winget/`) templates live in-repo as unpublished staging manifests; pushing a tag does **not** automatically publish any public release or package manager channel. See [docs/implementation/PUBLIC_DISTRIBUTION_READINESS.md](docs/implementation/PUBLIC_DISTRIBUTION_READINESS.md).
-
 ```powershell
-# Build & install to %LOCALAPPDATA%\PreBase\bin\prebase.exe
+# Windows x64: build & install to %LOCALAPPDATA%\PreBase\bin\prebase.exe
 .\scripts\install.ps1
 
 # Or run in development mode
 .\scripts\dev.ps1 C:\path\to\your\repo
 ```
+
+#### Release & Rehearsal Architecture
+- `.github/workflows/release.yml` builds the 3 canonical native archives (`prebase-macos-aarch64.tar.gz`, `prebase-linux-x86_64.tar.gz`, `prebase-windows-x86_64.zip`) with `LICENSE`, `NOTICE.md`, `.sha256` sidecars, and manufactures the 4 `@prebase/*` npm tarballs plus `release-manifest.json` after verifying all source CI lanes passed on the exact commit SHA.
+- Manual `workflow_dispatch` runs a strictly read-only, non-publishing rehearsal (`rehearsal: true`); draft GitHub Releases are created only on owner-pushed `v*` tags after all build, assembly, and clean-machine npm install checks pass. See [docs/implementation/PUBLIC_DISTRIBUTION_READINESS.md](docs/implementation/PUBLIC_DISTRIBUTION_READINESS.md).
 
 ### Usage
 ```bash

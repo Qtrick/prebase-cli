@@ -8270,3 +8270,105 @@ async fn test_campaign26_analysis_issue_advice_binding_and_security() {
         .unwrap_err();
     assert_eq!(secret_err.code, AiErrorCode::NoEligibleEvidence);
 }
+
+#[test]
+fn test_campaign42_retired_gemini_models_excluded_and_migrated() {
+    use prebase_server::ai::gemini::select_model_for_task_with_policy;
+
+    // 1. Mocked catalog entries from provider list_models: deprecated/retired models are flagged
+    let retired_20 = normalize_model_metadata(raw_model_entry(
+        "models/gemini-2.0-flash",
+        Some("Gemini 2.0 Flash"),
+        &["generateContent"],
+    ))
+    .unwrap();
+    assert!(retired_20.is_deprecated);
+    assert_eq!(
+        retired_20.deprecated_successor.as_deref(),
+        Some("gemini-3.8-flash")
+    );
+
+    let deprecated_argon = normalize_model_metadata(raw_model_entry(
+        "models/gemini-4-argon",
+        Some("Gemini 4 Argon"),
+        &["generateContent"],
+    ))
+    .unwrap();
+    assert!(deprecated_argon.is_deprecated);
+    assert_eq!(
+        deprecated_argon.deprecated_successor.as_deref(),
+        Some("gemini-4-carbon")
+    );
+
+    let valid_carbon = normalize_model_metadata(raw_model_entry(
+        "models/gemini-4-carbon",
+        Some("Gemini 4 Carbon"),
+        &["generateContent"],
+    ))
+    .unwrap();
+    assert!(!valid_carbon.is_deprecated);
+
+    // 2. Recommendation & selection ignore retired/deprecated models and pick valid discovered model
+    let mut catalog = vec![
+        retired_20.clone(),
+        deprecated_argon.clone(),
+        valid_carbon.clone(),
+    ];
+    mark_recommended_model(&mut catalog);
+    assert!(!catalog[0].is_recommended);
+    assert!(!catalog[1].is_recommended);
+    assert!(catalog[2].is_recommended);
+
+    let (chosen, mode, _) = select_model_for_task_with_policy(
+        AiTaskKind::RepositoryChat,
+        &ModelSelection::Automatic,
+        &catalog,
+        &[],
+        false,
+    )
+    .unwrap();
+    assert_eq!(chosen.id, "gemini-4-carbon");
+    assert_eq!(mode, "automatic");
+
+    // 3. Stale saved preferences migrate gemini-4-argon -> gemini-4-carbon and gemini-2.0-flash -> gemini-3.8-flash
+    let dir = tempdir().unwrap();
+    let argon_prefs_path = dir.path().join("argon_prefs.json");
+    fs::write(
+        &argon_prefs_path,
+        serde_json::json!({
+            "schema_version": 6,
+            "enabled": true,
+            "selected_model": "gemini-4-argon",
+            "model_selection": { "mode": "preferred", "model_id": "gemini-4-argon" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (migrated_argon, _) = AiPreferencesStore::with_path(Some(argon_prefs_path)).load();
+    assert_eq!(
+        migrated_argon.model_selection,
+        ModelSelection::Preferred {
+            model_id: "gemini-4-carbon".to_string()
+        }
+    );
+
+    let g20_prefs_path = dir.path().join("g20_prefs.json");
+    fs::write(
+        &g20_prefs_path,
+        serde_json::json!({
+            "schema_version": 6,
+            "enabled": true,
+            "selected_model": "gemini-2.0-flash",
+            "model_selection": { "mode": "preferred", "model_id": "gemini-2.0-flash" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (migrated_g20, _) = AiPreferencesStore::with_path(Some(g20_prefs_path)).load();
+    assert_eq!(
+        migrated_g20.model_selection,
+        ModelSelection::Preferred {
+            model_id: "gemini-3.8-flash".to_string()
+        }
+    );
+}

@@ -870,10 +870,7 @@ pub fn compute_effort_profile(model_id: &str) -> ModelEffortProfile {
             default_effort: Some(ReasoningEffort::Medium),
         };
     }
-    if lower.starts_with("gemini-4-carbon")
-        || lower.starts_with("gemini-4-argon")
-        || lower.starts_with("gemini-3.8-flash")
-    {
+    if lower.starts_with("gemini-4-carbon") || lower.starts_with("gemini-3.8-flash") {
         return ModelEffortProfile {
             wire_mode: ThinkingWireMode::Level,
             supported_efforts: vec![
@@ -985,9 +982,10 @@ pub fn mark_recommended_model(models: &mut [ModelMetadata]) {
     const PREFERRED_STABLE: &[&str] = &[
         "gemini-4-hydrogen",
         "gemini-3.8-flash",
+        "gemini-4-carbon",
+        "gemini-4-neon",
         "gemini-3.5-flash-lite",
         "gemini-2.5-flash-lite",
-        "gemini-2.0-flash",
     ];
     for target_id in PREFERRED_STABLE {
         if let Some(m) = models
@@ -1168,7 +1166,7 @@ fn model_rank_for_task(m: &ModelMetadata, complexity: TaskComplexity) -> (u8, u8
                 3
             } else if id.contains("flash-lite") {
                 4
-            } else if id.contains("flash") || id.contains("argon") {
+            } else if id.contains("flash") {
                 5
             } else if id.contains("pro") || id.contains("carbon") || id.contains("neon") {
                 7
@@ -1183,11 +1181,11 @@ fn model_rank_for_task(m: &ModelMetadata, complexity: TaskComplexity) -> (u8, u8
                 1
             } else if id == "gemini-3.5-flash-lite" {
                 2
-            } else if id == "gemini-4-argon" {
+            } else if id == "gemini-4-carbon" || id == "gemini-4-neon" {
                 3
             } else if id.contains("flash") {
                 4
-            } else if id.contains("pro") || id.contains("carbon") || id.contains("neon") {
+            } else if id.contains("pro") {
                 5
             } else {
                 6
@@ -1198,18 +1196,16 @@ fn model_rank_for_task(m: &ModelMetadata, complexity: TaskComplexity) -> (u8, u8
                 0
             } else if id == "gemini-3.8-flash" {
                 1
-            } else if id == "gemini-4-argon" {
+            } else if id == "gemini-4-carbon" || id == "gemini-4-neon" {
                 2
             } else if id == "gemini-3.5-flash-lite" {
                 3
             } else if id.contains("pro") {
                 4
-            } else if id.contains("carbon") || id.contains("neon") {
-                5
             } else if id.contains("flash") {
-                6
+                5
             } else {
-                7
+                6
             }
         }
     };

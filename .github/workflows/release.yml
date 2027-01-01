@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       rehearsal:
-        description: 'Dry-run release packaging rehearsal (never publishes GitHub Release or registries)'
+        description: 'Non-publishing release packaging & install rehearsal (must remain true for manual dispatch)'
         required: true
         default: true
         type: boolean
@@ -21,31 +21,100 @@ env:
 
 jobs:
   verify:
-    name: Verify Before Packaging
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    name: Verify Before Packaging (Exact-SHA CI Gate)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     permissions:
       contents: read
       actions: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      commit_sha: ${{ steps.meta.outputs.commit_sha }}
     steps:
+      - name: Reject Unsafe Manual Dispatch Configuration
+        if: github.event_name == 'workflow_dispatch' && inputs.rehearsal != true
+        run: |
+          echo "::error::Manual workflow_dispatch is strictly limited to non-publishing rehearsals (rehearsal=true)."
+          exit 1
+
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Verify Tag CI Status Gate (Tag Push Only)
-        if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Resolve Version & Commit Metadata
+        id: meta
         run: |
           set -euo pipefail
-          PASS_COUNT=$(gh run list \
-            --repo "${{ github.repository }}" \
-            --workflow ci.yml \
-            --commit "${{ github.sha }}" \
-            --status success \
-            --json databaseId \
-            --jq 'length')
-          echo "Passing CI runs on commit ${{ github.sha }}: ${PASS_COUNT}"
-          test "${PASS_COUNT}" -ge 1
+          VERSION="$(python3 -c 'import sys; sys.path.insert(0, "scripts"); import generate_distribution as gd; print(gd.read_cargo_version())')"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "commit_sha=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Resolved workspace version: ${VERSION} at SHA ${GITHUB_SHA}"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            EXPECTED_TAG="v${VERSION}"
+            if [[ "${GITHUB_REF_NAME}" != "${EXPECTED_TAG}" ]]; then
+              echo "::error::Tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${EXPECTED_TAG}"
+              exit 1
+            fi
+          fi
+
+      - name: Verify Exact-SHA Source CI Gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ github.sha }}
+          TARGET_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+
+          repo = os.environ["TARGET_REPO"]
+          sha = os.environ["TARGET_SHA"]
+
+          runs_raw = subprocess.check_output(
+              [
+                  "gh", "run", "list",
+                  "--repo", repo,
+                  "--workflow", "ci.yml",
+                  "--commit", sha,
+                  "--event", "push",
+                  "--limit", "20",
+                  "--json", "databaseId,status,conclusion,headSha,url",
+              ],
+              text=True,
+          )
+          runs = [
+              r for r in json.loads(runs_raw)
+              if r.get("headSha") == sha and r.get("status") == "completed" and r.get("conclusion") == "success"
+          ]
+          if not runs:
+              print(f"::error::No completed passing push CI run found on exact SHA {sha}", file=sys.stderr)
+              sys.exit(1)
+
+          required_jobs = {
+              "Test & Lint (ubuntu-latest)",
+              "Test & Lint (macos-latest)",
+              "Test & Lint (windows-latest)",
+              "CI Aggregate Gate",
+          }
+          verified_run = None
+          for run in runs:
+              jobs_raw = subprocess.check_output(
+                  ["gh", "run", "view", str(run["databaseId"]), "--repo", repo, "--json", "jobs"],
+                  text=True,
+              )
+              jobs = {j["name"]: j.get("conclusion") for j in json.loads(jobs_raw).get("jobs", [])}
+              if all(jobs.get(name) == "success" for name in required_jobs):
+                  verified_run = run
+                  break
+
+          if verified_run is None:
+              print(
+                  f"::error::No push CI run on {sha} has all required jobs passing: {sorted(required_jobs)}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          print(f"[PASS] Verified exact-SHA CI run {verified_run['databaseId']} ({verified_run['url']})")
+          PY
 
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -57,57 +126,71 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      - name: Record toolchain versions
+      - name: Record toolchain & environment versions
         run: |
+          uname -a
           node --version
           npm --version
           rustc --version
           cargo --version
+          python3 --version
+          ldd --version | head -n 1 || true
 
-      - name: Install and test frontend
-        run: |
-          npm --prefix frontend ci
-          npm --prefix frontend run typecheck
-          npm --prefix frontend test
-          npm --prefix frontend run build
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Run Clippy Lints
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-      - name: Verify Apache-2.0 License & Distribution Manifests
+      - name: Verify Apache-2.0 License, Distribution Self-Test & Launcher Tests
         run: |
           python3 scripts/verify_license_compliance.py
           python3 scripts/generate_distribution.py --self-test
 
-      - name: Run workspace tests
-        run: cargo test --workspace --locked
+      - name: Check formatting & Clippy lints
+        run: |
+          npm --prefix frontend ci
+          npm --prefix frontend run typecheck
+          npm --prefix frontend run build:bundle
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
 
   build-release:
     name: Build Release Asset (${{ matrix.target }})
     needs: verify
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
+            expected_arch: x86_64
             target: x86_64-unknown-linux-gnu
             artifact_name: prebase-linux-x86_64.tar.gz
           - os: macos-latest
+            expected_arch: arm64
             target: aarch64-apple-darwin
             artifact_name: prebase-macos-aarch64.tar.gz
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            artifact_name: prebase-macos-x86_64.tar.gz
           - os: windows-latest
+            expected_arch: X64
             target: x86_64-pc-windows-msvc
             artifact_name: prebase-windows-x86_64.zip
 
     steps:
+      - name: Assert Native Runner Architecture (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          ACTUAL_ARCH="$(uname -m)"
+          echo "Runner OS=$(uname -s) Arch=${ACTUAL_ARCH}"
+          test "${ACTUAL_ARCH}" = "${{ matrix.expected_arch }}"
+
+      - name: Assert Native Runner Architecture (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+          Write-Host "Runner Windows Arch=$arch"
+          if ($arch -ne "${{ matrix.expected_arch }}") {
+            throw "Expected Windows arch ${{ matrix.expected_arch }}, got $arch"
+          }
+
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -126,16 +209,40 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+
       - name: Build Release Binary
         run: cargo build --release --locked --target ${{ matrix.target }} --bin prebase
 
-      - name: Run Target Release Binary Smoke Test
-        if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-apple-darwin'
-        run: python3 scripts/smoke_test_release_binary.py "target/${{ matrix.target }}/release/prebase"
+      - name: Record Native Binary Floor & Smoke Test (Unix)
+        if: runner.os != 'Windows'
+        env:
+          EXPECTED_VER: ${{ needs.verify.outputs.version }}
+        run: |
+          BIN_PATH="target/${{ matrix.target }}/release/prebase"
+          ls -lh "$BIN_PATH"
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            ldd --version | head -n 1 || true
+            readelf -V "$BIN_PATH" | grep -E "GLIBC_" | sort -u | tail -n 10 || true
+          else
+            sw_vers || true
+            otool -l "$BIN_PATH" | grep -A 3 "LC_BUILD_VERSION" || true
+          fi
+          python3 scripts/smoke_test_release_binary.py --command "$BIN_PATH" --expected-version "$EXPECTED_VER"
 
-      - name: Run Target Release Binary Smoke Test (Windows)
-        if: matrix.target == 'x86_64-pc-windows-msvc'
-        run: python scripts/smoke_test_release_binary.py "target/${{ matrix.target }}/release/prebase.exe"
+      - name: Record Native Binary & Smoke Test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          EXPECTED_VER: ${{ needs.verify.outputs.version }}
+        run: |
+          $BinPath = "target/${{ matrix.target }}/release/prebase.exe"
+          Get-Item $BinPath | Format-List Name, Length
+          python scripts/smoke_test_release_binary.py --command "$BinPath" --expected-version "$env:EXPECTED_VER"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package Binary, Verify Archive & Compute Checksum (Unix)
         if: runner.os != 'Windows'
@@ -192,63 +299,227 @@ jobs:
           $Hash = (Get-FileHash -Path "dist/$ArchiveName" -Algorithm SHA256).Hash.ToLowerInvariant()
           "$Hash  $ArchiveName" | Set-Content -NoNewline -Encoding ascii "dist/$ArchiveName.sha256"
 
-      - name: Upload Artifacts
+      - name: Upload Native Archive Artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.artifact_name }}
-          path: dist/*
+          path: |
+            dist/${{ matrix.artifact_name }}
+            dist/${{ matrix.artifact_name }}.sha256
           if-no-files-found: error
           retention-days: 14
 
-  create-release:
-    name: Stage Draft Release & Distribution Manifests
-    needs: build-release
-    runs-on: ubuntu-latest
+  assemble-release:
+    name: Assemble Release Manifest & 4 npm Tarballs
+    needs: [verify, build-release]
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
-      contents: write
+      contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Download all built artifacts
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+
+      - name: Download Built Native Archives
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: release-assets
+          pattern: prebase-*
 
-      - name: Verify downloaded assets and generate manifest + formula + WinGet YAML
+      - name: Verify Exact 3-Target Inventory & Manufacture 4 npm Tarballs
+        env:
+          TARGET_SHA: ${{ needs.verify.outputs.commit_sha }}
+          TARGET_VER: ${{ needs.verify.outputs.version }}
         run: |
           set -euo pipefail
           ls -R release-assets
-          test "$(find release-assets -name '*.tar.gz' | wc -l)" -eq 3
+          test "$(find release-assets -name '*.tar.gz' | wc -l)" -eq 2
           test "$(find release-assets -name '*.zip' | wc -l)" -eq 1
-          test "$(find release-assets -name '*.sha256' | wc -l)" -eq 4
+          test "$(find release-assets -name '*.sha256' | wc -l)" -eq 3
           for f in release-assets/*/*.sha256; do
-            (cd "$(dirname "$f")" && if command -v sha256sum >/dev/null 2>&1; then sha256sum -c "$(basename "$f")"; else shasum -a 256 -c "$(basename "$f")"; fi)
+            (cd "$(dirname "$f")" && sha256sum -c "$(basename "$f")")
           done
           mkdir -p release-manifests
           python3 scripts/generate_distribution.py \
             --assets-dir release-assets \
             --out-dir release-manifests \
+            --version "$TARGET_VER" \
+            --commit-sha "$TARGET_SHA" \
             --strict-all
-          cp packaging/homebrew/Formula/prebase.rb release-manifests/prebase.rb
-          cp packaging/winget/*.yaml release-manifests/
+          ls -lh release-manifests release-manifests/npm
+          test "$(find release-manifests/npm -maxdepth 1 -name '*.tgz' | wc -l)" -eq 4
 
-      - name: Upload staged release manifests (Rehearsal + Tag)
+      - name: Upload Assembled Distribution Bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-distribution-manifests
-          path: release-manifests/*
+          path: release-manifests/**
           if-no-files-found: error
           retention-days: 14
 
-      - name: Create Draft GitHub Release (Tag Push Only, Owner Must Publish Manually)
-        if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+  verify-npm-install:
+    name: Clean-Machine npm Install Check (${{ matrix.lane }})
+    needs: [verify, assemble-release]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lane: linux-x64
+            os: ubuntu-24.04
+            test_upgrade: true
+          - lane: macos-arm64
+            os: macos-latest
+            test_upgrade: false
+          - lane: windows-x64
+            os: windows-latest
+            test_upgrade: false
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+
+      - name: Setup Rust toolchain (for Linux A->B upgrade build only)
+        if: matrix.test_upgrade == true
+        uses: dtolnay/rust-toolchain@ff7f6a3374ce205788da40198ec918bd5d67aea7 # 1.99.0
+
+      - name: Install Playwright Chromium for Installed Product Browser Proof
+        run: |
+          python -m pip install -r requirements-test.txt
+          python -m playwright install chromium
+
+      - name: Install Linux Chromium System Dependencies
+        if: runner.os == 'Linux'
+        run: python -m playwright install-deps chromium
+
+      - name: Download Assembled Distribution Bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-distribution-manifests
+          path: release-manifests
+
+      - name: Run Isolated Loopback npm Install & Product Rehearsal (Unix)
+        if: runner.os != 'Windows'
+        env:
+          EXPECTED_VER: ${{ needs.verify.outputs.version }}
+          TEST_UPGRADE: ${{ matrix.test_upgrade }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [ "$TEST_UPGRADE" = "true" ]; then
+            cargo fetch --locked
+            npm --prefix frontend ci
+            npm --prefix frontend run build
+            if [ "$EXPECTED_VER" = "0.1.1" ]; then
+              UPGRADE_VER="0.1.2"
+            else
+              UPGRADE_VER="0.1.1"
+            fi
+            EXTRA_ARGS+=(--upgrade-version "$UPGRADE_VER")
+          fi
+          python3 scripts/rehearse_npm_distribution.py \
+            --tarballs-dir release-manifests/npm \
+            --expected-version "$EXPECTED_VER" \
+            --browser-check \
+            --screenshot-dir "test-results/rehearsal-${{ matrix.lane }}" \
+            --summary-json "test-results/npm-rehearsal-${{ matrix.lane }}.json" \
+            "${EXTRA_ARGS[@]}"
+
+      - name: Run Isolated Loopback npm Install & Product Rehearsal (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          EXPECTED_VER: ${{ needs.verify.outputs.version }}
+        run: |
+          python scripts/rehearse_npm_distribution.py `
+            --tarballs-dir release-manifests/npm `
+            --expected-version "$env:EXPECTED_VER" `
+            --browser-check `
+            --screenshot-dir "test-results/rehearsal-${{ matrix.lane }}" `
+            --summary-json "test-results/npm-rehearsal-${{ matrix.lane }}.json"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Sanitized Install Rehearsal Receipt & Screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-rehearsal-${{ matrix.lane }}
+          path: |
+            test-results/npm-rehearsal-${{ matrix.lane }}.json
+            test-results/rehearsal-${{ matrix.lane }}/*.png
+          if-no-files-found: ignore
+          retention-days: 14
+
+  release-gate:
+    name: Release Readiness Aggregate Gate
+    needs: [verify, build-release, assemble-release, verify-npm-install]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Verify All Release Jobs Succeeded
+        run: |
+          echo "verify=${{ needs.verify.result }}"
+          echo "build-release=${{ needs.build-release.result }}"
+          echo "assemble-release=${{ needs.assemble-release.result }}"
+          echo "verify-npm-install=${{ needs.verify-npm-install.result }}"
+          if [ "${{ needs.verify.result }}" != "success" ] || \
+             [ "${{ needs.build-release.result }}" != "success" ] || \
+             [ "${{ needs.assemble-release.result }}" != "success" ] || \
+             [ "${{ needs.verify-npm-install.result }}" != "success" ]; then
+            echo "::error::Release gate failed: one or more required release/install jobs did not succeed."
+            exit 1
+          fi
+          echo "Release readiness gate PASSED for SHA ${{ needs.verify.outputs.commit_sha }}."
+
+  create-release:
+    name: Create Draft GitHub Release (Tag Push Only)
+    needs: [verify, build-release, assemble-release, verify-npm-install, release-gate]
+    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download Verified Native Archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: release-assets
+          pattern: prebase-*
+
+      - name: Download Verified Manifests & npm Tarballs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-distribution-manifests
+          path: release-manifests
+
+      - name: Create Draft GitHub Release (Owner Must Publish Manually)
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           files: |
             release-assets/**/*
-            release-manifests/*
+            release-manifests/release-manifest.json
+            release-manifests/npm/*.tgz
           draft: true
           prerelease: false
           generate_release_notes: true

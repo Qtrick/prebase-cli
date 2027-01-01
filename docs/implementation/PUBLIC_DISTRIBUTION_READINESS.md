@@ -1,53 +1,67 @@
 # PreBase CLI — Public Distribution Readiness & Release Plan
 
-**Status:** Release-readiness & packaging artifacts staged cleanly in-repo (Campaign 40). **No public packages, `v*` tags, GitHub Releases, Homebrew taps, npm packages, or WinGet manifests have been published or reserved yet.**
+**Status:** Campaign 42 lean 3-target distribution engineering implemented in working tree. **No public npm packages, `@prebase` namespace ownership/reservations, `v*` tags, or GitHub Releases have been published.** Public publication, scope reservation, and daemon version-continuity lifecycle are explicitly reserved for Campaign 43 after owner review.
 
 ---
 
-## 1. Architecture & Why No SaaS Backend Is Needed
+## 1. Architecture & User Prerequisites
 
-PreBase CLI (`prebase-cli` v0.1.0, Apache-2.0) compiles to a **single native executable** with production React assets embedded at build time via `prebase-assets/build.rs`. Running `prebase map` starts a local loopback HTTP server (`127.0.0.1`) and opens the browser locally. Public distribution ships verified native executables via GitHub Releases alongside thin package-manager wrappers — no central backend, cloud telemetry, or repository hosting is required.
+PreBase CLI (`prebase-cli` v0.1.0, Apache-2.0) compiles to a **single native executable** with production React assets embedded at build time via `prebase-assets/build.rs`. Running `prebase` (or `prebase map`) starts an authenticated loopback HTTP server (`127.0.0.1`) and opens the local browser UI.
 
-## 2. Target Support Matrix
+- **Single Installer Channel (npm):** Users will install via `npm install -g @prebase/cli` (requiring Node.js >= 22 LTS and npm), which resolves exactly one platform-native `optionalDependencies` package and exposes the `prebase` command.
+- **No User Rust or Python Dependency:** End users installing via npm never compile Rust or install Python. `git` in `PATH` is required for Git-dependent features, and a contemporary browser is required for the graphical UI.
+- **Authoritative Binary Source (GitHub Releases):** GitHub Releases hold the 3 canonical native archives + `.sha256` sidecars, the 4 manufactured `.tgz` tarballs, and `release-manifest.json` (not a separate Homebrew or WinGet channel).
 
-| Target Triple | CI & Release Asset (`.github/workflows/release.yml`) | Runtime Verification Status | Public Channel Status |
-|---|---|---|---|
-| `aarch64-apple-darwin` (macOS arm64) | `prebase-macos-aarch64.tar.gz` | **Tested natively** on macOS arm64 (`package.sh`, local smoke & CI `macos-latest`) | Staged template only; public release pending Campaign 42/43 gates |
-| `x86_64-apple-darwin` (macOS x86_64) | `prebase-macos-x86_64.tar.gz` | Cross-compiled in release workflow; **not natively executed** on Intel hardware | Staged template only; Intel runtime verification deferred to Campaign 42 |
-| `x86_64-unknown-linux-gnu` (Linux x64 glibc) | `prebase-linux-x86_64.tar.gz` | Executed on `ubuntu-latest` CI when matrix passes | Staged template only; public release pending Campaign 42/43 gates |
-| `x86_64-pc-windows-msvc` (Windows x64) | `prebase-windows-x86_64.zip` | Executed on `windows-latest` CI when matrix passes | Staged template only; public release pending Campaign 42/43 gates |
-| Linux ARM64 / musl (Alpine), Windows ARM64 | Not built | Explicitly unsupported | Launcher rejects with clear message; never falls back to x64 |
+---
 
-**Remote Release Status:** Baseline `main` has **0 published releases and 0 `v*` tags** (`https://github.com/Qtrick/prebase-cli`).
+## 2. Lean Launch Platform Matrix (3 Targets, 4 npm Packages)
 
-## 3. Staged Distribution Channels (Unpublished Templates in Repo)
+| Platform | Rust Target Triple | Canonical Native Archive | Proposed npm Package | Runtime & Verification Floor |
+|---|---|---|---|---|
+| macOS Apple Silicon | `aarch64-apple-darwin` | `prebase-macos-aarch64.tar.gz` | `@prebase/cli-darwin-arm64` | Native ARM64 Node.js >= 22 LTS; tested on `macos-latest` CI & local Apple Silicon |
+| Linux x86_64 glibc | `x86_64-unknown-linux-gnu` | `prebase-linux-x86_64.tar.gz` | `@prebase/cli-linux-x64-gnu` | Node.js >= 22 LTS; built/tested on `ubuntu-24.04` x64 glibc |
+| Windows x64 | `x86_64-pc-windows-msvc` | `prebase-windows-x86_64.zip` | `@prebase/cli-win32-x64` | Node.js >= 22 LTS; Windows 11 x64 baseline (tested on `windows-latest` hosted runner + manual physical desktop confirmation in C43) |
+| **Wrapper** | — | — | `@prebase/cli` | Thin Node.js launcher (`bin/prebase.js`, `engines.node >= 22.0.0`), zero install scripts, zero network downloads |
 
-All manifests and formulas below are generated/validated deterministically by [`scripts/generate_distribution.py`](../../scripts/generate_distribution.py) (`--self-test` verifies valid SHA-256 verification and rejects tampered archives or un-allowlisted archive members):
+### Explicitly Unsupported Targets (Fail Closed)
+- Intel Macs (`x86_64-apple-darwin`) and Rosetta x64 Node processes on Apple Silicon (removed from active distribution; launcher instructs users on Apple Silicon to run native ARM64 Node.js).
+- Linux musl / Alpine (`ld-musl-*` or unverifiable glibc runtime).
+- Linux ARM64, Windows ARM64, 32-bit architectures, and EOL Node.js (< 22).
+- Homebrew (`packaging/homebrew/`) and WinGet (`packaging/winget/`) channels were intentionally removed to keep initial launch surface lean.
 
-1. **GitHub Releases (Authoritative Binary Source):**
-   - `.github/workflows/release.yml` supports non-publishing `workflow_dispatch` rehearsals (`rehearsal: true`) and tag-triggered (`v*`) builds gated on a passing CI run for the exact `github.sha`.
-   - Each archive contains strictly `prebase` (or `prebase.exe`), canonical `LICENSE` (Apache-2.0, SHA-256 `cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30`), and `NOTICE.md`, paired with `.sha256` and `release-manifest.json`.
-   - Creates GitHub Releases as **`draft: true`** only on tag pushes so the owner can inspect assets and publish manually.
+---
 
-2. **Homebrew Tap Template (`packaging/homebrew/Formula/prebase.rb`):**
-   - Generated with version-aligned archive URLs, per-target SHA-256 digests (`PENDING_SHA256_*` until full multi-arch release assets exist), `LICENSE` + `NOTICE.md` installation to `pkgshare`, and `prebase --version` smoke test.
-   - Proposed owner tap after publishing: `Qtrick/homebrew-tap` (`brew install qtrick/tap/prebase`).
+## 3. Canonical Artifact Inventory & Provenance
 
-3. **npm Thin Wrapper (`packaging/npm/prebase-cli/` + `packaging/npm/platform-packages/`):**
-   - Launcher `@prebase/cli` (`bin/prebase.js`, Node >= 18) with version-locked `optionalDependencies` (`@prebase/cli-darwin-arm64`, `@prebase/cli-darwin-x64`, `@prebase/cli-linux-x64-gnu`, `@prebase/cli-win32-x64`).
-   - Zero `postinstall` scripts and zero install-time network downloaders; uses `spawnSync(..., { shell: false })` and fails explicitly on musl Linux (`ld-musl-*`) or unsupported architectures.
-   - *Registry status:* Scope `@prebase` has not yet been reserved or published on npmjs.org.
+Generated and strictly validated by [`scripts/generate_distribution.py`](../../scripts/generate_distribution.py):
+- **3 Native Archives:** `prebase-macos-aarch64.tar.gz`, `prebase-linux-x86_64.tar.gz`, `prebase-windows-x86_64.zip` (each strictly containing `prebase` / `prebase.exe`, canonical Apache-2.0 `LICENSE`, and `NOTICE.md`).
+- **3 Native Checksum Sidecars:** `*.sha256` matching exact archive hashes.
+- **4 npm Tarballs:** `prebase-cli-0.1.0.tgz`, `prebase-cli-darwin-arm64-0.1.0.tgz`, `prebase-cli-linux-x64-gnu-0.1.0.tgz`, `prebase-cli-win32-x64-0.1.0.tgz` packed from isolated staging directories with verified byte-for-byte native binary payload hash parity.
+- **1 Machine-Readable Manifest:** `release-manifest.json` (schema `2.0.0`) linking commit SHA, version, native archive hashes/sizes, native executable hashes/sizes, and npm tarball hashes/integrity/sizes.
 
-4. **WinGet Portable Manifest (`packaging/winget/Qtrick.PreBase*.yaml`):**
-   - Multi-file Manifest 1.6.0 (`version`, `installer`, `locale.en-US`) targeting portable `prebase.exe` on `x64`. Submit to `microsoft/winget-pkgs` only after the tag release assets are finalized.
+---
 
-5. **Source Build:** `./scripts/install.sh` / `./scripts/install.ps1` remain supported for contributors.
+## 4. Clean-Machine Rehearsal & Commands
 
-## 4. Manual Owner Release Sequence
+[`scripts/rehearse_npm_distribution.py`](../../scripts/rehearse_npm_distribution.py) runs a disposable loopback-only (`127.0.0.1`) npm test registry (zero uplinks, full request log audit) and executes:
+1. Single command `npm install -g @prebase/cli` into an isolated clean prefix, cache, `HOME`, and `PATH`.
+2. Verification that only `@prebase/cli` and the single host-matching platform package are installed with exact binary SHA-256 parity.
+3. Full CLI + HTTP + embedded SPA + Playwright browser verification through the installed `prebase` shim (`scripts/smoke_test_release_binary.py` + headless Chromium check).
+4. Separate `--omit=optional` failure diagnostic check, `npm uninstall -g @prebase/cli` (preserving repository and `.prebase` state), `--ignore-scripts` reinstall, and optional genuine `0.1.0 -> 0.1.1` upgrade rehearsal.
 
-1. Inspect local diff (`git status`, `git diff`), manually commit, and push to `main`.
-2. Confirm all CI matrix jobs (`ubuntu-latest`, `macos-latest`, `windows-latest`) pass on that exact commit SHA.
-3. Optionally trigger `Release` via `workflow_dispatch` (`rehearsal: true`) to test full multi-OS asset & manifest generation without publishing anything.
-4. Manually create and push signed/annotated tag `vX.Y.Z` (matching `Cargo.toml`, `frontend/package.json`, and `packaging/npm/*/package.json` version).
-5. `.github/workflows/release.yml` verifies CI passed for `github.sha`, builds all 4 targets, validates archive members/SHA-256s, generates `release-manifest.json`, `prebase.rb`, and WinGet YAMLs, and creates a **draft** GitHub Release.
-6. Verify downloaded archives cleanly, publish the draft GitHub Release, then test and publish the Homebrew tap, `@prebase/*` npm packages (via OIDC), and WinGet PR manually.
+**Note on running daemons during manual upgrade/uninstall:** Because `DaemonSession` compatibility checks do not yet enforce binary version matching (reserved for Campaign 43), always run `prebase stop` on active repositories before upgrading or uninstalling (especially on Windows where running `.exe` files are locked).
+
+---
+
+## 5. Owner Verification & Release Workflow (Campaign 42 vs. Campaign 43)
+
+### Campaign 42 Verification Sequence (Non-Publishing)
+1. Inspect uncommitted working tree (`git status`, `git diff`), then manually commit and push to `main`.
+2. Confirm all 4 Continuous Integration checks (`ubuntu-latest`, `macos-latest`, `windows-latest`, `CI Aggregate Gate`) succeed on that exact `main` commit SHA.
+3. Trigger **GitHub Actions -> Release -> Run workflow** on `main` with `rehearsal: true` (read-only permissions; produces and verifies all 3 native archives, 4 npm tarballs, `release-manifest.json`, and 3-OS clean-machine install receipts without tagging or publishing).
+
+### Deferred to Campaign 43 (Requires Separate Owner Authorization)
+- Confirming/claiming npm `@prebase` scope ownership (or consistent rename if unavailable) and configuring npm Trusted Publishing (OIDC).
+- Owner-authorized first `vX.Y.Z` tag creation, draft release inspection/publication, and public npm publish.
+- Daemon version compatibility (`DaemonSession` binary/protocol version check, live upgrade/restart/rollback, Windows locked-binary upgrade UX).
+- Physical Windows 11 desktop default-browser launch confirmation (`prebase map` without `--no-open`), dist-tag promotion/rollback runbook, and future platform expansion (Linux ARM64, Windows ARM64, etc.).

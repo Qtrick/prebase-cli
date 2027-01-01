@@ -13,14 +13,15 @@
   },
   "files": [
     "bin/prebase.js",
-    "README.md"
+    "README.md",
+    "LICENSE",
+    "NOTICE.md"
   ],
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=22.0.0"
   },
   "optionalDependencies": {
     "@prebase/cli-darwin-arm64": "0.1.0",
-    "@prebase/cli-darwin-x64": "0.1.0",
     "@prebase/cli-linux-x64-gnu": "0.1.0",
     "@prebase/cli-win32-x64": "0.1.0"
   }

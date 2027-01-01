@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { SearchBox, isEditableElement, rankSearchResults } from '../SearchBox';
+import { SearchBox, isEditableElement } from '../SearchBox';
+import { rankUnifiedSearch } from '../unifiedSearch';
 import { FileNode } from '../../types/graph';
 
 const makeFile = (path: string, deg = 0): FileNode => {
@@ -32,12 +33,15 @@ describe('SearchBox', () => {
     expect(html).toContain('Search files, folders, groups...');
   });
 
-  it('preserves legacy rankSearchResults compatibility', () => {
+  it('ranks file results via production rankUnifiedSearch', () => {
     const files = [
       makeFile('src/utils/helper.ts', 5),
       makeFile('src/SearchBox.tsx', 1),
     ];
-    const ranked = rankSearchResults(files, 'SearchBox');
+    const ranked = rankUnifiedSearch(files, [], [], 'SearchBox', {
+      filter: 'file',
+      maxFiles: 10,
+    }).groups.files.map((r) => r.node);
     expect(ranked[0].id).toBe('src/SearchBox.tsx');
   });
 

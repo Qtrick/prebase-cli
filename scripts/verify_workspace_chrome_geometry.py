@@ -163,6 +163,7 @@ def fetch_chrome_geometry(page):
         };
 
         const searchWrap = getBox('.search-input-wrap') || getBox('.search-box-container');
+        const searchInput = getBox('.search-input');
         const toolbar = getBox('.primary-toolbar');
         const toolbarLeft = getBox('.primary-toolbar-left');
         const toolbarRight = getBox('.primary-toolbar-right');
@@ -177,6 +178,7 @@ def fetch_chrome_geometry(page):
 
         return {
             searchWrap,
+            searchInput,
             toolbar,
             toolbarLeft,
             toolbarRight,
@@ -207,9 +209,21 @@ def verify_geometry_invariants(page, viewport_name, state_name, width, height):
 
     context_nav = geo['contextNav']
     search_wrap = geo['searchWrap']
+    search_input = geo['searchInput']
     mode_switcher = geo['modeSwitcher']
     filter_anchor = geo['filterAnchor']
     view_controls = geo['viewControls']
+
+    # 1b. Search input minimum interactive width (>= 160px) and header containment
+    if search_input and search_input['visible']:
+        if search_input['width'] < 160.0:
+            fail(
+                f"[{viewport_name} | {state_name}] .search-input width ({search_input['width']:.1f}px) < 160px minimum interactive threshold"
+            )
+        if search_input['right'] > toolbar['right'] + 1.0 or search_input['x'] < toolbar['x'] - 1.0:
+            fail(
+                f"[{viewport_name} | {state_name}] .search-input clipped outside .primary-toolbar: input={search_input}, toolbar={toolbar}"
+            )
 
     # 2. Breadcrumbs strictly below primary-toolbar
     if context_nav and context_nav['visible']:
@@ -360,6 +374,7 @@ def run_suite():
 
                 # State e: Outer left sidebar open vs collapsed
                 log(f"[{vp_name}] Testing outer left sidebar collapse toggle...")
+                open_toolbar_w = fetch_chrome_geometry(page)['toolbar']['width']
                 assert page.locator('button[aria-label="Collapse inspector"]').count() == 0
                 collapse_btn = page.get_by_role("button", name="Collapse repository inspector", exact=True)
                 assert collapse_btn.is_visible(), "Outer 'Collapse repository inspector' button must be visible"
@@ -371,6 +386,11 @@ def run_suite():
                     description="left inspector slot collapsed to width 0",
                 )
                 time.sleep(0.15)
+                collapsed_toolbar_w = fetch_chrome_geometry(page)['toolbar']['width']
+                assert collapsed_toolbar_w > open_toolbar_w + 150, (
+                    f"[{vp_name}] Collapsing left inspector must reclaim workspace width "
+                    f"(open={open_toolbar_w:.1f}, collapsed={collapsed_toolbar_w:.1f})"
+                )
                 verify_geometry_invariants(page, vp_name, "State E: Left Sidebar Collapsed", w, h)
 
                 expand_btn = page.get_by_role("button", name="Show repository inspector", exact=True)

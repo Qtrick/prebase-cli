@@ -522,6 +522,8 @@ pub fn deprecation_successor_for_model(model_id: &str) -> Option<&'static str> {
     match lower.as_str() {
         "gemini-2.5-flash" => Some("gemini-3.5-flash-lite"),
         "gemini-2.5-pro" => Some("gemini-3.8-flash"),
+        "gemini-4-argon" => Some("gemini-4-carbon"),
+        "gemini-2.0-flash" | "gemini-2.0-flash-001" => Some("gemini-3.8-flash"),
         _ => None,
     }
 }
