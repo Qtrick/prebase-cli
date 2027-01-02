@@ -179,16 +179,42 @@ def parse_sha256_file(sha_path: pathlib.Path) -> tuple[str, str]:
     return m.group(1).lower(), m.group(2).strip()
 
 
+def load_strict_json(raw: bytes, label: str, *, max_bytes: int = 2 * 1024 * 1024) -> Any:
+    """Parse bounded UTF-8 JSON rejecting duplicate object keys and NaN/Infinity constants."""
+    if len(raw) > max_bytes:
+        raise ValueError(f"{label}: JSON payload exceeds {max_bytes} bytes ({len(raw)})")
+
+    def _no_dup_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError(f"{label}: duplicate JSON key {k!r}")
+            obj[k] = v
+        return obj
+
+    def _no_nonfinite(token: str) -> Any:
+        raise ValueError(f"{label}: non-standard JSON constant {token!r}")
+
+    return json.loads(
+        raw.decode("utf-8"),
+        object_pairs_hook=_no_dup_pairs,
+        parse_constant=_no_nonfinite,
+    )
+
+
 def _validate_archive_member_path(raw_name: str, clean_name: str, archive_path: pathlib.Path) -> None:
+    parts = clean_name.split("/") if clean_name else []
     if (
         not clean_name
         or "\x00" in raw_name
         or "\\" in raw_name
+        or ":" in raw_name
+        or "//" in clean_name
         or raw_name.startswith("/")
         or clean_name.startswith("/")
         or clean_name.startswith("./")
+        or any(p in ("", ".", "..") or p.endswith(".") or p.endswith(" ") for p in parts)
         or re.match(r"^[A-Za-z]:", clean_name)
-        or ".." in pathlib.PurePosixPath(clean_name).parts
     ):
         raise ValueError(f"Unsafe archive member path in {archive_path}: {raw_name}")
 
@@ -879,7 +905,7 @@ def verify_npm_tarball(
     if sorted(actual_members) != expected_members:
         raise ValueError(f"Unexpected tarball members in {tarball_path}: {sorted(actual_members)} != {expected_members}")
 
-    pkg_json = json.loads(member_bytes["package/package.json"].decode("utf-8"))
+    pkg_json = load_strict_json(member_bytes["package/package.json"], f"{tarball_path}:package/package.json")
     _validate_package_json_policy(
         pkg_json,
         context=f"Tarball {tarball_path}",

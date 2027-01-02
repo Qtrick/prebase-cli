@@ -25,6 +25,11 @@ on:
         required: true
         default: 'preflight-only'
         type: string
+      allow_resume:
+        description: 'Allow skipping ONLY exact verified existing candidate packages (never overwrites or ignores collisions)'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -48,6 +53,7 @@ jobs:
       tag_run_attempt: ${{ steps.pf.outputs.tag_run_attempt }}
       manifest_sha256: ${{ steps.pf.outputs.manifest_sha256 }}
       manifest_artifact_id: ${{ steps.pf.outputs.manifest_artifact_id }}
+      manifest_artifact_digest: ${{ steps.pf.outputs.manifest_artifact_digest }}
     steps:
       - name: Enforce Trusted Main or Tag Ref
         if: github.ref != 'refs/heads/main' && github.ref != format('refs/tags/v{0}', inputs.version)
@@ -74,8 +80,13 @@ jobs:
           INPUT_TAG_RUN_ID: ${{ inputs.tag_run_id }}
           INPUT_TAG_RUN_ATTEMPT: ${{ inputs.tag_run_attempt }}
           INPUT_MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+          INPUT_ALLOW_RESUME: ${{ inputs.allow_resume }}
         run: |
           set -euo pipefail
+          RESUME_ARGS=()
+          if [ "$INPUT_ALLOW_RESUME" = "true" ]; then
+            RESUME_ARGS+=(--allow-resume)
+          fi
           python3 scripts/publish_preflight.py \
             --check-preflight \
             --repo "$TARGET_REPO" \
@@ -83,6 +94,7 @@ jobs:
             --tag-run-id "$INPUT_TAG_RUN_ID" \
             --tag-run-attempt "$INPUT_TAG_RUN_ATTEMPT" \
             --manifest-sha256 "$INPUT_MANIFEST_SHA256" \
+            "${RESUME_ARGS[@]}" \
             --work-dir preflight-work > preflight-plan.json
           cat preflight-plan.json
           python3 - <<'PY'
@@ -95,6 +107,7 @@ jobs:
               fh.write(f"tag_run_attempt={plan['tag_run_attempt']}\n")
               fh.write(f"manifest_sha256={plan['manifest_sha256']}\n")
               fh.write(f"manifest_artifact_id={plan['manifest_artifact_id']}\n")
+              fh.write(f"manifest_artifact_digest={plan.get('manifest_artifact_digest') or ''}\n")
           PY
 
   publish:
@@ -135,15 +148,42 @@ jobs:
               throw new Error(`Node >= 22.14.0 required for npm OIDC, found v${process.versions.node}`);
             }
           '
-          npm install -g npm@11.21.3
+          npm install -g --ignore-scripts npm@11.21.3
           node --version
           npm --version
+
+      - name: Re-Verify Authority After Environment Approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_REPO: ${{ github.repository }}
+          EXPECTED_VER: ${{ needs.preflight.outputs.version }}
+          TAG_RUN_ID: ${{ needs.preflight.outputs.tag_run_id }}
+          TAG_RUN_ATTEMPT: ${{ needs.preflight.outputs.tag_run_attempt }}
+          EXPECTED_MANIFEST_SHA: ${{ needs.preflight.outputs.manifest_sha256 }}
+          INPUT_ALLOW_RESUME: ${{ inputs.allow_resume }}
+        run: |
+          set -euo pipefail
+          RESUME_ARGS=()
+          if [ "$INPUT_ALLOW_RESUME" = "true" ]; then
+            RESUME_ARGS+=(--allow-resume)
+          fi
+          python3 scripts/publish_preflight.py \
+            --check-preflight \
+            --repo "$TARGET_REPO" \
+            --version "$EXPECTED_VER" \
+            --tag-run-id "$TAG_RUN_ID" \
+            --tag-run-attempt "$TAG_RUN_ATTEMPT" \
+            --manifest-sha256 "$EXPECTED_MANIFEST_SHA" \
+            "${RESUME_ARGS[@]}" \
+            --work-dir post-approval-work > post-approval-plan.json
+          cat post-approval-plan.json
 
       - name: Download & Offline-Verify Approved Tag-Run Distribution Bundle
         env:
           GH_TOKEN: ${{ github.token }}
           TARGET_REPO: ${{ github.repository }}
           ARTIFACT_ID: ${{ needs.preflight.outputs.manifest_artifact_id }}
+          ARTIFACT_DIGEST: ${{ needs.preflight.outputs.manifest_artifact_digest }}
           EXPECTED_VER: ${{ needs.preflight.outputs.version }}
           EXPECTED_SHA: ${{ needs.preflight.outputs.approved_sha }}
           EXPECTED_MANIFEST_SHA: ${{ needs.preflight.outputs.manifest_sha256 }}
@@ -158,6 +198,7 @@ jobs:
               os.environ["TARGET_REPO"],
               int(os.environ["ARTIFACT_ID"]),
               pathlib.Path("approved-manifests"),
+              expected_digest=os.environ.get("ARTIFACT_DIGEST") or None,
           )
           PY
           python3 scripts/publish_preflight.py \
@@ -172,30 +213,53 @@ jobs:
           EXPECTED_VER: ${{ needs.preflight.outputs.version }}
         run: |
           set -euo pipefail
+          unset NODE_AUTH_TOKEN NPM_TOKEN
           for idx in 0 1 2; do
             PKG_NAME="$(python3 -c "import json; print(json.load(open('publish-tarballs.json'))['ordered_tarballs'][$idx]['name'])")"
-            TGZ_PATH="$(python3 -c "import json; print(json.load(open('publish-tarballs.json'))['ordered_tarballs'][$idx]['tarball'])")"
-            echo "Publishing native candidate package $PKG_NAME from $TGZ_PATH..."
-            npm publish "$TGZ_PATH" --access public --tag candidate --registry https://registry.npmjs.org/
+            TGZ_PATH="$(python3 -c "import json; print(json.load(open('publish-tarballs.json'))['ordered_tarballs'][$idx]['tarball_path'])")"
+            ACTION="$(python3 -c "import json; print(json.load(open('post-approval-plan.json'))['publish_plan']['$PKG_NAME'])")"
+            test -f "$TGZ_PATH"
+            if [ "$ACTION" = "skip_verified" ]; then
+              echo "Skipping exact-verified existing candidate package $PKG_NAME@$EXPECTED_VER (owner-approved resume)"
+            else
+              echo "Publishing native candidate package $PKG_NAME from $TGZ_PATH..."
+              npm publish "$TGZ_PATH" --access public --tag candidate --registry https://registry.npmjs.org/
+            fi
             python3 scripts/publish_preflight.py \
               --verify-public-package "$PKG_NAME" \
               --manifest approved-manifests/release-manifest.json \
               --version "$EXPECTED_VER" \
-              --forbid-latest
+              --forbid-latest \
+              --expect-candidate
           done
 
-      - name: Publish Launcher Package Last & Verify Public Bytes & Provenance
+      - name: Publish Launcher Package Last & Verify Public Bytes & Signatures
         env:
           EXPECTED_VER: ${{ needs.preflight.outputs.version }}
         run: |
           set -euo pipefail
+          unset NODE_AUTH_TOKEN NPM_TOKEN
           PKG_NAME="$(python3 -c "import json; print(json.load(open('publish-tarballs.json'))['ordered_tarballs'][3]['name'])")"
-          TGZ_PATH="$(python3 -c "import json; print(json.load(open('publish-tarballs.json'))['ordered_tarballs'][3]['tarball'])")"
-          echo "Publishing launcher candidate package $PKG_NAME from $TGZ_PATH..."
-          npm publish "$TGZ_PATH" --access public --tag candidate --registry https://registry.npmjs.org/
+          TGZ_PATH="$(python3 -c "import json; print(json.load(open('publish-tarballs.json'))['ordered_tarballs'][3]['tarball_path'])")"
+          ACTION="$(python3 -c "import json; print(json.load(open('post-approval-plan.json'))['publish_plan']['$PKG_NAME'])")"
+          test -f "$TGZ_PATH"
+          if [ "$ACTION" = "skip_verified" ]; then
+            echo "Skipping exact-verified existing candidate package $PKG_NAME@$EXPECTED_VER (owner-approved resume)"
+          else
+            echo "Publishing launcher candidate package $PKG_NAME from $TGZ_PATH..."
+            npm publish "$TGZ_PATH" --access public --tag candidate --registry https://registry.npmjs.org/
+          fi
           python3 scripts/publish_preflight.py \
             --verify-public-package "$PKG_NAME" \
             --manifest approved-manifests/release-manifest.json \
             --version "$EXPECTED_VER" \
-            --forbid-latest
-          npm audit signatures --registry https://registry.npmjs.org/ || true
+            --forbid-latest \
+            --expect-candidate
+          SIG_DIR="$(mktemp -d)"
+          trap 'rm -rf "$SIG_DIR"' EXIT
+          (
+            cd "$SIG_DIR"
+            npm init -y >/dev/null
+            npm install --package-lock-only --ignore-scripts --registry https://registry.npmjs.org/ "@prebase/cli@${EXPECTED_VER}"
+            npm audit signatures --registry https://registry.npmjs.org/
+          )

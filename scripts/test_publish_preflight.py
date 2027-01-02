@@ -19,6 +19,7 @@ import threading
 import unittest.mock
 import urllib.parse
 import urllib.request
+import zipfile
 from typing import Any
 
 ROOT_DIR = pathlib.Path(__file__).resolve().parent.parent
@@ -44,21 +45,49 @@ def _build_mock_env(tmp_path: pathlib.Path) -> tuple[dict[str, Any], dict[int, p
     reh_run_id = 1002
     tag_run_id = 1003
 
+    draft_dir = audit_root / "draft-release-receipt"
+    draft_dir.mkdir(parents=True)
+    draft_assets: list[dict[str, Any]] = []
+    draft_receipt_assets: dict[str, dict[str, Any]] = {}
+
+    def _add_asset(name: str, raw: bytes) -> None:
+        digest = hashlib.sha256(raw).hexdigest()
+        draft_assets.append({"name": name, "size": len(raw), "digest": f"sha256:{digest}"})
+        draft_receipt_assets[name] = {"size_bytes": len(raw), "sha256": digest}
+
+    _add_asset("release-manifest.json", manifest_path.read_bytes())
+    assets_parent = gate_parent / "release-assets"
+    for t in manifest["targets"].values():
+        arch_path = assets_parent / t["archive_name"]
+        sidecar_path = assets_parent / f"{t['archive_name']}.sha256"
+        _add_asset(t["archive_name"], arch_path.read_bytes())
+        _add_asset(f"{t['archive_name']}.sha256", sidecar_path.read_bytes())
+    npm_parent = audit_root / "release-distribution-manifests" / "npm"
+    for p in manifest["npm_packages"].values():
+        _add_asset(p["tarball"], (npm_parent / p["tarball"]).read_bytes())
+
+    draft_receipt = {
+        "repo": "Qtrick/prebase-cli",
+        "tag": tag_name,
+        "version": version,
+        "source_commit": sha,
+        "run_id": tag_run_id,
+        "run_attempt": 1,
+        "manifest_sha256": manifest_sha,
+        "release_id": 9001,
+        "draft": True,
+        "digest_verified": True,
+        "assets": draft_receipt_assets,
+    }
+    (draft_dir / "draft-release-receipt.json").write_text(json.dumps(draft_receipt, indent=2) + "\n", encoding="utf-8")
+
     artifact_dirs = {
         2001: audit_root / "release-distribution-manifests",
         2002: audit_root / "npm-rehearsal-linux-x64",
         2003: audit_root / "npm-rehearsal-macos-arm64",
         2004: audit_root / "npm-rehearsal-windows-x64",
+        2005: draft_dir,
     }
-
-    draft_assets: list[dict[str, Any]] = [
-        {"name": "release-manifest.json", "size": len(manifest_path.read_bytes())},
-    ]
-    for t in manifest["targets"].values():
-        draft_assets.append({"name": t["archive_name"], "size": t["size_bytes"]})
-        draft_assets.append({"name": f"{t['archive_name']}.sha256", "size": 90})
-    for p in manifest["npm_packages"].values():
-        draft_assets.append({"name": p["tarball"], "size": p["size_bytes"]})
 
     routes: dict[str, Any] = {
         f"repos/Qtrick/prebase-cli/git/ref/tags/{tag_name}": {
@@ -128,13 +157,45 @@ def _build_mock_env(tmp_path: pathlib.Path) -> tuple[dict[str, Any], dict[int, p
         f"repos/Qtrick/prebase-cli/actions/runs/{tag_run_id}/attempts/1/jobs?per_page=50": {
             "jobs": [{"name": n, "conclusion": "success"} for n in sorted(pp.REQUIRED_TAG_JOBS)]
         },
-        f"repos/Qtrick/prebase-cli/actions/runs/{tag_run_id}/attempts/1/artifacts?per_page=50": {
+        f"repos/Qtrick/prebase-cli/actions/runs/{tag_run_id}/artifacts?per_page=100&page=1": {
+            "total_count": 5,
             "artifacts": [
-                {"id": 2001, "name": "release-distribution-manifests", "expired": False, "digest": "sha256:1111"},
-                {"id": 2002, "name": "npm-rehearsal-linux-x64", "expired": False, "digest": "sha256:2222"},
-                {"id": 2003, "name": "npm-rehearsal-macos-arm64", "expired": False, "digest": "sha256:3333"},
-                {"id": 2004, "name": "npm-rehearsal-windows-x64", "expired": False, "digest": "sha256:4444"},
-            ]
+                {
+                    "id": 2001,
+                    "name": "release-distribution-manifests-a1",
+                    "expired": False,
+                    "digest": "sha256:" + "1" * 64,
+                    "workflow_run": {"id": tag_run_id, "head_sha": sha, "head_branch": tag_name},
+                },
+                {
+                    "id": 2002,
+                    "name": "npm-rehearsal-linux-x64-a1",
+                    "expired": False,
+                    "digest": "sha256:" + "2" * 64,
+                    "workflow_run": {"id": tag_run_id, "head_sha": sha, "head_branch": tag_name},
+                },
+                {
+                    "id": 2003,
+                    "name": "npm-rehearsal-macos-arm64-a1",
+                    "expired": False,
+                    "digest": "sha256:" + "3" * 64,
+                    "workflow_run": {"id": tag_run_id, "head_sha": sha, "head_branch": tag_name},
+                },
+                {
+                    "id": 2004,
+                    "name": "npm-rehearsal-windows-x64-a1",
+                    "expired": False,
+                    "digest": "sha256:" + "4" * 64,
+                    "workflow_run": {"id": tag_run_id, "head_sha": sha, "head_branch": tag_name},
+                },
+                {
+                    "id": 2005,
+                    "name": "draft-release-receipt-a1",
+                    "expired": False,
+                    "digest": "sha256:" + "5" * 64,
+                    "workflow_run": {"id": tag_run_id, "head_sha": sha, "head_branch": tag_name},
+                },
+            ],
         },
         "repos/Qtrick/prebase-cli/releases?per_page=100": [
             {
@@ -217,6 +278,9 @@ def run_tests() -> None:
         reg_url = mock_reg.start()
         try:
             def gh_json(endpoint: str) -> Any:
+                # F04: Fail hard if any caller attempts the invented /attempts/{n}/artifacts route.
+                if "/attempts/" in endpoint and endpoint.endswith("/artifacts") or "/attempts/" in endpoint and "/artifacts?" in endpoint:
+                    raise AssertionError(f"Invented GitHub API route used: {endpoint}")
                 if endpoint not in routes:
                     raise RuntimeError(f"404 Not Found: {endpoint}")
                 return routes[endpoint]
@@ -250,7 +314,7 @@ def run_tests() -> None:
                 "@prebase/cli",
             ]
 
-            # 2. Offline tarball dir verification passes and orders native first, launcher last
+            # 2. Offline tarball dir verification passes, orders native first, and exposes real tarball_path (F03)
             tb_res = pp.verify_tarball_dir_for_publish(
                 manifests_dir=art_dirs[2001],
                 expected_version=version,
@@ -258,6 +322,18 @@ def run_tests() -> None:
                 expected_manifest_sha256=manifest_sha,
             )
             assert [t["name"] for t in tb_res["ordered_tarballs"]] == list(pp.PUBLISH_ORDER)
+            unrelated_cwd = tmp_path / "unrelated cwd with spaces"
+            unrelated_cwd.mkdir()
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(unrelated_cwd)
+                for entry in tb_res["ordered_tarballs"]:
+                    assert "/" not in entry["tarball"] and "\\" not in entry["tarball"]
+                    tpath = pathlib.Path(entry["tarball_path"])
+                    assert tpath.is_absolute() and tpath.is_file()
+                    assert hashlib.sha256(tpath.read_bytes()).hexdigest() == entry["sha256"]
+            finally:
+                os.chdir(old_cwd)
 
             # 3. Non-official registry URL rejected by default_http_fetch
             try:
@@ -266,26 +342,24 @@ def run_tests() -> None:
             except ValueError as exc:
                 assert "Refusing non-official registry URL" in str(exc)
 
-            # 4. Candidate public verification: forbids latest, verifies exact tarball bytes
+            # 4. Candidate public verification: forbids latest, verifies exact tarball bytes + metadata (F09)
             manifest = json.loads((art_dirs[2001] / "release-manifest.json").read_text(encoding="utf-8"))
             npm_dir = art_dirs[2001] / "npm"
             for pkg_name in pp.PUBLISH_ORDER:
                 prec = manifest["npm_packages"][pkg_name]
-                tbytes = (npm_dir / prec["tarball"]).read_bytes()
-                mock_reg.tarballs[prec["tarball"]] = tbytes
+                tpath = npm_dir / prec["tarball"]
+                tmeta = rnd.load_tarball_metadata(tpath)
+                mock_reg.tarballs[prec["tarball"]] = tpath.read_bytes()
+                vdoc = dict(tmeta["pkg_json"])
+                vdoc["dist"] = {
+                    "tarball": f"{reg_url}/-/tarballs/{prec['tarball']}",
+                    "shasum": tmeta["shasum"],
+                    "integrity": prec["integrity"],
+                }
                 mock_reg.packuments[pkg_name] = {
                     "name": pkg_name,
                     "dist-tags": {"candidate": version},
-                    "versions": {
-                        version: {
-                            "name": pkg_name,
-                            "version": version,
-                            "dist": {
-                                "tarball": f"{reg_url}/-/tarballs/{prec['tarball']}",
-                                "integrity": prec["integrity"],
-                            },
-                        }
-                    },
+                    "versions": {version: vdoc},
                 }
                 v_pub = pp.verify_registry_package_state(
                     pkg_name,
@@ -294,9 +368,60 @@ def run_tests() -> None:
                     registry_base=reg_url,
                     http_fetch=fetch,
                     forbid_latest=True,
+                    expect_candidate=True,
                     require_version_present=True,
                 )
                 assert v_pub["sha256"] == prec["sha256"]
+
+            # F09: Packument metadata tampering & forbidden scripts/dependencies rejected
+            for bad_field, bad_val, exp_err in (
+                ("license", "MIT", "license mismatch"),
+                ("scripts", {"postinstall": "evil"}, "forbidden lifecycle scripts"),
+                ("dependencies", {"left-pad": "1.0.0"}, "forbidden dependencies"),
+            ):
+                orig_val = mock_reg.packuments["@prebase/cli"]["versions"][version].get(bad_field)
+                mock_reg.packuments["@prebase/cli"]["versions"][version][bad_field] = bad_val
+                try:
+                    pp.verify_registry_package_state(
+                        "@prebase/cli",
+                        expected_version=version,
+                        expected_tarball_rec=manifest["npm_packages"]["@prebase/cli"],
+                        registry_base=reg_url,
+                        http_fetch=fetch,
+                        require_version_present=True,
+                    )
+                    raise AssertionError(f"Expected metadata rejection for {bad_field}")
+                except ValueError as exc:
+                    assert exp_err in str(exc), f"Expected {exp_err!r} in {exc!r}"
+                if orig_val is None:
+                    mock_reg.packuments["@prebase/cli"]["versions"][version].pop(bad_field, None)
+                else:
+                    mock_reg.packuments["@prebase/cli"]["versions"][version][bad_field] = orig_val
+
+            # F09: Partial-publish resume planning
+            fresh_states = {p: {"version_exists": False, "dist_tags": {}} for p in pp.PUBLISH_ORDER}
+            assert list(pp.build_publish_plan(fresh_states, version).values()) == ["publish"] * 4
+            partial_states = {
+                "@prebase/cli-darwin-arm64": {"version_exists": True, "dist_tags": {"candidate": version}},
+                "@prebase/cli-linux-x64-gnu": {"version_exists": False, "dist_tags": {}},
+                "@prebase/cli-win32-x64": {"version_exists": False, "dist_tags": {}},
+                "@prebase/cli": {"version_exists": False, "dist_tags": {}},
+            }
+            try:
+                pp.build_publish_plan(partial_states, version, allow_resume=False)
+                raise AssertionError("Expected default refusal on existing candidate version")
+            except ValueError as exc:
+                assert "already exists" in str(exc)
+            resume_plan = pp.build_publish_plan(partial_states, version, allow_resume=True)
+            assert resume_plan["@prebase/cli-darwin-arm64"] == "skip_verified"
+            assert resume_plan["@prebase/cli-linux-x64-gnu"] == "publish"
+            inconsistent_states = dict(partial_states)
+            inconsistent_states["@prebase/cli"] = {"version_exists": True, "dist_tags": {"candidate": version}}
+            try:
+                pp.build_publish_plan(inconsistent_states, version, allow_resume=True)
+                raise AssertionError("Expected refusal when launcher exists without native")
+            except ValueError as exc:
+                assert "Inconsistent partial publish" in str(exc)
 
             # Candidate unexpectedly tagged 'latest' must fail!
             mock_reg.packuments["@prebase/cli"]["dist-tags"]["latest"] = version
@@ -392,8 +517,17 @@ def run_tests() -> None:
 
             # Expired artifact
             r_expired = json.loads(json.dumps(routes))
-            r_expired["repos/Qtrick/prebase-cli/actions/runs/1003/attempts/1/artifacts?per_page=50"]["artifacts"][0]["expired"] = True
+            r_expired["repos/Qtrick/prebase-cli/actions/runs/1003/artifacts?per_page=100&page=1"]["artifacts"][0]["expired"] = True
             expect_pf_fail(r_expired, "has expired")
+
+            # F06: Equal-size tampered draft asset SHA-256 digest & missing digest rejected
+            r_draft_digest_bad = json.loads(json.dumps(routes))
+            r_draft_digest_bad["repos/Qtrick/prebase-cli/releases?per_page=100"][0]["assets"][0]["digest"] = "sha256:" + "0" * 64
+            expect_pf_fail(r_draft_digest_bad, "SHA-256 digest mismatch")
+
+            r_draft_no_digest = json.loads(json.dumps(routes))
+            del r_draft_no_digest["repos/Qtrick/prebase-cli/releases?per_page=100"][0]["assets"][0]["digest"]
+            expect_pf_fail(r_draft_no_digest, "missing SHA-256 digest")
 
             # Draft release asset mismatch & duplicate draft / already-published rejection
             r_draft_bad = json.loads(json.dumps(routes))
@@ -410,10 +544,22 @@ def run_tests() -> None:
             r_published["repos/Qtrick/prebase-cli/releases?per_page=100"][0]["draft"] = False
             expect_pf_fail(r_published, "already published")
 
+            # F07: Shared authority helper allows published release for post-promotion verification
+            res_auth_pub = pp.resolve_authority_manifest_artifact(
+                repo="Qtrick/prebase-cli",
+                version=version,
+                tag_run_id=1003,
+                tag_run_attempt=1,
+                expected_manifest_sha256=manifest_sha,
+                gh_json=lambda ep: (_ for _ in ()).throw(RuntimeError(f"404: {ep}")) if ep not in r_published else r_published[ep],
+                gh_download=gh_download,
+            )
+            assert res_auth_pub["passed"] is True and res_auth_pub["approved_sha"] == sha
+
             # Draft release missing an asset must fail
             r_draft_missing = json.loads(json.dumps(routes))
             r_draft_missing["repos/Qtrick/prebase-cli/releases?per_page=100"][0]["assets"].pop()
-            expect_pf_fail(r_draft_missing, "Draft GitHub release assets mismatch")
+            expect_pf_fail(r_draft_missing, "GitHub Release assets mismatch")
 
             # 6. Lightweight tag resolution & invalid tag object rejection
             r_lightweight = json.loads(json.dumps(routes))
@@ -434,7 +580,7 @@ def run_tests() -> None:
             )
             assert res_lw["passed"] is True and res_lw["approved_sha"] == sha
 
-            # Absent draft release (empty list) is tolerated with draft_verified=False
+            # Absent draft release (e.g. invisible to read-only token) verifies via bound tag-job receipt
             r_no_draft = json.loads(json.dumps(r_lightweight))
             r_no_draft["repos/Qtrick/prebase-cli/releases?per_page=100"] = []
             res_no_draft = pp.run_publish_preflight(
@@ -444,11 +590,43 @@ def run_tests() -> None:
                 tag_run_attempt=1,
                 expected_manifest_sha256=manifest_sha,
                 work_dir=tmp_path / "pf-nodraft",
-                gh_json=lambda ep: (_ for _ in ()).throw(RuntimeError(f"404: {ep}")) if ep not in r_no_draft else r_no_draft[ep],
+                gh_json=lambda ep: (_ for _ in ()).throw(RuntimeError(f"HTTP 404: Not Found: {ep}")) if ep not in r_no_draft else r_no_draft[ep],
                 gh_download=gh_download,
                 check_registry=False,
             )
-            assert res_no_draft["draft_verified"] is False
+            assert res_no_draft["draft_verified"] is True
+            assert res_no_draft["draft_proof_source"] == "tag_job_receipt_only"
+
+            # Without receipt and without visible draft, draft_verified is strictly False
+            r_no_draft_no_rcpt = json.loads(json.dumps(r_no_draft))
+            r_no_draft_no_rcpt["repos/Qtrick/prebase-cli/actions/runs/1003/artifacts?per_page=100&page=1"]["artifacts"] = [
+                a for a in r_no_draft_no_rcpt["repos/Qtrick/prebase-cli/actions/runs/1003/artifacts?per_page=100&page=1"]["artifacts"]
+                if a["name"] != "draft-release-receipt-a1"
+            ]
+            res_no_draft_no_rcpt = pp.run_publish_preflight(
+                repo="Qtrick/prebase-cli",
+                version=version,
+                tag_run_id=1003,
+                tag_run_attempt=1,
+                expected_manifest_sha256=manifest_sha,
+                work_dir=tmp_path / "pf-nodraft2",
+                gh_json=lambda ep: (_ for _ in ()).throw(RuntimeError(f"HTTP 404: Not Found: {ep}")) if ep not in r_no_draft_no_rcpt else r_no_draft_no_rcpt[ep],
+                gh_download=gh_download,
+                check_registry=False,
+            )
+            assert res_no_draft_no_rcpt["draft_verified"] is False
+
+            # F06: HTTP 403/500 on /releases/tags/{tag} must propagate, never collapse to None
+            r_api_err = json.loads(json.dumps(r_no_draft))
+            try:
+                pp.find_release_by_tag(
+                    "Qtrick/prebase-cli",
+                    f"v{version}",
+                    lambda ep: (_ for _ in ()).throw(RuntimeError(f"HTTP 403: Forbidden: {ep}")) if ep not in r_api_err else r_api_err[ep],
+                )
+                raise AssertionError("Expected HTTP 403 to propagate from find_release_by_tag")
+            except RuntimeError as exc:
+                assert "HTTP 403" in str(exc)
 
             # Non-commit/non-tag object ref fails closed
             r_blob_tag = json.loads(json.dumps(routes))
@@ -473,8 +651,52 @@ def run_tests() -> None:
             expect_pf_fail(r_tag_missing_job, "failed/missing required jobs")
 
             r_tag_missing_art = json.loads(json.dumps(routes))
-            r_tag_missing_art["repos/Qtrick/prebase-cli/actions/runs/1003/attempts/1/artifacts?per_page=50"]["artifacts"].pop()
+            r_tag_missing_art["repos/Qtrick/prebase-cli/actions/runs/1003/artifacts?per_page=100&page=1"]["artifacts"] = [
+                a for a in r_tag_missing_art["repos/Qtrick/prebase-cli/actions/runs/1003/artifacts?per_page=100&page=1"]["artifacts"]
+                if a["name"] != "npm-rehearsal-windows-x64-a1"
+            ]
             expect_pf_fail(r_tag_missing_art, "missing required artifact")
+
+            # F08: Bounded ZIP artifact validation rejects duplicate raw members, case collisions, symlinks, digest mismatch
+            def _make_zip(path: pathlib.Path, entries: list[tuple[str, bytes, int]]) -> str:
+                with zipfile.ZipFile(path, "w") as zf:
+                    for name, data, mode in entries:
+                        zi = zipfile.ZipInfo(name)
+                        zi.external_attr = mode << 16
+                        zf.writestr(zi, data)
+                return hashlib.sha256(path.read_bytes()).hexdigest()
+
+            z_dup = tmp_path / "dup.zip"
+            _make_zip(z_dup, [("a.txt", b"1", 0o100644), ("a.txt", b"2", 0o100644)])
+            try:
+                pp.validate_and_extract_artifact_zip(z_dup, tmp_path / "out-dup")
+                raise AssertionError("Expected duplicate ZIP member rejection")
+            except ValueError as exc:
+                assert "Duplicate raw member" in str(exc)
+
+            z_case = tmp_path / "case.zip"
+            _make_zip(z_case, [("File.txt", b"1", 0o100644), ("file.txt", b"2", 0o100644)])
+            try:
+                pp.validate_and_extract_artifact_zip(z_case, tmp_path / "out-case")
+                raise AssertionError("Expected case-colliding ZIP member rejection")
+            except ValueError as exc:
+                assert "Case-colliding member" in str(exc)
+
+            z_sym = tmp_path / "sym.zip"
+            _make_zip(z_sym, [("link", b"/etc/passwd", 0o120777)])
+            try:
+                pp.validate_and_extract_artifact_zip(z_sym, tmp_path / "out-sym")
+                raise AssertionError("Expected symlink ZIP member rejection")
+            except ValueError as exc:
+                assert "Forbidden non-regular entry" in str(exc)
+
+            z_ok = tmp_path / "ok.zip"
+            _make_zip(z_ok, [("ok.txt", b"hello", 0o100644)])
+            try:
+                pp.validate_and_extract_artifact_zip(z_ok, tmp_path / "out-badsha", expected_digest="sha256:" + "0" * 64)
+                raise AssertionError("Expected artifact ZIP digest mismatch rejection")
+            except ValueError as exc:
+                assert "SHA-256 mismatch" in str(exc)
 
             r_tag_wrong_event = json.loads(json.dumps(routes))
             r_tag_wrong_event["repos/Qtrick/prebase-cli/actions/runs/1003/attempts/1"]["event"] = "workflow_dispatch"
@@ -694,6 +916,12 @@ def run_tests() -> None:
                     "NODE_PATH": "/tmp/evil-node",
                     "NODE_OPTIONS": "--require=/tmp/evil.js",
                     "PREBASE_BIN": "/tmp/evil-prebase",
+                    "NODE_AUTH_TOKEN": "fake-npm-auth",
+                    "NPM_TOKEN": "fake-npm-tok",
+                    "GH_TOKEN": "fake-gh-tok",
+                    "GITHUB_TOKEN": "fake-github-tok",
+                    "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "fake-oidc-tok",
+                    "OPENAI_API_KEY": "fake-openai",
                     "PATH": os.pathsep.join([
                         str(pathlib.Path.home() / ".local" / "bin"),
                         str(ROOT_DIR / "target" / "debug"),
@@ -713,7 +941,18 @@ def run_tests() -> None:
             assert pub_env["NPM_CONFIG_REGISTRY"] == f"{pp.OFFICIAL_NPM_REGISTRY}/"
             assert pub_env["NPM_CONFIG_PREFIX"] == str(clean_tmp / "prefix")
             assert "GIT_DIR" not in pub_env
-            assert "NODE_PATH" not in pub_env and "NODE_OPTIONS" not in pub_env and "PREBASE_BIN" not in pub_env
+            for forbidden in (
+                "NODE_PATH",
+                "NODE_OPTIONS",
+                "PREBASE_BIN",
+                "NODE_AUTH_TOKEN",
+                "NPM_TOKEN",
+                "GH_TOKEN",
+                "GITHUB_TOKEN",
+                "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+                "OPENAI_API_KEY",
+            ):
+                assert forbidden not in pub_env, f"Expected {forbidden} stripped from clean env"
             assert str(ROOT_DIR / "target" / "debug") not in pub_env["PATH"].split(os.pathsep)
             assert str(pub_bin_dir) == pub_env["PATH"].split(os.pathsep)[0]
 

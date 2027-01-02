@@ -57,12 +57,12 @@ python3 scripts/generate_distribution.py --check-versions --expected-tag v0.1.1
 
 ### Step 2 — Local verification & owner commit/push
 Run `./scripts/check.sh`, `./scripts/build.sh`, `./scripts/package.sh`, `python3 scripts/generate_distribution.py --self-test`, `python3 scripts/verify_release_artifacts.py --self-test`, `python3 scripts/test_publish_preflight.py`, and `python3 scripts/ci_suite_runner.py --os macos --bin "$PWD/target/release/prebase"`.
-Owner reviews `git status --short` and `git diff`, manually commits and pushes to `main`, and confirms all 4 jobs in **Continuous Integration** pass on that exact `HEAD` SHA (`ubuntu-latest` 62/62, `macos-latest` 62/62, `windows-latest` 50/50, `CI Aggregate Gate`).
+Owner reviews `git status --short` and `git diff`, manually commits and pushes to `main`, and confirms all 4 jobs in **Continuous Integration** pass on that exact `HEAD` SHA (`ubuntu-latest` 66/66, `macos-latest` 66/66, `windows-latest` 54/54, `CI Aggregate Gate`).
 
 ### Step 3 — Manual Read-Only Release Rehearsal (No Public Mutation)
 1. In GitHub: **Actions -> Release -> Run workflow** on `main` with `rehearsal: true`.
-2. Confirm all jobs succeed (`verify`, 3x `build-release`, `assemble-release`, 3x `verify-npm-install` including Linux & Windows compiled `A -> B -> A`, `release-gate`), and `create-release` is **skipped**.
-3. Download `release-distribution-manifests` and all 3 `npm-rehearsal-*` receipts/screenshots; verify `release-manifest.json` SHA-256 and `status == "complete"`.
+2. Confirm all 9 required jobs succeed (`verify`, 3x `build-release`, `assemble-release`, 3x `verify-npm-install` including Linux & Windows compiled `A -> B -> A`, `release-gate`), and `create-release` is **skipped**.
+3. Download `release-distribution-manifests-a<ATTEMPT>` and all 3 `npm-rehearsal-*-a<ATTEMPT>` flat receipts/screenshots; verify `release-manifest.json` SHA-256 and `status == "complete"`.
 
 ### Step 4 — Tag Approved Commit & Verify Tag-Run Draft Release
 Only after Step 2 and Step 3 pass on the **exact same SHA** (`<APPROVED_SHA>`):
@@ -70,11 +70,11 @@ Only after Step 2 and Step 3 pass on the **exact same SHA** (`<APPROVED_SHA>`):
 git tag -a v0.1.0 <APPROVED_SHA> -m "Release v0.1.0"
 git push origin v0.1.0
 ```
-Wait for the tag-triggered `Release` workflow to complete all 10 jobs (`verify` through `create-release`).
+Wait for the tag-triggered `Release` workflow to complete all 10 jobs (`verify` through `create-release`). Note that `verify` also enforces that a passing exact-SHA manual rehearsal already exists on `main`.
 Record from the tag run:
 - `TAG_RUN_ID` (and `TAG_RUN_ATTEMPT`, usually `1`)
-- `MANIFEST_SHA256` (from `release-manifest.json` in `release-distribution-manifests`)
-- Artifact IDs & digests, and verify the GitHub Draft Release holds strictly the 11 manifest-validated files (3 native archives, 3 `.sha256` sidecars, `release-manifest.json`, 4 `.tgz` tarballs).
+- `MANIFEST_SHA256` (from `release-manifest.json` in `release-distribution-manifests-a<TAG_RUN_ATTEMPT>`)
+- Artifact IDs & digests (30-day retention), `draft-release-receipt-a<TAG_RUN_ATTEMPT>`, and verify the GitHub Draft Release holds strictly the 11 manifest-validated files (3 native archives, 3 `.sha256` sidecars, `release-manifest.json`, 4 `.tgz` tarballs) with `overwrite_files: false` and SHA-256 API digests.
 
 **Do NOT rebuild or re-pack tarballs after this point.** All npm publications must use the exact `.tgz` bytes from `TAG_RUN_ID`.
 
@@ -94,15 +94,19 @@ python3 scripts/publish_preflight.py \
 ```
 
 ### Option A — Trusted Publishing (OIDC Workflow, once configured on npmjs.com)
-Run **Actions -> Publish Candidate npm Packages -> Run workflow** on `main` with:
+Run **Actions -> Publish Candidate npm Packages -> Run workflow** on `main` or `refs/tags/v0.1.0` with:
 - `version`: `0.1.0`
 - `tag_run_id`: `<TAG_RUN_ID>`
 - `tag_run_attempt`: `<TAG_RUN_ATTEMPT>`
 - `manifest_sha256`: `<MANIFEST_SHA256>`
 - `confirm_publish`: `publish-candidate:0.1.0`
+- `allow_resume`: `false` (set `true` **only** when resuming a partial publish after verifying already-published candidate packages)
+
+The workflow re-verifies authority after `npm-release` approval, uses verified resolved `tarball_path` values (never bare basenames), checks registry metadata + SRI + `candidate` dist-tag, and runs `npm audit signatures` inside an isolated lock-only temp directory (nonzero failures block).
 
 ### Option B — Interactive Owner MFA Bootstrap (for initial `0.1.0` if OIDC requires existing packages)
-Download `release-distribution-manifests` from `<TAG_RUN_ID>` (attempt `<TAG_RUN_ATTEMPT>`) into `./approved-manifests`, verify offline first, then publish **the 3 native packages first** and `@prebase/cli` **last**:
+Record `BOOTSTRAP_NO_OIDC_PROVENANCE` in the release log when using interactive MFA bootstrap (OIDC provenance is exercised on the first subsequent Trusted Publishing release).
+Download `release-distribution-manifests-a<TAG_RUN_ATTEMPT>` from `<TAG_RUN_ID>` into `./approved-manifests`, verify offline first, then publish **the 3 native packages first** and `@prebase/cli` **last**:
 ```bash
 # 0. Verify exact manifest SHA-256 and tarball hashes offline
 python3 scripts/publish_preflight.py \
@@ -208,7 +212,12 @@ Registry versions are **immutable**. Never unpublish, overwrite bytes, reuse a v
 - **Partial candidate publish failure:**
   1. Stop immediately; inspect `npm view <pkg> versions dist-tags` on all 4 packages.
   2. Never publish or promote `@prebase/cli` if any native package is missing or fails byte verification.
-  3. Only skip an already-published package if `publish_preflight.py --verify-public-package` proves its public bytes, SHA-256, SHA-512 SRI, and metadata match the approved manifest identically; if bytes differ or ownership is foreign, stop and investigate.
+  3. Only skip an already-published package if `publish_preflight.py --verify-public-package` (or `publish.yml` with `allow_resume: true`) proves its public bytes, SHA-256, SHA-512 SRI, and normalized packument metadata match the approved manifest identically and `candidate` points to it; if bytes differ, `latest` moved, or ownership is foreign, stop and investigate.
+
+- **Expired proof artifacts or partial GitHub Draft Release (F21):**
+  - Proof artifacts are retained for 30 days (`release-distribution-manifests-a<attempt>`, `npm-rehearsal-*-a<attempt>`, `draft-release-receipt-a<attempt>`).
+  - If tag-run artifacts expire before publication, **do not** fabricate receipts or silently overwrite the draft. Either verify the immutable GitHub Draft Release assets directly against the recorded `MANIFEST_SHA256`, or re-run the full tag workflow attempt (`Re-run all jobs`, never partial failed-jobs mix) and review the new attempt before approving.
+  - If a draft upload stops partially (`overwrite_files: false` prevents silent replacement), delete the incomplete **unpublished** draft manually in the GitHub UI after inspecting it, verify no public release exists, then re-run the full tag workflow attempt.
 
 - **Unhealthy promoted version `B` when a prior known-good version `A` exists (e.g. `0.1.1` -> rollback `latest` to `0.1.0`):**
   1. Halt public announcements and capture current `npm dist-tag ls` for all 4 packages.

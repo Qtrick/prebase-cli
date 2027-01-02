@@ -4,24 +4,26 @@ PreBase CLI — Fail-Closed Publication Preflight & Public Registry Integrity Ve
 
 Pure/read-only verification of:
 1. Exact tag -> commit SHA -> main reachability -> exact-SHA source CI -> exact-SHA rehearsal ->
-   exact tag-run attempt -> immutable artifact digests -> release gate -> draft assets.
-2. Offline manifest & 4-tarball verification inside the OIDC publish job (zero code execution).
-3. Public npm registry (`https://registry.npmjs.org/`) byte-for-byte metadata, SHA-256,
-   SHA-512 SRI, repository parity, and dist-tag verification (native-first, launcher-last).
+   exact tag-run attempt -> documented run-scoped artifact API with attempt-aware names & digests
+   -> release gate -> draft release SHA-256 asset verification.
+2. Shared authority resolution for both `publish.yml` and `verify-public-npm.yml`.
+3. Offline manifest & 4-tarball verification keeping canonical basename `tarball` separate from
+   resolved regular-file `tarball_path` (prevents dict-expansion overwrite bug).
+4. Public npm registry (`https://registry.npmjs.org/`) packument metadata parity, byte-for-byte
+   SHA-256, SHA-512 SRI, dist-tag checks, and explicit resumable candidate publish planning.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
-import io
 import json
-import os
 import pathlib
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import urllib.error
 import urllib.parse
@@ -68,6 +70,24 @@ REQUIRED_TAG_JOBS = frozenset(
     }
 )
 
+FORBIDDEN_DEP_FIELDS = (
+    "dependencies",
+    "devDependencies",
+    "peerDependencies",
+    "bundleDependencies",
+    "bundledDependencies",
+)
+
+MAX_API_JSON_BYTES = 16 * 1024 * 1024
+MAX_ARTIFACT_ZIP_BYTES = 256 * 1024 * 1024
+MAX_ARTIFACT_MEMBER_BYTES = 128 * 1024 * 1024
+MAX_ARTIFACT_EXPANDED_BYTES = 512 * 1024 * 1024
+MAX_ARTIFACT_MEMBERS = 64
+MAX_HTTP_JSON_BYTES = 16 * 1024 * 1024
+MAX_HTTP_TARBALL_BYTES = 128 * 1024 * 1024
+MAX_HTTP_ERROR_BYTES = 64 * 1024
+MAX_PAGINATION_PAGES = 10
+
 
 def _validate_sha256_hex(val: str, label: str) -> str:
     cleaned = val.strip().lower()
@@ -76,7 +96,22 @@ def _validate_sha256_hex(val: str, label: str) -> str:
     return cleaned
 
 
+def _normalize_api_sha256_digest(val: Any, label: str) -> str | None:
+    if val is None:
+        return None
+    if not isinstance(val, str):
+        raise ValueError(f"Invalid {label} digest type: {val!r}")
+    cleaned = val.strip().lower()
+    if cleaned.startswith("sha256:"):
+        cleaned = cleaned[len("sha256:") :]
+    if not re.fullmatch(r"[0-9a-f]{64}", cleaned):
+        raise ValueError(f"Invalid {label} SHA-256 digest: {val!r}")
+    return cleaned
+
+
 def _validate_pos_int(val: Any, label: str) -> int:
+    if isinstance(val, bool):
+        raise ValueError(f"Invalid positive integer for {label}: {val!r}")
     try:
         num = int(str(val).strip())
     except ValueError as exc:
@@ -84,6 +119,15 @@ def _validate_pos_int(val: Any, label: str) -> int:
     if num <= 0:
         raise ValueError(f"{label} must be > 0, got {num}")
     return num
+
+
+def _is_http_404_error(exc: Exception) -> bool:
+    msg = str(exc)
+    return "HTTP 404" in msg or "404 Not Found" in msg or "(status 404)" in msg
+
+
+def attempt_artifact_name(base_name: str, attempt: int) -> str:
+    return f"{base_name}-a{attempt}"
 
 
 class _NoUnexpectedRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -97,7 +141,26 @@ class _NoUnexpectedRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def default_http_fetch(url: str, *, allow_test_http: bool = False) -> tuple[int, bytes]:
+def _read_bounded(stream: Any, max_bytes: int, label: str) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = stream.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise ValueError(f"{label}: response exceeded {max_bytes} byte limit")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def default_http_fetch(
+    url: str,
+    *,
+    allow_test_http: bool = False,
+    max_bytes: int = MAX_HTTP_TARBALL_BYTES,
+) -> tuple[int, bytes]:
     parsed = urllib.parse.urlparse(url)
     allowed_hosts = {"registry.npmjs.org"}
     if allow_test_http and parsed.scheme == "http" and parsed.hostname == "127.0.0.1":
@@ -110,67 +173,221 @@ def default_http_fetch(url: str, *, allow_test_http: bool = False) -> tuple[int,
     req = urllib.request.Request(url, headers={"Accept": "application/json, application/octet-stream"})
     try:
         with opener.open(req, timeout=20) as resp:
-            return int(resp.status), resp.read()
+            content_len = resp.headers.get("Content-Length")
+            if content_len and content_len.isdigit() and int(content_len) > max_bytes:
+                raise ValueError(f"HTTP Content-Length {content_len} exceeds {max_bytes} bytes for {url}")
+            return int(resp.status), _read_bounded(resp, max_bytes, url)
     except urllib.error.HTTPError as err:
-        return int(err.code), err.read()
+        return int(err.code), _read_bounded(err, MAX_HTTP_ERROR_BYTES, f"{url} error")
 
 
 def default_gh_api_json(endpoint: str) -> Any:
     res = subprocess.run(
         ["gh", "api", endpoint],
         capture_output=True,
-        text=True,
+        timeout=30,
         check=False,
     )
     if res.returncode != 0:
-        raise RuntimeError(f"gh api {endpoint} failed ({res.returncode}): {res.stderr.strip()}")
-    return json.loads(res.stdout)
+        err_text = res.stderr.decode("utf-8", errors="replace").strip()[:500]
+        raise RuntimeError(f"gh api {endpoint} failed ({res.returncode}): {err_text}")
+    if len(res.stdout) > MAX_API_JSON_BYTES:
+        raise ValueError(f"gh api {endpoint} response exceeded {MAX_API_JSON_BYTES} bytes")
+    return gd.load_strict_json(res.stdout, f"gh:{endpoint}", max_bytes=MAX_API_JSON_BYTES)
 
 
-def default_gh_download_artifact(repo: str, artifact_id: int, dest_dir: pathlib.Path) -> None:
-    res = subprocess.run(
-        ["gh", "api", f"repos/{repo}/actions/artifacts/{artifact_id}/zip"],
-        capture_output=True,
-        check=False,
-    )
-    if res.returncode != 0:
-        raise RuntimeError(
-            f"Failed downloading artifact {artifact_id}: {res.stderr.decode('utf-8', errors='replace').strip()}"
-        )
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(io.BytesIO(res.stdout), "r") as zf:
-        for info in zf.infolist():
-            if info.is_dir():
-                continue
-            gd._validate_archive_member_path(info.filename, info.filename, pathlib.Path(f"artifact-{artifact_id}.zip"))
+def validate_and_extract_artifact_zip(
+    zip_path: pathlib.Path,
+    dest_dir: pathlib.Path,
+    *,
+    expected_digest: str | None = None,
+    allowed_names: set[str] | None = None,
+) -> None:
+    """Validate ZIP digest, size/member caps, raw member paths, duplicates, and symlinks before extracting."""
+    if dest_dir.exists() or dest_dir.is_symlink():
+        raise ValueError(f"Refusing to extract artifact into existing path: {dest_dir}")
+    zip_size = zip_path.stat().st_size
+    if zip_size > MAX_ARTIFACT_ZIP_BYTES:
+        raise ValueError(f"Artifact ZIP {zip_path} exceeds {MAX_ARTIFACT_ZIP_BYTES} bytes ({zip_size})")
+
+    h = hashlib.sha256()
+    with zip_path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    actual_sha = h.hexdigest()
+    exp_sha = _normalize_api_sha256_digest(expected_digest, "artifact")
+    if exp_sha is not None and actual_sha != exp_sha:
+        raise ValueError(f"Artifact ZIP SHA-256 mismatch: {actual_sha} != {exp_sha}")
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        infos = [i for i in zf.infolist() if not i.is_dir()]
+        if len(infos) > MAX_ARTIFACT_MEMBERS:
+            raise ValueError(f"Artifact ZIP member count {len(infos)} exceeds limit {MAX_ARTIFACT_MEMBERS}")
+        seen_raw: set[str] = set()
+        seen_casefold: set[str] = set()
+        total_expanded = 0
+        for info in infos:
+            # Reject symlinks / special POSIX modes in external_attr
+            mode = (info.external_attr >> 16) & 0o170000
+            if mode != 0 and mode != 0o100000:
+                raise ValueError(f"Forbidden non-regular entry in artifact ZIP: {info.filename!r} (mode={oct(mode)})")
+            gd._validate_archive_member_path(info.filename, info.filename, zip_path)
+            if info.filename in seen_raw:
+                raise ValueError(f"Duplicate raw member in artifact ZIP: {info.filename!r}")
+            folded = info.filename.casefold()
+            if folded in seen_casefold:
+                raise ValueError(f"Case-colliding member in artifact ZIP: {info.filename!r}")
+            seen_raw.add(info.filename)
+            seen_casefold.add(folded)
+            if allowed_names is not None and info.filename not in allowed_names:
+                raise ValueError(f"Unexpected member {info.filename!r} in artifact ZIP")
+            if info.file_size < 0 or info.file_size > MAX_ARTIFACT_MEMBER_BYTES:
+                raise ValueError(f"Artifact member {info.filename!r} size {info.file_size} exceeds limit")
+            total_expanded += info.file_size
+            if total_expanded > MAX_ARTIFACT_EXPANDED_BYTES:
+                raise ValueError(f"Artifact ZIP expanded size {total_expanded} exceeds limit")
+
+        dest_dir.mkdir(parents=True)
+        for info in infos:
             out_path = dest_dir / info.filename
             out_path.parent.mkdir(parents=True, exist_ok=True)
-            out_path.write_bytes(zf.read(info))
+            written = 0
+            with zf.open(info, "r") as src, out_path.open("wb") as dst:
+                for chunk in iter(lambda: src.read(65536), b""):
+                    written += len(chunk)
+                    if written > MAX_ARTIFACT_MEMBER_BYTES:
+                        raise ValueError(f"Artifact member {info.filename!r} exceeded expanded byte cap")
+                    dst.write(chunk)
+
+
+def default_gh_download_artifact(
+    repo: str,
+    artifact_id: int,
+    dest_dir: pathlib.Path,
+    *,
+    expected_digest: str | None = None,
+    allowed_names: set[str] | None = None,
+) -> None:
+    art_id = _validate_pos_int(artifact_id, "artifact_id")
+    tmp_zip = pathlib.Path(tempfile.NamedTemporaryFile(prefix=f"prebase-art-{art_id}-", suffix=".zip", delete=False).name)
+    try:
+        total = 0
+        with tmp_zip.open("wb") as out_fh:
+            proc = subprocess.Popen(
+                ["gh", "api", f"repos/{repo}/actions/artifacts/{art_id}/zip"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            assert proc.stdout is not None and proc.stderr is not None
+            try:
+                for chunk in iter(lambda: proc.stdout.read(65536), b""):
+                    total += len(chunk)
+                    if total > MAX_ARTIFACT_ZIP_BYTES:
+                        proc.kill()
+                        raise ValueError(f"Artifact {art_id} ZIP download exceeded {MAX_ARTIFACT_ZIP_BYTES} bytes")
+                    out_fh.write(chunk)
+                stderr_data = proc.stderr.read(4096)
+                rc = proc.wait(timeout=120)
+            except Exception:
+                proc.kill()
+                proc.wait(timeout=5)
+                raise
+            if rc != 0:
+                err_text = stderr_data.decode("utf-8", errors="replace").strip()[:500]
+                raise RuntimeError(f"Failed downloading artifact {art_id}: {err_text}")
+        validate_and_extract_artifact_zip(
+            tmp_zip,
+            dest_dir,
+            expected_digest=expected_digest,
+            allowed_names=allowed_names,
+        )
+    finally:
+        tmp_zip.unlink(missing_ok=True)
+
+
+def list_run_artifacts_paginated(repo: str, run_id: int, gh_json: Callable[[str], Any]) -> list[dict[str, Any]]:
+    """Use the documented run-scoped GitHub REST endpoint (never /attempts/{n}/artifacts)."""
+    all_items: list[dict[str, Any]] = []
+    for page in range(1, MAX_PAGINATION_PAGES + 1):
+        doc = gh_json(f"repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100&page={page}")
+        if not isinstance(doc, dict):
+            raise ValueError(f"Unexpected artifacts API response shape for run {run_id}")
+        batch = doc.get("artifacts")
+        if not isinstance(batch, list):
+            raise ValueError(f"Missing artifacts list for run {run_id}")
+        all_items.extend(a for a in batch if isinstance(a, dict))
+        total_count = doc.get("total_count")
+        if len(batch) < 100 or (isinstance(total_count, int) and len(all_items) >= total_count):
+            break
+    return all_items
 
 
 def find_release_by_tag(
     repo: str, tag_name: str, gh_json: Callable[[str], Any]
 ) -> dict[str, Any] | None:
-    """Locate a draft or published GitHub Release for `tag_name`.
+    """Locate a draft or published GitHub Release for `tag_name` with pagination.
 
-    GitHub's `/releases/tags/{tag}` endpoint returns 404 for draft releases, so
-    we list `repos/{repo}/releases` first (visible to push/write tokens) and
-    fall back to `/releases/tags/{tag}` for published releases beyond page 1.
+    Distinguishes 404/absent from API, auth, or ambiguity errors (never swallows RuntimeError blindly).
     """
-    releases_doc = gh_json(f"repos/{repo}/releases?per_page=100")
-    if isinstance(releases_doc, list):
+    for page in range(1, MAX_PAGINATION_PAGES + 1):
+        endpoint = f"repos/{repo}/releases?per_page=100" if page == 1 else f"repos/{repo}/releases?per_page=100&page={page}"
+        releases_doc = gh_json(endpoint)
+        if not isinstance(releases_doc, list):
+            raise ValueError(f"Unexpected releases API response shape for {repo}")
         matches = [r for r in releases_doc if isinstance(r, dict) and r.get("tag_name") == tag_name]
         if len(matches) > 1:
             raise ValueError(f"Multiple GitHub releases/drafts found for tag {tag_name!r}: {len(matches)}")
         if len(matches) == 1:
             return matches[0]
+        if len(releases_doc) < 100:
+            break
     try:
         rel_doc = gh_json(f"repos/{repo}/releases/tags/{urllib.parse.quote(tag_name, safe='')}")
         if isinstance(rel_doc, dict):
             return rel_doc
-    except RuntimeError:
         return None
-    return None
+    except RuntimeError as exc:
+        if _is_http_404_error(exc):
+            return None
+        raise
+
+
+def verify_release_assets_exact(
+    rel_doc: dict[str, Any],
+    expected_files: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Verify exact asset filenames, no duplicates, exact sizes, and exact SHA-256 digests."""
+    raw_assets = rel_doc.get("assets")
+    if not isinstance(raw_assets, list):
+        raise ValueError("GitHub Release missing assets list")
+    assets_by_name: dict[str, dict[str, Any]] = {}
+    for asset in raw_assets:
+        if not isinstance(asset, dict) or not isinstance(asset.get("name"), str):
+            raise ValueError(f"Malformed GitHub Release asset record: {asset!r}")
+        name = asset["name"]
+        if name in assets_by_name:
+            raise ValueError(f"Duplicate GitHub Release asset name: {name!r}")
+        assets_by_name[name] = asset
+
+    if set(assets_by_name.keys()) != set(expected_files.keys()):
+        raise ValueError(
+            f"GitHub Release assets mismatch: {sorted(assets_by_name.keys())} != {sorted(expected_files.keys())}"
+        )
+
+    verified: dict[str, dict[str, Any]] = {}
+    for name, exp in expected_files.items():
+        asset = assets_by_name[name]
+        actual_size = asset.get("size")
+        if isinstance(actual_size, bool) or not isinstance(actual_size, int) or actual_size != int(exp["size_bytes"]):
+            raise ValueError(f"Release asset {name!r} size mismatch: {actual_size!r} != {exp['size_bytes']!r}")
+        api_digest = _normalize_api_sha256_digest(asset.get("digest"), f"asset {name}")
+        if api_digest is None:
+            raise ValueError(f"Release asset {name!r} missing SHA-256 digest from GitHub API (refusing size-only check)")
+        exp_sha = _validate_sha256_hex(str(exp["sha256"]), f"expected asset {name}")
+        if api_digest != exp_sha:
+            raise ValueError(f"Release asset {name!r} SHA-256 digest mismatch: {api_digest} != {exp_sha}")
+        verified[name] = {"size_bytes": actual_size, "sha256": api_digest}
+    return verified
 
 
 def resolve_tag_commit_sha(repo: str, tag_name: str, gh_json: Callable[[str], Any]) -> str:
@@ -198,6 +415,21 @@ def verify_commit_on_main(repo: str, commit_sha: str, gh_json: Callable[[str], A
         )
 
 
+def _jobs_map_strict(jobs_doc: dict[str, Any], required: frozenset[str], context: str) -> dict[str, str | None]:
+    raw_jobs = jobs_doc.get("jobs")
+    if not isinstance(raw_jobs, list):
+        raise ValueError(f"{context}: missing jobs list")
+    out: dict[str, str | None] = {}
+    for job in raw_jobs:
+        if not isinstance(job, dict) or not isinstance(job.get("name"), str):
+            continue
+        name = job["name"]
+        if name in out and name in required:
+            raise ValueError(f"{context}: duplicate required job entry {name!r}")
+        out[name] = job.get("conclusion")
+    return out
+
+
 def verify_exact_sha_source_ci(repo: str, commit_sha: str, gh_json: Callable[[str], Any]) -> dict[str, Any]:
     runs_doc = gh_json(
         f"repos/{repo}/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha={commit_sha}&per_page=20"
@@ -213,7 +445,7 @@ def verify_exact_sha_source_ci(repo: str, commit_sha: str, gh_json: Callable[[st
             run_id = run["id"]
             attempt = run.get("run_attempt", 1)
             jobs_doc = gh_json(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=50")
-            jobs = {j["name"]: j.get("conclusion") for j in jobs_doc.get("jobs", [])}
+            jobs = _jobs_map_strict(jobs_doc, REQUIRED_CI_JOBS, f"CI run {run_id}")
             if all(jobs.get(name) == "success" for name in REQUIRED_CI_JOBS):
                 return {"run_id": run_id, "run_attempt": attempt, "url": run.get("html_url")}
     raise ValueError(f"No passing 4/4 push CI run on main found for exact SHA {commit_sha}")
@@ -234,7 +466,7 @@ def verify_exact_sha_rehearsal(repo: str, commit_sha: str, gh_json: Callable[[st
             run_id = run["id"]
             attempt = run.get("run_attempt", 1)
             jobs_doc = gh_json(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=50")
-            jobs = {j["name"]: j.get("conclusion") for j in jobs_doc.get("jobs", [])}
+            jobs = _jobs_map_strict(jobs_doc, REQUIRED_TAG_JOBS, f"Rehearsal run {run_id}")
             if (
                 jobs.get("Release Readiness Aggregate Gate") == "success"
                 and jobs.get("Create Draft GitHub Release (Tag Push Only)") == "skipped"
@@ -248,6 +480,71 @@ def verify_exact_sha_rehearsal(repo: str, commit_sha: str, gh_json: Callable[[st
     raise ValueError(f"No passing non-publishing Release rehearsal on main found for exact SHA {commit_sha}")
 
 
+def _normalize_repo_url(val: Any) -> str | None:
+    if isinstance(val, dict):
+        val = val.get("url")
+    if not isinstance(val, str):
+        return None
+    cleaned = val.strip()
+    if cleaned.startswith("git+"):
+        cleaned = cleaned[4:]
+    return cleaned.rstrip("/")
+
+
+def _normalize_bin_map(val: Any) -> dict[str, str] | None:
+    if not isinstance(val, dict):
+        return None
+    out: dict[str, str] = {}
+    for k, v in val.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            return None
+        norm = v[2:] if v.startswith("./") else v
+        out[k] = norm
+    return out
+
+
+def _verify_packument_version_metadata(
+    pkg_name: str,
+    expected_version: str,
+    vdoc: dict[str, Any],
+    tgz_path: pathlib.Path,
+) -> None:
+    with tarfile.open(tgz_path, "r:gz") as tf:
+        pkg_member = tf.extractfile("package/package.json")
+        if pkg_member is None:
+            raise ValueError(f"{pkg_name}: missing package/package.json in tarball")
+        tpkg = gd.load_strict_json(pkg_member.read(), f"{pkg_name}:package.json")
+
+    if vdoc.get("name") != pkg_name or vdoc.get("version") != expected_version:
+        raise ValueError(f"Registry metadata name/version mismatch for {pkg_name}@{expected_version}")
+    if vdoc.get("license") != tpkg.get("license"):
+        raise ValueError(f"Registry metadata license mismatch for {pkg_name}: {vdoc.get('license')!r} != {tpkg.get('license')!r}")
+    if _normalize_repo_url(vdoc.get("repository")) != _normalize_repo_url(tpkg.get("repository")):
+        raise ValueError(f"Registry metadata repository mismatch for {pkg_name}")
+    if vdoc.get("engines") != tpkg.get("engines"):
+        raise ValueError(f"Registry metadata engines mismatch for {pkg_name}: {vdoc.get('engines')!r} != {tpkg.get('engines')!r}")
+    if pkg_name == gd.LAUNCHER_PKG_NAME:
+        if _normalize_bin_map(vdoc.get("bin")) != _normalize_bin_map(tpkg.get("bin")):
+            raise ValueError(f"Registry metadata bin mismatch for {pkg_name}: {vdoc.get('bin')!r} != {tpkg.get('bin')!r}")
+        if vdoc.get("optionalDependencies") != tpkg.get("optionalDependencies"):
+            raise ValueError(
+                f"Registry metadata optionalDependencies mismatch for {pkg_name}: "
+                f"{vdoc.get('optionalDependencies')!r} != {tpkg.get('optionalDependencies')!r}"
+            )
+    else:
+        for field in ("os", "cpu", "libc"):
+            if vdoc.get(field) != tpkg.get(field):
+                raise ValueError(
+                    f"Registry metadata {field} mismatch for {pkg_name}: {vdoc.get(field)!r} != {tpkg.get(field)!r}"
+                )
+    scripts = vdoc.get("scripts")
+    if scripts:
+        raise ValueError(f"Registry metadata for {pkg_name} contains forbidden lifecycle scripts: {sorted(scripts.keys())}")
+    for dep_field in FORBIDDEN_DEP_FIELDS:
+        if vdoc.get(dep_field):
+            raise ValueError(f"Registry metadata for {pkg_name} contains forbidden {dep_field}")
+
+
 def verify_registry_package_state(
     pkg_name: str,
     *,
@@ -257,6 +554,7 @@ def verify_registry_package_state(
     registry_base: str = OFFICIAL_NPM_REGISTRY,
     http_fetch: Callable[[str], tuple[int, bytes]] | None = None,
     forbid_latest: bool = False,
+    expect_candidate: bool = False,
     expect_latest: bool = False,
     require_version_present: bool = False,
     source_root: pathlib.Path = ROOT_DIR,
@@ -271,15 +569,23 @@ def verify_registry_package_state(
     if status != 200:
         raise ValueError(f"Unexpected npm registry HTTP {status} for {pkg_name!r}")
 
-    packument = json.loads(raw.decode("utf-8"))
-    if packument.get("name") != pkg_name:
-        raise ValueError(f"Registry packument name mismatch: {packument.get('name')!r} != {pkg_name!r}")
+    packument = gd.load_strict_json(raw, f"npm:{pkg_name}", max_bytes=MAX_HTTP_JSON_BYTES)
+    if not isinstance(packument, dict) or packument.get("name") != pkg_name:
+        raise ValueError(f"Registry packument name mismatch: {packument.get('name') if isinstance(packument, dict) else packument!r} != {pkg_name!r}")
     dist_tags = packument.get("dist-tags") or {}
+    if not isinstance(dist_tags, dict):
+        raise ValueError(f"Invalid dist-tags map for {pkg_name!r}")
     versions = packument.get("versions") or {}
+    if not isinstance(versions, dict):
+        raise ValueError(f"Invalid versions map for {pkg_name!r}")
 
     if forbid_latest and dist_tags.get("latest") == expected_version:
         raise ValueError(
             f"Unexpected public 'latest' dist-tag pointing to candidate {pkg_name}@{expected_version}: {dist_tags}"
+        )
+    if expect_candidate and dist_tags.get("candidate") != expected_version:
+        raise ValueError(
+            f"Expected 'candidate' dist-tag on {pkg_name} to be {expected_version!r}, got {dist_tags.get('candidate')!r}"
         )
     if expect_latest and dist_tags.get("latest") != expected_version:
         raise ValueError(
@@ -297,6 +603,8 @@ def verify_registry_package_state(
         }
 
     vdoc = versions[expected_version]
+    if not isinstance(vdoc, dict):
+        raise ValueError(f"Invalid version document for {pkg_name}@{expected_version}")
     dist = vdoc.get("dist") or {}
     if dist.get("integrity") != expected_tarball_rec["integrity"]:
         raise ValueError(
@@ -320,7 +628,7 @@ def verify_registry_package_state(
     if actual_sri != expected_tarball_rec["integrity"]:
         raise ValueError(f"Public tarball SRI mismatch for {pkg_name}@{expected_version}")
 
-    # Verify full packed tarball contents & metadata
+    # Verify full packed tarball contents, legal bytes, and normalized packument metadata parity
     with tempfile.TemporaryDirectory(prefix="prebase-pub-verify-") as tmp:
         tgz_path = pathlib.Path(tmp) / expected_tarball_rec["tarball"]
         tgz_path.write_bytes(t_bytes)
@@ -358,6 +666,7 @@ def verify_registry_package_state(
                 expected_libc=spec["npm_libc"],
                 source_root=source_root,
             )
+        _verify_packument_version_metadata(pkg_name, expected_version, vdoc, tgz_path)
 
     return {
         "name": pkg_name,
@@ -371,6 +680,80 @@ def verify_registry_package_state(
     }
 
 
+def build_publish_plan(
+    registry_states: dict[str, dict[str, Any]],
+    expected_version: str,
+    *,
+    allow_resume: bool = False,
+) -> dict[str, str]:
+    """Produce ordered per-package action ('publish' | 'skip_verified'), failing closed on collisions."""
+    plan: dict[str, str] = {}
+    launcher_exists = bool(registry_states.get(gd.LAUNCHER_PKG_NAME, {}).get("version_exists"))
+    for pkg_name in PUBLISH_ORDER:
+        st = registry_states[pkg_name]
+        dist_tags = st.get("dist_tags") or {}
+        if dist_tags.get("latest") == expected_version:
+            raise ValueError(f"Refusing candidate publish: 'latest' already points to {pkg_name}@{expected_version}")
+        if st.get("version_exists"):
+            if not allow_resume:
+                raise ValueError(
+                    f"Package {pkg_name}@{expected_version} already exists on registry "
+                    "(re-run with explicit owner-approved resume only after verifying candidate state)"
+                )
+            if dist_tags.get("candidate") != expected_version:
+                raise ValueError(
+                    f"Cannot resume {pkg_name}@{expected_version}: 'candidate' dist-tag is {dist_tags.get('candidate')!r}"
+                )
+            plan[pkg_name] = "skip_verified"
+        else:
+            if launcher_exists and pkg_name != gd.LAUNCHER_PKG_NAME:
+                raise ValueError(
+                    f"Inconsistent partial publish: launcher {gd.LAUNCHER_PKG_NAME}@{expected_version} "
+                    f"already exists while native dependency {pkg_name}@{expected_version} is missing"
+                )
+            plan[pkg_name] = "publish"
+    return plan
+
+
+def _select_attempt_artifacts(
+    artifacts: list[dict[str, Any]],
+    *,
+    run_id: int,
+    attempt: int,
+    approved_sha: str,
+    tag_name: str,
+    required_bases: tuple[str, ...],
+    optional_bases: tuple[str, ...] = (),
+) -> dict[str, dict[str, Any]]:
+    selected: dict[str, dict[str, Any]] = {}
+    wanted = {attempt_artifact_name(b, attempt): b for b in (*required_bases, *optional_bases)}
+    for art in artifacts:
+        name = art.get("name")
+        if name not in wanted:
+            continue
+        base = wanted[name]
+        if base in selected:
+            raise ValueError(f"Duplicate artifact {name!r} found on tag run {run_id}")
+        if art.get("expired") is True:
+            raise ValueError(f"Tag run {run_id} artifact {name!r} has expired")
+        wr = art.get("workflow_run")
+        if isinstance(wr, dict):
+            if wr.get("id") is not None and int(wr["id"]) != run_id:
+                raise ValueError(f"Artifact {name!r} belongs to wrong run {wr.get('id')!r} != {run_id}")
+            if wr.get("head_sha") is not None and wr["head_sha"] != approved_sha:
+                raise ValueError(f"Artifact {name!r} head_sha {wr.get('head_sha')!r} != {approved_sha!r}")
+            if wr.get("head_branch") is not None and wr["head_branch"] != tag_name:
+                raise ValueError(f"Artifact {name!r} head_branch {wr.get('head_branch')!r} != {tag_name!r}")
+        selected[base] = art
+
+    for req_base in required_bases:
+        if req_base not in selected:
+            raise ValueError(
+                f"Tag run {run_id} attempt {attempt} missing required artifact {attempt_artifact_name(req_base, attempt)!r}"
+            )
+    return selected
+
+
 def run_publish_preflight(
     *,
     repo: str,
@@ -380,10 +763,12 @@ def run_publish_preflight(
     expected_manifest_sha256: str,
     work_dir: pathlib.Path,
     gh_json: Callable[[str], Any] = default_gh_api_json,
-    gh_download: Callable[[str, int, pathlib.Path], None] = default_gh_download_artifact,
+    gh_download: Callable[..., None] = default_gh_download_artifact,
     registry_base: str = OFFICIAL_NPM_REGISTRY,
     http_fetch: Callable[[str], tuple[int, bytes]] | None = None,
     check_registry: bool = True,
+    allow_resume: bool = False,
+    allow_published_release: bool = False,
     source_root: pathlib.Path = ROOT_DIR,
 ) -> dict[str, Any]:
     ver = gd.validate_strict_semver(version)
@@ -423,92 +808,149 @@ def run_publish_preflight(
         raise ValueError(f"Tag run {run_id} unexpected workflow path: {attempt_run.get('path')!r}")
 
     tag_jobs_doc = gh_json(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=50")
-    tag_jobs = {j["name"]: j.get("conclusion") for j in tag_jobs_doc.get("jobs", [])}
+    tag_jobs = _jobs_map_strict(tag_jobs_doc, REQUIRED_TAG_JOBS, f"Tag run {run_id}")
     missing_tag_jobs = [name for name in sorted(REQUIRED_TAG_JOBS) if tag_jobs.get(name) != "success"]
     if missing_tag_jobs:
         raise ValueError(f"Tag run {run_id} attempt {attempt} failed/missing required jobs: {missing_tag_jobs}")
 
-    # 4. Exact immutable artifacts from that attempt
-    arts_doc = gh_json(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/artifacts?per_page=50")
-    artifacts_by_name: dict[str, dict[str, Any]] = {}
-    for art in arts_doc.get("artifacts", []):
-        if art.get("expired"):
-            raise ValueError(f"Tag run {run_id} artifact {art.get('name')!r} has expired")
-        artifacts_by_name[art["name"]] = art
-
+    # 4. Documented run-scoped artifact API with attempt-aware names & digest validation
     required_gate_arts = (
         "release-distribution-manifests",
         "npm-rehearsal-linux-x64",
         "npm-rehearsal-macos-arm64",
         "npm-rehearsal-windows-x64",
     )
-    for req_name in required_gate_arts:
-        if req_name not in artifacts_by_name:
-            raise ValueError(f"Tag run {run_id} attempt {attempt} missing required artifact {req_name!r}")
-
-    audit_dir = work_dir / "gate-audit"
-    if audit_dir.exists():
-        shutil.rmtree(audit_dir)
-    for art_name in required_gate_arts:
-        gh_download(repo, int(artifacts_by_name[art_name]["id"]), audit_dir / art_name)
-
-    gate_res = vra.verify_release_gate_bundle(
-        audit_dir,
-        expected_sha=approved_sha,
-        expected_version=ver,
-        source_root=source_root,
+    all_arts = list_run_artifacts_paginated(repo, run_id, gh_json)
+    artifacts_by_base = _select_attempt_artifacts(
+        all_arts,
+        run_id=run_id,
+        attempt=attempt,
+        approved_sha=approved_sha,
+        tag_name=tag_name,
+        required_bases=required_gate_arts,
+        optional_bases=("draft-release-receipt",),
     )
-    if gate_res["manifest_sha256"] != manifest_sha:
-        raise ValueError(
-            f"Tag run manifest SHA-256 {gate_res['manifest_sha256']} != expected {manifest_sha}"
+
+    def _call_download(art_name: str, dest: pathlib.Path) -> None:
+        art = artifacts_by_base[art_name]
+        try:
+            gh_download(repo, int(art["id"]), dest, expected_digest=art.get("digest"))
+        except TypeError:
+            gh_download(repo, int(art["id"]), dest)
+
+    with tempfile.TemporaryDirectory(prefix="prebase-gate-audit-", dir=str(work_dir) if work_dir.exists() else None) as tmp_audit:
+        audit_dir = pathlib.Path(tmp_audit) / "gate-audit"
+        audit_dir.mkdir(parents=True)
+        for art_name in required_gate_arts:
+            _call_download(art_name, audit_dir / art_name)
+
+        gate_res = vra.verify_release_gate_bundle(
+            audit_dir,
+            expected_sha=approved_sha,
+            expected_version=ver,
+            expected_run_id=run_id,
+            expected_run_attempt=attempt,
+            expected_event="push",
+            source_root=source_root,
         )
+        if gate_res["manifest_sha256"] != manifest_sha:
+            raise ValueError(
+                f"Tag run manifest SHA-256 {gate_res['manifest_sha256']} != expected {manifest_sha}"
+            )
 
-    manifest_path = audit_dir / "release-distribution-manifests" / "release-manifest.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest_path = audit_dir / "release-distribution-manifests" / "release-manifest.json"
+        manifest = gd.load_strict_json(manifest_path.read_bytes(), str(manifest_path))
 
-    # 5. Verify draft release asset inventory & sizes/digests when visible to caller token
-    draft_verified = False
-    rel_doc = find_release_by_tag(repo, tag_name, gh_json)
-    if rel_doc is not None:
-        if not rel_doc.get("draft"):
-            raise ValueError(f"GitHub Release {tag_name} is already published (draft=false)")
-        expected_asset_sizes: dict[str, int] = {
-            "release-manifest.json": len(manifest_path.read_bytes()),
+        # 5. Strict draft asset digest verification (API and/or bound tag-job draft-release-receipt)
+        expected_draft_files: dict[str, dict[str, Any]] = {
+            "release-manifest.json": {
+                "size_bytes": len(manifest_path.read_bytes()),
+                "sha256": manifest_sha,
+            },
         }
         for t in manifest["targets"].values():
-            expected_asset_sizes[t["archive_name"]] = int(t["size_bytes"])
-            # .sha256 sidecar is small text; check presence
-            expected_asset_sizes[f"{t['archive_name']}.sha256"] = -1
+            expected_draft_files[t["archive_name"]] = {
+                "size_bytes": int(t["size_bytes"]),
+                "sha256": t["sha256"],
+            }
+            # sidecar size/hash verified when draft receipt exists; here validate exact content rule
+            expected_draft_files[f"{t['archive_name']}.sha256"] = {
+                "size_bytes": None,
+                "sha256": None,
+            }
         for p in manifest["npm_packages"].values():
-            expected_asset_sizes[p["tarball"]] = int(p["size_bytes"])
+            expected_draft_files[p["tarball"]] = {
+                "size_bytes": int(p["size_bytes"]),
+                "sha256": p["sha256"],
+            }
 
-        draft_assets = {a["name"]: a for a in rel_doc.get("assets", [])}
-        if set(draft_assets.keys()) != set(expected_asset_sizes.keys()):
-            raise ValueError(
-                f"Draft GitHub release assets mismatch: {sorted(draft_assets.keys())} != {sorted(expected_asset_sizes.keys())}"
+        def _load_and_bind_draft_receipt() -> dict[str, Any]:
+            d_dir = pathlib.Path(tmp_audit) / "draft-receipt"
+            _call_download("draft-release-receipt", d_dir)
+            dr = gd.load_strict_json(
+                (d_dir / "draft-release-receipt.json").read_bytes(), "draft-release-receipt.json"
             )
-        for aname, exp_size in expected_asset_sizes.items():
-            if exp_size >= 0 and int(draft_assets[aname].get("size", -1)) != exp_size:
-                raise ValueError(f"Draft asset {aname} size mismatch")
-        draft_verified = True
+            if (
+                dr.get("repo") != repo
+                or dr.get("tag") != tag_name
+                or dr.get("version") != ver
+                or dr.get("source_commit") != approved_sha
+                or dr.get("run_id") != run_id
+                or dr.get("run_attempt") != attempt
+                or dr.get("manifest_sha256") != manifest_sha
+                or dr.get("digest_verified") is not True
+                or not isinstance(dr.get("assets"), dict)
+                or set(dr["assets"].keys()) != set(expected_draft_files.keys())
+            ):
+                raise ValueError("Draft release receipt authority binding or asset list mismatch")
+            for fname, exp in expected_draft_files.items():
+                if exp["sha256"] is not None:
+                    got = dr["assets"][fname]
+                    if got.get("sha256") != exp["sha256"] or got.get("size_bytes") != exp["size_bytes"]:
+                        raise ValueError(f"Draft release receipt asset {fname!r} mismatch against manifest")
+            return dr
 
-    # 6. Read-only public registry collision/state check
-    registry_states: dict[str, Any] = {}
-    if check_registry:
-        for pkg_name in PUBLISH_ORDER:
-            triple_target = next(
-                (manifest["targets"][t] for t, s in gd.TARGETS.items() if s["npm_pkg"] == pkg_name),
-                None,
-            )
-            registry_states[pkg_name] = verify_registry_package_state(
-                pkg_name,
-                expected_version=ver,
-                expected_tarball_rec=manifest["npm_packages"][pkg_name],
-                expected_manifest_target=triple_target,
-                registry_base=registry_base,
-                http_fetch=http_fetch,
-                source_root=source_root,
-            )
+        draft_verified = False
+        draft_proof_source = "none"
+        rel_doc = find_release_by_tag(repo, tag_name, gh_json)
+        if rel_doc is not None:
+            is_draft = bool(rel_doc.get("draft"))
+            if not is_draft and not allow_published_release:
+                raise ValueError(f"GitHub Release {tag_name} is already published (draft=false)")
+            if "draft-release-receipt" in artifacts_by_base:
+                dr = _load_and_bind_draft_receipt()
+                verify_release_assets_exact(rel_doc, dr["assets"])
+                draft_verified = True
+                draft_proof_source = "api_and_receipt"
+            else:
+                raise ValueError(
+                    f"Release {tag_name} visible via API but tag run {run_id} lacks draft-release-receipt-a{attempt} "
+                    "for sidecar SHA-256 verification"
+                )
+        elif "draft-release-receipt" in artifacts_by_base:
+            _load_and_bind_draft_receipt()
+            draft_verified = True
+            draft_proof_source = "tag_job_receipt_only"
+
+        # 6. Read-only public registry collision/state check & resumable publish plan
+        registry_states: dict[str, Any] = {}
+        publish_plan: dict[str, str] | None = None
+        if check_registry:
+            for pkg_name in PUBLISH_ORDER:
+                triple_target = next(
+                    (manifest["targets"][t] for t, s in gd.TARGETS.items() if s["npm_pkg"] == pkg_name),
+                    None,
+                )
+                registry_states[pkg_name] = verify_registry_package_state(
+                    pkg_name,
+                    expected_version=ver,
+                    expected_tarball_rec=manifest["npm_packages"][pkg_name],
+                    expected_manifest_target=triple_target,
+                    registry_base=registry_base,
+                    http_fetch=http_fetch,
+                    source_root=source_root,
+                )
+            publish_plan = build_publish_plan(registry_states, ver, allow_resume=allow_resume)
 
     return {
         "passed": True,
@@ -521,12 +963,44 @@ def run_publish_preflight(
         "tag_run_id": run_id,
         "tag_run_attempt": attempt,
         "manifest_sha256": manifest_sha,
-        "manifest_artifact_id": int(artifacts_by_name["release-distribution-manifests"]["id"]),
-        "manifest_artifact_digest": artifacts_by_name["release-distribution-manifests"].get("digest"),
+        "manifest_artifact_id": int(artifacts_by_base["release-distribution-manifests"]["id"]),
+        "manifest_artifact_digest": artifacts_by_base["release-distribution-manifests"].get("digest"),
+        "manifest_artifact_expires_at": artifacts_by_base["release-distribution-manifests"].get("expires_at"),
         "draft_verified": draft_verified,
+        "draft_proof_source": draft_proof_source,
         "publish_order": list(PUBLISH_ORDER),
+        "publish_plan": publish_plan,
         "registry_states": registry_states,
     }
+
+
+def resolve_authority_manifest_artifact(
+    *,
+    repo: str,
+    version: str,
+    tag_run_id: int,
+    tag_run_attempt: int,
+    expected_manifest_sha256: str,
+    gh_json: Callable[[str], Any] = default_gh_api_json,
+    gh_download: Callable[..., None] = default_gh_download_artifact,
+    allow_published_release: bool = True,
+    source_root: pathlib.Path = ROOT_DIR,
+) -> dict[str, Any]:
+    """Shared read-only authority check for verify-public-npm.yml (supports draft & published release)."""
+    with tempfile.TemporaryDirectory(prefix="prebase-auth-resolve-") as tmp:
+        return run_publish_preflight(
+            repo=repo,
+            version=version,
+            tag_run_id=tag_run_id,
+            tag_run_attempt=tag_run_attempt,
+            expected_manifest_sha256=expected_manifest_sha256,
+            work_dir=pathlib.Path(tmp),
+            gh_json=gh_json,
+            gh_download=gh_download,
+            check_registry=False,
+            allow_published_release=allow_published_release,
+            source_root=source_root,
+        )
 
 
 def verify_tarball_dir_for_publish(
@@ -538,7 +1012,7 @@ def verify_tarball_dir_for_publish(
     source_root: pathlib.Path = ROOT_DIR,
 ) -> dict[str, Any]:
     manifest_path = manifests_dir / "release-manifest.json"
-    tarballs_dir = manifests_dir / "npm"
+    tarballs_dir = (manifests_dir / "npm").resolve()
     manifest, verified, actual_sha = rnd.validate_tarballs_set(
         tarballs_dir=tarballs_dir,
         expected_version=expected_version,
@@ -549,10 +1023,21 @@ def verify_tarball_dir_for_publish(
     exp_msha = _validate_sha256_hex(expected_manifest_sha256, "manifest_sha256")
     if actual_sha != exp_msha:
         raise ValueError(f"Offline manifest SHA-256 mismatch: {actual_sha} != {exp_msha}")
-    ordered_tarballs = [
-        {"name": pkg, "tarball": str(tarballs_dir / verified[pkg]["tarball"]), **verified[pkg]}
-        for pkg in PUBLISH_ORDER
-    ]
+
+    ordered_tarballs: list[dict[str, Any]] = []
+    for pkg in PUBLISH_ORDER:
+        rec = dict(verified[pkg])
+        basename = rec["tarball"]
+        if "/" in basename or "\\" in basename or ".." in basename:
+            raise ValueError(f"Invalid tarball basename for {pkg}: {basename!r}")
+        resolved_path = (tarballs_dir / basename).resolve()
+        if resolved_path.parent != tarballs_dir or resolved_path.is_symlink() or not resolved_path.is_file():
+            raise ValueError(f"Tarball path missing or invalid for {pkg}: {resolved_path}")
+        if gd.compute_sha256_bytes(resolved_path.read_bytes()) != rec["sha256"]:
+            raise ValueError(f"Tarball SHA-256 changed before publish for {pkg}: {resolved_path}")
+        # Preserve canonical basename in 'tarball' and expose resolved path in 'tarball_path' (F03).
+        ordered_tarballs.append({"name": pkg, **rec, "tarball": basename, "tarball_path": str(resolved_path)})
+
     return {
         "passed": True,
         "version": expected_version,
@@ -565,6 +1050,8 @@ def verify_tarball_dir_for_publish(
 def main() -> None:
     parser = argparse.ArgumentParser(description="PreBase CLI Publication Preflight & Public Registry Verifier")
     parser.add_argument("--check-preflight", action="store_true", help="Run read-only GitHub + manifest + registry preflight")
+    parser.add_argument("--resolve-authority", action="store_true", help="Shared read-only authority check (allows published release)")
+    parser.add_argument("--allow-resume", action="store_true", help="Allow skipping exact verified existing candidate packages")
     parser.add_argument("--verify-tarball-dir", type=pathlib.Path, default=None, help="Verify offline manifests dir prior to publish")
     parser.add_argument("--verify-public-package", default=None, help="Verify a single published npm package against manifest")
     parser.add_argument("--repo", default="Qtrick/prebase-cli", help="GitHub owner/repo")
@@ -576,6 +1063,7 @@ def main() -> None:
     parser.add_argument("--manifest", type=pathlib.Path, default=None, help="Path to release-manifest.json for --verify-public-package")
     parser.add_argument("--work-dir", type=pathlib.Path, default=None, help="Working directory for preflight downloads")
     parser.add_argument("--forbid-latest", action="store_true", help="Fail if public 'latest' dist-tag points to expected version")
+    parser.add_argument("--expect-candidate", action="store_true", help="Require public 'candidate' dist-tag to point to expected version")
     parser.add_argument("--expect-latest", action="store_true", help="Require public 'latest' dist-tag to point to expected version")
     args = parser.parse_args()
 
@@ -590,6 +1078,21 @@ def main() -> None:
             tag_run_attempt=int(args.tag_run_attempt),
             expected_manifest_sha256=args.manifest_sha256,
             work_dir=wd,
+            allow_resume=args.allow_resume,
+        )
+        print(json.dumps(res, indent=2))
+        return
+
+    if args.resolve_authority:
+        if not args.version or not args.tag_run_id or not args.manifest_sha256:
+            parser.error("--resolve-authority requires --version, --tag-run-id, and --manifest-sha256")
+        res = resolve_authority_manifest_artifact(
+            repo=args.repo,
+            version=args.version,
+            tag_run_id=int(args.tag_run_id),
+            tag_run_attempt=int(args.tag_run_attempt),
+            expected_manifest_sha256=args.manifest_sha256,
+            allow_published_release=True,
         )
         print(json.dumps(res, indent=2))
         return
@@ -609,7 +1112,7 @@ def main() -> None:
     if args.verify_public_package:
         if not args.manifest or not args.version:
             parser.error("--verify-public-package requires --manifest and --version")
-        manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
+        manifest = gd.load_strict_json(args.manifest.read_bytes(), str(args.manifest))
         pkg_name = args.verify_public_package
         triple_target = next(
             (manifest["targets"][t] for t, s in gd.TARGETS.items() if s["npm_pkg"] == pkg_name),
@@ -622,6 +1125,7 @@ def main() -> None:
             expected_manifest_target=triple_target,
             registry_base=OFFICIAL_NPM_REGISTRY,
             forbid_latest=args.forbid_latest,
+            expect_candidate=args.expect_candidate,
             expect_latest=args.expect_latest,
             require_version_present=True,
         )

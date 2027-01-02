@@ -1,6 +1,6 @@
 # PreBase CLI — Public Distribution Readiness & Release Plan
 
-**Status:** Campaign 43 launch engineering implemented in working tree. **No public npm packages, `@prebase` namespace ownership confirmation, `v*` tags, or GitHub Releases have been published yet.** Owner commit/push, exact-SHA CI, manual `rehearsal=true` Release workflow, tag verification, account ownership confirmation, and explicitly authorized publication remain gated checkpoints.
+**Status:** Campaign 43 / 43B launch engineering implemented in working tree. **No public npm packages, `@prebase` namespace ownership confirmation, `v*` tags, or GitHub Releases have been published yet.** Owner commit/push, exact-SHA CI (66 Unix / 54 Windows suites), manual `rehearsal=true` Release workflow, tag verification, account ownership confirmation, and explicitly authorized publication remain gated checkpoints.
 
 ---
 
@@ -34,7 +34,7 @@ PreBase CLI (`prebase-cli` v0.1.0, Apache-2.0) compiles to a **single native exe
 
 - **Authoritative Running Identity:** `GET /api/v1/server/identity` returns the running binary's workspace Cargo `version` and `DAEMON_PROTOCOL_VERSION`. `DaemonSession` (`server.json`) stores backward-compatible `binary_version` / `protocol_version` metadata, and the CLI **always** treats the live authenticated HTTP response as authoritative.
 - **Fail-Closed Reuse & Actionable Mismatch:** `map` / `map --detach` only reuses an authenticated owned daemon whose live version and protocol match the installed CLI (plus port and `--no-watch` options). Version/protocol mismatches exit nonzero with running vs. installed versions and `prebase stop` -> `prebase map` remediation without opening stale UI or leaking tokens. `prebase status` remains `active: true` with additive `compatible`, `client_version`, and `server_version` fields.
-- **Safe Owned Stop & Unreachable Protection:** Temporary HTTP timeouts preserve `server.json` and return a bounded unreachable state rather than treating the daemon as dead or spawning a duplicate. On Windows, `prebase stop` holds an audited `OwnedProcessHandle` (`PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE`) verified via `QueryFullProcessImageNameW` and awaits `WaitForSingleObject` before returning so `prebase.exe` is unlocked for upgrades/uninstalls. On POSIX, fallback `SIGTERM` runs only after authenticated `/api/v1/server/shutdown` AND re-verifying exact `(uid, lstart, comm)` start identity.
+- **Safe Owned Stop & Unreachable Protection:** Temporary HTTP timeouts and malformed HTTP 200 identity responses preserve `server.json` and return a bounded unreachable state rather than treating the daemon as dead or spawning a duplicate. On Windows, `prebase stop` holds an audited `OwnedProcessHandle` (`PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE`) verified via `QueryFullProcessImageNameW` and awaits `WaitForSingleObject` before returning so `prebase.exe` is unlocked for upgrades/uninstalls (only `ERROR_INVALID_PARAMETER` and `WAIT_OBJECT_0` count as dead; `ERROR_ACCESS_DENIED` and unexpected errors stay fail-closed). On POSIX, `prebase stop` uses authenticated HTTP `/api/v1/server/shutdown` only (no TOCTOU fallback `SIGTERM` kill-by-PID) and verifies process exit. `remove_session_if_owned` checks `(pid, port, session_token)` under startup lock.
 
 ---
 

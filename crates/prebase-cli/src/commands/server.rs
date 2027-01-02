@@ -366,7 +366,7 @@ pub async fn run_server(
     let _ = tokio::time::timeout(Duration::from_millis(500), server.server_handle).await;
     indexing_handle.abort();
     let _ = tokio::time::timeout(Duration::from_millis(200), indexing_handle).await;
-    remove_session_if_owned(&canonical_root, pid, server.port);
+    remove_session_if_owned(&canonical_root, pid, server.port, &server.session_token);
     use std::io::Write;
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();

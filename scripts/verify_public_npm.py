@@ -4,16 +4,17 @@ PreBase CLI — Read-Only Public npm Registry Install & Product Verification
 
 Executes clean-machine verification against the real public npm registry
 (`https://registry.npmjs.org/`) in a fresh isolated prefix, cache, HOME, and PATH:
-1. Fetches authoritative `release-manifest.json` (verified against `--manifest-sha256`).
-2. Verifies all 4 public packages on `https://registry.npmjs.org/` against the manifest
-   before executing anything (`--mode candidate` forbids `latest` pointing to candidate;
-   `--mode latest` requires `latest` to point to `--expected-version`).
+1. Fetches authoritative `release-manifest.json` (verified against `--manifest-sha256`
+   and optional `--expected-sha` / `--expected-version`).
+2. Verifies all 4 public packages on `https://registry.npmjs.org/` (metadata parity,
+   bytes, SHA-256, SHA-512 SRI, and dist-tags) BEFORE executing any downloaded binary.
 3. Installs solely via `npm install -g @prebase/cli@<version>` (candidate) or
    `npm install -g @prebase/cli` (latest).
-4. Verifies exact 2-package physical install, PATH shim resolution, binary SHA-256 parity,
-   optional `npm audit signatures` check, full smoke test, Playwright Chromium browser check
-   (Network, History commit click + SHA inspector, Analysis), repo/settings retention,
-   and clean `npm uninstall -g @prebase/cli`.
+4. Verifies exact 2-package physical install, launcher bytes match source/manifest,
+   PATH shim resolution, and binary SHA-256 parity BEFORE executing installed `prebase`.
+5. Exercises smoke test, Playwright Chromium browser check (Network, History commit click
+   + SHA inspector, Analysis), persisted `ai_settings.json` VALUES across uninstall +
+   reinstall + final uninstall, and records `source_commit` in the receipt.
 """
 
 from __future__ import annotations
@@ -21,7 +22,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 import pathlib
 import platform
 import shutil
@@ -50,80 +50,27 @@ def build_public_clean_env(
     global_npmrc_path: pathlib.Path,
     empty_git_hooks_dir: pathlib.Path,
 ) -> tuple[dict[str, str], pathlib.Path]:
-    npm_bin_dir = prefix_dir if sys.platform == "win32" else (prefix_dir / "bin")
-    npm_bin_dir.mkdir(parents=True, exist_ok=True)
-
-    node_exe = shutil.which("node")
-    npm_exe = shutil.which("npm")
-    git_exe = shutil.which("git")
-    clean_entries: list[str] = [str(npm_bin_dir)]
-    for exe in (node_exe, npm_exe, git_exe):
-        if exe:
-            d = str(pathlib.Path(exe).resolve().parent)
-            if d not in clean_entries:
-                clean_entries.append(d)
-
-    user_local_bin = str(pathlib.Path.home() / ".local" / "bin")
-    win_local_prebase = os.path.normpath(os.path.join(os.environ.get("LOCALAPPDATA", ""), "PreBase", "bin"))
-    for p in os.environ.get("PATH", "").split(os.pathsep):
-        if not p:
-            continue
-        p_norm = os.path.normpath(p)
-        if p_norm == os.path.normpath(user_local_bin) or (
-            win_local_prebase and p_norm.lower() == win_local_prebase.lower()
-        ):
-            continue
-        if "prebase" in p_norm.lower() and (
-            str(ROOT_DIR).lower() in p_norm.lower()
-            or "target" in p_norm.lower()
-            or p_norm.lower().endswith(os.sep + "prebase" + os.sep + "bin")
-        ):
-            continue
-        if p_norm not in clean_entries:
-            clean_entries.append(p_norm)
-
-    npmrc_content = (
-        f"registry={pp.OFFICIAL_NPM_REGISTRY}/\n"
-        "audit=false\nfund=false\nupdate-notifier=false\n"
+    """Reuse shared clean env builder targeting official https://registry.npmjs.org/."""
+    return rnd.build_clean_env(
+        home_dir=home_dir,
+        prefix_dir=prefix_dir,
+        cache_dir=cache_dir,
+        user_npmrc_path=user_npmrc_path,
+        global_npmrc_path=global_npmrc_path,
+        registry_url=f"{pp.OFFICIAL_NPM_REGISTRY}/",
+        empty_git_hooks_dir=empty_git_hooks_dir,
+        allow_official_registry=True,
     )
-    user_npmrc_path.write_text(npmrc_content, encoding="utf-8")
-    global_npmrc_path.write_text("", encoding="utf-8")
 
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if not k.lower().startswith("npm_config_") and not k.upper().startswith("GIT_")
-    }
-    env["HOME"] = str(home_dir)
-    env["USERPROFILE"] = str(home_dir)
-    env["XDG_CONFIG_HOME"] = str(home_dir / ".config")
-    env["XDG_DATA_HOME"] = str(home_dir / ".local" / "share")
-    env["XDG_STATE_HOME"] = str(home_dir / ".local" / "state")
-    env["XDG_CACHE_HOME"] = str(home_dir / ".cache")
-    env["APPDATA"] = str(home_dir / "AppData" / "Roaming")
-    env["LOCALAPPDATA"] = str(home_dir / "AppData" / "Local")
-    env["PATH"] = os.pathsep.join(clean_entries)
-    env["NPM_CONFIG_PREFIX"] = str(prefix_dir)
-    env["npm_config_prefix"] = str(prefix_dir)
-    env["NPM_CONFIG_CACHE"] = str(cache_dir)
-    env["npm_config_cache"] = str(cache_dir)
-    env["NPM_CONFIG_USERCONFIG"] = str(user_npmrc_path)
-    env["npm_config_userconfig"] = str(user_npmrc_path)
-    env["NPM_CONFIG_GLOBALCONFIG"] = str(global_npmrc_path)
-    env["npm_config_globalconfig"] = str(global_npmrc_path)
-    env["NPM_CONFIG_REGISTRY"] = f"{pp.OFFICIAL_NPM_REGISTRY}/"
-    env["npm_config_registry"] = f"{pp.OFFICIAL_NPM_REGISTRY}/"
-    env["GIT_TERMINAL_PROMPT"] = "0"
-    env["GIT_CONFIG_NOSYSTEM"] = "1"
-    env["GIT_CONFIG_GLOBAL"] = os.devnull
-    empty_git_hooks_dir.mkdir(parents=True, exist_ok=True)
-    env["GIT_CONFIG_PARAMETERS"] = (
-        f"'core.hooksPath={empty_git_hooks_dir.as_posix()}' 'commit.gpgsign=false' 'tag.gpgsign=false'"
-    )
-    env.pop("NODE_PATH", None)
-    env.pop("NODE_OPTIONS", None)
-    env.pop("PREBASE_BIN", None)
-    return env, npm_bin_dir
+
+def _verify_installed_launcher_bytes(launcher_dir: pathlib.Path, source_root: pathlib.Path) -> None:
+    expected_js = (source_root / "packaging" / "npm" / "prebase-cli" / "bin" / "prebase.js").read_bytes()
+    actual_js_path = launcher_dir / "bin" / "prebase.js"
+    if not actual_js_path.is_file() or actual_js_path.is_symlink():
+        raise ValueError(f"Installed launcher script missing or symlink: {actual_js_path}")
+    actual_js = actual_js_path.read_bytes()
+    if hashlib.sha256(actual_js).hexdigest() != hashlib.sha256(expected_js).hexdigest():
+        raise ValueError("Installed launcher bin/prebase.js SHA-256 mismatch against verified source")
 
 
 def run_public_verification(
@@ -132,6 +79,7 @@ def run_public_verification(
     expected_manifest_sha256: str,
     expected_version: str,
     mode: str,
+    expected_sha: str | None = None,
     expected_lane: str | None = None,
     browser_check: bool = False,
     screenshot_dir: pathlib.Path | None = None,
@@ -158,14 +106,18 @@ def run_public_verification(
         "registry_url": pp.OFFICIAL_NPM_REGISTRY,
         "install_spec": f"@prebase/cli@{expected_version}" if mode == "candidate" else "@prebase/cli",
         "expected_version": expected_version,
+        "source_commit": None,
+        "expected_sha": expected_sha,
         "manifest_sha256": None,
         "target_triple": host_spec["triple"],
         "host_telemetry": rnd.collect_host_telemetry(),
         "public_registry_packages": None,
+        "installed_launcher_sha256": None,
         "installed_binary_sha256": None,
         "smoke_verified": False,
         "browser_check": None,
         "state_retention": None,
+        "reinstall_verified": False,
         "uninstall_verified": False,
         "elapsed_seconds": None,
         "error": None,
@@ -179,9 +131,17 @@ def run_public_verification(
         if actual_msha != expected_manifest_sha256.strip().lower():
             raise ValueError(f"Manifest SHA-256 mismatch: {actual_msha} != {expected_manifest_sha256}")
         receipt["manifest_sha256"] = actual_msha
-        manifest = json.loads(manifest_raw.decode("utf-8"))
+        manifest = gd.load_strict_json(manifest_raw, str(manifest_path))
+        if not isinstance(manifest, dict):
+            raise ValueError("Manifest root must be a JSON object")
         if manifest.get("status") != "complete" or manifest.get("version") != expected_version:
             raise ValueError(f"Invalid release manifest for {expected_version}: {manifest.get('status')!r}")
+        src_commit = manifest.get("source_commit")
+        if not isinstance(src_commit, str) or len(src_commit) != 40:
+            raise ValueError(f"Invalid source_commit in manifest: {src_commit!r}")
+        if expected_sha and src_commit != expected_sha.strip().lower():
+            raise ValueError(f"Manifest source_commit {src_commit!r} != expected {expected_sha!r}")
+        receipt["source_commit"] = src_commit
 
         # Verify public registry metadata & exact tarballs BEFORE executing any downloaded binary
         pub_pkgs: dict[str, Any] = {}
@@ -197,6 +157,7 @@ def run_public_verification(
                 expected_manifest_target=triple_target,
                 registry_base=pp.OFFICIAL_NPM_REGISTRY,
                 forbid_latest=(mode == "candidate"),
+                expect_candidate=(mode == "candidate"),
                 expect_latest=(mode == "latest"),
                 require_version_present=True,
                 source_root=ROOT_DIR,
@@ -248,6 +209,11 @@ def run_public_verification(
             expected_version=expected_version,
             expected_bin_sha256=expected_bin_sha,
         )
+        # Verify installed launcher bytes BEFORE executing any installed command
+        _verify_installed_launcher_bytes(installed_pkgs[gd.LAUNCHER_PKG_NAME]["dir"], ROOT_DIR)
+        receipt["installed_launcher_sha256"] = hashlib.sha256(
+            (installed_pkgs[gd.LAUNCHER_PKG_NAME]["dir"] / "bin" / "prebase.js").read_bytes()
+        ).hexdigest()
         receipt["installed_binary_sha256"] = actual_bin_sha
         installed_bin = installed_pkgs[host_spec["npm_pkg"]]["dir"] / "bin" / host_spec["bin"]
         receipt["host_telemetry"] = rnd.collect_host_telemetry(installed_bin)
@@ -278,8 +244,10 @@ def run_public_verification(
             expected_version=expected_version,
             write_settings=True,
         )
+        settings_path = rnd.find_ai_settings_file(home_dir)
+        settings_before = gd.load_strict_json(settings_path.read_bytes(), str(settings_path))
 
-        receipt["phase"] = "uninstall"
+        receipt["phase"] = "uninstall_and_reinstall"
         subprocess.run(
             [npm_cmd, "uninstall", "-g", "@prebase/cli"],
             cwd=str(work_dir),
@@ -291,9 +259,73 @@ def run_public_verification(
         )
         rnd.assert_uninstalled_cleanly(env=env, npm_bin_dir=npm_bin_dir, modules_root=modules_root)
         rnd.assert_repo_intact(persistent_repo, snap)
-        assert rnd.find_ai_settings_file(home_dir).is_file()
+        assert settings_path.is_file()
+        settings_after_uninstall = gd.load_strict_json(settings_path.read_bytes(), str(settings_path))
+        if settings_after_uninstall != settings_before:
+            raise ValueError("Persisted ai_settings.json values changed after uninstall")
+
+        # Reinstall the exact same public package in the same isolated HOME and re-verify values
+        reinst_res = subprocess.run(
+            [npm_cmd, "install", "-g", install_target],
+            cwd=str(work_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        if reinst_res.returncode != 0:
+            raise RuntimeError(
+                f"Public npm reinstall -g {install_target} failed ({reinst_res.returncode}):\n{reinst_res.stdout}\n{reinst_res.stderr}"
+            )
+        reinstalled_shim = shutil.which("prebase", path=env["PATH"])
+        reinstalled_pkgs, reinstall_bin_sha = rnd.assert_exact_installed_inventory(
+            prefix_dir=prefix_dir,
+            modules_root=modules_root,
+            npm_bin_dir=npm_bin_dir,
+            resolved_shim=reinstalled_shim,
+            host_spec=host_spec,
+            expected_version=expected_version,
+            expected_bin_sha256=expected_bin_sha,
+        )
+        _verify_installed_launcher_bytes(reinstalled_pkgs[gd.LAUNCHER_PKG_NAME]["dir"], ROOT_DIR)
+        state_reinstall = rnd.exercise_repo_and_settings(
+            reinstalled_shim,
+            repo_dir=persistent_repo,
+            home_dir=home_dir,
+            env=env,
+            cwd=work_dir,
+            expected_version=expected_version,
+            write_settings=False,
+        )
+        settings_after_reinstall = gd.load_strict_json(settings_path.read_bytes(), str(settings_path))
+        if settings_after_reinstall != settings_before:
+            raise ValueError("Persisted ai_settings.json values changed after reinstall")
+        if reinstall_bin_sha != expected_bin_sha:
+            raise ValueError("Reinstalled binary SHA-256 mismatch")
+        receipt["reinstall_verified"] = True
+
+        receipt["phase"] = "final_uninstall"
+        subprocess.run(
+            [npm_cmd, "uninstall", "-g", "@prebase/cli"],
+            cwd=str(work_dir),
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        rnd.assert_uninstalled_cleanly(env=env, npm_bin_dir=npm_bin_dir, modules_root=modules_root)
+        rnd.assert_repo_intact(persistent_repo, snap)
+        assert settings_path.is_file()
+        assert gd.load_strict_json(settings_path.read_bytes(), str(settings_path)) == settings_before
         receipt["uninstall_verified"] = True
-        receipt["state_retention"] = {"initial": state_v1, "repo_head_sha": snap["head_sha"], "passed": True}
+        receipt["state_retention"] = {
+            "initial": state_v1,
+            "after_reinstall": state_reinstall,
+            "repo_head_sha": snap["head_sha"],
+            "settings_values_preserved": True,
+            "passed": True,
+        }
 
         receipt["phase"] = "complete"
         receipt["passed"] = True
@@ -317,6 +349,7 @@ def main() -> None:
     parser.add_argument("--manifest", type=pathlib.Path, required=True, help="Authoritative release-manifest.json path")
     parser.add_argument("--manifest-sha256", required=True, help="Expected release-manifest.json SHA-256")
     parser.add_argument("--expected-version", required=True, help="Expected package version")
+    parser.add_argument("--expected-sha", default=None, help="Expected source commit SHA bound to manifest")
     parser.add_argument("--mode", choices=["candidate", "latest"], required=True, help="Public dist-tag mode to test")
     parser.add_argument("--expected-lane", default=None, help="Expected host lane")
     parser.add_argument("--browser-check", action="store_true", help="Run Playwright Chromium verification")
@@ -328,6 +361,7 @@ def main() -> None:
         manifest_path=args.manifest,
         expected_manifest_sha256=args.manifest_sha256,
         expected_version=args.expected_version,
+        expected_sha=args.expected_sha,
         mode=args.mode,
         expected_lane=args.expected_lane,
         browser_check=args.browser_check,

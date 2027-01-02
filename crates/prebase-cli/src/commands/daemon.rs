@@ -387,14 +387,18 @@ pub fn remove_session(repo_root: &Path) {
     }
 }
 
-/// Remove `server.json` under startup lock only if it still matches our `(pid, port)`
+/// Remove `server.json` under startup lock only if it still matches our `(pid, port, session_token)`
 /// so a shutting-down instance never deletes a newer instance's session file.
-pub fn remove_session_if_owned(repo_root: &Path, pid: u32, port: u16) {
+pub fn remove_session_if_owned(repo_root: &Path, pid: u32, port: u16, session_token: &str) {
     let Ok(_lock) = acquire_startup_lock(repo_root) else {
         return;
     };
     if let Some(current) = read_session(repo_root) {
-        if current.pid == pid && current.port == port {
+        if current.pid == pid
+            && current.port == port
+            && !session_token.is_empty()
+            && current.session_token == session_token
+        {
             remove_session(repo_root);
         }
     }
@@ -662,6 +666,36 @@ async fn local_http_request(
         .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
 }
 
+fn sanitize_diagnostic_text(raw: &str, max_len: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_len));
+    let mut skipped_esc = false;
+    for ch in raw.chars() {
+        if skipped_esc {
+            if ch.is_ascii_alphabetic() {
+                skipped_esc = false;
+            }
+            continue;
+        }
+        if ch == '\x1b' {
+            skipped_esc = true;
+            continue;
+        }
+        if ch.is_control() {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+        if out.len() >= max_len {
+            break;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn quote_cli_arg_safe(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
 pub fn check_version_compatibility(live: &LiveDaemonSession) -> Result<(), String> {
     match live.server_version.as_deref() {
         None => {
@@ -670,13 +704,15 @@ pub fn check_version_compatibility(live: &LiveDaemonSession) -> Result<(), Strin
             ));
         }
         Some(ver) if !is_valid_semver(ver) => {
+            let safe_ver = sanitize_diagnostic_text(ver, 64);
             return Err(format!(
-                "running PreBase server reported malformed version '{ver}'; installed CLI is {CLI_VERSION}"
+                "running PreBase server reported malformed version '{safe_ver}'; installed CLI is {CLI_VERSION}"
             ));
         }
         Some(ver) if ver != CLI_VERSION => {
+            let safe_ver = sanitize_diagnostic_text(ver, 64);
             return Err(format!(
-                "running PreBase server version '{ver}' does not match installed CLI version '{CLI_VERSION}'"
+                "running PreBase server version '{safe_ver}' does not match installed CLI version '{CLI_VERSION}'"
             ));
         }
         Some(_) => {}
@@ -700,24 +736,32 @@ pub fn format_version_mismatch_error(
     canonical_root: &Path,
     reason: &str,
 ) -> String {
-    let running_ver = live.server_version.as_deref().unwrap_or("unknown");
+    let running_ver = live
+        .server_version
+        .as_deref()
+        .map(|v| sanitize_diagnostic_text(v, 64))
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "unknown".to_string());
+    let safe_reason = sanitize_diagnostic_text(reason, 256);
+    let safe_root = quote_cli_arg_safe(&canonical_root.display().to_string());
     format!(
-        "Cannot reuse running PreBase server for '{}' (PID {}, port {}): {}.\n  Running server version:   {}\n  Installed CLI version:    {}\n  Stop the old server first, then start the updated version:\n    prebase stop \"{}\"\n    prebase map \"{}\"",
-        canonical_root.display(),
+        "Cannot reuse running PreBase server for {} (PID {}, port {}): {}.\n  Running server version:   {}\n  Installed CLI version:    {}\n  Stop the old server first, then start the updated version:\n    prebase stop {}\n    prebase map {}",
+        safe_root,
         live.session.pid,
         live.session.port,
-        reason,
+        safe_reason,
         running_ver,
         CLI_VERSION,
-        canonical_root.display(),
-        canonical_root.display(),
+        safe_root,
+        safe_root,
     )
 }
 
 pub fn format_unreachable_session_error(session: &DaemonSession, reason: &str) -> String {
+    let safe_reason = sanitize_diagnostic_text(reason, 256);
     format!(
         "Existing PreBase server (PID {}, port {}) is temporarily unreachable: {}.\n  Refusing to discard session or spawn a duplicate server.\n  Wait and retry 'prebase status', or stop it via 'prebase stop' (or Ctrl+C if running in foreground).",
-        session.pid, session.port, reason
+        session.pid, session.port, safe_reason
     )
 }
 
@@ -726,6 +770,8 @@ enum ProcessLiveness {
     Alive,
     Dead,
     PermissionDenied,
+    #[cfg(windows)]
+    Indeterminate,
 }
 
 /// Probe stored session against OS process liveness and the running server's
@@ -785,9 +831,16 @@ pub async fn probe_live_session_with_timeout(
                         server_protocol_version: id.protocol_version,
                     });
                 }
+                // Authenticated response explicitly identifies a different server/repo/pid/port.
+                remove_session(repo_root);
+                return SessionProbe::None;
             }
-            remove_session(repo_root);
-            SessionProbe::None
+            // Malformed HTTP 200 payload from an endpoint that did not reject our token:
+            // preserve server.json and fail closed rather than risking duplicate startup.
+            SessionProbe::Unreachable {
+                reason: "PreBase server returned malformed HTTP 200 identity payload".to_string(),
+                session,
+            }
         }
         Ok((401 | 403, _)) => {
             remove_session(repo_root);
@@ -842,7 +895,7 @@ pub async fn probe_live_session(repo_root: &Path, expected_repo_id: &str) -> Ses
 
 /// Compatibility helper returning the live `DaemonSession` only when an authenticated
 /// server is active (regardless of version; compatibility is checked separately).
-#[allow(dead_code)]
+#[cfg(test)]
 pub async fn validate_live_session(
     repo_root: &Path,
     expected_repo_id: &str,
@@ -977,8 +1030,7 @@ fn probe_process_liveness(pid: u32) -> ProcessLiveness {
     }
 }
 
-#[cfg(unix)]
-#[allow(dead_code)]
+#[cfg(all(unix, test))]
 pub fn is_process_running(pid: u32) -> bool {
     probe_process_liveness(pid) == ProcessLiveness::Alive
 }
@@ -1024,74 +1076,6 @@ fn is_definitely_unrelated_process(pid: u32) -> bool {
         }
     }
     false
-}
-
-#[cfg(unix)]
-#[allow(dead_code)]
-pub fn is_prebase_process(pid: u32) -> bool {
-    if probe_process_liveness(pid) != ProcessLiveness::Alive {
-        return false;
-    }
-    if let Ok(output) = std::process::Command::new("ps")
-        .env("LC_ALL", "C")
-        .args(["-p", &pid.to_string(), "-o", "comm="])
-        .output()
-    {
-        if output.status.success() {
-            let comm = String::from_utf8_lossy(&output.stdout);
-            return is_prebase_comm(&comm);
-        }
-    }
-    false
-}
-
-#[cfg(unix)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct UnixProcessIdentity {
-    uid: u32,
-    lstart: String,
-    comm: String,
-}
-
-#[cfg(unix)]
-fn capture_unix_process_identity(pid: u32) -> Option<UnixProcessIdentity> {
-    if !is_valid_pid(pid) {
-        return None;
-    }
-    let uid_out = std::process::Command::new("ps")
-        .env("LC_ALL", "C")
-        .args(["-p", &pid.to_string(), "-o", "uid="])
-        .output()
-        .ok()?;
-    let lstart_out = std::process::Command::new("ps")
-        .env("LC_ALL", "C")
-        .args(["-p", &pid.to_string(), "-o", "lstart="])
-        .output()
-        .ok()?;
-    let comm_out = std::process::Command::new("ps")
-        .env("LC_ALL", "C")
-        .args(["-p", &pid.to_string(), "-o", "comm="])
-        .output()
-        .ok()?;
-    if !uid_out.status.success() || !lstart_out.status.success() || !comm_out.status.success() {
-        return None;
-    }
-    let uid: u32 = String::from_utf8_lossy(&uid_out.stdout)
-        .trim()
-        .parse()
-        .ok()?;
-    let current_uid = unsafe { libc::geteuid() } as u32;
-    if uid != current_uid {
-        return None;
-    }
-    let lstart = String::from_utf8_lossy(&lstart_out.stdout)
-        .trim()
-        .to_string();
-    let comm = String::from_utf8_lossy(&comm_out.stdout).trim().to_string();
-    if lstart.is_empty() || !is_prebase_comm(&comm) {
-        return None;
-    }
-    Some(UnixProcessIdentity { uid, lstart, comm })
 }
 
 #[cfg(windows)]
@@ -1260,7 +1244,8 @@ struct OwnedProcessHandle(isize);
 impl OwnedProcessHandle {
     fn open_verified(pid: u32) -> Result<Option<Self>, String> {
         use windows_sys::Win32::Foundation::{
-            CloseHandle, GetLastError, ERROR_ACCESS_DENIED, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+            CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0,
+            WAIT_TIMEOUT,
         };
         use windows_sys::Win32::System::Threading::{
             OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject,
@@ -1280,7 +1265,12 @@ impl OwnedProcessHandle {
                 if err == ERROR_ACCESS_DENIED {
                     return Err("Access denied opening PreBase server process handle".into());
                 }
-                return Ok(None);
+                if err == ERROR_INVALID_PARAMETER {
+                    return Ok(None);
+                }
+                return Err(format!(
+                    "Failed to open PreBase server process handle for PID {pid} (Windows error {err})"
+                ));
             }
             let wait = WaitForSingleObject(handle, 0);
             if wait == WAIT_OBJECT_0 {
@@ -1336,7 +1326,8 @@ impl Drop for OwnedProcessHandle {
 #[cfg(windows)]
 fn probe_process_liveness(pid: u32) -> ProcessLiveness {
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, WAIT_TIMEOUT,
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0,
+        WAIT_TIMEOUT,
     };
     use windows_sys::Win32::System::Threading::{
         OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
@@ -1351,17 +1342,23 @@ fn probe_process_liveness(pid: u32) -> ProcessLiveness {
             pid,
         );
         if handle.is_null() {
-            if GetLastError() == ERROR_ACCESS_DENIED {
+            let err = GetLastError();
+            if err == ERROR_ACCESS_DENIED {
                 return ProcessLiveness::PermissionDenied;
             }
-            return ProcessLiveness::Dead;
+            if err == ERROR_INVALID_PARAMETER {
+                return ProcessLiveness::Dead;
+            }
+            return ProcessLiveness::Indeterminate;
         }
-        let alive = WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
+        let wait = WaitForSingleObject(handle, 0);
         CloseHandle(handle);
-        if alive {
+        if wait == WAIT_TIMEOUT {
             ProcessLiveness::Alive
-        } else {
+        } else if wait == WAIT_OBJECT_0 {
             ProcessLiveness::Dead
+        } else {
+            ProcessLiveness::Indeterminate
         }
     }
 }
@@ -1401,14 +1398,12 @@ fn is_definitely_unrelated_process(pid: u32) -> bool {
     }
 }
 
-#[cfg(windows)]
-#[allow(dead_code)]
+#[cfg(all(windows, test))]
 pub fn is_process_running(pid: u32) -> bool {
     probe_process_liveness(pid) == ProcessLiveness::Alive
 }
 
-#[cfg(windows)]
-#[allow(dead_code)]
+#[cfg(all(windows, test))]
 pub fn is_prebase_process(pid: u32) -> bool {
     if probe_process_liveness(pid) != ProcessLiveness::Alive {
         return false;
@@ -1427,30 +1422,6 @@ fn probe_process_liveness(pid: u32) -> ProcessLiveness {
 
 #[cfg(not(any(unix, windows)))]
 fn is_definitely_unrelated_process(_pid: u32) -> bool {
-    false
-}
-
-#[cfg(not(any(unix, windows)))]
-pub fn is_process_running(pid: u32) -> bool {
-    is_valid_pid(pid)
-}
-
-#[cfg(not(any(unix, windows)))]
-pub fn is_prebase_process(pid: u32) -> bool {
-    is_valid_pid(pid)
-}
-
-#[cfg(unix)]
-pub fn terminate_process(pid: u32) -> bool {
-    if !is_valid_pid(pid) {
-        return false;
-    }
-    let res = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
-    res == 0
-}
-
-#[cfg(not(any(unix, windows)))]
-pub fn terminate_process(_pid: u32) -> bool {
     false
 }
 
@@ -1598,9 +1569,6 @@ pub async fn run_stop(
                 }
             };
 
-            #[cfg(unix)]
-            let unix_identity = capture_unix_process_identity(s.pid);
-
             // Release startup lock before waiting for the server process to exit so
             // the server's own `remove_session_if_owned()` cannot deadlock on `server.lock`.
             drop(lock);
@@ -1611,27 +1579,12 @@ pub async fn run_stop(
             let stopped = {
                 let mut exited = false;
                 if shutdown_ok {
-                    for _ in 0..30 {
+                    // Authenticated HTTP shutdown only; never fall back to kill-by-PID (TOCTOU).
+                    for _ in 0..50 {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                         if has_process_exited(s.pid) {
                             exited = true;
                             break;
-                        }
-                    }
-                    // Fallback SIGTERM only when authenticated process start identity still matches
-                    if !exited {
-                        if let Some(ref captured) = unix_identity {
-                            if capture_unix_process_identity(s.pid).as_ref() == Some(captured)
-                                && terminate_process(s.pid)
-                            {
-                                for _ in 0..30 {
-                                    tokio::time::sleep(Duration::from_millis(100)).await;
-                                    if has_process_exited(s.pid) {
-                                        exited = true;
-                                        break;
-                                    }
-                                }
-                            }
                         }
                     }
                 }
@@ -1644,7 +1597,7 @@ pub async fn run_stop(
                     false
                 } else {
                     match win_handle {
-                        None => true,
+                        None => probe_process_liveness(s.pid) == ProcessLiveness::Dead,
                         Some(handle) => tokio::task::spawn_blocking(move || {
                             handle.wait_for_exit(Duration::from_secs(10))
                         })
@@ -1655,29 +1608,7 @@ pub async fn run_stop(
             };
 
             #[cfg(not(any(unix, windows)))]
-            let stopped = {
-                let mut exited = false;
-                if shutdown_ok {
-                    for _ in 0..30 {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                        if local_http_request(
-                            s.port,
-                            "GET",
-                            "/api/v1/server/identity",
-                            &s.session_token,
-                            None,
-                            Duration::from_millis(200),
-                        )
-                        .await
-                        .is_err()
-                        {
-                            exited = true;
-                            break;
-                        }
-                    }
-                }
-                exited
-            };
+            let stopped = false;
 
             if !stopped {
                 let reason = if !shutdown_ok {
@@ -1701,7 +1632,7 @@ pub async fn run_stop(
                 );
             }
 
-            remove_session_if_owned(canonical_root, s.pid, s.port);
+            remove_session_if_owned(canonical_root, s.pid, s.port, &s.session_token);
             if json {
                 println!(
                     "{}",
@@ -1790,10 +1721,12 @@ mod tests {
         assert_eq!(loaded.session_token, "secret-tok");
         assert!(loaded.watch_filesystem);
 
-        // remove_session_if_owned does not remove if pid/port mismatch
-        remove_session_if_owned(&root, 99999, 8888);
+        // remove_session_if_owned requires matching pid, port, and session_token
+        remove_session_if_owned(&root, 99999, 8888, "secret-tok");
         assert!(get_session_file(&root).exists());
-        remove_session_if_owned(&root, 12345, 8888);
+        remove_session_if_owned(&root, 12345, 8888, "wrong-tok");
+        assert!(get_session_file(&root).exists());
+        remove_session_if_owned(&root, 12345, 8888, "secret-tok");
         assert!(!get_session_file(&root).exists());
     }
 
@@ -2178,8 +2111,6 @@ mod tests {
         // PID sign/group guard
         assert!(!is_process_running(0));
         assert!(!is_process_running(u32::MAX));
-        assert!(!terminate_process(0));
-        assert!(!terminate_process(u32::MAX));
     }
 
     #[cfg(windows)]
@@ -2592,6 +2523,63 @@ mod tests {
         let stop_err = run_stop(&root, "repo-cmd", true).await.unwrap_err();
         assert!(stop_err.to_string().contains("not acknowledged"));
         assert!(get_session_file(&root).exists());
+        let _ = stop_tx.send(());
+    }
+
+    #[test]
+    fn test_diagnostic_sanitization_and_safe_quoting() {
+        let dirty = "\x1b[31m0.1.0\r\nFAKE\x07";
+        let clean = sanitize_diagnostic_text(dirty, 64);
+        assert!(!clean.contains('\x1b'));
+        assert!(!clean.contains('\r'));
+        assert!(!clean.contains('\n'));
+        assert!(!clean.contains('\x07'));
+        assert!(clean.contains("0.1.0"));
+        assert_eq!(sanitize_diagnostic_text(&"a".repeat(200), 64).len(), 64);
+        assert_eq!(quote_cli_arg_safe("/tmp/a'b $(id)"), "'/tmp/a'\\''b $(id)'");
+    }
+
+    #[tokio::test]
+    async fn test_probe_preserves_session_on_authenticated_malformed_200_json() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let pid = std::process::id();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    accept_res = listener.accept() => {
+                        if let Ok((mut stream, _)) = accept_res {
+                            let mut buf = [0u8; 2048];
+                            let _ = stream.read(&mut buf).await;
+                            let body = "{not-valid-json";
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            let _ = stream.shutdown().await;
+                        }
+                    }
+                }
+            }
+        });
+
+        save_session(&root, pid, port, "repo-mal", false, "tok-mal").unwrap();
+        let probe = probe_live_session(&root, "repo-mal").await;
+        assert!(
+            matches!(probe, SessionProbe::Unreachable { .. }),
+            "Expected malformed HTTP 200 to fail closed as Unreachable, got {probe:?}"
+        );
+        assert!(
+            get_session_file(&root).exists(),
+            "server.json must be preserved on malformed authenticated HTTP 200"
+        );
         let _ = stop_tx.send(());
     }
 }

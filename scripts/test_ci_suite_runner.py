@@ -31,7 +31,11 @@ import ci_suite_runner as csr  # noqa: E402
 EXPECTED_ALL_SUITE_IDS: frozenset[str] = frozenset(
     {
         "license-compliance",
+        "version-consistency",
         "distribution-self-test",
+        "release-artifacts-self-test",
+        "publish-preflight-self-test",
+        "csp-lint",
         "ci-runner-self-test",
         "release-binary-smoke",
         "cli-workflows",

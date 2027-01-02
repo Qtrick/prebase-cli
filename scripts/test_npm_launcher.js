@@ -83,15 +83,76 @@ function testPureLauncherLogic() {
   assert.match(missingOpt.error, /@prebase\/cli-darwin-arm64/);
 
   // 5. Missing binary inside installed platform package
+  const fakeLauncherPkg = JSON.stringify({
+    name: '@prebase/cli',
+    version: '0.1.0',
+    optionalDependencies: { '@prebase/cli-darwin-arm64': '0.1.0' },
+  });
   const missingBin = launcher.resolveNativeBinary({
     nodeVersion: '22.0.0',
     platform: 'darwin',
     arch: 'arm64',
+    launcherPkgJsonPath: '/tmp/launcher/package.json',
     resolvePkg: () => '/tmp/fake-pkg/package.json',
-    existsSync: () => false,
+    readFileSync: (p) =>
+      p === '/tmp/launcher/package.json'
+        ? fakeLauncherPkg
+        : JSON.stringify({ name: '@prebase/cli-darwin-arm64', version: '0.1.0' }),
+    lstatSync: () => {
+      throw new Error('ENOENT');
+    },
   });
   assert.equal(missingBin.ok, false);
   assert.match(missingBin.error, /expected native executable is missing/i);
+
+  // 6. F19: Native package version mismatch refused before execution
+  const versionMismatch = launcher.resolveNativeBinary({
+    nodeVersion: '22.0.0',
+    platform: 'darwin',
+    arch: 'arm64',
+    launcherPkgJsonPath: '/tmp/launcher/package.json',
+    resolvePkg: () => '/tmp/fake-pkg/package.json',
+    readFileSync: (p) =>
+      p === '/tmp/launcher/package.json'
+        ? fakeLauncherPkg
+        : JSON.stringify({ name: '@prebase/cli-darwin-arm64', version: '0.0.9' }),
+    lstatSync: () => ({ isFile: () => true }),
+  });
+  assert.equal(versionMismatch.ok, false);
+  assert.match(versionMismatch.error, /version mismatch/i);
+  assert.match(versionMismatch.error, /0\.0\.9/);
+  assert.match(versionMismatch.error, /0\.1\.0/);
+
+  // 7. F19: Native package name mismatch & non-regular binary refused
+  const nameMismatch = launcher.resolveNativeBinary({
+    nodeVersion: '22.0.0',
+    platform: 'darwin',
+    arch: 'arm64',
+    launcherPkgJsonPath: '/tmp/launcher/package.json',
+    resolvePkg: () => '/tmp/fake-pkg/package.json',
+    readFileSync: (p) =>
+      p === '/tmp/launcher/package.json'
+        ? fakeLauncherPkg
+        : JSON.stringify({ name: '@prebase/cli-linux-x64-gnu', version: '0.1.0' }),
+    lstatSync: () => ({ isFile: () => true }),
+  });
+  assert.equal(nameMismatch.ok, false);
+  assert.match(nameMismatch.error, /name.*does not match/i);
+
+  const nonRegularBin = launcher.resolveNativeBinary({
+    nodeVersion: '22.0.0',
+    platform: 'darwin',
+    arch: 'arm64',
+    launcherPkgJsonPath: '/tmp/launcher/package.json',
+    resolvePkg: () => '/tmp/fake-pkg/package.json',
+    readFileSync: (p) =>
+      p === '/tmp/launcher/package.json'
+        ? fakeLauncherPkg
+        : JSON.stringify({ name: '@prebase/cli-darwin-arm64', version: '0.1.0' }),
+    lstatSync: () => ({ isFile: () => false }),
+  });
+  assert.equal(nonRegularBin.ok, false);
+  assert.match(nonRegularBin.error, /not a regular file/i);
 }
 
 async function testInstalledArgForwardingAndSignalCleanup() {

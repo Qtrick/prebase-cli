@@ -134,7 +134,31 @@ function resolveNativeBinary(opts = {}) {
   const { target } = support;
 
   const resolvePkg = opts.resolvePkg || ((id) => require.resolve(id));
-  const existsSync = opts.existsSync || fs.existsSync;
+  const readFileSync = opts.readFileSync || ((p) => fs.readFileSync(p, 'utf8'));
+  const lstatSync = opts.lstatSync || ((p) => fs.lstatSync(p));
+  const launcherPkgJsonPath = opts.launcherPkgJsonPath || path.join(__dirname, '..', 'package.json');
+
+  let expectedVersion = null;
+  try {
+    const launcherPkg = JSON.parse(readFileSync(launcherPkgJsonPath));
+    const optDeps = launcherPkg && launcherPkg.optionalDependencies;
+    if (!optDeps || typeof optDeps !== 'object' || typeof optDeps[target.pkg] !== 'string') {
+      return {
+        ok: false,
+        error:
+          `prebase: launcher package manifest is missing optionalDependencies['${target.pkg}'].\n` +
+          'Reinstall with: npm install -g @prebase/cli',
+      };
+    }
+    expectedVersion = optDeps[target.pkg];
+  } catch (err) {
+    return {
+      ok: false,
+      error:
+        `prebase: failed to read launcher package metadata (${err.message}).\n` +
+        'Reinstall with: npm install -g @prebase/cli',
+    };
+  }
 
   let pkgJsonPath;
   try {
@@ -149,8 +173,50 @@ function resolveNativeBinary(opts = {}) {
     };
   }
 
-  const binPath = path.join(path.dirname(pkgJsonPath), 'bin', target.bin);
-  if (!existsSync(binPath)) {
+  let nativePkg;
+  try {
+    nativePkg = JSON.parse(readFileSync(pkgJsonPath));
+  } catch (err) {
+    return {
+      ok: false,
+      error:
+        `prebase: failed to read metadata for installed native package '${target.pkg}' (${err.message}).\n` +
+        'Reinstall with: npm install -g @prebase/cli',
+    };
+  }
+
+  if (!nativePkg || nativePkg.name !== target.pkg) {
+    return {
+      ok: false,
+      error:
+        `prebase: resolved package name '${nativePkg && nativePkg.name}' does not match expected '${target.pkg}'.\n` +
+        'Reinstall with: npm install -g @prebase/cli',
+    };
+  }
+
+  if (nativePkg.version !== expectedVersion) {
+    return {
+      ok: false,
+      error:
+        `prebase: native package '${target.pkg}' version mismatch (installed ${nativePkg.version}, expected ${expectedVersion}).\n` +
+        `Reinstall with: npm install -g @prebase/cli@${expectedVersion}`,
+    };
+  }
+
+  const pkgRoot = path.dirname(pkgJsonPath);
+  const binPath = path.join(pkgRoot, 'bin', target.bin);
+  const rel = path.relative(pkgRoot, binPath);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    return {
+      ok: false,
+      error: `prebase: resolved binary path escaped package directory for '${target.pkg}'.`,
+    };
+  }
+
+  let binStat;
+  try {
+    binStat = lstatSync(binPath);
+  } catch {
     return {
       ok: false,
       error:
@@ -159,7 +225,16 @@ function resolveNativeBinary(opts = {}) {
     };
   }
 
-  return { ok: true, binPath, pkg: target.pkg };
+  if (!binStat.isFile()) {
+    return {
+      ok: false,
+      error:
+        `prebase: expected native executable in '${target.pkg}' is not a regular file.\n` +
+        'Reinstall @prebase/cli to restore the native binary.',
+    };
+  }
+
+  return { ok: true, binPath, pkg: target.pkg, version: nativePkg.version };
 }
 
 function main() {

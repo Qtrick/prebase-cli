@@ -28,9 +28,12 @@ import hashlib
 import json
 import math
 import pathlib
+import re
 import shutil
+import struct
 import sys
 import tempfile
+import zlib
 from typing import Any
 
 ROOT_DIR = pathlib.Path(__file__).resolve().parent.parent
@@ -76,14 +79,101 @@ def _require_nonempty_str(obj: dict[str, Any], key: str, context: str) -> str:
     return val
 
 
+def _require_exact_int_zero(obj: dict[str, Any], key: str, context: str) -> int:
+    val = obj.get(key)
+    if isinstance(val, bool) or not isinstance(val, int) or val != 0:
+        raise ValueError(f"{context}: expected integer 0 for {key}, got {val!r}")
+    return val
+
+
+def _require_hex_digest(val: Any, length: int, label: str) -> str:
+    if not isinstance(val, str) or not re.fullmatch(rf"[0-9a-f]{{{length}}}", val):
+        raise ValueError(f"{label}: expected lowercase {length}-hex digest, got {val!r}")
+    return val
+
+
+def _validate_png_ihdr(png_bytes: bytes, path: pathlib.Path) -> None:
+    if len(png_bytes) < 33 or not png_bytes.startswith(PNG_MAGIC):
+        raise ValueError(f"Invalid or empty PNG screenshot in {path}")
+    chunk_len = struct.unpack(">I", png_bytes[8:12])[0]
+    chunk_type = png_bytes[12:16]
+    if chunk_len != 13 or chunk_type != b"IHDR":
+        raise ValueError(f"Invalid PNG IHDR chunk in {path}")
+    ihdr_data = png_bytes[16:29]
+    stored_crc = struct.unpack(">I", png_bytes[29:33])[0]
+    computed_crc = zlib.crc32(chunk_type + ihdr_data) & 0xFFFFFFFF
+    if stored_crc != computed_crc:
+        raise ValueError(f"Corrupt PNG IHDR CRC in {path}")
+    width, height = struct.unpack(">II", ihdr_data[:8])
+    if width < 100 or height < 100 or width > 10000 or height > 10000:
+        raise ValueError(f"Invalid PNG dimensions ({width}x{height}) in {path}")
+
+
+def stage_lane_rehearsal_proof(
+    *,
+    receipt_json: pathlib.Path,
+    screenshot_dir: pathlib.Path,
+    out_dir: pathlib.Path,
+    lane: str,
+) -> dict[str, Any]:
+    """Stage exactly one flat directory holding the lane receipt JSON and 3 validated PNGs."""
+    if lane not in EXPECTED_LANES:
+        raise ValueError(f"Unknown rehearsal lane: {lane!r}")
+    if out_dir.exists() or out_dir.is_symlink():
+        raise ValueError(f"Refusing to overwrite existing lane proof directory: {out_dir}")
+    receipt_name = f"npm-rehearsal-{lane}.json"
+    if not receipt_json.is_file() or receipt_json.is_symlink():
+        raise FileNotFoundError(f"Missing rehearsal receipt JSON: {receipt_json}")
+    if not screenshot_dir.is_dir() or screenshot_dir.is_symlink():
+        raise FileNotFoundError(f"Missing rehearsal screenshot directory: {screenshot_dir}")
+
+    receipt_raw = receipt_json.read_bytes()
+    rec = gd.load_strict_json(receipt_raw, str(receipt_json))
+    if not isinstance(rec, dict) or rec.get("passed") is not True:
+        raise ValueError(f"{lane}: refusing to stage non-passing rehearsal receipt")
+
+    actual_shots = sorted(screenshot_dir.iterdir(), key=lambda p: p.name)
+    for ent in actual_shots:
+        if ent.is_symlink() or not ent.is_file():
+            raise ValueError(f"{lane}: forbidden non-file or symlink in screenshot dir: {ent.name}")
+    if {p.name for p in actual_shots} != set(REQUIRED_SCREENSHOTS):
+        raise ValueError(
+            f"{lane}: unexpected screenshots in {screenshot_dir}: "
+            f"{sorted(p.name for p in actual_shots)} != {sorted(REQUIRED_SCREENSHOTS)}"
+        )
+
+    out_dir.mkdir(parents=True)
+    files_meta: dict[str, dict[str, Any]] = {}
+    shutil.copy2(receipt_json, out_dir / receipt_name)
+    files_meta[receipt_name] = {
+        "size_bytes": len(receipt_raw),
+        "sha256": hashlib.sha256(receipt_raw).hexdigest(),
+    }
+    for png_name in REQUIRED_SCREENSHOTS:
+        src = screenshot_dir / png_name
+        png_bytes = src.read_bytes()
+        _validate_png_ihdr(png_bytes, src)
+        dst = out_dir / png_name
+        shutil.copy2(src, dst)
+        files_meta[png_name] = {
+            "size_bytes": len(png_bytes),
+            "sha256": hashlib.sha256(png_bytes).hexdigest(),
+        }
+    return {"lane": lane, "out_dir": str(out_dir), "files": files_meta}
+
+
 def verify_release_gate_bundle(
     audit_root: pathlib.Path,
     *,
     expected_sha: str,
     expected_version: str,
     allow_release_assets: bool = False,
+    expected_run_id: int | None = None,
+    expected_run_attempt: int | None = None,
+    expected_event: str | None = None,
     source_root: pathlib.Path = ROOT_DIR,
 ) -> dict[str, Any]:
+    _require_hex_digest(expected_sha, 40, "expected_sha")
     if not audit_root.is_dir():
         raise FileNotFoundError(f"Gate audit root not found: {audit_root}")
 
@@ -143,9 +233,8 @@ def verify_release_gate_bundle(
             )
 
         for png_name in REQUIRED_SCREENSHOTS:
-            png_bytes = (lane_dir / png_name).read_bytes()
-            if len(png_bytes) < 128 or not png_bytes.startswith(PNG_MAGIC):
-                raise ValueError(f"Invalid or empty PNG screenshot in {lane_dir / png_name}")
+            png_path = lane_dir / png_name
+            _validate_png_ihdr(png_path.read_bytes(), png_path)
 
         receipt_path = lane_dir / receipt_name
         receipt_raw = receipt_path.read_bytes()
@@ -154,7 +243,7 @@ def verify_release_gate_bundle(
             raise ValueError(f"Reused identical receipt detected across lanes ({lane})")
         seen_receipt_digests.add(receipt_digest)
 
-        rec = json.loads(receipt_raw.decode("utf-8"))
+        rec = gd.load_strict_json(receipt_raw, str(receipt_path))
         if not isinstance(rec, dict):
             raise ValueError(f"{lane}: receipt JSON must be an object")
 
@@ -163,10 +252,13 @@ def verify_release_gate_bundle(
             raise ValueError(f"{lane}: phase must be 'complete', got {rec.get('phase')!r}")
         if rec.get("rehearsal_mode") != "release_manifest":
             raise ValueError(f"{lane}: rehearsal_mode must be 'release_manifest', got {rec.get('rehearsal_mode')!r}")
-        if rec.get("source_commit") != expected_sha or rec.get("expected_sha") != expected_sha:
-            raise ValueError(f"{lane}: commit SHA mismatch: {rec.get('source_commit')!r} / {rec.get('expected_sha')!r}")
+        src_sha = _require_hex_digest(rec.get("source_commit"), 40, f"{lane}.source_commit")
+        exp_sha = _require_hex_digest(rec.get("expected_sha"), 40, f"{lane}.expected_sha")
+        if src_sha != expected_sha or exp_sha != expected_sha:
+            raise ValueError(f"{lane}: commit SHA mismatch: {src_sha!r} / {exp_sha!r}")
         if rec.get("expected_version") != expected_version:
             raise ValueError(f"{lane}: expected_version {rec.get('expected_version')!r} != {expected_version!r}")
+        _require_hex_digest(rec.get("manifest_sha256"), 64, f"{lane}.manifest_sha256")
         if rec.get("manifest_sha256") != manifest_sha256:
             raise ValueError(f"{lane}: manifest_sha256 {rec.get('manifest_sha256')!r} != {manifest_sha256!r}")
         if rec.get("target_triple") != expected_triple:
@@ -174,12 +266,30 @@ def verify_release_gate_bundle(
         if rec.get("error") is not None:
             raise ValueError(f"{lane}: expected error === None, got {rec.get('error')!r}")
 
+        if expected_run_id is not None or expected_run_attempt is not None or expected_event is not None:
+            rb = rec.get("run_binding")
+            if not isinstance(rb, dict):
+                raise ValueError(f"{lane}: missing run_binding object")
+            if expected_run_id is not None and (isinstance(rb.get("run_id"), bool) or rb.get("run_id") != expected_run_id):
+                raise ValueError(f"{lane}: run_binding.run_id {rb.get('run_id')!r} != {expected_run_id!r}")
+            if expected_run_attempt is not None and (
+                isinstance(rb.get("run_attempt"), bool) or rb.get("run_attempt") != expected_run_attempt
+            ):
+                raise ValueError(f"{lane}: run_binding.run_attempt {rb.get('run_attempt')!r} != {expected_run_attempt!r}")
+            if expected_event is not None and rb.get("event") != expected_event:
+                raise ValueError(f"{lane}: run_binding.event {rb.get('event')!r} != {expected_event!r}")
+
         elapsed = _require_finite_positive_number(rec, "elapsed_seconds", lane)
 
-        expected_bin_sha = manifest["targets"][expected_triple]["binary_sha256"]
-        if rec.get("installed_binary_sha256") != expected_bin_sha:
+        expected_bin_sha = _require_hex_digest(
+            manifest["targets"][expected_triple]["binary_sha256"], 64, f"{lane}.manifest_binary_sha256"
+        )
+        installed_bin_sha = _require_hex_digest(
+            rec.get("installed_binary_sha256"), 64, f"{lane}.installed_binary_sha256"
+        )
+        if installed_bin_sha != expected_bin_sha:
             raise ValueError(
-                f"{lane}: installed_binary_sha256 {rec.get('installed_binary_sha256')!r} != {expected_bin_sha!r}"
+                f"{lane}: installed_binary_sha256 {installed_bin_sha!r} != {expected_bin_sha!r}"
             )
 
         auth_pkgs = rec.get("authoritative_npm_packages")
@@ -200,11 +310,12 @@ def verify_release_gate_bundle(
         if not isinstance(bc, dict):
             raise ValueError(f"{lane}: missing browser_check object")
         _require_bool_true(bc, "passed", f"{lane}.browser_check")
-        if bc.get("page_errors") != 0 or bc.get("console_errors") != 0:
-            raise ValueError(f"{lane}: browser errors non-zero: {bc}")
-        if not isinstance(bc.get("network_files"), int) or bc["network_files"] < 2:
-            raise ValueError(f"{lane}: browser_check.network_files invalid: {bc.get('network_files')!r}")
-        _require_nonempty_str(bc, "inspected_commit_sha", f"{lane}.browser_check")
+        _require_exact_int_zero(bc, "page_errors", f"{lane}.browser_check")
+        _require_exact_int_zero(bc, "console_errors", f"{lane}.browser_check")
+        net_files = bc.get("network_files")
+        if isinstance(net_files, bool) or not isinstance(net_files, int) or net_files < 2:
+            raise ValueError(f"{lane}: browser_check.network_files invalid: {net_files!r}")
+        _require_hex_digest(bc.get("inspected_commit_sha"), 40, f"{lane}.browser_check.inspected_commit_sha")
         if bc.get("analysis_cov_total") != "2 discovered":
             raise ValueError(f"{lane}: unexpected analysis_cov_total: {bc.get('analysis_cov_total')!r}")
 
@@ -225,14 +336,24 @@ def verify_release_gate_bundle(
                 raise ValueError(f"{lane}: upgrade versions mismatch: {up}")
             _require_bool_true(up, "pin_rollback_verified", f"{lane}.upgrade_rehearsal")
             _require_bool_true(up, "stop_before_replace_verified", f"{lane}.upgrade_rehearsal")
-            v2_sha = _require_nonempty_str(up, "v2_binary_sha256", f"{lane}.upgrade_rehearsal")
+            _require_bool_true(up, "old_process_exited_before_b_start", f"{lane}.upgrade_rehearsal")
+            _require_bool_true(up, "replacement_verified", f"{lane}.upgrade_rehearsal")
+            v2_sha = _require_hex_digest(
+                up.get("v2_binary_sha256"), 64, f"{lane}.upgrade_rehearsal.v2_binary_sha256"
+            )
             if v2_sha == expected_bin_sha:
                 raise ValueError(f"{lane}: upgrade v2_binary_sha256 must differ from v1 binary_sha256")
-            if up.get("pinned_v1_binary_sha256") != expected_bin_sha:
+            pinned_sha = _require_hex_digest(
+                up.get("pinned_v1_binary_sha256"), 64, f"{lane}.upgrade_rehearsal.pinned_v1_binary_sha256"
+            )
+            if pinned_sha != expected_bin_sha:
                 raise ValueError(f"{lane}: pinned_v1_binary_sha256 mismatch")
             if lane == "linux-x64":
                 _require_bool_true(up, "live_mismatch_refused", f"{lane}.upgrade_rehearsal")
+                if up.get("old_process_exited_before_replace") is not False:
+                    raise ValueError(f"{lane}: old_process_exited_before_replace must be False on Unix live-mismatch lane")
             if lane == "windows-x64":
+                _require_bool_true(up, "old_process_exited_before_replace", f"{lane}.upgrade_rehearsal")
                 _require_bool_true(up, "windows_exe_unlock_verified", f"{lane}.upgrade_rehearsal")
 
         lane_summaries[lane] = {
@@ -288,9 +409,9 @@ def stage_draft_release_files(
                     f"Archive {triple} {field} mismatch against manifest: {asset_rec[field]} != {manifest_target[field]}"
                 )
 
-    if staging_dir.exists():
-        shutil.rmtree(staging_dir)
-    staging_dir.mkdir(parents=True)
+    if staging_dir.is_symlink() or (staging_dir.exists() and (not staging_dir.is_dir() or any(staging_dir.iterdir()))):
+        raise ValueError(f"Refusing to overwrite non-empty or symlinked staging directory: {staging_dir}")
+    staging_dir.mkdir(parents=True, exist_ok=True)
 
     staged_files: dict[str, dict[str, Any]] = {}
 
@@ -328,6 +449,15 @@ def stage_draft_release_files(
         "manifest_sha256": manifest_sha256,
         "staged_files": staged_files,
     }
+
+
+def _make_valid_png_bytes(width: int = 1280, height: int = 800) -> bytes:
+    ihdr_data = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    ihdr_crc = zlib.crc32(b"IHDR" + ihdr_data) & 0xFFFFFFFF
+    ihdr = struct.pack(">I", 13) + b"IHDR" + ihdr_data + struct.pack(">I", ihdr_crc)
+    idat = struct.pack(">I", 0) + b"IDAT" + struct.pack(">I", zlib.crc32(b"IDAT") & 0xFFFFFFFF)
+    iend = struct.pack(">I", 0) + b"IEND" + struct.pack(">I", zlib.crc32(b"IEND") & 0xFFFFFFFF)
+    return PNG_MAGIC + ihdr + idat + iend
 
 
 def _make_valid_gate_fixture(tmp_path: pathlib.Path) -> tuple[pathlib.Path, str, str]:
@@ -391,7 +521,7 @@ def _make_valid_gate_fixture(tmp_path: pathlib.Path) -> tuple[pathlib.Path, str,
         lane_dir = audit_root / f"npm-rehearsal-{lane}"
         lane_dir.mkdir(parents=True)
         for png_name in REQUIRED_SCREENSHOTS:
-            (lane_dir / png_name).write_bytes(PNG_MAGIC + b"\x00" * 160)
+            (lane_dir / png_name).write_bytes(_make_valid_png_bytes())
         bin_sha = collected[triple]["binary_sha256"]
         rec: dict[str, Any] = {
             "passed": True,
@@ -403,6 +533,7 @@ def _make_valid_gate_fixture(tmp_path: pathlib.Path) -> tuple[pathlib.Path, str,
             "expected_sha": sha,
             "target_triple": triple,
             "expected_version": version,
+            "run_binding": {"run_id": 1003, "run_attempt": 1, "event": "push"},
             "elapsed_seconds": 12.5 + idx,
             "authoritative_npm_packages": auth_pkgs,
             "installed_binary_sha256": bin_sha,
@@ -427,6 +558,9 @@ def _make_valid_gate_fixture(tmp_path: pathlib.Path) -> tuple[pathlib.Path, str,
                     "v2_binary_sha256": f"{idx:064x}".replace("0", "f"),
                     "pin_rollback_verified": True,
                     "pinned_v1_binary_sha256": bin_sha,
+                    "old_process_exited_before_replace": lane == "windows-x64",
+                    "old_process_exited_before_b_start": True,
+                    "replacement_verified": True,
                     "stop_before_replace_verified": True,
                     "live_mismatch_refused": lane == "linux-x64",
                     "windows_exe_unlock_verified": lane == "windows-x64",
@@ -578,7 +712,7 @@ def run_self_test() -> None:
             d["browser_check"]["console_errors"] = 1
             p.write_text(json.dumps(d), encoding="utf-8")
 
-        with_cloned_audit(mutate_browser_console_err, "browser errors non-zero")
+        with_cloned_audit(mutate_browser_console_err, "expected integer 0 for console_errors")
 
         def mutate_linux_live_mismatch(c: pathlib.Path) -> None:
             p = c / "npm-rehearsal-linux-x64" / "npm-rehearsal-linux-x64.json"
@@ -592,6 +726,108 @@ def run_self_test() -> None:
             (c / "npm-rehearsal-macos-arm64" / "installed_npm_analysis_1280.png").write_bytes(b"NOT_A_PNG" * 32)
 
         with_cloned_audit(mutate_corrupt_png, "Invalid or empty PNG screenshot")
+
+        # F17: Magic-only PNG, bool page_errors=False, invalid commit SHA, invalid v2 binary SHA, dup keys, NaN
+        def mutate_magic_only_png(c: pathlib.Path) -> None:
+            (c / "npm-rehearsal-macos-arm64" / "installed_npm_analysis_1280.png").write_bytes(PNG_MAGIC + b"\x00" * 160)
+
+        with_cloned_audit(mutate_magic_only_png, "Invalid PNG IHDR")
+
+        def mutate_bool_page_errors(c: pathlib.Path) -> None:
+            p = c / "npm-rehearsal-linux-x64" / "npm-rehearsal-linux-x64.json"
+            d = json.loads(p.read_text(encoding="utf-8"))
+            d["browser_check"]["page_errors"] = False
+            p.write_text(json.dumps(d), encoding="utf-8")
+
+        with_cloned_audit(mutate_bool_page_errors, "expected integer 0 for page_errors")
+
+        def mutate_bad_inspected_sha(c: pathlib.Path) -> None:
+            p = c / "npm-rehearsal-linux-x64" / "npm-rehearsal-linux-x64.json"
+            d = json.loads(p.read_text(encoding="utf-8"))
+            d["browser_check"]["inspected_commit_sha"] = "not-a-commit-sha"
+            p.write_text(json.dumps(d), encoding="utf-8")
+
+        with_cloned_audit(mutate_bad_inspected_sha, "expected lowercase 40-hex digest")
+
+        def mutate_bad_v2_sha(c: pathlib.Path) -> None:
+            p = c / "npm-rehearsal-windows-x64" / "npm-rehearsal-windows-x64.json"
+            d = json.loads(p.read_text(encoding="utf-8"))
+            d["upgrade_rehearsal"]["v2_binary_sha256"] = "not-a-sha256"
+            p.write_text(json.dumps(d), encoding="utf-8")
+
+        with_cloned_audit(mutate_bad_v2_sha, "expected lowercase 64-hex digest")
+
+        def mutate_dup_json_key(c: pathlib.Path) -> None:
+            p = c / "npm-rehearsal-macos-arm64" / "npm-rehearsal-macos-arm64.json"
+            raw = p.read_text(encoding="utf-8")
+            p.write_text('{"passed": false, ' + raw[1:], encoding="utf-8")
+
+        with_cloned_audit(mutate_dup_json_key, "duplicate JSON key")
+
+        def mutate_nan_json(c: pathlib.Path) -> None:
+            p = c / "npm-rehearsal-macos-arm64" / "npm-rehearsal-macos-arm64.json"
+            d = json.loads(p.read_text(encoding="utf-8"))
+            d["elapsed_seconds"] = float("nan")
+            p.write_text(json.dumps(d), encoding="utf-8")
+
+        with_cloned_audit(mutate_nan_json, "non-standard JSON constant")
+
+        # F05: Nested screenshot dir (old multi-path upload shape) fails gate; stage_lane_rehearsal_proof produces flat valid dir
+        def mutate_nested_pngs(c: pathlib.Path) -> None:
+            nested = c / "npm-rehearsal-linux-x64" / "rehearsal-linux-x64"
+            nested.mkdir()
+            for png_name in REQUIRED_SCREENSHOTS:
+                shutil.move(str(c / "npm-rehearsal-linux-x64" / png_name), str(nested / png_name))
+
+        with_cloned_audit(mutate_nested_pngs, "Forbidden symlink or non-file")
+
+        # stage_lane_rehearsal_proof positive test
+        lane_src_shots = tmp_path / "lane-shots-src"
+        lane_src_shots.mkdir()
+        for png_name in REQUIRED_SCREENSHOTS:
+            (lane_src_shots / png_name).write_bytes(_make_valid_png_bytes())
+        staged_proof_dir = tmp_path / "staged-proof-linux-x64"
+        stage_lane_rehearsal_proof(
+            receipt_json=audit_root / "npm-rehearsal-linux-x64" / "npm-rehearsal-linux-x64.json",
+            screenshot_dir=lane_src_shots,
+            out_dir=staged_proof_dir,
+            lane="linux-x64",
+        )
+        assert {p.name for p in staged_proof_dir.iterdir()} == {"npm-rehearsal-linux-x64.json", *REQUIRED_SCREENSHOTS}
+
+        # F18: Unlisted sibling directory under npm/ must fail validate_tarballs_set
+        def mutate_extra_npm_dir(c: pathlib.Path) -> None:
+            unlisted = c / "release-distribution-manifests" / "npm" / "unlisted"
+            unlisted.mkdir()
+            (unlisted / "extra.txt").write_text("junk", encoding="utf-8")
+
+        with_cloned_audit(mutate_extra_npm_dir, "Unexpected non-file entry in tarballs directory")
+
+        # Run-binding mismatch must fail when expected_run_id/attempt/event enforced
+        try:
+            verify_release_gate_bundle(
+                audit_root, expected_sha=sha, expected_version=version, expected_run_id=9999
+            )
+            raise AssertionError("Expected run_binding mismatch failure")
+        except ValueError as exc:
+            assert "run_binding.run_id" in str(exc)
+
+        # Refuse staging into non-empty directory
+        nonempty_stage = tmp_path / "nonempty-stage"
+        nonempty_stage.mkdir()
+        (nonempty_stage / "keep.txt").write_text("do-not-delete", encoding="utf-8")
+        try:
+            stage_draft_release_files(
+                assets_dir=assets_dir,
+                manifests_dir=manifests_dir,
+                staging_dir=nonempty_stage,
+                expected_version=version,
+                expected_sha=sha,
+            )
+            raise AssertionError("Expected refusal to overwrite non-empty staging directory")
+        except ValueError as exc:
+            assert "non-empty" in str(exc)
+        assert (nonempty_stage / "keep.txt").read_text(encoding="utf-8") == "do-not-delete"
 
         def mutate_auth_pkg_integrity(c: pathlib.Path) -> None:
             p = c / "npm-rehearsal-linux-x64" / "npm-rehearsal-linux-x64.json"
@@ -632,16 +868,35 @@ def run_self_test() -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Verify PreBase release gate artifacts or stage draft release files")
     parser.add_argument("--verify-gate", type=pathlib.Path, default=None, help="Path to gate-audit directory")
+    parser.add_argument("--stage-lane-proof", type=pathlib.Path, default=None, help="Output flat lane proof staging dir")
+    parser.add_argument("--receipt-json", type=pathlib.Path, default=None, help="Lane rehearsal receipt JSON")
+    parser.add_argument("--screenshot-dir", type=pathlib.Path, default=None, help="Lane screenshot directory")
+    parser.add_argument("--lane", default=None, help="Rehearsal lane name for --stage-lane-proof")
     parser.add_argument("--stage-draft", type=pathlib.Path, default=None, help="Output staging dir for 11 draft release assets")
     parser.add_argument("--assets-dir", type=pathlib.Path, default=None, help="Downloaded release-assets directory")
     parser.add_argument("--manifests-dir", type=pathlib.Path, default=None, help="Downloaded release-manifests directory")
     parser.add_argument("--expected-sha", default=None, help="Expected source commit SHA")
     parser.add_argument("--expected-version", default=None, help="Expected release version")
+    parser.add_argument("--expected-run-id", type=int, default=None, help="Expected GitHub Actions run ID")
+    parser.add_argument("--expected-run-attempt", type=int, default=None, help="Expected GitHub Actions run attempt")
+    parser.add_argument("--expected-event", default=None, help="Expected GitHub Actions event name")
     parser.add_argument("--self-test", action="store_true", help="Run offline mutation tests")
     args = parser.parse_args()
 
     if args.self_test:
         run_self_test()
+        return
+
+    if args.stage_lane_proof:
+        if not args.receipt_json or not args.screenshot_dir or not args.lane:
+            parser.error("--stage-lane-proof requires --receipt-json, --screenshot-dir, and --lane")
+        res = stage_lane_rehearsal_proof(
+            receipt_json=args.receipt_json,
+            screenshot_dir=args.screenshot_dir,
+            out_dir=args.stage_lane_proof,
+            lane=args.lane,
+        )
+        print(json.dumps(res, indent=2))
         return
 
     if args.verify_gate:
@@ -651,6 +906,9 @@ def main() -> None:
             args.verify_gate,
             expected_sha=args.expected_sha,
             expected_version=args.expected_version,
+            expected_run_id=args.expected_run_id,
+            expected_run_attempt=args.expected_run_attempt,
+            expected_event=args.expected_event,
         )
         print(json.dumps(res, indent=2))
         return

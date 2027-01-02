@@ -328,7 +328,28 @@ def main() -> None:
             page.screenshot(path=str(OUT_DIR / "02_workspace_collapsed_ask_dark.png"))
 
             # Light theme screenshot of workspace + compact Ask PreBase
+            def wait_theme_toggle_hittable(expected_label: str) -> None:
+                poll_until(
+                    page,
+                    """(label) => {
+                        const slot = document.querySelector('.left-inspector-slot');
+                        if (!slot || !slot.classList.contains('presence-open')) return false;
+                        const sr = slot.getBoundingClientRect();
+                        if (Math.round(sr.width) < 200 || parseFloat(getComputedStyle(slot).opacity) < 0.95) return false;
+                        const btn = document.querySelector('.theme-toggle-btn');
+                        if (!btn || btn.getAttribute('aria-label') !== label) return false;
+                        const br = btn.getBoundingClientRect();
+                        if (br.width <= 0 || br.height <= 0 || br.right > sr.right + 1) return false;
+                        const hit = document.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2);
+                        return !!hit && (hit === btn || btn.contains(hit));
+                    }""",
+                    expected_label,
+                    timeout_s=5,
+                    description=f"left inspector open and '{expected_label}' hit target usable",
+                )
+
             page.get_by_role("button", name="Show repository inspector").click()
+            wait_theme_toggle_hittable("Switch to light mode")
             page.get_by_role("button", name="Switch to light mode").click()
             poll_until(
                 page,
@@ -345,10 +366,11 @@ def main() -> None:
             )
             page.screenshot(path=str(OUT_DIR / "03_workspace_collapsed_ask_light.png"))
             page.get_by_role("button", name="Show repository inspector").click()
+            wait_theme_toggle_hittable("Switch to dark mode")
             page.get_by_role("button", name="Switch to dark mode").click()
             poll_until(
                 page,
-                "() => document.documentElement.getAttribute('data-theme') !== 'light'",
+                "() => document.documentElement.getAttribute('data-theme') === 'dark' && getComputedStyle(document.querySelector('.agent-pane')).backgroundColor !== 'rgb(250, 251, 254)'",
                 timeout_s=5,
                 description="restore dark theme",
             )

@@ -179,12 +179,19 @@ def validate_tarballs_set(
     if not tarballs_dir.is_dir():
         raise FileNotFoundError(f"Tarballs directory not found: {tarballs_dir}")
 
-    dir_entries = sorted(p for p in tarballs_dir.iterdir() if p.is_file() or p.is_symlink())
-    for ent in dir_entries:
+    all_entries = sorted(tarballs_dir.iterdir(), key=lambda p: p.name)
+    seen_casefold: set[str] = set()
+    for ent in all_entries:
         if ent.is_symlink():
             raise ValueError(f"Forbidden symlink in tarballs directory: {ent}")
-    tarballs = [p for p in dir_entries if p.name.endswith(".tgz")]
-    non_tgz = [p.name for p in dir_entries if not p.name.endswith(".tgz")]
+        if not ent.is_file():
+            raise ValueError(f"Unexpected non-file entry in tarballs directory {tarballs_dir}: {ent.name}")
+        folded = ent.name.casefold()
+        if folded in seen_casefold:
+            raise ValueError(f"Case-colliding entry in tarballs directory {tarballs_dir}: {ent.name}")
+        seen_casefold.add(folded)
+    tarballs = [p for p in all_entries if p.name.endswith(".tgz")]
+    non_tgz = [p.name for p in all_entries if not p.name.endswith(".tgz")]
     if non_tgz:
         raise ValueError(f"Unexpected non-.tgz artifacts in tarballs directory {tarballs_dir}: {non_tgz}")
     if len(tarballs) != 4:
@@ -200,7 +207,9 @@ def validate_tarballs_set(
             raise FileNotFoundError(f"Release manifest not found: {manifest_path}")
         manifest_raw = manifest_path.read_bytes()
         manifest_sha256 = hashlib.sha256(manifest_raw).hexdigest()
-        manifest_data = json.loads(manifest_raw.decode("utf-8"))
+        manifest_data = gd.load_strict_json(manifest_raw, str(manifest_path))
+        if not isinstance(manifest_data, dict):
+            raise ValueError("Release manifest root must be a JSON object")
 
         if manifest_data.get("schema_version") != "2.0.0":
             raise ValueError(f"Unsupported release manifest schema_version: {manifest_data.get('schema_version')!r}")
@@ -494,6 +503,29 @@ class EphemeralLoopbackNpmRegistry:
             self._thread = None
 
 
+SENSITIVE_ENV_KEYS = frozenset(
+    {
+        "NODE_AUTH_TOKEN",
+        "NPM_TOKEN",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+        "ACTIONS_ID_TOKEN_REQUEST_URL",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "AZURE_OPENAI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "NODE_PATH",
+        "NODE_OPTIONS",
+        "PREBASE_BIN",
+    }
+)
+
+
 def build_clean_env(
     *,
     home_dir: Path,
@@ -503,9 +535,12 @@ def build_clean_env(
     global_npmrc_path: Path,
     registry_url: str,
     empty_git_hooks_dir: Path | None = None,
+    allow_official_registry: bool = False,
 ) -> tuple[dict[str, str], Path]:
     parsed = urllib.parse.urlparse(registry_url)
-    if parsed.scheme != "http" or parsed.hostname != "127.0.0.1":
+    is_loopback = parsed.scheme == "http" and parsed.hostname == "127.0.0.1"
+    is_official = allow_official_registry and parsed.scheme == "https" and parsed.netloc == "registry.npmjs.org"
+    if not (is_loopback or is_official):
         raise ValueError(f"Refusing non-loopback test registry URL: {registry_url}")
 
     npm_bin_dir = prefix_dir if sys.platform == "win32" else (prefix_dir / "bin")
@@ -547,7 +582,9 @@ def build_clean_env(
     env = {
         k: v
         for k, v in os.environ.items()
-        if not k.lower().startswith("npm_config_") and not k.upper().startswith("GIT_")
+        if not k.lower().startswith("npm_config_")
+        and not k.upper().startswith("GIT_")
+        and k.upper() not in SENSITIVE_ENV_KEYS
     }
     env["HOME"] = str(home_dir)
     env["USERPROFILE"] = str(home_dir)
@@ -576,11 +613,9 @@ def build_clean_env(
         env["GIT_CONFIG_PARAMETERS"] = (
             f"'core.hooksPath={empty_git_hooks_dir.as_posix()}' 'commit.gpgsign=false' 'tag.gpgsign=false'"
         )
-    env["NO_PROXY"] = "127.0.0.1,localhost"
-    env["no_proxy"] = "127.0.0.1,localhost"
-    env.pop("NODE_PATH", None)
-    env.pop("NODE_OPTIONS", None)
-    env.pop("PREBASE_BIN", None)
+    if is_loopback:
+        env["NO_PROXY"] = "127.0.0.1,localhost"
+        env["no_proxy"] = "127.0.0.1,localhost"
     return env, npm_bin_dir
 
 
@@ -1018,6 +1053,9 @@ def run_rehearsal(
     summary_json: Path | None = None,
     upgrade_tarballs_dir: Path | None = None,
     upgrade_version: str | None = None,
+    run_id: int | None = None,
+    run_attempt: int | None = None,
+    run_event: str | None = None,
 ) -> dict[str, Any]:
     host_spec = host_platform_spec()
     if expected_lane:
@@ -1047,6 +1085,11 @@ def run_rehearsal(
         "host_arch": platform.machine(),
         "target_triple": host_spec["triple"],
         "expected_version": expected_version,
+        "run_binding": (
+            {"run_id": int(run_id), "run_attempt": int(run_attempt), "event": run_event}
+            if run_id is not None and run_attempt is not None and run_event
+            else None
+        ),
         "elapsed_seconds": None,
         "host_telemetry": collect_host_telemetry(),
         "authoritative_npm_packages": None,
@@ -1374,6 +1417,9 @@ def run_rehearsal(
                 registry.set_dist_tag(pkg_name, "latest", upgrade_version)
 
             live_mismatch_refused = False
+            old_process_exited_before_replace = False
+            old_process_exited_before_b_start = False
+            replacement_verified = False
             stop_before_replace_verified = False
             windows_exe_unlock_verified = False
             port_a = find_free_port()
@@ -1433,6 +1479,8 @@ def run_rehearsal(
                             break
                         time.sleep(0.1)
                     assert not smoke.is_port_in_use(port_a), f"Port {port_a} remained busy after Windows stop"
+                    old_process_exited_before_replace = True
+                    old_process_exited_before_b_start = True
                     stop_before_replace_verified = True
                     windows_exe_unlock_verified = True
 
@@ -1525,6 +1573,7 @@ def run_rehearsal(
                             break
                         time.sleep(0.1)
                     assert not smoke.is_port_in_use(port_a), f"Port {port_a} stayed open after B stop A"
+                    old_process_exited_before_b_start = True
                     stop_before_replace_verified = True
 
                 # Start B detached and confirm new PID + matching version B, then stop B cleanly
@@ -1550,6 +1599,7 @@ def run_rehearsal(
                 assert status_b_json.get("active") is True and status_b_json.get("compatible") is True
                 assert status_b_json.get("server_version") == upgrade_version
                 assert status_b_json["session"]["pid"] != pid_a
+                replacement_verified = True
                 subprocess.run(
                     [reinstalled_shim, "stop", str(persistent_repo)],
                     cwd=str(work_dir),
@@ -1626,6 +1676,9 @@ def run_rehearsal(
                 "from_version": expected_version,
                 "to_version": upgrade_version,
                 "npm_update_upgraded_directly": not used_fallback_install_latest,
+                "old_process_exited_before_replace": old_process_exited_before_replace,
+                "old_process_exited_before_b_start": old_process_exited_before_b_start,
+                "replacement_verified": replacement_verified,
                 "live_mismatch_refused": live_mismatch_refused,
                 "stop_before_replace_verified": stop_before_replace_verified,
                 "windows_exe_unlock_verified": windows_exe_unlock_verified,
@@ -1799,6 +1852,9 @@ def main() -> None:
         action="store_true",
         help="Derive next semver patch from expected version (e.g. 0.1.0 -> 0.1.1) and test A->B upgrade",
     )
+    parser.add_argument("--run-id", type=int, default=None, help="Workflow run ID for receipt binding")
+    parser.add_argument("--run-attempt", type=int, default=None, help="Workflow run attempt for receipt binding")
+    parser.add_argument("--run-event", default=None, help="Workflow event name for receipt binding")
     args = parser.parse_args()
 
     if args.upgrade_version and args.upgrade_next_patch:
@@ -1808,6 +1864,9 @@ def main() -> None:
     upgrade_version = (
         derive_next_patch_version(expected_version) if args.upgrade_next_patch else args.upgrade_version
     )
+    run_id = args.run_id if args.run_id is not None else (int(os.environ["GITHUB_RUN_ID"]) if os.environ.get("GITHUB_RUN_ID", "").isdigit() else None)
+    run_attempt = args.run_attempt if args.run_attempt is not None else (int(os.environ["GITHUB_RUN_ATTEMPT"]) if os.environ.get("GITHUB_RUN_ATTEMPT", "").isdigit() else None)
+    run_event = args.run_event or os.environ.get("GITHUB_EVENT_NAME") or None
 
     if upgrade_version:
         with tempfile.TemporaryDirectory(prefix="prebase-upgrade-build-") as up_tmp:
@@ -1823,6 +1882,9 @@ def main() -> None:
                 summary_json=args.summary_json,
                 upgrade_tarballs_dir=up_npm_dir,
                 upgrade_version=upgrade_version,
+                run_id=run_id,
+                run_attempt=run_attempt,
+                run_event=run_event,
             )
     else:
         receipt = run_rehearsal(
@@ -1834,6 +1896,9 @@ def main() -> None:
             browser_check=args.browser_check,
             screenshot_dir=args.screenshot_dir,
             summary_json=args.summary_json,
+            run_id=run_id,
+            run_attempt=run_attempt,
+            run_event=run_event,
         )
 
     print(json.dumps(receipt, indent=2))

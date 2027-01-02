@@ -34,15 +34,23 @@ permissions:
 
 jobs:
   resolve-manifest:
-    name: Resolve Approved Tag-Run Manifest
+    name: Resolve & Verify Approved Tag-Run Authority
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: read
       actions: read
     outputs:
+      approved_sha: ${{ steps.resolve.outputs.approved_sha }}
       manifest_artifact_id: ${{ steps.resolve.outputs.manifest_artifact_id }}
+      manifest_artifact_digest: ${{ steps.resolve.outputs.manifest_artifact_digest }}
     steps:
+      - name: Enforce Trusted Main or Tag Ref
+        if: github.ref != 'refs/heads/main' && github.ref != format('refs/tags/v{0}', inputs.expected_version)
+        run: |
+          echo "::error::verify-public-npm.yml may only be dispatched from refs/heads/main or refs/tags/v<version>."
+          exit 1
+
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -53,29 +61,31 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Locate Immutable Manifest Artifact ID
+      - name: Verify Shared Authority & Locate Immutable Manifest Artifact
         id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
           TARGET_REPO: ${{ github.repository }}
+          EXPECTED_VER: ${{ inputs.expected_version }}
           TAG_RUN_ID: ${{ inputs.tag_run_id }}
           TAG_RUN_ATTEMPT: ${{ inputs.tag_run_attempt }}
+          MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
         run: |
           set -euo pipefail
+          python3 scripts/publish_preflight.py \
+            --resolve-authority \
+            --repo "$TARGET_REPO" \
+            --version "$EXPECTED_VER" \
+            --tag-run-id "$TAG_RUN_ID" \
+            --tag-run-attempt "$TAG_RUN_ATTEMPT" \
+            --manifest-sha256 "$MANIFEST_SHA256" > authority.json
           python3 - <<'PY'
-          import os, sys
-          sys.path.insert(0, "scripts")
-          import publish_preflight as pp
-
-          repo = os.environ["TARGET_REPO"]
-          run_id = int(os.environ["TAG_RUN_ID"])
-          attempt = int(os.environ["TAG_RUN_ATTEMPT"])
-          arts = pp.default_gh_api_json(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/artifacts?per_page=50")
-          match = next((a for a in arts.get("artifacts", []) if a.get("name") == "release-distribution-manifests" and not a.get("expired")), None)
-          if not match:
-              raise SystemExit(f"Missing or expired release-distribution-manifests on run {run_id} attempt {attempt}")
+          import json, os
+          auth = json.load(open("authority.json", encoding="utf-8"))
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
-              fh.write(f"manifest_artifact_id={match['id']}\n")
+              fh.write(f"approved_sha={auth['approved_sha']}\n")
+              fh.write(f"manifest_artifact_id={auth['manifest_artifact_id']}\n")
+              fh.write(f"manifest_artifact_digest={auth.get('manifest_artifact_digest') or ''}\n")
           PY
 
   verify-public:
@@ -98,9 +108,10 @@ jobs:
             os: windows-latest
 
     steps:
-      - name: Checkout repository
+      - name: Checkout Approved Immutable Commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.resolve-manifest.outputs.approved_sha }}
           persist-credentials: false
 
       - name: Setup Node.js
@@ -122,22 +133,24 @@ jobs:
         if: runner.os == 'Linux'
         run: python -m playwright install-deps chromium
 
-      - name: Download Approved Manifest
+      - name: Download Approved Manifest (Digest-Verified)
         env:
           GH_TOKEN: ${{ github.token }}
           TARGET_REPO: ${{ github.repository }}
           ARTIFACT_ID: ${{ needs.resolve-manifest.outputs.manifest_artifact_id }}
+          ARTIFACT_DIGEST: ${{ needs.resolve-manifest.outputs.manifest_artifact_digest }}
         run: |
-          python -c "import os, pathlib, sys; sys.path.insert(0, 'scripts'); import publish_preflight as pp; pp.default_gh_download_artifact(os.environ['TARGET_REPO'], int(os.environ['ARTIFACT_ID']), pathlib.Path('approved-manifests'))"
+          python -c "import os, pathlib, sys; sys.path.insert(0, 'scripts'); import publish_preflight as pp; pp.default_gh_download_artifact(os.environ['TARGET_REPO'], int(os.environ['ARTIFACT_ID']), pathlib.Path('approved-manifests'), expected_digest=os.environ.get('ARTIFACT_DIGEST') or None)"
 
       - name: Run Read-Only Public npm Install & Product Verification
         env:
           MODE: ${{ inputs.mode }}
           EXPECTED_VER: ${{ inputs.expected_version }}
+          EXPECTED_SHA: ${{ needs.resolve-manifest.outputs.approved_sha }}
           MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
           LANE: ${{ matrix.lane }}
         run: |
-          python -c "import os, subprocess, sys; mode = os.environ['MODE']; lane = os.environ['LANE']; sys.exit(subprocess.call([sys.executable, 'scripts/verify_public_npm.py', '--manifest', 'approved-manifests/release-manifest.json', '--manifest-sha256', os.environ['MANIFEST_SHA256'], '--expected-version', os.environ['EXPECTED_VER'], '--mode', mode, '--expected-lane', lane, '--browser-check', '--screenshot-dir', f'test-results/public-{mode}-{lane}', '--summary-json', f'test-results/public-npm-{mode}-{lane}.json']))"
+          python -c "import os, subprocess, sys; mode = os.environ['MODE']; lane = os.environ['LANE']; sys.exit(subprocess.call([sys.executable, 'scripts/verify_public_npm.py', '--manifest', 'approved-manifests/release-manifest.json', '--manifest-sha256', os.environ['MANIFEST_SHA256'], '--expected-version', os.environ['EXPECTED_VER'], '--expected-sha', os.environ['EXPECTED_SHA'], '--mode', mode, '--expected-lane', lane, '--browser-check', '--screenshot-dir', f'test-results/public-{mode}-{lane}', '--summary-json', f'test-results/public-npm-{mode}-{lane}.json']))"
 
       - name: Upload Public Verification Receipt & Screenshots
         if: always()
@@ -148,4 +161,4 @@ jobs:
             test-results/public-npm-${{ inputs.mode }}-${{ matrix.lane }}.json
             test-results/public-${{ inputs.mode }}-${{ matrix.lane }}/*.png
           if-no-files-found: ignore
-          retention-days: 14
+          retention-days: 30
