@@ -39,21 +39,44 @@ jobs:
 
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Resolve Version & Commit Metadata
         id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ github.sha }}
+          TARGET_REPO: ${{ github.repository }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_FULL: ${{ github.ref }}
         run: |
           set -euo pipefail
           VERSION="$(python3 -c 'import sys; sys.path.insert(0, "scripts"); import generate_distribution as gd; print(gd.read_cargo_version())')"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "commit_sha=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
           echo "Resolved workspace version: ${VERSION} at SHA ${GITHUB_SHA}"
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+          if [[ "${REF_FULL}" == refs/tags/v* ]]; then
             EXPECTED_TAG="v${VERSION}"
-            if [[ "${GITHUB_REF_NAME}" != "${EXPECTED_TAG}" ]]; then
-              echo "::error::Tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${EXPECTED_TAG}"
+            if [[ "${REF_NAME}" != "${EXPECTED_TAG}" ]]; then
+              echo "::error::Tag ${REF_NAME} does not match Cargo.toml version ${EXPECTED_TAG}"
               exit 1
             fi
+            python3 - <<'PY'
+          import os, sys
+          sys.path.insert(0, "scripts")
+          import publish_preflight as pp
+
+          repo = os.environ["TARGET_REPO"]
+          tag_name = os.environ["REF_NAME"]
+          sha = os.environ["TARGET_SHA"]
+          resolved = pp.resolve_tag_commit_sha(repo, tag_name, pp.default_gh_api_json)
+          if resolved != sha:
+              print(f"::error::Tag {tag_name} resolved to {resolved}, expected {sha}", file=sys.stderr)
+              sys.exit(1)
+          pp.verify_commit_on_main(repo, sha, pp.default_gh_api_json)
+          print(f"[PASS] Tag {tag_name} resolves to {sha} on refs/heads/main")
+          PY
           fi
 
       - name: Verify Exact-SHA Source CI Gate
@@ -64,56 +87,16 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import json, os, subprocess, sys
+          import os, sys
+          sys.path.insert(0, "scripts")
+          import publish_preflight as pp
 
-          repo = os.environ["TARGET_REPO"]
-          sha = os.environ["TARGET_SHA"]
-
-          runs_raw = subprocess.check_output(
-              [
-                  "gh", "run", "list",
-                  "--repo", repo,
-                  "--workflow", "ci.yml",
-                  "--commit", sha,
-                  "--event", "push",
-                  "--limit", "20",
-                  "--json", "databaseId,status,conclusion,headSha,url",
-              ],
-              text=True,
+          info = pp.verify_exact_sha_source_ci(
+              os.environ["TARGET_REPO"],
+              os.environ["TARGET_SHA"],
+              pp.default_gh_api_json,
           )
-          runs = [
-              r for r in json.loads(runs_raw)
-              if r.get("headSha") == sha and r.get("status") == "completed" and r.get("conclusion") == "success"
-          ]
-          if not runs:
-              print(f"::error::No completed passing push CI run found on exact SHA {sha}", file=sys.stderr)
-              sys.exit(1)
-
-          required_jobs = {
-              "Test & Lint (ubuntu-latest)",
-              "Test & Lint (macos-latest)",
-              "Test & Lint (windows-latest)",
-              "CI Aggregate Gate",
-          }
-          verified_run = None
-          for run in runs:
-              jobs_raw = subprocess.check_output(
-                  ["gh", "run", "view", str(run["databaseId"]), "--repo", repo, "--json", "jobs"],
-                  text=True,
-              )
-              jobs = {j["name"]: j.get("conclusion") for j in json.loads(jobs_raw).get("jobs", [])}
-              if all(jobs.get(name) == "success" for name in required_jobs):
-                  verified_run = run
-                  break
-
-          if verified_run is None:
-              print(
-                  f"::error::No push CI run on {sha} has all required jobs passing: {sorted(required_jobs)}",
-                  file=sys.stderr,
-              )
-              sys.exit(1)
-
-          print(f"[PASS] Verified exact-SHA CI run {verified_run['databaseId']} ({verified_run['url']})")
+          print(f"[PASS] Verified exact-SHA main CI run {info['run_id']} attempt {info['run_attempt']} ({info['url']})")
           PY
 
       - name: Setup Node.js
@@ -142,11 +125,16 @@ jobs:
           ldd --version | head -n 1 || true
 
       - name: Verify Apache-2.0 License, CI Inventory & Distribution Self-Tests
+        env:
+          EXPECTED_VER: ${{ steps.meta.outputs.version }}
         run: |
           python3 scripts/verify_license_compliance.py
           python3 scripts/ci_suite_runner.py --validate-inventory
           python3 scripts/test_ci_suite_runner.py
+          python3 scripts/generate_distribution.py --check-versions --expected-tag "v${EXPECTED_VER}"
           python3 scripts/generate_distribution.py --self-test
+          python3 scripts/verify_release_artifacts.py --self-test
+          python3 scripts/test_publish_preflight.py
 
       - name: Check formatting & Clippy lints
         run: |
@@ -200,6 +188,8 @@ jobs:
 
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -326,6 +316,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -385,7 +377,7 @@ jobs:
     name: Clean-Machine npm Install Check (${{ matrix.lane }})
     needs: [verify, assemble-release]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 35
     permissions:
       contents: read
     strategy:
@@ -400,11 +392,13 @@ jobs:
             test_upgrade: false
           - lane: windows-x64
             os: windows-latest
-            test_upgrade: false
+            test_upgrade: true
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -416,7 +410,7 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Setup Rust toolchain (for Linux A->B upgrade build only)
+      - name: Setup Rust toolchain (for Linux/Windows A->B upgrade build)
         if: matrix.test_upgrade == true
         uses: dtolnay/rust-toolchain@ff7f6a3374ce205788da40198ec918bd5d67aea7 # 1.99.0
 
@@ -467,7 +461,18 @@ jobs:
         env:
           EXPECTED_VER: ${{ needs.verify.outputs.version }}
           EXPECTED_SHA: ${{ needs.verify.outputs.commit_sha }}
+          TEST_UPGRADE: ${{ matrix.test_upgrade }}
         run: |
+          $ExtraArgs = @()
+          if ($env:TEST_UPGRADE -eq 'true') {
+            cargo fetch --locked
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            npm --prefix frontend ci
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            npm --prefix frontend run build
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $ExtraArgs += '--upgrade-next-patch'
+          }
           python scripts/rehearse_npm_distribution.py `
             --tarballs-dir release-manifests/npm `
             --manifest release-manifests/release-manifest.json `
@@ -476,7 +481,8 @@ jobs:
             --expected-version "$env:EXPECTED_VER" `
             --browser-check `
             --screenshot-dir "test-results/rehearsal-${{ matrix.lane }}" `
-            --summary-json "test-results/npm-rehearsal-${{ matrix.lane }}.json"
+            --summary-json "test-results/npm-rehearsal-${{ matrix.lane }}.json" `
+            @ExtraArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload Sanitized Install Rehearsal Receipt & Screenshots
@@ -513,14 +519,26 @@ jobs:
             exit 1
           fi
 
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Setup Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
 
-      - name: Download Assembled Manifest & Lane Rehearsal Receipts
+      - name: Download Assembled Manifest Bundle
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          name: release-distribution-manifests
+          path: gate-audit/release-distribution-manifests
+
+      - name: Download Lane Rehearsal Receipts & Screenshots
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: npm-rehearsal-*
           path: gate-audit
 
       - name: Verify Receipt Contents, Manifest Digests & Rehearsal Proof
@@ -529,46 +547,11 @@ jobs:
           EXPECTED_VER: ${{ needs.verify.outputs.version }}
         run: |
           set -euo pipefail
-          python3 - <<'PY'
-          import hashlib, json, os, pathlib
-
-          audit_root = pathlib.Path("gate-audit")
-          manifest_path = audit_root / "release-distribution-manifests" / "release-manifest.json"
-          assert manifest_path.is_file(), f"Missing manifest at {manifest_path}"
-          manifest_sha = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
-          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-          assert manifest["status"] == "complete", manifest
-          assert manifest["source_commit"] == os.environ["EXPECTED_SHA"], manifest["source_commit"]
-          assert manifest["version"] == os.environ["EXPECTED_VER"], manifest["version"]
-
-          expected_lanes = {
-              "linux-x64": ("x86_64-unknown-linux-gnu", True),
-              "macos-arm64": ("aarch64-apple-darwin", False),
-              "windows-x64": ("x86_64-pc-windows-msvc", False),
-          }
-          for lane, (expected_triple, expect_upgrade) in expected_lanes.items():
-              receipt_path = audit_root / f"npm-rehearsal-{lane}" / f"npm-rehearsal-{lane}.json"
-              assert receipt_path.is_file(), f"Missing rehearsal receipt: {receipt_path}"
-              rec = json.loads(receipt_path.read_text(encoding="utf-8"))
-              assert rec.get("passed") is True, f"{lane} receipt did not pass: {rec}"
-              assert rec.get("phase") == "complete", rec
-              assert rec.get("rehearsal_mode") == "release_manifest", rec
-              assert rec.get("source_commit") == os.environ["EXPECTED_SHA"], rec
-              assert rec.get("manifest_sha256") == manifest_sha, rec
-              assert rec.get("target_triple") == expected_triple, rec
-              assert rec.get("installed_binary_sha256") == manifest["targets"][expected_triple]["binary_sha256"], rec
-              assert rec.get("browser_check", {}).get("passed") is True, rec
-              assert rec.get("omit_optional", {}).get("passed") is True, rec
-              assert rec.get("induced_missing_dep", {}).get("passed") is True, rec
-              assert rec.get("ignore_scripts_reinstall", {}).get("passed") is True, rec
-              assert rec.get("state_retention", {}).get("passed") is True, rec
-              if expect_upgrade:
-                  up = rec.get("upgrade_rehearsal") or {}
-                  assert up.get("pin_rollback_verified") is True, rec
-                  assert up.get("pinned_v1_binary_sha256") == manifest["targets"][expected_triple]["binary_sha256"], rec
-          print("[PASS] Verified all 3 lane receipts against authoritative manifest SHA", manifest_sha)
-          PY
-          echo "Release readiness gate PASSED for SHA ${{ needs.verify.outputs.commit_sha }}."
+          python3 scripts/verify_release_artifacts.py \
+            --verify-gate gate-audit \
+            --expected-sha "$EXPECTED_SHA" \
+            --expected-version "$EXPECTED_VER"
+          echo "Release readiness gate PASSED for SHA ${EXPECTED_SHA}."
 
   create-release:
     name: Create Draft GitHub Release (Tag Push Only)
@@ -579,6 +562,36 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+
+      - name: Refuse Silent Overwrite of Existing Release or Draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_REPO: ${{ github.repository }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, sys
+          sys.path.insert(0, "scripts")
+          import publish_preflight as pp
+
+          repo = os.environ["TARGET_REPO"]
+          tag = os.environ["TAG_NAME"]
+          existing = pp.find_release_by_tag(repo, tag, pp.default_gh_api_json)
+          if existing is not None:
+              print(f"::error::A release or draft already exists for tag {tag}. Refusing to overwrite; owner must review manually.", file=sys.stderr)
+              sys.exit(1)
+          PY
+
       - name: Download Verified Native Archives
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -591,13 +604,73 @@ jobs:
           name: release-distribution-manifests
           path: release-manifests
 
+      - name: Stage Exact 11 Validated Files & Draft Notes
+        env:
+          EXPECTED_SHA: ${{ needs.verify.outputs.commit_sha }}
+          EXPECTED_VER: ${{ needs.verify.outputs.version }}
+          TAG_NAME: ${{ github.ref_name }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          python3 scripts/verify_release_artifacts.py \
+            --stage-draft draft-upload \
+            --assets-dir release-assets \
+            --manifests-dir release-manifests \
+            --expected-sha "$EXPECTED_SHA" \
+            --expected-version "$EXPECTED_VER" > staged-summary.json
+          cat staged-summary.json
+          MANIFEST_SHA="$(python3 -c 'import json; print(json.load(open("staged-summary.json"))["manifest_sha256"])')"
+          cat > draft-notes.md <<EOF
+          ## PreBase CLI ${TAG_NAME}
+
+          Verified commit SHA: \`${EXPECTED_SHA}\`
+          Tag workflow run: \`${RUN_ID}\` (attempt \`${RUN_ATTEMPT}\`)
+          Authoritative manifest SHA-256: \`${MANIFEST_SHA}\`
+
+          ### Supported Launch Platforms (Requires Node.js >= 22 LTS and Git)
+          - macOS Apple Silicon (\`aarch64-apple-darwin\`): \`prebase-macos-aarch64.tar.gz\`
+          - Linux x64 glibc (\`x86_64-unknown-linux-gnu\`, Ubuntu 24.04 baseline): \`prebase-linux-x86_64.tar.gz\`
+          - Windows x64 (\`x86_64-pc-windows-msvc\`, Windows 11 x64 baseline): \`prebase-windows-x86_64.zip\`
+
+          Verify downloaded archives against their matching \`.sha256\` sidecars and \`release-manifest.json\`.
+          Public npm installation (\`npm install -g @prebase/cli\`) becomes available only after owner-authorized publication and \`latest\` promotion.
+          EOF
+
       - name: Create Draft GitHub Release (Owner Must Publish Manually)
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
-          files: |
-            release-assets/**/*
-            release-manifests/release-manifest.json
-            release-manifests/npm/*.tgz
+          files: draft-upload/*
+          body_path: draft-notes.md
           draft: true
           prerelease: false
-          generate_release_notes: true
+
+      - name: Verify Uploaded Draft Release Assets Against Manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_REPO: ${{ github.repository }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, sys
+          sys.path.insert(0, "scripts")
+          import publish_preflight as pp
+
+          repo = os.environ["TARGET_REPO"]
+          tag = os.environ["TAG_NAME"]
+          staged = json.load(open("staged-summary.json", encoding="utf-8"))["staged_files"]
+          rel = pp.find_release_by_tag(repo, tag, pp.default_gh_api_json)
+          assert rel is not None, f"Draft release for {tag} not found after creation"
+          assert rel.get("draft") is True, f"Expected draft=true, got {rel.get('draft')!r}"
+          assets = {a["name"]: a for a in rel.get("assets", [])}
+          assert set(assets.keys()) == set(staged.keys()), (
+              f"Draft assets mismatch: {sorted(assets.keys())} != {sorted(staged.keys())}"
+          )
+          for name, info in staged.items():
+              actual_size = int(assets[name]["size"])
+              assert actual_size == info["size_bytes"], (
+                  f"Draft asset {name} size mismatch: {actual_size} != {info['size_bytes']}"
+              )
+          print(f"[PASS] Verified all {len(staged)} draft release assets for {tag}")
+          PY

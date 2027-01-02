@@ -1,0 +1,151 @@
+name: Verify Public npm Install
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Public dist-tag mode to verify (candidate=pinned @VERSION, latest=unqualified @prebase/cli)'
+        required: true
+        default: 'candidate'
+        type: choice
+        options:
+          - candidate
+          - latest
+      expected_version:
+        description: 'Exact expected package version (e.g. 0.1.0)'
+        required: true
+        type: string
+      tag_run_id:
+        description: 'Approved tag release.yml run ID holding release-distribution-manifests'
+        required: true
+        type: string
+      tag_run_attempt:
+        description: 'Approved tag release.yml run attempt (e.g. 1)'
+        required: true
+        default: '1'
+        type: string
+      manifest_sha256:
+        description: 'Exact 64-hex SHA-256 of release-manifest.json from the approved tag run'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  resolve-manifest:
+    name: Resolve Approved Tag-Run Manifest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      manifest_artifact_id: ${{ steps.resolve.outputs.manifest_artifact_id }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+
+      - name: Locate Immutable Manifest Artifact ID
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_REPO: ${{ github.repository }}
+          TAG_RUN_ID: ${{ inputs.tag_run_id }}
+          TAG_RUN_ATTEMPT: ${{ inputs.tag_run_attempt }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, sys
+          sys.path.insert(0, "scripts")
+          import publish_preflight as pp
+
+          repo = os.environ["TARGET_REPO"]
+          run_id = int(os.environ["TAG_RUN_ID"])
+          attempt = int(os.environ["TAG_RUN_ATTEMPT"])
+          arts = pp.default_gh_api_json(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/artifacts?per_page=50")
+          match = next((a for a in arts.get("artifacts", []) if a.get("name") == "release-distribution-manifests" and not a.get("expired")), None)
+          if not match:
+              raise SystemExit(f"Missing or expired release-distribution-manifests on run {run_id} attempt {attempt}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"manifest_artifact_id={match['id']}\n")
+          PY
+
+  verify-public:
+    name: Public npm Clean Install (${{ inputs.mode }} / ${{ matrix.lane }})
+    needs: [resolve-manifest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lane: linux-x64
+            os: ubuntu-24.04
+          - lane: macos-arm64
+            os: macos-latest
+          - lane: windows-x64
+            os: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+
+      - name: Install Playwright Chromium for Installed Product Browser Proof
+        run: |
+          python -m pip install -r requirements-test.txt
+          python -m playwright install chromium
+
+      - name: Install Linux Chromium System Dependencies
+        if: runner.os == 'Linux'
+        run: python -m playwright install-deps chromium
+
+      - name: Download Approved Manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_REPO: ${{ github.repository }}
+          ARTIFACT_ID: ${{ needs.resolve-manifest.outputs.manifest_artifact_id }}
+        run: |
+          python -c "import os, pathlib, sys; sys.path.insert(0, 'scripts'); import publish_preflight as pp; pp.default_gh_download_artifact(os.environ['TARGET_REPO'], int(os.environ['ARTIFACT_ID']), pathlib.Path('approved-manifests'))"
+
+      - name: Run Read-Only Public npm Install & Product Verification
+        env:
+          MODE: ${{ inputs.mode }}
+          EXPECTED_VER: ${{ inputs.expected_version }}
+          MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+          LANE: ${{ matrix.lane }}
+        run: |
+          python -c "import os, subprocess, sys; mode = os.environ['MODE']; lane = os.environ['LANE']; sys.exit(subprocess.call([sys.executable, 'scripts/verify_public_npm.py', '--manifest', 'approved-manifests/release-manifest.json', '--manifest-sha256', os.environ['MANIFEST_SHA256'], '--expected-version', os.environ['EXPECTED_VER'], '--mode', mode, '--expected-lane', lane, '--browser-check', '--screenshot-dir', f'test-results/public-{mode}-{lane}', '--summary-json', f'test-results/public-npm-{mode}-{lane}.json']))"
+
+      - name: Upload Public Verification Receipt & Screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: public-npm-${{ inputs.mode }}-${{ matrix.lane }}
+          path: |
+            test-results/public-npm-${{ inputs.mode }}-${{ matrix.lane }}.json
+            test-results/public-${{ inputs.mode }}-${{ matrix.lane }}/*.png
+          if-no-files-found: ignore
+          retention-days: 14

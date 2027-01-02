@@ -7,8 +7,10 @@ use prebase_parser::RepositoryAnalyzer;
 use prebase_server::start_server_with_assets;
 
 use crate::commands::daemon::{
-    acquire_startup_lock, mint_bootstrap_token, navigate_existing_workspace, open_secure_log_file,
-    remove_session_if_owned, save_session, validate_live_session, DaemonSession,
+    acquire_startup_lock, check_version_compatibility, format_unreachable_session_error,
+    format_version_mismatch_error, mint_bootstrap_token, navigate_existing_workspace,
+    open_secure_log_file, probe_live_session, remove_session_if_owned, save_session, DaemonSession,
+    LiveDaemonSession, SessionProbe,
 };
 
 fn percent_encode_query_param(value: &str) -> String {
@@ -50,10 +52,42 @@ fn open_browser_url(url: &str) -> std::io::Result<()> {
     open::that(url)
 }
 
-fn is_session_compatible(session: &DaemonSession, port: Option<u16>, no_watch: bool) -> bool {
-    let port_ok = port.is_none() || port == Some(session.port);
-    let watch_ok = session.watch_filesystem == !no_watch;
-    port_ok && watch_ok
+fn check_live_reuse_compatibility(
+    live: &LiveDaemonSession,
+    canonical_root: &Path,
+    port: Option<u16>,
+    no_watch: bool,
+) -> Result<(), String> {
+    if let Err(reason) = check_version_compatibility(live) {
+        return Err(format_version_mismatch_error(live, canonical_root, &reason));
+    }
+    let port_ok = port.is_none() || port == Some(live.session.port);
+    let watch_ok = live.session.watch_filesystem == !no_watch;
+    if !port_ok || !watch_ok {
+        return Err(format!(
+            "PreBase server is already running for this repository on port {} (PID {}) with incompatible options (watch_filesystem={}). Run 'prebase stop' first.",
+            live.session.port, live.session.pid, live.session.watch_filesystem
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_existing_session_for_reuse(
+    probe: SessionProbe,
+    canonical_root: &Path,
+    port: Option<u16>,
+    no_watch: bool,
+) -> Result<Option<DaemonSession>, Box<dyn std::error::Error + Send + Sync>> {
+    match probe {
+        SessionProbe::None => Ok(None),
+        SessionProbe::Unreachable { session, reason } => {
+            Err(format_unreachable_session_error(&session, &reason).into())
+        }
+        SessionProbe::Active(live) => {
+            check_live_reuse_compatibility(&live, canonical_root, port, no_watch)?;
+            Ok(Some(live.session))
+        }
+    }
 }
 
 async fn reuse_existing_server(
@@ -137,24 +171,13 @@ pub async fn run_server(
 
     if detach {
         let lock_guard = acquire_startup_lock(&canonical_root)?;
-        if let Some(session) = validate_live_session(&canonical_root, &repo_id).await {
-            if is_session_compatible(&session, port, no_watch) {
-                drop(lock_guard);
-                return reuse_existing_server(
-                    &session,
-                    no_open,
-                    new_window,
-                    view,
-                    focus.as_deref(),
-                )
-                .await;
-            }
+        let probe = probe_live_session(&canonical_root, &repo_id).await;
+        if let Some(session) =
+            resolve_existing_session_for_reuse(probe, &canonical_root, port, no_watch)?
+        {
             drop(lock_guard);
-            return Err(format!(
-                "PreBase server is already running for this repository on port {} (PID {}) with incompatible options (watch_filesystem={}). Run 'prebase stop' first.",
-                session.port, session.pid, session.watch_filesystem
-            )
-            .into());
+            return reuse_existing_server(&session, no_open, new_window, view, focus.as_deref())
+                .await;
         }
         drop(lock_guard);
         return run_detached_server(
@@ -178,18 +201,12 @@ pub async fn run_server(
     let _ = tracing::subscriber::set_global_default(subscriber);
 
     let lock_guard = acquire_startup_lock(&canonical_root)?;
-    if let Some(session) = validate_live_session(&canonical_root, &repo_id).await {
-        if is_session_compatible(&session, port, no_watch) {
-            drop(lock_guard);
-            return reuse_existing_server(&session, no_open, new_window, view, focus.as_deref())
-                .await;
-        }
+    let probe = probe_live_session(&canonical_root, &repo_id).await;
+    if let Some(session) =
+        resolve_existing_session_for_reuse(probe, &canonical_root, port, no_watch)?
+    {
         drop(lock_guard);
-        return Err(format!(
-            "PreBase server is already running for this repository on port {} (PID {}) with incompatible options (watch_filesystem={}). Run 'prebase stop' first.",
-            session.port, session.pid, session.watch_filesystem
-        )
-        .into());
+        return reuse_existing_server(&session, no_open, new_window, view, focus.as_deref()).await;
     }
 
     let watch_filesystem = !no_watch;
@@ -420,13 +437,13 @@ async fn run_detached_server(
     while start_wait.elapsed() < Duration::from_secs(10) {
         if let Some(status) = child.try_wait()? {
             // If another concurrent invocation won the startup lock and this child reused it
-            // cleanly with --no-open (exit code 0), reuse that live session rather than failing.
+            // cleanly with --no-open (exit code 0), reuse that live session only if compatible.
             if status.success() {
-                if let Some(session) = validate_live_session(canonical_root, repo_id).await {
-                    if is_session_compatible(&session, port, no_watch) {
-                        return reuse_existing_server(&session, no_open, new_window, view, focus)
-                            .await;
-                    }
+                let probe = probe_live_session(canonical_root, repo_id).await;
+                if let Some(session) =
+                    resolve_existing_session_for_reuse(probe, canonical_root, port, no_watch)?
+                {
+                    return reuse_existing_server(&session, no_open, new_window, view, focus).await;
                 }
             }
             return Err(format!(
@@ -435,9 +452,10 @@ async fn run_detached_server(
             )
             .into());
         }
-        if let Some(session) = validate_live_session(canonical_root, repo_id).await {
-            if session.pid == pid {
-                ready_session = Some(session);
+        if let SessionProbe::Active(live) = probe_live_session(canonical_root, repo_id).await {
+            if live.session.pid == pid {
+                check_live_reuse_compatibility(&live, canonical_root, port, no_watch)?;
+                ready_session = Some(live.session);
                 break;
             }
         }
@@ -520,5 +538,120 @@ impl Drop for WindowsStdHandleInheritGuard {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::daemon::CLI_VERSION;
+
+    fn sample_session(port: u16, watch_filesystem: bool) -> DaemonSession {
+        DaemonSession {
+            pid: 4242,
+            port,
+            root_path: "/tmp/sample-repo".into(),
+            repo_id: "repo-sample".into(),
+            startup_time: 100,
+            watch_filesystem,
+            session_token: "super-secret-session-tok".into(),
+            binary_version: Some(CLI_VERSION.to_string()),
+            protocol_version: Some(prebase_server::DAEMON_PROTOCOL_VERSION),
+        }
+    }
+
+    #[test]
+    fn test_resolve_existing_session_for_reuse_matrix() {
+        let root = Path::new("/tmp/sample-repo");
+
+        // None -> Ok(None)
+        assert!(
+            resolve_existing_session_for_reuse(SessionProbe::None, root, None, false)
+                .unwrap()
+                .is_none()
+        );
+
+        // Unreachable -> Err with unreachable guidance, no token leak
+        let unreach_err = resolve_existing_session_for_reuse(
+            SessionProbe::Unreachable {
+                session: sample_session(8123, true),
+                reason: "Timed out".into(),
+            },
+            root,
+            None,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(unreach_err.contains("temporarily unreachable"));
+        assert!(unreach_err.contains("Refusing to discard session"));
+        assert!(!unreach_err.contains("super-secret-session-tok"));
+
+        // Active & compatible -> Ok(Some(session))
+        let compat_probe = SessionProbe::Active(LiveDaemonSession {
+            session: sample_session(8123, true),
+            server_version: Some(CLI_VERSION.to_string()),
+            server_protocol_version: Some(prebase_server::DAEMON_PROTOCOL_VERSION),
+        });
+        let reused = resolve_existing_session_for_reuse(compat_probe, root, Some(8123), false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reused.port, 8123);
+
+        // Version mismatch -> Err with running/installed versions & stop remediation, no token leak
+        let ver_mismatch = SessionProbe::Active(LiveDaemonSession {
+            session: sample_session(8123, true),
+            server_version: Some("0.0.9".to_string()),
+            server_protocol_version: Some(prebase_server::DAEMON_PROTOCOL_VERSION),
+        });
+        let ver_err = resolve_existing_session_for_reuse(ver_mismatch, root, None, false)
+            .unwrap_err()
+            .to_string();
+        assert!(ver_err.contains("0.0.9"));
+        assert!(ver_err.contains(CLI_VERSION));
+        assert!(ver_err.contains("prebase stop"));
+        assert!(!ver_err.contains("super-secret-session-tok"));
+
+        // Protocol mismatch -> Err
+        let proto_mismatch = SessionProbe::Active(LiveDaemonSession {
+            session: sample_session(8123, true),
+            server_version: Some(CLI_VERSION.to_string()),
+            server_protocol_version: Some(prebase_server::DAEMON_PROTOCOL_VERSION + 1),
+        });
+        let proto_err = resolve_existing_session_for_reuse(proto_mismatch, root, None, false)
+            .unwrap_err()
+            .to_string();
+        assert!(proto_err.contains("protocol v"));
+
+        // Port mismatch -> Err
+        let port_mismatch = SessionProbe::Active(LiveDaemonSession {
+            session: sample_session(8123, true),
+            server_version: Some(CLI_VERSION.to_string()),
+            server_protocol_version: Some(prebase_server::DAEMON_PROTOCOL_VERSION),
+        });
+        let port_err = resolve_existing_session_for_reuse(port_mismatch, root, Some(9999), false)
+            .unwrap_err()
+            .to_string();
+        assert!(port_err.contains("incompatible options"));
+
+        // Watch filesystem mismatch -> Err
+        let watch_mismatch = SessionProbe::Active(LiveDaemonSession {
+            session: sample_session(8123, true),
+            server_version: Some(CLI_VERSION.to_string()),
+            server_protocol_version: Some(prebase_server::DAEMON_PROTOCOL_VERSION),
+        });
+        let watch_err = resolve_existing_session_for_reuse(watch_mismatch, root, None, true)
+            .unwrap_err()
+            .to_string();
+        assert!(watch_err.contains("watch_filesystem=true"));
+    }
+
+    #[test]
+    fn test_build_bootstrap_url_encodes_focus_param() {
+        let url = build_bootstrap_url(8080, "boot-tok", "2d", Some("src/dir name/café.ts"));
+        assert_eq!(
+            url,
+            "http://127.0.0.1:8080/?bootstrap=boot-tok&view=2d&focus=src%2Fdir%20name%2Fcaf%C3%A9.ts"
+        );
     }
 }

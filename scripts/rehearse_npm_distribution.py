@@ -1034,6 +1034,7 @@ def run_rehearsal(
     if not npm_cmd or not node_cmd:
         raise RuntimeError("Both node and npm must be in PATH for registry rehearsal")
 
+    t_start = time.monotonic()
     receipt: dict[str, Any] = {
         "passed": False,
         "phase": "init",
@@ -1046,13 +1047,16 @@ def run_rehearsal(
         "host_arch": platform.machine(),
         "target_triple": host_spec["triple"],
         "expected_version": expected_version,
+        "elapsed_seconds": None,
         "host_telemetry": collect_host_telemetry(),
         "authoritative_npm_packages": None,
+        "smoke_verified": False,
         "browser_check": None,
         "omit_optional": None,
         "induced_missing_dep": None,
         "ignore_scripts_reinstall": None,
         "state_retention": None,
+        "uninstall_verified": False,
         "upgrade_rehearsal": None,
         "error": None,
     }
@@ -1076,6 +1080,7 @@ def run_rehearsal(
                     "tarball": rec["tarball"],
                     "size_bytes": rec["size_bytes"],
                     "sha256": rec["sha256"],
+                    "integrity": rec["integrity"],
                     **({"binary_sha256": rec["binary_sha256"]} if "binary_sha256" in rec else {}),
                 }
                 for name, rec in verified_v1.items()
@@ -1182,6 +1187,7 @@ def run_rehearsal(
             cwd=work_dir,
             env=env,
         )
+        receipt["smoke_verified"] = True
 
         # 3. Deterministic Playwright browser verification through installed shim
         if browser_check:
@@ -1367,23 +1373,72 @@ def run_rehearsal(
             for pkg_name in seeded_v2:
                 registry.set_dist_tag(pkg_name, "latest", upgrade_version)
 
-            subprocess.run(
-                [npm_cmd, "update", "-g", "@prebase/cli"],
-                cwd=str(work_dir),
-                env=env,
-                check=True,
-                capture_output=True,
-                text=True,
-                timeout=120,
-            )
-            ver_after_update = subprocess.check_output(
-                [reinstalled_shim, "--version"], cwd=str(work_dir), env=env, text=True
-            ).strip()
-            used_fallback_install_latest = False
-            if ver_after_update != f"prebase {upgrade_version}":
-                used_fallback_install_latest = True
+            live_mismatch_refused = False
+            stop_before_replace_verified = False
+            windows_exe_unlock_verified = False
+            port_a = find_free_port()
+            port_b = find_free_port()
+            try:
+                # Start installed A (expected_version) detached on persistent_repo
                 subprocess.run(
-                    [npm_cmd, "install", "-g", "@prebase/cli@latest"],
+                    [reinstalled_shim, "--no-open", "--port", str(port_a), "map", "--detach", str(persistent_repo)],
+                    cwd=str(work_dir),
+                    env=env,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=25,
+                )
+                status_a_res = subprocess.run(
+                    [reinstalled_shim, "--json", "status", str(persistent_repo)],
+                    cwd=str(work_dir),
+                    env=env,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                status_a_json = json.loads(status_a_res.stdout)
+                assert status_a_json.get("active") is True and status_a_json.get("compatible") is True
+                assert status_a_json.get("server_version") == expected_version
+                pid_a = status_a_json["session"]["pid"]
+
+                if sys.platform == "win32":
+                    # On Windows, running prebase.exe is file-locked by the OS while daemon A is active.
+                    installed_bin_a = (
+                        modules_root
+                        / "@prebase"
+                        / host_spec["npm_pkg"].split("/")[1]
+                        / "bin"
+                        / host_spec["bin"]
+                    )
+                    try:
+                        with open(installed_bin_a, "r+b"):
+                            raise AssertionError("Expected Windows file lock on running prebase.exe")
+                    except PermissionError:
+                        pass
+
+                    # Stop A cleanly first -> OS handle wait guarantees prebase.exe is unlocked before upgrade
+                    subprocess.run(
+                        [reinstalled_shim, "stop", str(persistent_repo)],
+                        cwd=str(work_dir),
+                        env=env,
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                        timeout=20,
+                    )
+                    for _ in range(30):
+                        if not smoke.is_port_in_use(port_a):
+                            break
+                        time.sleep(0.1)
+                    assert not smoke.is_port_in_use(port_a), f"Port {port_a} remained busy after Windows stop"
+                    stop_before_replace_verified = True
+                    windows_exe_unlock_verified = True
+
+                # Install separately compiled B (upgrade_version)
+                subprocess.run(
+                    [npm_cmd, "update", "-g", "@prebase/cli"],
                     cwd=str(work_dir),
                     env=env,
                     check=True,
@@ -1391,16 +1446,134 @@ def run_rehearsal(
                     text=True,
                     timeout=120,
                 )
+                ver_after_update = subprocess.check_output(
+                    [reinstalled_shim, "--version"], cwd=str(work_dir), env=env, text=True
+                ).strip()
+                used_fallback_install_latest = False
+                if ver_after_update != f"prebase {upgrade_version}":
+                    used_fallback_install_latest = True
+                    subprocess.run(
+                        [npm_cmd, "install", "-g", "@prebase/cli@latest"],
+                        cwd=str(work_dir),
+                        env=env,
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                        timeout=120,
+                    )
 
-            _, upgraded_bin_sha = assert_exact_installed_inventory(
-                prefix_dir=prefix_dir,
-                modules_root=modules_root,
-                npm_bin_dir=npm_bin_dir,
-                resolved_shim=reinstalled_shim,
-                host_spec=host_spec,
-                expected_version=upgrade_version,
-                expected_bin_sha256=seeded_v2[host_spec["npm_pkg"]]["binary_sha256"],
-            )
+                _, upgraded_bin_sha = assert_exact_installed_inventory(
+                    prefix_dir=prefix_dir,
+                    modules_root=modules_root,
+                    npm_bin_dir=npm_bin_dir,
+                    resolved_shim=reinstalled_shim,
+                    host_spec=host_spec,
+                    expected_version=upgrade_version,
+                    expected_bin_sha256=seeded_v2[host_spec["npm_pkg"]]["binary_sha256"],
+                )
+                assert upgraded_bin_sha != actual_bin_sha, "Upgraded binary B must differ from A"
+
+                if sys.platform != "win32":
+                    # POSIX live-mismatch contract: A is still running while B is installed on disk.
+                    mismatch_status_res = subprocess.run(
+                        [reinstalled_shim, "--json", "status", str(persistent_repo)],
+                        cwd=str(work_dir),
+                        env=env,
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    msj = json.loads(mismatch_status_res.stdout)
+                    assert msj.get("active") is True, f"Expected active mismatch status: {msj}"
+                    assert msj.get("compatible") is False, f"Expected compatible=false on mismatch: {msj}"
+                    assert msj.get("client_version") == upgrade_version, msj
+                    assert msj.get("server_version") == expected_version, msj
+                    assert "session_token" not in json.dumps(msj)
+
+                    # B map MUST refuse reuse with nonzero exit without spawning a second server
+                    refuse_res = subprocess.run(
+                        [reinstalled_shim, "--no-open", "map", str(persistent_repo)],
+                        cwd=str(work_dir),
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    assert refuse_res.returncode != 0, "Expected B map against live A to fail nonzero"
+                    err_txt = refuse_res.stdout + refuse_res.stderr
+                    assert expected_version in err_txt and upgrade_version in err_txt, err_txt
+                    assert "prebase stop" in err_txt, err_txt
+                    live_mismatch_refused = True
+
+                    # A must STILL be serving on port_a
+                    st_health, _, _ = smoke.http_get(f"http://127.0.0.1:{port_a}/api/v1/health")
+                    assert st_health == 200
+
+                    # B stop MUST cleanly stop authenticated A and wait for exit
+                    subprocess.run(
+                        [reinstalled_shim, "stop", str(persistent_repo)],
+                        cwd=str(work_dir),
+                        env=env,
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                        timeout=20,
+                    )
+                    for _ in range(30):
+                        if not smoke.is_port_in_use(port_a):
+                            break
+                        time.sleep(0.1)
+                    assert not smoke.is_port_in_use(port_a), f"Port {port_a} stayed open after B stop A"
+                    stop_before_replace_verified = True
+
+                # Start B detached and confirm new PID + matching version B, then stop B cleanly
+                subprocess.run(
+                    [reinstalled_shim, "--no-open", "--port", str(port_b), "map", "--detach", str(persistent_repo)],
+                    cwd=str(work_dir),
+                    env=env,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=25,
+                )
+                status_b_res = subprocess.run(
+                    [reinstalled_shim, "--json", "status", str(persistent_repo)],
+                    cwd=str(work_dir),
+                    env=env,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                status_b_json = json.loads(status_b_res.stdout)
+                assert status_b_json.get("active") is True and status_b_json.get("compatible") is True
+                assert status_b_json.get("server_version") == upgrade_version
+                assert status_b_json["session"]["pid"] != pid_a
+                subprocess.run(
+                    [reinstalled_shim, "stop", str(persistent_repo)],
+                    cwd=str(work_dir),
+                    env=env,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                for _ in range(30):
+                    if not smoke.is_port_in_use(port_b):
+                        break
+                    time.sleep(0.1)
+                assert not smoke.is_port_in_use(port_b)
+            finally:
+                subprocess.run(
+                    [reinstalled_shim, "stop", str(persistent_repo)],
+                    cwd=str(work_dir),
+                    env=env,
+                    capture_output=True,
+                    timeout=15,
+                    check=False,
+                )
+
             smoke.run_smoke_test(
                 reinstalled_shim,
                 expected_version=upgrade_version,
@@ -1453,6 +1626,9 @@ def run_rehearsal(
                 "from_version": expected_version,
                 "to_version": upgrade_version,
                 "npm_update_upgraded_directly": not used_fallback_install_latest,
+                "live_mismatch_refused": live_mismatch_refused,
+                "stop_before_replace_verified": stop_before_replace_verified,
+                "windows_exe_unlock_verified": windows_exe_unlock_verified,
                 "v2_binary_sha256": upgraded_bin_sha,
                 "v2_persistent_state": v2_state,
                 "pin_rollback_verified": True,
@@ -1482,6 +1658,7 @@ def run_rehearsal(
         assert_uninstalled_cleanly(env=env, npm_bin_dir=npm_bin_dir, modules_root=modules_root)
         assert_repo_intact(persistent_repo, repo_snapshot)
         assert find_ai_settings_file(home_dir).is_file()
+        receipt["uninstall_verified"] = True
 
         receipt["phase"] = "complete"
         receipt["passed"] = True
@@ -1493,22 +1670,12 @@ def run_rehearsal(
         }
         raise
     finally:
+        receipt["elapsed_seconds"] = round(time.monotonic() - t_start, 3)
         registry.stop()
         shutil.rmtree(sandbox_tmp, ignore_errors=True)
         if summary_json:
             summary_json.parent.mkdir(parents=True, exist_ok=True)
             summary_json.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
-
-
-def _parse_cargo_lock_packages(lock_path: Path) -> dict[str, str]:
-    text = lock_path.read_text(encoding="utf-8")
-    pkgs: dict[str, str] = {}
-    for block in text.split("[[package]]"):
-        name_m = re.search(r'^name\s*=\s*"([^"]+)"', block, flags=re.MULTILINE)
-        ver_m = re.search(r'^version\s*=\s*"([^"]+)"', block, flags=re.MULTILINE)
-        if name_m and ver_m:
-            pkgs[name_m.group(1)] = ver_m.group(1)
-    return pkgs
 
 
 def build_ephemeral_upgrade_tarballs(upgrade_version: str, scratch_root: Path) -> Path:
@@ -1518,7 +1685,6 @@ def build_ephemeral_upgrade_tarballs(upgrade_version: str, scratch_root: Path) -
     src_copy.mkdir(parents=True)
     for item in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "LICENSE", "NOTICE.md"):
         shutil.copy2(ROOT_DIR / item, src_copy / item)
-    orig_lock_pkgs = _parse_cargo_lock_packages(src_copy / "Cargo.lock")
     shutil.copytree(ROOT_DIR / "crates", src_copy / "crates")
     shutil.copytree(ROOT_DIR / "packaging", src_copy / "packaging")
     fe_copy = src_copy / "frontend"
@@ -1530,53 +1696,15 @@ def build_ephemeral_upgrade_tarballs(upgrade_version: str, scratch_root: Path) -
         elif src_p.is_file():
             shutil.copy2(src_p, fe_copy / fe_item)
 
-    # Bump version in isolated copy only
-    cargo_toml = (src_copy / "Cargo.toml").read_text(encoding="utf-8")
-    (src_copy / "Cargo.toml").write_text(
-        re.sub(r'^(version\s*=\s*)"[^"]+"', rf'\1"{upgrade_version}"', cargo_toml, count=1, flags=re.MULTILINE),
-        encoding="utf-8",
-    )
-    for pkg_path in [
-        fe_copy / "package.json",
-        src_copy / "packaging" / "npm" / "prebase-cli" / "package.json",
-        src_copy / "packaging" / "npm" / "platform-packages" / "darwin-arm64" / "package.json",
-        src_copy / "packaging" / "npm" / "platform-packages" / "linux-x64-gnu" / "package.json",
-        src_copy / "packaging" / "npm" / "platform-packages" / "win32-x64" / "package.json",
-    ]:
-        data = json.loads(pkg_path.read_text(encoding="utf-8"))
-        data["version"] = upgrade_version
-        if "optionalDependencies" in data:
-            data["optionalDependencies"] = {k: upgrade_version for k in data["optionalDependencies"]}
-        pkg_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    gd.prepare_version(upgrade_version, dry_run=False, source_root=src_copy, run_cargo_update=True)
 
-    dist_src = ROOT_DIR / "crates" / "prebase-server" / "dist"
     dist_dst = src_copy / "crates" / "prebase-server" / "dist"
-    if not dist_dst.exists():
-        shutil.copytree(dist_src, dist_dst)
+    assert (dist_dst / "index.html").is_file(), (
+        f"Frontend dist missing at {dist_dst / 'index.html'}; run frontend build before --upgrade-next-patch"
+    )
 
     target_dir = scratch_root / "cargo-target"
     print(f"[REHEARSAL] Compiling genuine {upgrade_version} release binary in isolated scratch...")
-    subprocess.run(
-        ["cargo", "update", "--workspace", "--offline"],
-        cwd=str(src_copy),
-        check=True,
-        capture_output=True,
-    )
-    updated_lock_pkgs = _parse_cargo_lock_packages(src_copy / "Cargo.lock")
-    workspace_crates = {
-        "prebase-cli",
-        "prebase-server",
-        "prebase-parser",
-        "prebase-assets",
-        "prebase-core",
-        "prebase-git",
-    }
-    for pkg_name, orig_ver in orig_lock_pkgs.items():
-        if pkg_name not in workspace_crates:
-            assert updated_lock_pkgs.get(pkg_name) == orig_ver, (
-                f"External lockfile dependency {pkg_name} mutated during scratch upgrade build: {orig_ver} -> {updated_lock_pkgs.get(pkg_name)}"
-            )
-
     subprocess.run(
         ["cargo", "build", "--release", "--locked", "--offline", "--bin", "prebase", "--target-dir", str(target_dir)],
         cwd=str(src_copy),
@@ -1584,6 +1712,10 @@ def build_ephemeral_upgrade_tarballs(upgrade_version: str, scratch_root: Path) -
     )
     bin_path = target_dir / "release" / host_spec["bin"]
     assert bin_path.is_file()
+    compiled_ver = subprocess.check_output([str(bin_path), "--version"], text=True, timeout=15).strip()
+    assert compiled_ver == f"prebase {upgrade_version}", (
+        f"Compiled scratch binary version {compiled_ver!r} != prebase {upgrade_version}"
+    )
 
     assets_dir = scratch_root / "upgrade-assets"
     assets_dir.mkdir()
@@ -1617,7 +1749,37 @@ def build_ephemeral_upgrade_tarballs(upgrade_version: str, scratch_root: Path) -
     assets, bin_payloads = gd.verify_and_collect_assets(
         assets_dir, upgrade_version, strict_all=True, source_root=src_copy, verify_exec_format=True
     )
-    gd.manufacture_npm_packages(assets, bin_payloads, out_dir, upgrade_version, source_root=src_copy)
+    if os.name == "nt":
+        # Verify real Windows npm pack for @prebase/cli-win32-x64, then emit deterministic 4-tarball
+        # bundle holding the real compiled Windows binary and POSIX 0755 bits on bin/prebase.js.
+        win_pack_dir = scratch_root / "win-pack-check"
+        win_cache = scratch_root / "win-pack-cache"
+        win_pack_dir.mkdir(parents=True)
+        win_cache.mkdir(parents=True)
+        win_triple = "x86_64-pc-windows-msvc"
+        gd._pack_platform_package(
+            win_triple,
+            gd.TARGETS[win_triple],
+            bin_payloads[win_triple],
+            assets[win_triple]["binary_sha256"],
+            scratch_root / "win-pack-stage",
+            win_pack_dir,
+            win_cache,
+            upgrade_version,
+            src_copy,
+            lic_bytes,
+            notice_bytes,
+        )
+        gd._build_synthetic_npm_tarballs(
+            out_dir / "npm",
+            upgrade_version,
+            bin_payloads,
+            lic_bytes,
+            notice_bytes,
+            source_root=src_copy,
+        )
+    else:
+        gd.manufacture_npm_packages(assets, bin_payloads, out_dir, upgrade_version, source_root=src_copy)
     return out_dir / "npm"
 
 

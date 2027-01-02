@@ -8,6 +8,8 @@ pub mod state;
 pub mod static_assets;
 pub mod watcher;
 
+pub const DAEMON_PROTOCOL_VERSION: u32 = 1;
+
 pub use auth::generate_session_token;
 pub use server::{create_router, start_server, start_server_with_assets, RunningServer};
 pub use state::{AppState, PublishedNetworkState, ServerEvent};

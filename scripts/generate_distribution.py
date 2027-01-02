@@ -33,8 +33,46 @@ from typing import Any
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 REPO_URL = "https://github.com/Qtrick/prebase-cli"
+REPO_GIT_URL = "https://github.com/Qtrick/prebase-cli.git"
+REPO_GIT_PLUS_URL = "git+https://github.com/Qtrick/prebase-cli.git"
 LICENSE_SPDX = "Apache-2.0"
 LAUNCHER_PKG_NAME = "@prebase/cli"
+WORKSPACE_CRATE_NAMES = (
+    "prebase-assets",
+    "prebase-cli",
+    "prebase-core",
+    "prebase-git",
+    "prebase-parser",
+    "prebase-server",
+)
+LAUNCHER_ALLOWED_KEYS = frozenset(
+    {
+        "name",
+        "version",
+        "description",
+        "license",
+        "repository",
+        "homepage",
+        "bin",
+        "files",
+        "engines",
+        "optionalDependencies",
+    }
+)
+PLATFORM_ALLOWED_KEYS = frozenset(
+    {
+        "name",
+        "version",
+        "description",
+        "license",
+        "repository",
+        "homepage",
+        "os",
+        "cpu",
+        "libc",
+        "files",
+    }
+)
 
 TARGETS: dict[str, dict[str, Any]] = {
     "aarch64-apple-darwin": {
@@ -258,6 +296,41 @@ def validate_archive_members(
     raise ValueError(f"Unsupported archive format: {fmt}")
 
 
+def validate_strict_semver(version: str) -> str:
+    cleaned = version.strip()
+    if not re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", cleaned):
+        raise ValueError(f"Invalid strict X.Y.Z semver version: {version!r}")
+    return cleaned
+
+
+def _parse_cargo_lock_packages(lock_path: pathlib.Path) -> dict[str, list[str]]:
+    text = lock_path.read_text(encoding="utf-8")
+    pkgs: dict[str, list[str]] = {}
+    for block in text.split("[[package]]"):
+        name_m = re.search(r'^name\s*=\s*"([^"]+)"', block, flags=re.MULTILINE)
+        ver_m = re.search(r'^version\s*=\s*"([^"]+)"', block, flags=re.MULTILINE)
+        if name_m and ver_m:
+            pkgs.setdefault(name_m.group(1), []).append(ver_m.group(1))
+    return pkgs
+
+
+def _normalize_repository_field(repo: Any, context: str) -> dict[str, str]:
+    if not isinstance(repo, dict):
+        raise ValueError(f"{context} missing required repository metadata object: {repo!r}")
+    extra_repo_keys = set(repo.keys()) - {"type", "url"}
+    if extra_repo_keys:
+        raise ValueError(f"{context} repository contains unexpected keys: {sorted(extra_repo_keys)}")
+    if repo.get("type") != "git":
+        raise ValueError(f"{context} repository.type must be 'git', got {repo.get('type')!r}")
+    raw_url = repo.get("url")
+    if raw_url not in (REPO_GIT_URL, REPO_GIT_PLUS_URL):
+        raise ValueError(
+            f"{context} repository.url mismatch (must exact-match {REPO_GIT_URL!r} or {REPO_GIT_PLUS_URL!r}): {raw_url!r}"
+        )
+    canonical_url = REPO_GIT_URL if raw_url == REPO_GIT_PLUS_URL else raw_url
+    return {"type": "git", "url": canonical_url}
+
+
 def _normalize_npm_bin(bin_field: Any) -> dict[str, str] | None:
     if not isinstance(bin_field, dict):
         return None
@@ -289,8 +362,11 @@ def _validate_package_json_policy(
         raise ValueError(f"{context} version {pkg_json.get('version')!r} != {expected_version!r}")
     if pkg_json.get("license") != LICENSE_SPDX:
         raise ValueError(f"{context} license {pkg_json.get('license')!r} != {LICENSE_SPDX!r}")
-    if sorted(pkg_json.get("files", [])) != sorted(expected_files):
-        raise ValueError(f"{context} files allowlist mismatch: {pkg_json.get('files')!r} != {expected_files!r}")
+    files_field = pkg_json.get("files")
+    if not isinstance(files_field, list) or not all(isinstance(x, str) for x in files_field) or sorted(files_field) != sorted(expected_files):
+        raise ValueError(f"{context} files allowlist mismatch: {files_field!r} != {expected_files!r}")
+
+    norm_repo = _normalize_repository_field(pkg_json.get("repository"), context)
 
     scripts = pkg_json.get("scripts")
     if scripts:
@@ -330,12 +406,188 @@ def _validate_package_json_policy(
         elif "libc" in pkg_json and pkg_json["libc"] is not None:
             raise ValueError(f"{context} must not define libc: {pkg_json.get('libc')!r}")
 
+    allowed_keys = LAUNCHER_ALLOWED_KEYS if is_launcher else PLATFORM_ALLOWED_KEYS
+    extra_keys = set(pkg_json.keys()) - allowed_keys
+    if extra_keys:
+        raise ValueError(f"{context} contains unexpected package.json fields: {sorted(extra_keys)}")
+
     if template_pkg_json is not None:
-        for shared_key in ("description", "homepage", "repository"):
+        for shared_key in ("description", "homepage"):
             if template_pkg_json.get(shared_key) != pkg_json.get(shared_key):
                 raise ValueError(
                     f"{context} template field {shared_key!r} mismatch: {pkg_json.get(shared_key)!r} != {template_pkg_json.get(shared_key)!r}"
                 )
+        tpl_repo = _normalize_repository_field(template_pkg_json.get("repository"), f"Template for {context}")
+        if norm_repo != tpl_repo:
+            raise ValueError(f"{context} repository mismatch: {norm_repo!r} != {tpl_repo!r}")
+
+
+def check_version_consistency(
+    expected_version: str | None = None,
+    *,
+    expected_tag: str | None = None,
+    source_root: pathlib.Path = ROOT,
+    check_cargo_metadata: bool = True,
+    check_cargo_lock: bool = True,
+) -> dict[str, Any]:
+    cargo_ver = validate_strict_semver(read_cargo_version(source_root))
+    target_ver = validate_strict_semver(expected_version) if expected_version else cargo_ver
+    if cargo_ver != target_ver:
+        raise ValueError(f"Workspace Cargo.toml version {cargo_ver!r} != expected {target_ver!r}")
+    if expected_tag is not None and expected_tag != f"v{target_ver}":
+        raise ValueError(f"Tag {expected_tag!r} does not match expected version 'v{target_ver}'")
+
+    fe_ver = read_frontend_version(source_root)
+    if fe_ver != target_ver:
+        raise ValueError(f"frontend/package.json version {fe_ver!r} != expected {target_ver!r}")
+
+    fe_lock_path = source_root / "frontend" / "package-lock.json"
+    if fe_lock_path.is_file():
+        fe_lock = json.loads(fe_lock_path.read_text(encoding="utf-8"))
+        if fe_lock.get("version") != target_ver:
+            raise ValueError(f"frontend/package-lock.json version {fe_lock.get('version')!r} != {target_ver!r}")
+        root_pkg_ver = fe_lock.get("packages", {}).get("", {}).get("version")
+        if root_pkg_ver != target_ver:
+            raise ValueError(
+                f"frontend/package-lock.json packages[''].version {root_pkg_ver!r} != {target_ver!r}"
+            )
+
+    lock_path = source_root / "Cargo.lock"
+    if check_cargo_lock:
+        if not lock_path.is_file():
+            raise FileNotFoundError(f"Missing Cargo.lock at {lock_path}")
+        lock_pkgs = _parse_cargo_lock_packages(lock_path)
+        for crate_name in WORKSPACE_CRATE_NAMES:
+            vers = lock_pkgs.get(crate_name, [])
+            if vers != [target_ver]:
+                raise ValueError(f"Cargo.lock version mismatch for {crate_name}: {vers!r} != {[target_ver]!r}")
+
+    if check_cargo_metadata and shutil.which("cargo"):
+        meta_res = subprocess.run(
+            ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+            cwd=str(source_root),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        meta = json.loads(meta_res.stdout)
+        pkgs = {p["name"]: p["version"] for p in meta.get("packages", [])}
+        for crate_name in WORKSPACE_CRATE_NAMES:
+            if pkgs.get(crate_name) != target_ver:
+                raise ValueError(
+                    f"cargo metadata version mismatch for {crate_name}: {pkgs.get(crate_name)!r} != {target_ver!r}"
+                )
+
+    validate_npm_templates(target_ver, source_root=source_root, check_workspace_versions=True)
+    return {
+        "version": target_ver,
+        "tag": f"v{target_ver}",
+        "crates": list(WORKSPACE_CRATE_NAMES),
+        "npm_packages": [LAUNCHER_PKG_NAME, *(spec["npm_pkg"] for spec in TARGETS.values())],
+    }
+
+
+def prepare_version(
+    target_version: str,
+    *,
+    dry_run: bool = False,
+    source_root: pathlib.Path = ROOT,
+    run_cargo_update: bool = True,
+) -> dict[str, Any]:
+    target_ver = validate_strict_semver(target_version)
+    current_ver = read_cargo_version(source_root)
+    planned_files: list[str] = []
+
+    cargo_toml_path = source_root / "Cargo.toml"
+    cargo_toml_text = cargo_toml_path.read_text(encoding="utf-8")
+    updated_cargo_toml, count = re.subn(
+        r'^(version\s*=\s*)"[^"]+"',
+        rf'\1"{target_ver}"',
+        cargo_toml_text,
+        count=1,
+        flags=re.MULTILINE,
+    )
+    if count != 1:
+        raise RuntimeError(f"Failed to locate single [workspace.package] version in {cargo_toml_path}")
+    if updated_cargo_toml != cargo_toml_text:
+        planned_files.append("Cargo.toml")
+
+    json_updates: list[tuple[pathlib.Path, str, str]] = []
+
+    def _queue_json(path: pathlib.Path, mutator: Any) -> None:
+        raw = path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+        mutator(data)
+        new_raw = json.dumps(data, indent=2) + "\n"
+        if new_raw != raw:
+            rel = path.relative_to(source_root).as_posix()
+            planned_files.append(rel)
+            json_updates.append((path, raw, new_raw))
+
+    def _set_ver(d: dict[str, Any]) -> None:
+        d["version"] = target_ver
+        if "optionalDependencies" in d and isinstance(d["optionalDependencies"], dict):
+            d["optionalDependencies"] = {k: target_ver for k in d["optionalDependencies"]}
+
+    _queue_json(source_root / "frontend" / "package.json", _set_ver)
+    fe_lock_path = source_root / "frontend" / "package-lock.json"
+    if fe_lock_path.is_file():
+        def _set_fe_lock(d: dict[str, Any]) -> None:
+            d["version"] = target_ver
+            if isinstance(d.get("packages"), dict) and isinstance(d["packages"].get(""), dict):
+                d["packages"][""]["version"] = target_ver
+        _queue_json(fe_lock_path, _set_fe_lock)
+
+    _queue_json(source_root / "packaging" / "npm" / "prebase-cli" / "package.json", _set_ver)
+    for spec in TARGETS.values():
+        _queue_json(
+            source_root / "packaging" / "npm" / "platform-packages" / spec["npm_dir"] / "package.json",
+            _set_ver,
+        )
+
+    if dry_run:
+        return {
+            "dry_run": True,
+            "current_version": current_ver,
+            "target_version": target_ver,
+            "planned_files": planned_files + ["Cargo.lock"],
+        }
+
+    lock_path = source_root / "Cargo.lock"
+    orig_lock_pkgs = _parse_cargo_lock_packages(lock_path) if lock_path.is_file() else {}
+    if updated_cargo_toml != cargo_toml_text:
+        cargo_toml_path.write_text(updated_cargo_toml, encoding="utf-8")
+    for path, _old_raw, new_raw in json_updates:
+        path.write_text(new_raw, encoding="utf-8")
+
+    if run_cargo_update and lock_path.is_file():
+        subprocess.run(
+            ["cargo", "update", "--workspace", "--offline"],
+            cwd=str(source_root),
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        updated_lock_pkgs = _parse_cargo_lock_packages(lock_path)
+        for pkg_name, orig_vers in orig_lock_pkgs.items():
+            if pkg_name not in WORKSPACE_CRATE_NAMES and updated_lock_pkgs.get(pkg_name) != orig_vers:
+                raise RuntimeError(
+                    f"Unexpected non-workspace Cargo.lock dependency mutation for {pkg_name}: "
+                    f"{orig_vers} -> {updated_lock_pkgs.get(pkg_name)}"
+                )
+
+    check_version_consistency(
+        target_ver,
+        source_root=source_root,
+        check_cargo_metadata=run_cargo_update,
+        check_cargo_lock=run_cargo_update,
+    )
+    return {
+        "dry_run": False,
+        "current_version": current_ver,
+        "target_version": target_ver,
+        "updated_files": planned_files + (["Cargo.lock"] if run_cargo_update else []),
+    }
 
 
 def validate_npm_templates(
@@ -1330,6 +1582,86 @@ def run_self_test() -> None:
             **launcher_verify_kwargs,
         )
 
+        # C43: Normalized git+https repository accepted; missing/wrong/case-wrong repository & arbitrary JSON fields rejected
+        norm_linux_pkg = {
+            **base_linux_pkg,
+            "repository": {"type": "git", "url": REPO_GIT_PLUS_URL},
+        }
+        norm_linux_tgz = _rewrite_tarball_fixture(
+            linux_tgz,
+            tmp_path / "norm-repo-linux.tgz",
+            replace_bytes={"package/package.json": json.dumps(norm_linux_pkg).encode("utf-8")},
+        )
+        verify_npm_tarball(norm_linux_tgz, source_root=ROOT, **linux_verify_kwargs)
+
+        no_repo_linux = {k: v for k, v in base_linux_pkg.items() if k != "repository"}
+        assert_npm_tarball_rejected(
+            _rewrite_tarball_fixture(
+                linux_tgz,
+                tmp_path / "no-repo-linux.tgz",
+                replace_bytes={"package/package.json": json.dumps(no_repo_linux).encode("utf-8")},
+            ),
+            "missing required repository metadata",
+            **linux_verify_kwargs,
+        )
+        wrong_case_repo = {
+            **base_linux_pkg,
+            "repository": {"type": "git", "url": "https://github.com/qtrick/prebase-cli.git"},
+        }
+        assert_npm_tarball_rejected(
+            _rewrite_tarball_fixture(
+                linux_tgz,
+                tmp_path / "wrong-case-repo.tgz",
+                replace_bytes={"package/package.json": json.dumps(wrong_case_repo).encode("utf-8")},
+            ),
+            "repository.url mismatch",
+            **linux_verify_kwargs,
+        )
+        extra_field_pkg = {**base_launcher_pkg, "unexpectedField": True}
+        assert_npm_tarball_rejected(
+            _rewrite_tarball_fixture(
+                launcher_tgz,
+                tmp_path / "extra-field-launcher.tgz",
+                replace_bytes={"package/package.json": json.dumps(extra_field_pkg).encode("utf-8")},
+            ),
+            "unexpected package.json fields",
+            **launcher_verify_kwargs,
+        )
+
+        # C43: Version alignment, dry-run preparation, drift & tag mismatch checks
+        check_res = check_version_consistency(version, expected_tag=f"v{version}", source_root=ROOT, check_cargo_metadata=True)
+        assert check_res["version"] == version
+        try:
+            check_version_consistency(version, expected_tag="v9.9.9", source_root=ROOT, check_cargo_metadata=False)
+            raise AssertionError("Expected mismatched tag to fail")
+        except ValueError as exc:
+            assert "does not match expected version" in str(exc)
+
+        ver_copy = tmp_path / "ver-copy"
+        ver_copy.mkdir()
+        for f in ("Cargo.toml", "Cargo.lock"):
+            shutil.copy2(ROOT / f, ver_copy / f)
+        (ver_copy / "frontend").mkdir()
+        shutil.copy2(ROOT / "frontend" / "package.json", ver_copy / "frontend" / "package.json")
+        shutil.copy2(ROOT / "frontend" / "package-lock.json", ver_copy / "frontend" / "package-lock.json")
+        shutil.copytree(ROOT / "packaging", ver_copy / "packaging")
+        dry_res = prepare_version("0.1.1", dry_run=True, source_root=ver_copy, run_cargo_update=False)
+        assert dry_res["dry_run"] is True and dry_res["target_version"] == "0.1.1"
+        assert read_cargo_version(ver_copy) == version, "dry_run must not mutate Cargo.toml"
+        apply_res = prepare_version("0.1.1", dry_run=False, source_root=ver_copy, run_cargo_update=False)
+        assert apply_res["target_version"] == "0.1.1"
+        assert read_cargo_version(ver_copy) == "0.1.1"
+        # Introduce optionalDependencies drift and verify rejection
+        lpkg_path = ver_copy / "packaging" / "npm" / "prebase-cli" / "package.json"
+        lpkg_data = json.loads(lpkg_path.read_text(encoding="utf-8"))
+        lpkg_data["optionalDependencies"]["@prebase/cli-win32-x64"] = "0.1.0"
+        lpkg_path.write_text(json.dumps(lpkg_data, indent=2) + "\n", encoding="utf-8")
+        try:
+            validate_npm_templates("0.1.1", source_root=ver_copy, check_workspace_versions=True)
+            raise AssertionError("Expected optionalDependencies drift to fail")
+        except ValueError as exc:
+            assert "optionalDependencies" in str(exc)
+
         # 4. Reject stale/extra unexpected files (including old Intel Mac archive) in strict mode
         _build_valid_synthetic_assets(assets_dir, lic_bytes, notice_bytes)
         (assets_dir / "prebase-macos-x86_64.tar.gz").write_bytes(b"stale-intel")
@@ -1645,6 +1977,10 @@ def main() -> None:
     parser.add_argument("--commit-sha", default=None, help="Source commit SHA to record in manifest")
     parser.add_argument("--strict-all", action="store_true", help="Require all 3 canonical target assets and pack 4 npm tarballs")
     parser.add_argument("--no-pack-npm", action="store_true", help="Skip packing npm tarballs even in --strict-all mode")
+    parser.add_argument("--check-versions", action="store_true", help="Validate workspace Cargo/Cargo.lock/frontend/npm version alignment")
+    parser.add_argument("--expected-tag", default=None, help="Expected git tag (e.g. v0.1.0) when checking versions")
+    parser.add_argument("--prepare-version", default=None, help="Prepare coherent version across workspace, frontend, and npm templates")
+    parser.add_argument("--dry-run", action="store_true", help="Show planned version updates without modifying files")
     parser.add_argument("--self-test", action="store_true", help="Run deterministic offline positive/negative self-tests")
     args = parser.parse_args()
 
@@ -1653,6 +1989,22 @@ def main() -> None:
         return
 
     source_root = args.source_root.resolve()
+
+    if args.prepare_version:
+        res = prepare_version(args.prepare_version, dry_run=args.dry_run, source_root=source_root)
+        print(json.dumps(res, indent=2))
+        return
+
+    if args.check_versions:
+        res = check_version_consistency(
+            args.version,
+            expected_tag=args.expected_tag,
+            source_root=source_root,
+            check_cargo_metadata=True,
+        )
+        print(json.dumps(res, indent=2))
+        return
+
     version = args.version or read_cargo_version(source_root)
     if version.startswith("v"):
         version = version[1:]

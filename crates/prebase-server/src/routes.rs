@@ -1291,6 +1291,8 @@ pub struct ServerIdentityResponse {
     pub port: u16,
     pub repository_id: String,
     pub canonical_root: String,
+    pub version: String,
+    pub protocol_version: u32,
     pub active_workspace_clients: usize,
     pub launch_pending: bool,
 }
@@ -1306,6 +1308,8 @@ pub async fn handle_server_identity(
         port: state.allocated_port,
         repository_id: state.repo_id.clone(),
         canonical_root: state.canonical_root.display().to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        protocol_version: crate::DAEMON_PROTOCOL_VERSION,
         active_workspace_clients: state.active_sse_client_count(),
         launch_pending: state.is_launch_pending(),
     }))

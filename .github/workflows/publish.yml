@@ -1,0 +1,201 @@
+name: Publish Candidate npm Packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Exact semver version to verify or publish (e.g. 0.1.0)'
+        required: true
+        type: string
+      tag_run_id:
+        description: 'Approved tag release.yml workflow run ID'
+        required: true
+        type: string
+      tag_run_attempt:
+        description: 'Approved tag release.yml workflow run attempt (e.g. 1)'
+        required: true
+        default: '1'
+        type: string
+      manifest_sha256:
+        description: 'Exact 64-hex SHA-256 of release-manifest.json from the approved tag run'
+        required: true
+        type: string
+      confirm_publish:
+        description: 'Set to publish-candidate:<VERSION> to execute OIDC npm publish; anything else runs read-only preflight only'
+        required: true
+        default: 'preflight-only'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: npm-publish-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: Read-Only Publication Preflight (No OIDC)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      approved_sha: ${{ steps.pf.outputs.approved_sha }}
+      version: ${{ steps.pf.outputs.version }}
+      tag_run_id: ${{ steps.pf.outputs.tag_run_id }}
+      tag_run_attempt: ${{ steps.pf.outputs.tag_run_attempt }}
+      manifest_sha256: ${{ steps.pf.outputs.manifest_sha256 }}
+      manifest_artifact_id: ${{ steps.pf.outputs.manifest_artifact_id }}
+    steps:
+      - name: Enforce Trusted Main or Tag Ref
+        if: github.ref != 'refs/heads/main' && github.ref != format('refs/tags/v{0}', inputs.version)
+        run: |
+          echo "::error::publish.yml may only be dispatched from refs/heads/main or refs/tags/v<version>."
+          exit 1
+
+      - name: Checkout Trusted Repository Source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+
+      - name: Run Fail-Closed Publication Preflight
+        id: pf
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_REPO: ${{ github.repository }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_TAG_RUN_ID: ${{ inputs.tag_run_id }}
+          INPUT_TAG_RUN_ATTEMPT: ${{ inputs.tag_run_attempt }}
+          INPUT_MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+        run: |
+          set -euo pipefail
+          python3 scripts/publish_preflight.py \
+            --check-preflight \
+            --repo "$TARGET_REPO" \
+            --version "$INPUT_VERSION" \
+            --tag-run-id "$INPUT_TAG_RUN_ID" \
+            --tag-run-attempt "$INPUT_TAG_RUN_ATTEMPT" \
+            --manifest-sha256 "$INPUT_MANIFEST_SHA256" \
+            --work-dir preflight-work > preflight-plan.json
+          cat preflight-plan.json
+          python3 - <<'PY'
+          import json, os
+          plan = json.load(open("preflight-plan.json", encoding="utf-8"))
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"approved_sha={plan['approved_sha']}\n")
+              fh.write(f"version={plan['version']}\n")
+              fh.write(f"tag_run_id={plan['tag_run_id']}\n")
+              fh.write(f"tag_run_attempt={plan['tag_run_attempt']}\n")
+              fh.write(f"manifest_sha256={plan['manifest_sha256']}\n")
+              fh.write(f"manifest_artifact_id={plan['manifest_artifact_id']}\n")
+          PY
+
+  publish:
+    name: Publish Candidate Packages to npm (OIDC Trusted Publishing)
+    needs: [preflight]
+    if: inputs.confirm_publish == format('publish-candidate:{0}', inputs.version)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: npm-release
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - name: Checkout Approved Immutable Commit (Verification Scripts Only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.preflight.outputs.approved_sha }}
+          persist-credentials: false
+
+      - name: Setup Node.js (Trusted Publishing Floor >= 22.14.0)
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+
+      - name: Pin Supported npm CLI Version (>= 11.5.1 for OIDC Trusted Publishing)
+        run: |
+          set -euo pipefail
+          node -e '
+            const [maj, min] = process.versions.node.split(".").map(Number);
+            if (maj < 22 || (maj === 22 && min < 14)) {
+              throw new Error(`Node >= 22.14.0 required for npm OIDC, found v${process.versions.node}`);
+            }
+          '
+          npm install -g npm@11.21.3
+          node --version
+          npm --version
+
+      - name: Download & Offline-Verify Approved Tag-Run Distribution Bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_REPO: ${{ github.repository }}
+          ARTIFACT_ID: ${{ needs.preflight.outputs.manifest_artifact_id }}
+          EXPECTED_VER: ${{ needs.preflight.outputs.version }}
+          EXPECTED_SHA: ${{ needs.preflight.outputs.approved_sha }}
+          EXPECTED_MANIFEST_SHA: ${{ needs.preflight.outputs.manifest_sha256 }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, pathlib, sys
+          sys.path.insert(0, "scripts")
+          import publish_preflight as pp
+
+          pp.default_gh_download_artifact(
+              os.environ["TARGET_REPO"],
+              int(os.environ["ARTIFACT_ID"]),
+              pathlib.Path("approved-manifests"),
+          )
+          PY
+          python3 scripts/publish_preflight.py \
+            --verify-tarball-dir approved-manifests \
+            --version "$EXPECTED_VER" \
+            --expected-sha "$EXPECTED_SHA" \
+            --manifest-sha256 "$EXPECTED_MANIFEST_SHA" > publish-tarballs.json
+          cat publish-tarballs.json
+
+      - name: Publish 3 Native Packages First & Verify Public Bytes Before Launcher
+        env:
+          EXPECTED_VER: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          for idx in 0 1 2; do
+            PKG_NAME="$(python3 -c "import json; print(json.load(open('publish-tarballs.json'))['ordered_tarballs'][$idx]['name'])")"
+            TGZ_PATH="$(python3 -c "import json; print(json.load(open('publish-tarballs.json'))['ordered_tarballs'][$idx]['tarball'])")"
+            echo "Publishing native candidate package $PKG_NAME from $TGZ_PATH..."
+            npm publish "$TGZ_PATH" --access public --tag candidate --registry https://registry.npmjs.org/
+            python3 scripts/publish_preflight.py \
+              --verify-public-package "$PKG_NAME" \
+              --manifest approved-manifests/release-manifest.json \
+              --version "$EXPECTED_VER" \
+              --forbid-latest
+          done
+
+      - name: Publish Launcher Package Last & Verify Public Bytes & Provenance
+        env:
+          EXPECTED_VER: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          PKG_NAME="$(python3 -c "import json; print(json.load(open('publish-tarballs.json'))['ordered_tarballs'][3]['name'])")"
+          TGZ_PATH="$(python3 -c "import json; print(json.load(open('publish-tarballs.json'))['ordered_tarballs'][3]['tarball'])")"
+          echo "Publishing launcher candidate package $PKG_NAME from $TGZ_PATH..."
+          npm publish "$TGZ_PATH" --access public --tag candidate --registry https://registry.npmjs.org/
+          python3 scripts/publish_preflight.py \
+            --verify-public-package "$PKG_NAME" \
+            --manifest approved-manifests/release-manifest.json \
+            --version "$EXPECTED_VER" \
+            --forbid-latest
+          npm audit signatures --registry https://registry.npmjs.org/ || true

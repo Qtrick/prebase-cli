@@ -7,11 +7,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import pathlib
 import shutil
 import sys
 import tarfile
 import tempfile
+import unittest.mock
+import urllib.error
+import urllib.request
 from typing import Any
 
 ROOT_DIR = pathlib.Path(__file__).resolve().parent.parent
@@ -270,6 +274,226 @@ def run_tests() -> None:
         assert fail_rec["passed"] is False
         assert fail_rec["phase"] == "validate_manifest"
         assert fail_rec["error"] is not None
+
+        # Additional validate_tarballs_set negative edge cases
+        for field_name, bad_val, err_substr in (
+            ("schema_version", "1.0.0", "Unsupported release manifest schema_version"),
+            ("tag", "v9.9.9", "Release manifest tag"),
+            ("license", "MIT", "Release manifest license"),
+            ("source_commit", "unknown", "missing valid source_commit"),
+        ):
+            m_bad = tmp_path / f"bad-{field_name}.json"
+            m_bad.write_text(json.dumps({**orig_manifest, field_name: bad_val}), encoding="utf-8")
+            expect_manifest_err(tarballs_dir, m_bad, err_substr)
+
+        m_missing_target = json.loads(json.dumps(orig_manifest))
+        del m_missing_target["targets"]["x86_64-pc-windows-msvc"]
+        m_mt_path = tmp_path / "missing-target.json"
+        m_mt_path.write_text(json.dumps(m_missing_target), encoding="utf-8")
+        expect_manifest_err(tarballs_dir, m_mt_path, "targets incomplete")
+
+        m_bad_legal = json.loads(json.dumps(orig_manifest))
+        m_bad_legal["targets"]["aarch64-apple-darwin"]["legal_verified"] = False
+        m_bl_path = tmp_path / "bad-legal.json"
+        m_bl_path.write_text(json.dumps(m_bad_legal), encoding="utf-8")
+        expect_manifest_err(tarballs_dir, m_bl_path, "lacks verified exec header/legal flag")
+
+        m_bad_size = json.loads(json.dumps(orig_manifest))
+        m_bad_size["npm_packages"]["@prebase/cli"]["size_bytes"] = 999999
+        m_bs_path = tmp_path / "bad-size.json"
+        m_bs_path.write_text(json.dumps(m_bad_size), encoding="utf-8")
+        expect_manifest_err(tarballs_dir, m_bs_path, "Manifest mismatch for @prebase/cli size_bytes")
+
+        # Symlink inside tarballs_dir rejected (POSIX)
+        if os.name != "nt":
+            sym_dir = tmp_path / "sym-tars"
+            shutil.copytree(tarballs_dir, sym_dir)
+            first_tgz = next(sym_dir.glob("*.tgz"))
+            target_copy = tmp_path / "sym-target.tgz"
+            shutil.move(first_tgz, target_copy)
+            os.symlink(target_copy, first_tgz)
+            expect_manifest_err(sym_dir, manifest_path, "Forbidden symlink in tarballs directory")
+
+        # Non-existent tarballs_dir / manifest_path
+        expect_manifest_err(tmp_path / "missing-tarballs-dir", manifest_path, "Tarballs directory not found")
+        expect_manifest_err(tarballs_dir, tmp_path / "missing-manifest.json", "Release manifest not found")
+
+        # Unexpected package inside unmanifested tarballs dir
+        bad_pkg_dir = tmp_path / "bad-pkg-dir"
+        shutil.copytree(tarballs_dir, bad_pkg_dir)
+        win_tgz_copy = bad_pkg_dir / orig_manifest["npm_packages"]["@prebase/cli-win32-x64"]["tarball"]
+        win_tgz_bak = tmp_path / "win-unman.bak"
+        shutil.copy2(win_tgz_copy, win_tgz_bak)
+        gd._rewrite_tarball_fixture(
+            win_tgz_bak,
+            win_tgz_copy,
+            replace_bytes={
+                "package/package.json": json.dumps({"name": "@prebase/unknown-pkg", "version": version}).encode("utf-8")
+            },
+        )
+        try:
+            rnd.validate_tarballs_set(
+                tarballs_dir=bad_pkg_dir,
+                expected_version=version,
+                manifest_path=None,
+                expected_sha=None,
+                source_root=ROOT_DIR,
+            )
+            raise AssertionError("Expected unexpected package name in unmanifested dir to fail")
+        except ValueError as exc:
+            assert "Unexpected package name" in str(exc)
+
+        # build_clean_env non-loopback rejection & inherited env/PATH sanitization
+        env_tmp = tmp_path / "clean-env-test"
+        for sub in ("home", "prefix", "cache", "hooks"):
+            (env_tmp / sub).mkdir(parents=True)
+        for bad_reg in ("https://registry.npmjs.org", "http://0.0.0.0:4873", "http://evil.example:4873"):
+            try:
+                rnd.build_clean_env(
+                    home_dir=env_tmp / "home",
+                    prefix_dir=env_tmp / "prefix",
+                    cache_dir=env_tmp / "cache",
+                    user_npmrc_path=env_tmp / "user.npmrc",
+                    global_npmrc_path=env_tmp / "global.npmrc",
+                    registry_url=bad_reg,
+                    empty_git_hooks_dir=env_tmp / "hooks",
+                )
+                raise AssertionError(f"Expected non-loopback rejection for {bad_reg}")
+            except ValueError as exc:
+                assert "Refusing non-loopback test registry URL" in str(exc)
+
+        with unittest.mock.patch.dict(
+            os.environ,
+            {
+                "npm_config_registry": "https://registry.npmjs.org/",
+                "GIT_DIR": "/tmp/leak-git",
+                "NODE_PATH": "/tmp/leak-node",
+                "NODE_OPTIONS": "--inspect",
+                "PREBASE_BIN": "/tmp/leak-bin",
+                "PATH": os.pathsep.join([
+                    str(pathlib.Path.home() / ".local" / "bin"),
+                    str(ROOT_DIR / "target" / "release"),
+                    os.environ.get("PATH", ""),
+                ]),
+            },
+            clear=False,
+        ):
+            c_env, c_bin_dir = rnd.build_clean_env(
+                home_dir=env_tmp / "home",
+                prefix_dir=env_tmp / "prefix",
+                cache_dir=env_tmp / "cache",
+                user_npmrc_path=env_tmp / "user.npmrc",
+                global_npmrc_path=env_tmp / "global.npmrc",
+                registry_url="http://127.0.0.1:4873",
+                empty_git_hooks_dir=env_tmp / "hooks",
+            )
+        assert c_env["NPM_CONFIG_REGISTRY"] == "http://127.0.0.1:4873"
+        assert "GIT_DIR" not in c_env and "NODE_PATH" not in c_env and "NODE_OPTIONS" not in c_env and "PREBASE_BIN" not in c_env
+        assert str(ROOT_DIR / "target" / "release") not in c_env["PATH"].split(os.pathsep)
+        assert str(c_bin_dir) == c_env["PATH"].split(os.pathsep)[0]
+
+        # assert_exact_installed_inventory & assert_uninstalled_cleanly negative edge cases
+        inv_root = tmp_path / "inv-check"
+        inv_mods = inv_root / "lib" / "node_modules"
+        inv_bin = inv_root / "bin"
+        inv_cli = inv_mods / "@prebase" / "cli"
+        inv_plat = inv_mods / "@prebase" / "cli-linux-x64-gnu"
+        (inv_cli).mkdir(parents=True)
+        (inv_plat / "bin").mkdir(parents=True)
+        inv_bin.mkdir(parents=True)
+        (inv_cli / "package.json").write_text(json.dumps({"name": "@prebase/cli", "version": version}), encoding="utf-8")
+        (inv_plat / "package.json").write_text(json.dumps({"name": "@prebase/cli-linux-x64-gnu", "version": version}), encoding="utf-8")
+        (inv_plat / "bin" / "prebase").write_bytes(b"good-bin")
+        inv_shim = inv_bin / "prebase"
+        inv_shim.write_text("#!/bin/sh\n", encoding="utf-8")
+        good_bin_sha = hashlib.sha256(b"good-bin").hexdigest()
+        inv_host_spec = {"triple": "x86_64-unknown-linux-gnu", "npm_pkg": "@prebase/cli-linux-x64-gnu", "bin": "prebase"}
+
+        # Wrong binary hash
+        try:
+            rnd.assert_exact_installed_inventory(
+                prefix_dir=inv_root,
+                modules_root=inv_mods,
+                npm_bin_dir=inv_bin,
+                resolved_shim=str(inv_shim),
+                host_spec=inv_host_spec,
+                expected_version=version,
+                expected_bin_sha256="0" * 64,
+            )
+            raise AssertionError("Expected binary SHA-256 mismatch failure")
+        except AssertionError as exc:
+            assert "Installed binary SHA-256 mismatch" in str(exc)
+
+        # Extra unexpected @prebase/* package
+        inv_extra = inv_mods / "@prebase" / "cli-darwin-arm64"
+        inv_extra.mkdir(parents=True)
+        (inv_extra / "package.json").write_text(json.dumps({"name": "@prebase/cli-darwin-arm64", "version": version}), encoding="utf-8")
+        try:
+            rnd.assert_exact_installed_inventory(
+                prefix_dir=inv_root,
+                modules_root=inv_mods,
+                npm_bin_dir=inv_bin,
+                resolved_shim=str(inv_shim),
+                host_spec=inv_host_spec,
+                expected_version=version,
+                expected_bin_sha256=good_bin_sha,
+            )
+            raise AssertionError("Expected extra @prebase package rejection")
+        except AssertionError as exc:
+            assert "Expected only" in str(exc)
+        shutil.rmtree(inv_extra)
+
+        # assert_uninstalled_cleanly rejects leftover shim & leftover package
+        try:
+            rnd.assert_uninstalled_cleanly(env={"PATH": ""}, npm_bin_dir=inv_bin, modules_root=inv_mods)
+            raise AssertionError("Expected leftover shim rejection")
+        except AssertionError as exc:
+            assert "Leftover shim" in str(exc)
+        inv_shim.unlink()
+        try:
+            rnd.assert_uninstalled_cleanly(env={"PATH": ""}, npm_bin_dir=inv_bin, modules_root=inv_mods)
+            raise AssertionError("Expected leftover @prebase/* package rejection")
+        except AssertionError as exc:
+            assert "Leftover @prebase/* packages" in str(exc)
+
+        # EphemeralLoopbackNpmRegistry serves 200 for seeded & 404 (no uplinks) for unknown packages
+        reg = rnd.EphemeralLoopbackNpmRegistry()
+        seeded = reg.seed_tarballs([tarballs_dir / rec["tarball"] for rec in v_tars.values()], set_latest=True)
+        assert "@prebase/cli" in seeded
+        reg.set_dist_tag("@prebase/cli", "candidate", version)
+        reg_url = reg.start()
+        try:
+            with urllib.request.urlopen(f"{reg_url}/@prebase/cli", timeout=5) as resp:
+                pack = json.loads(resp.read().decode("utf-8"))
+                assert pack["dist-tags"]["latest"] == version
+                assert pack["dist-tags"]["candidate"] == version
+            try:
+                urllib.request.urlopen(f"{reg_url}/left-pad", timeout=5)
+                raise AssertionError("Expected 404 for unseeded package in loopback registry")
+            except urllib.error.HTTPError as err:
+                assert err.code == 404
+        finally:
+            reg.stop()
+
+        # redact_sensitive_text redacts sandbox prefix & bootstrap token
+        redacted = rnd.redact_sensitive_text(
+            f"error at {tmp_path}/secret http://127.0.0.1:8080/?bootstrap=supersecret123&view=3d",
+            extra_prefixes=[tmp_path],
+        )
+        assert str(tmp_path) not in redacted and "supersecret123" not in redacted
+
+        # Unknown --expected-lane rejected
+        try:
+            rnd.run_rehearsal(
+                tarballs_dir=tarballs_dir,
+                expected_version=version,
+                manifest_path=manifest_path,
+                expected_sha=commit_sha,
+                expected_lane="freebsd-riscv64",
+            )
+            raise AssertionError("Expected unknown --expected-lane to fail")
+        except ValueError as exc:
+            assert "Unknown --expected-lane value" in str(exc)
 
     print("[PASS] Authoritative manifest binding, version progression, and failure-receipt tests verified")
 

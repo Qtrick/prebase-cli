@@ -509,6 +509,17 @@ async fn test_multi_slot_bootstrap_anonymous_sse_exclusion_and_server_shutdown()
         StatusCode::FORBIDDEN
     );
 
+    let unauth_id = Request::builder()
+        .uri("/api/v1/server/identity")
+        .header(header::HOST, format!("127.0.0.1:{}", server.port))
+        .header("x-prebase-session", "wrong-session-token")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(unauth_id).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+
     let cli_id = Request::builder()
         .uri("/api/v1/server/identity")
         .header(header::HOST, format!("127.0.0.1:{}", server.port))
@@ -523,6 +534,83 @@ async fn test_multi_slot_bootstrap_anonymous_sse_exclusion_and_server_shutdown()
     let id_json: serde_json::Value = serde_json::from_slice(&id_bytes).unwrap();
     assert_eq!(id_json["repository_id"], "repo-sec");
     assert_eq!(id_json["pid"], std::process::id());
+    assert_eq!(id_json["port"], server.port);
+    assert_eq!(
+        id_json["canonical_root"],
+        server.state.canonical_root.display().to_string()
+    );
+    assert_eq!(id_json["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        id_json["protocol_version"],
+        prebase_server::DAEMON_PROTOCOL_VERSION
+    );
+    assert_eq!(id_json["launch_pending"], false);
+
+    // Minting bootstrap with mark_launch_pending=true surfaces in /api/v1/server/identity
+    let mint_pending_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/bootstrap")
+                .header(header::HOST, format!("127.0.0.1:{}", server.port))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-prebase-session", &server.session_token)
+                .body(Body::from(r#"{"mark_launch_pending":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mint_pending_resp.status(), StatusCode::OK);
+    let id_after_mint = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/server/identity")
+                .header(header::HOST, format!("127.0.0.1:{}", server.port))
+                .header("x-prebase-session", &server.session_token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let id_after_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(id_after_mint.into_body(), 1024 * 64)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(id_after_json["launch_pending"], true);
+
+    // Shutdown rejects cookie-only (403) and wrong token (401) without shutting down
+    let cookie_shutdown = Request::builder()
+        .method("POST")
+        .uri("/api/v1/server/shutdown")
+        .header(header::HOST, format!("127.0.0.1:{}", server.port))
+        .header(
+            header::COOKIE,
+            format!("prebase_session_{}={}", server.port, server.session_token),
+        )
+        .body(Body::from("{}"))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(cookie_shutdown).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert!(!state.is_shutting_down());
+
+    let unauth_shutdown = Request::builder()
+        .method("POST")
+        .uri("/api/v1/server/shutdown")
+        .header(header::HOST, format!("127.0.0.1:{}", server.port))
+        .header("x-prebase-session", "wrong-session-token")
+        .body(Body::from("{}"))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(unauth_shutdown).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(!state.is_shutting_down());
 
     let cli_shutdown = Request::builder()
         .method("POST")
@@ -533,5 +621,13 @@ async fn test_multi_slot_bootstrap_anonymous_sse_exclusion_and_server_shutdown()
         .unwrap();
     let shut_resp = app.clone().oneshot(cli_shutdown).await.unwrap();
     assert_eq!(shut_resp.status(), StatusCode::OK);
+    let shut_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(shut_resp.into_body(), 1024 * 64)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(shut_json["shutting_down"], true);
+    assert_eq!(shut_json["pid"], std::process::id());
     assert!(state.is_shutting_down());
 }

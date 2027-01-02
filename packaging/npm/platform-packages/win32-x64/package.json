@@ -3,6 +3,10 @@
   "version": "0.1.0",
   "description": "PreBase CLI native binary for Windows x86_64",
   "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Qtrick/prebase-cli.git"
+  },
   "os": [
     "win32"
   ],

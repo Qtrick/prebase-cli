@@ -71,32 +71,57 @@ AI features are **disabled by default** and **off unless you configure your own 
 
 ### Quick Start (Current Source Build vs. Planned npm Channel)
 
-> **Distribution status:** PreBase is currently installed from source (`./scripts/install.sh` / `.\scripts\install.ps1`). Public npm distribution (`@prebase/cli`) is **staged and verified locally in private rehearsal only** — no public npm package, scope reservation, or GitHub Release has been published yet.
+> **Distribution status:** PreBase is currently installed from source (`./scripts/install.sh` / `.\scripts\install.ps1`). Proposed npm package `@prebase/cli` is **staged and verified in private loopback rehearsal only** — public npm scope ownership confirmation, publication, and `latest` promotion are pending explicit owner action.
 
 #### Supported Launch Platforms (Prebuilt Binary & Planned npm Matrix)
 - **macOS Apple Silicon (`aarch64-apple-darwin`)**: native ARM64 hardware and native ARM64 Node.js >= 22 LTS (`@prebase/cli-darwin-arm64`). Intel Macs (`x86_64-apple-darwin`) and Rosetta x64 Node are unsupported.
-- **Linux x86_64 glibc (`x86_64-unknown-linux-gnu`)**: modern glibc Linux (Ubuntu 24.04 x64 baseline) and Node.js >= 22 LTS (`@prebase/cli-linux-x64-gnu`). Alpine / musl libc and Linux ARM64 are unsupported.
-- **Windows x64 (`x86_64-pc-windows-msvc`)**: Windows 11 x64 intended client baseline (CI tested on `windows-latest` hosted Windows Server x64; physical Windows 11 desktop confirmation tracked in Campaign 43) and Node.js >= 22 LTS (`@prebase/cli-win32-x64`). Windows ARM64 is unsupported.
-- **User prerequisites**: Node.js >= 22 LTS (v22, v24, or v26) with npm for the planned npm channel, `git` in `PATH` for Git-dependent features, and a contemporary browser for the web UI. Users of the npm package do **not** need Rust or Python.
+- **Linux x86_64 glibc (`x86_64-unknown-linux-gnu`)**: modern glibc Linux (built/tested on Ubuntu 24.04 x64 glibc) and Node.js >= 22 LTS (`@prebase/cli-linux-x64-gnu`). Alpine / musl libc and Linux ARM64 are unsupported.
+- **Windows x64 (`x86_64-pc-windows-msvc`)**: Windows 11 x64 client baseline (`windows-latest` CI verified; physical Windows 11 desktop confirmation pending) and Node.js >= 22 LTS (`@prebase/cli-win32-x64`). Windows ARM64 is unsupported.
+- **User prerequisites**: Supported maintained Node.js >= 22 LTS (`node --version`, `npm --version`) and Git (`git --version`) in `PATH`, plus a regular browser. No Rust, Cargo, Python, Playwright, or PreBase source checkout is required. AI is optional and disabled by default (no mandatory account or API key).
 
-#### Planned Future Public npm Commands (After Owner Publication in Campaign 43)
+#### Planned Public npm Quick Start (Once Owner Promotes `latest`)
 ```bash
-# Install globally (do not pass --omit=optional)
+# 1. Install globally from a regular terminal (no sudo/admin needed; keep optional deps enabled)
 npm install -g @prebase/cli
 
-# Verify installation and launch on a repository
+# 2. Verify installation and launch on a repository
 prebase --version
-cd /path/to/your/repo
-prebase
+cd /path/to/your/git/repository
+prebase map
+```
+- Stop a foreground server with `Ctrl+C`, or stop a detached server (`prebase map --detach`) with `prebase stop` from your repository directory.
+- Inspect active server status and running vs. installed versions with `prebase status` (or `prebase --json status`), and see all CLI flags with `prebase --help`.
 
-# Stop active repository servers before manual upgrade, pin, or uninstall
-prebase status
+#### Updates, Pinning/Rollback, and Uninstall (Stop Active Sessions First)
+PreBase never auto-updates in the background. Before updating, pinning, or uninstalling, **stop all active PreBase sessions first** (`Ctrl+C` for foreground terminals; `prebase status` / `prebase stop` in each active repository for detached servers — required on Windows so `prebase.exe` is unlocked):
+```bash
+# Update explicitly to latest
 prebase stop
 npm install -g @prebase/cli@latest
-npm install -g @prebase/cli@<version>   # pin / roll back to a specific version
-npm uninstall -g @prebase/cli           # preserves repo files, .prebase state, and ai_settings.json
+prebase --version
+prebase map
+
+# Pin / roll back to a known-good version (e.g. 0.1.0)
+prebase stop
+npm install -g @prebase/cli@0.1.0
+prebase --version
+prebase map
+
+# Uninstall (removes CLI and platform package; preserves your repo files, .prebase/, and saved AI settings)
+prebase stop
+npm uninstall -g @prebase/cli
 ```
-If the launcher reports a missing optional platform package, reinstall without `--omit=optional`; on Apple Silicon under Rosetta, switch to native ARM64 Node.js. Never use `sudo` or bypass system security policies by default.
+Saved repository preferences (`ai_settings.json` in your OS user config directory) and repo-local `.prebase/` runtime files (`server.json`, `server.lock`, `server.log`) are preserved across updates and uninstalls. Only if you explicitly want to remove repo-local daemon state after stopping, remove the `.prebase/` folder inside that repository; `npm uninstall` never deletes your repository or saved credentials.
+
+#### Troubleshooting
+- **Unsupported Node.js or hardware (Intel Mac / Rosetta / musl / ARM64):** Upgrade to native Node.js >= 22 LTS. On Apple Silicon, confirm `node -p "process.arch"` prints `arm64` (not `x64` under Rosetta). Linux Alpine/musl is unsupported; use a glibc distribution compatible with Ubuntu 24.04 x64.
+- **Missing optional native package (`@prebase/cli-*`):** Reinstall without `--omit=optional` (`npm install -g @prebase/cli`).
+- **`prebase` command not found (`PATH` / global prefix mismatch):** Check `npm prefix -g`. Ensure `<prefix>/bin` (macOS/Linux) or `<prefix>` (Windows) is in `PATH`, and confirm with `command -v prebase` (Unix) or `Get-Command prebase` / `where.exe prebase` (Windows).
+- **Windows locked executable on update/uninstall:** Stop every foreground (`Ctrl+C`) and detached (`prebase stop`) PreBase process, verify `prebase status` reports inactive, then retry `npm install` / `npm uninstall`.
+- **Running server version mismatch (`prebase map` refuses reuse):** When you update while a detached daemon is still running on POSIX, `prebase map` refuses to reuse the mismatched daemon; run `prebase stop` then `prebase map`.
+- **Port conflict or browser launch failure:** Pass `--port <PORT>` to pick another loopback port, or `--no-open` to print the authenticated `127.0.0.1` bootstrap URL and open it manually (do not share bootstrap URLs).
+- **Git not found or global npm permission errors:** Ensure `git` is installed and in `PATH`. If your npm global prefix points to a system directory, configure a user-owned npm global prefix (`npm config set prefix ~/.npm-global`) rather than using `sudo`.
+- **Proxy / offline / optional AI:** Offline or air-gapped npm requires an internal mirror/cache; PreBase itself needs zero outbound network calls for core indexing, graphs, history, and analysis.
 
 #### Contributor Installation from Source (macOS, Linux & Windows)
 ```bash
@@ -115,18 +140,18 @@ If the launcher reports a missing optional platform package, reinstall without `
 .\scripts\dev.ps1 C:\path\to\your\repo
 ```
 
-#### Release & Rehearsal Architecture
-- `.github/workflows/release.yml` builds the 3 canonical native archives (`prebase-macos-aarch64.tar.gz`, `prebase-linux-x86_64.tar.gz`, `prebase-windows-x86_64.zip`) with `LICENSE`, `NOTICE.md`, `.sha256` sidecars, and manufactures the 4 `@prebase/*` npm tarballs plus `release-manifest.json` after verifying all source CI lanes passed on the exact commit SHA.
-- Manual `workflow_dispatch` runs a strictly read-only, non-publishing rehearsal (`rehearsal: true`); draft GitHub Releases are created only on owner-pushed `v*` tags after all build, assembly, and clean-machine npm install checks pass. See [docs/implementation/PUBLIC_DISTRIBUTION_READINESS.md](docs/implementation/PUBLIC_DISTRIBUTION_READINESS.md).
+#### Release & Maintainer Runbook
+- `.github/workflows/release.yml` builds the 3 canonical native archives, assembles the 4 `@prebase/*` npm tarballs + `release-manifest.json`, and runs clean-machine install + compiled upgrade verification across all 3 platforms.
+- `.github/workflows/publish.yml` and `.github/workflows/verify-public-npm.yml` handle fail-closed candidate publication and public registry verification. See [docs/implementation/PUBLIC_DISTRIBUTION_READINESS.md](docs/implementation/PUBLIC_DISTRIBUTION_READINESS.md) and [docs/implementation/OWNER_RELEASE_RUNBOOK.md](docs/implementation/OWNER_RELEASE_RUNBOOK.md).
 
 ### Usage
 ```bash
 # Map the current repository and open the web UI
-prebase
+prebase map
 
 # Map a specific repository in 2D or Temporal History view
-prebase /path/to/repo map --view 2d
-prebase /path/to/repo history
+prebase map --view 2d /path/to/repo
+prebase history /path/to/repo
 
 # Query agent-friendly JSON dependency, check, co-change, and evolution views
 prebase --json checks src/app.ts
